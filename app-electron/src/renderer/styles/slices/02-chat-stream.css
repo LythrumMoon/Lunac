@@ -1,0 +1,693 @@
+/* ------------------------------------------------------------------ */
+/* ChatStream / Markdown                                               */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-stream {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.lunac-chat-stream__inner {
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 24px 96px;
+}
+
+/* 批次 3 / Quote-1：输入卡「跳转」定位到的原文所在节点，短时淡蓝脉冲高亮。 */
+.lunac-quote-jump-highlight {
+  animation: lunac-quote-jump-pulse 1600ms var(--lunac-ease-out) 1;
+}
+
+@keyframes lunac-quote-jump-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(var(--lunac-accent-rgb), 0);
+    background-color: rgba(var(--lunac-accent-rgb), 0);
+  }
+  18% {
+    box-shadow: 0 0 0 2px rgba(var(--lunac-accent-rgb), 0.55);
+    background-color: rgba(var(--lunac-accent-rgb), 0.16);
+  }
+  60% {
+    box-shadow: 0 0 0 2px rgba(var(--lunac-accent-rgb), 0.35);
+    background-color: rgba(var(--lunac-accent-rgb), 0.1);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(var(--lunac-accent-rgb), 0);
+    background-color: rgba(var(--lunac-accent-rgb), 0);
+  }
+}
+
+.lunac-chat-turn {
+  margin: 0 0 18px;
+}
+
+.lunac-chat-turn__user {
+  margin: 0 0 10px 15%;
+  padding: 8px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.lunac-chat-turn__answer {
+  min-width: 0;
+}
+
+.lunac-chat-turn__footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-chat-turn__footer-action {
+  padding: 1px 6px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-chat-turn__footer-action:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-chat-turn__stats {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Friendly error card: explanation first, raw details behind a fold. */
+.lunac-chat-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid rgba(224, 108, 108, 0.38);
+  border-left: 3px solid var(--lunac-danger);
+  border-radius: 8px;
+  background: rgba(224, 108, 108, 0.07);
+}
+
+.lunac-chat-error[data-category="network"] {
+  border-color: rgba(224, 170, 108, 0.4);
+  border-left-color: var(--lunac-warning);
+  background: rgba(224, 170, 108, 0.07);
+}
+
+.lunac-chat-error[data-category="tool"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.35);
+  border-left-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.06);
+}
+
+.lunac-chat-error__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-chat-error__icon {
+  display: inline-flex;
+  color: var(--lunac-danger);
+}
+
+.lunac-chat-error__title {
+  flex: 1;
+  min-width: 0;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-chat-error__retry {
+  padding: 2px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 5px;
+  background: rgba(42, 45, 49, 0.6);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-error__retry:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-error__text,
+.lunac-chat-error__suggestion {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.lunac-chat-error__text {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-chat-error__suggestion {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-chat-error__details {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.lunac-chat-error__details-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-chat-error__details-toggle:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-chat-error__technical {
+  max-height: 220px;
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-background);
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-chat-stream__bottom {
+  position: sticky;
+  bottom: 12px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.lunac-chat-stream__bottom-button {
+  padding: 5px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.lunac-chat-stream__bottom-button:hover {
+  color: var(--lunac-text);
+  border-color: rgba(var(--lunac-accent-rgb), 0.4);
+}
+
+/* Interrupted-turn resume bar: docked under the cut-off turn. Compact single
+   row so it reads as part of the transcript, never as a modal. */
+.lunac-interrupted-run {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 2px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: var(--lunac-radius-md, 10px);
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-interrupted-run__mark {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--lunac-accent);
+}
+
+.lunac-interrupted-run__body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-interrupted-run__title {
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.lunac-interrupted-run__detail {
+  margin-top: 2px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-interrupted-run__actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.lunac-interrupted-run__action {
+  padding: 5px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-interrupted-run__action:hover:not(:disabled) {
+  color: var(--lunac-text);
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+}
+
+.lunac-interrupted-run__action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.lunac-interrupted-run__action--primary {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+/* Markdown body: 14.5px / 1.35, bright 700 bold, native selection. */
+.lunac-md {
+  color: var(--lunac-text);
+  font-size: 14.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.lunac-md__p {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+}
+
+.lunac-md__heading {
+  margin: 14px 0 6px;
+  color: var(--lunac-text);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.lunac-md h2.lunac-md__heading {
+  font-size: 18px;
+}
+
+.lunac-md h3.lunac-md__heading {
+  font-size: 16px;
+}
+
+.lunac-md strong {
+  color: var(--lunac-text);
+  font-weight: 700;
+}
+
+.lunac-md em {
+  font-style: italic;
+}
+
+.lunac-md__list {
+  margin: 0 0 8px;
+  padding-left: 22px;
+}
+
+.lunac-md__list li {
+  margin: 2px 0;
+}
+
+/* Nested rows: the child list sits under its parent item, indented once. */
+.lunac-md__list-tree {
+  display: block;
+  margin: 0 0 8px;
+}
+
+.lunac-md__list-child {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
+
+.lunac-md__pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-terminal);
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.lunac-md__pre code {
+  font: inherit;
+}
+
+.lunac-md__code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(42, 45, 49, 0.35);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+}
+
+.lunac-md__quote {
+  margin: 8px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid rgba(var(--lunac-accent-rgb), 0.4);
+  color: var(--lunac-text-dim);
+  white-space: pre-wrap;
+}
+
+.lunac-md__divider {
+  margin: 12px 0;
+  border: 0;
+  border-top: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+/* Standard Markdown pipe table: scrolls sideways instead of squeezing columns
+   when a cell is long (paths, commands), which is what used to turn these
+   answers into unreadable walls. */
+.lunac-md__table-wrap {
+  margin: 10px 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.lunac-md__table {
+  border-collapse: collapse;
+  min-width: 100%;
+  font-size: 13px;
+}
+
+.lunac-md__table th,
+.lunac-md__table td {
+  padding: 6px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.lunac-md__table th {
+  background: rgba(42, 45, 49, 0.5);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.lunac-md__table tbody tr:nth-child(even) td {
+  background: rgba(42, 45, 49, 0.22);
+}
+
+.lunac-md__path {
+  display: inline-flex;
+  max-width: 300px;
+  overflow: hidden;
+  padding: 0 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 4px;
+  background: rgba(42, 45, 49, 0.35);
+  color: var(--lunac-accent);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.lunac-md__path:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+/* ---------------------------------------------------------------- */
+/* P1.1 URL 提示芯片：代码蓝单行卡片，点击进预览区 url 标签页        */
+/* ---------------------------------------------------------------- */
+
+.lunac-md__url-card {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 2px;
+  margin: 0 2px;
+  padding: 0 4px 0 6px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: 5px;
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  vertical-align: baseline;
+}
+
+.lunac-md__url-card:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+}
+
+.lunac-md__url {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.lunac-md__url:hover {
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-md__url-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-md__url-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-accent);
+  cursor: pointer;
+  opacity: 0.65;
+}
+
+.lunac-md__url-open:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  opacity: 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* TurnProcessCollapse                                                 */
+/* ------------------------------------------------------------------ */
+
+.lunac-turn-process {
+  margin: 2px 0 8px;
+}
+
+.lunac-turn-process__bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-turn-process__bar:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-turn-process__chevron {
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-turn-process[data-open="true"] .lunac-turn-process__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-turn-process__content {
+  margin: 4px 0 6px;
+  padding-left: 14px;
+  border-left: var(--lunac-border-width) solid var(--lunac-divider);
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* ------------------------------------------------------------------ */
+/* TurnChangedFilesDrawer                                              */
+/* ------------------------------------------------------------------ */
+
+.lunac-changed-files {
+  margin: 6px 0 4px;
+}
+
+.lunac-changed-files__header {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-changed-files__header:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-changed-files__summary {
+  font-weight: 600;
+}
+
+.lunac-changed-files__add {
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-changed-files__del {
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-changed-files__chevron {
+  color: var(--lunac-text-muted);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-changed-files[data-open="true"] .lunac-changed-files__chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-changed-files__list {
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+  list-style: none;
+}
+
+.lunac-changed-files__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-changed-files__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-changed-files__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.lunac-changed-files__badge[data-status="M"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
+.lunac-changed-files__badge[data-status="A"] {
+  background: rgba(111, 207, 151, 0.14);
+  color: var(--lunac-success);
+}
+
+.lunac-changed-files__badge[data-status="D"] {
+  background: rgba(224, 108, 108, 0.14);
+  color: var(--lunac-danger);
+}
+
+.lunac-changed-files__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+}
+
+.lunac-changed-files__stat {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+}
+

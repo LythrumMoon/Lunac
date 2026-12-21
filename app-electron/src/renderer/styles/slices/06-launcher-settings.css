@@ -1,0 +1,1238 @@
+/* ------------------------------------------------------------------ */
+/* LauncherWindow / ResultList / PasteDrawer                           */
+/* ------------------------------------------------------------------ */
+
+.lunac-launcher {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 auto;
+  background: transparent;
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+}
+
+.lunac-launcher__searchbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 12px;
+  background: rgba(22, 24, 27, 0.84);
+  backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48);
+  /* Bug 9: the search bar doubles as the launcher drag handle. */
+  -webkit-app-region: drag;
+}
+
+.lunac-launcher__input,
+.lunac-launcher__settings,
+.lunac-launcher__results,
+.lunac-launcher__detailbar,
+.lunac-launcher__clipboard,
+.lunac-paste-drawer,
+.lunac-context-menu {
+  -webkit-app-region: no-drag;
+}
+
+.lunac-launcher__search-icon {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-launcher__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 15px;
+}
+
+.lunac-launcher__input::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-launcher__settings {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+}
+
+.lunac-launcher__settings:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-launcher__results {
+  max-height: var(--lunac-launcher-results-max-height, calc(5 * 56px));
+  overflow-y: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: rgba(22, 24, 27, 0.88);
+  backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.42);
+}
+
+.lunac-launcher__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-left: 2px solid transparent;
+  cursor: pointer;
+  user-select: none;
+}
+
+.lunac-launcher__row[data-selected="true"] {
+  border-left-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+.lunac-launcher__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: rgba(42, 45, 49, 0.55);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.lunac-launcher__row[data-kind="calculator"] .lunac-launcher__badge {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: var(--lunac-accent);
+}
+
+.lunac-launcher__text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lunac-launcher__title {
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-launcher__subtitle {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-launcher__hint {
+  flex: none;
+  color: var(--lunac-accent);
+  font-size: 10px;
+}
+
+.lunac-launcher__empty {
+  padding: 20px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: rgba(22, 24, 27, 0.84);
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.lunac-launcher__settings-view {
+  min-height: 200px;
+  padding: 16px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: rgba(22, 24, 27, 0.9);
+  color: var(--lunac-text-dim);
+  font-size: 13px;
+}
+
+.lunac-paste-drawer {
+  margin: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: rgba(27, 30, 34, 0.92);
+  backdrop-filter: blur(20px);
+  overflow: hidden;
+}
+
+.lunac-paste-drawer__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-paste-drawer__title {
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.lunac-paste-drawer__spacer {
+  flex: 1;
+}
+
+.lunac-paste-drawer__clear,
+.lunac-paste-drawer__remove {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-paste-drawer__clear:hover,
+.lunac-paste-drawer__remove:hover {
+  background: rgba(224, 108, 108, 0.16);
+  color: var(--lunac-danger);
+}
+
+.lunac-paste-drawer__list {
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+
+.lunac-paste-drawer__file {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+}
+
+.lunac-paste-drawer__open {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-paste-drawer__open:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-paste-drawer__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 3px;
+  background: rgba(42, 45, 49, 0.6);
+  color: var(--lunac-text-muted);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.lunac-paste-drawer__name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings windows & panes                                            */
+/* ------------------------------------------------------------------ */
+
+.lunac-settings-window {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+}
+
+.lunac-settings-window__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 8px 0 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  -webkit-app-region: drag;
+}
+
+.lunac-settings-window__title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-settings-window__close {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 15px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-settings-window__close:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-settings-window__body {
+  display: flex;
+  flex: 1;
+  /* Batch 6（Theme-1）：`min-width: 0` 让右侧内容列真正能收缩，否则
+     `flex: 1` 子项按 min-content 撑开后，风格页右栏会溢出被裁掉。 */
+  min-width: 0;
+  min-height: 0;
+}
+
+.lunac-settings-nav {
+  width: 200px;
+  flex: none;
+  padding: 6px;
+  overflow-y: auto;
+  border-right: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-settings-nav__item {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-settings-nav__item:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+  color: var(--lunac-text);
+}
+
+.lunac-settings-nav__item[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+  font-weight: 600;
+}
+
+.lunac-settings-window__content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lunac-settings-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.lunac-settings-pane__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-settings-pane__head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.lunac-settings-pane__spacer {
+  flex: 1;
+}
+
+.lunac-settings-pane__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px 20px;
+}
+
+.lunac-settings-section {
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-left: 2px solid rgba(var(--lunac-accent-rgb), 0.4);
+  border-radius: 0 6px 6px 0;
+  background: rgba(var(--lunac-accent-rgb), 0.04);
+}
+
+.lunac-settings-section h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-settings-empty {
+  padding: 14px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.lunac-settings-button {
+  padding: 4px 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 5px;
+  background: rgba(42, 45, 49, 0.5);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-settings-button:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-settings-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-settings-button--danger {
+  border-color: rgba(224, 108, 108, 0.45);
+  color: var(--lunac-danger);
+}
+
+.lunac-settings-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-settings-row:last-child {
+  border-bottom: 0;
+}
+
+.lunac-settings-row[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-settings-row__main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lunac-settings-row__title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-settings-row__subtitle {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 行内小提示（如开机自启的「Run 兜底 / 计划任务」）：紧跟标签，弱于正文。 */
+.lunac-settings-row__hint {
+  margin-left: 6px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.lunac-settings-badge {
+  padding: 1px 5px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
+  border-radius: 4px;
+  color: var(--lunac-accent);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.lunac-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-settings-form label,
+.lunac-settings-inline label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-settings-form input,
+.lunac-settings-inline input,
+.lunac-settings-inline select,
+.lunac-settings-inline textarea {
+  padding: 5px 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 4px;
+  outline: none;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+}
+
+.lunac-settings-form__actions,
+.lunac-settings-inline {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.lunac-settings-inline {
+  margin-bottom: 6px;
+}
+
+.lunac-settings-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-settings-check input {
+  accent-color: var(--lunac-accent);
+}
+
+.lunac-settings-collapse {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-settings-collapse__mark {
+  width: 12px;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-settings-collapse__count {
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+}
+
+.lunac-settings-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lunac-settings-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px 2px 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(42, 45, 49, 0.5);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+}
+
+.lunac-settings-chip button {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-settings-chip button:hover {
+  color: var(--lunac-danger);
+}
+
+.lunac-settings-receipts {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: var(--lunac-success);
+  font-size: 10.5px;
+}
+
+.lunac-settings-hint {
+  margin: 4px 0 0;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+/* Appearance */
+
+.lunac-appearance-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface);
+}
+
+/* 内嵌在「设置 → 风格」时给双栏留出宽屏空间：右欄略宽于左欄，
+   让 2 列色卡一屏看全。
+   Batch 6（Theme-1）：两栏都不再写固定 `min-width` 下限，统一
+   `flex-basis: 0` + `min-width: 0`，列宽只由比例决定，窗口拉窄时等比
+   收缩，右栏（hex 输入、毛玻璃 / 透明度滑块）不会被右边缘裁掉。 */
+.lunac-settings-window__content[data-category="appearance"] .lunac-theme-editor__body {
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Batch 6（Theme-1）：嵌入「设置 → 风格」时两栏都用 `flex-basis: 0` +
+   `min-width: 0`。旧版把下限写成 `min(260px, 46%)` / `min(300px, 54%)`，
+   但那仍然是一个「下限」——窗口拉窄时两栏的下限之和会把总宽度顶超，
+   右栏（hex 输入、毛玻璃 / 透明度滑块）就被右边缘裁掉。这里彻底取消
+   固定下限：列宽只由 flex 比例决定，永远装得进容器。 */
+.lunac-settings-window__content[data-category="appearance"] .lunac-theme-editor__left {
+  flex: 46 1 0;
+  min-width: 0;
+}
+
+.lunac-settings-window__content[data-category="appearance"] .lunac-theme-editor__right {
+  flex: 54 1 0;
+  min-width: 0;
+}
+
+.lunac-appearance-pane__background {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-appearance-pane__background img {
+  width: 120px;
+  height: 68px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.lunac-appearance-pane__no-background {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__colors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lunac-appearance-pane__color {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-appearance-pane__color-label {
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+/* 一体式色卡：左侧圆角色块 + 无缝紧贴的等宽色值输入 + 单色重置小按钮 */
+.lunac-appearance-pane__color-card {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  height: 28px;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 7px;
+  background: var(--lunac-background);
+}
+
+.lunac-appearance-pane__color-card:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-appearance-pane__color-card input[type="color"] {
+  flex: none;
+  width: 30px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-right: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.lunac-appearance-pane__hex {
+  flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__hex:focus {
+  outline: none;
+}
+
+.lunac-appearance-pane__color-reset {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  padding: 0;
+  border: 0;
+  border-left: var(--lunac-border-width) solid var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-appearance-pane__color-reset:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-appearance-pane__guard {
+  margin: 6px 0 0;
+  color: var(--lunac-warning);
+  font-size: 10.5px;
+}
+
+.lunac-appearance-pane__contrast {
+  margin: 2px 0 0;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-appearance-pane__preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 360px;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+}
+
+.lunac-appearance-pane__preview-nav,
+.lunac-appearance-pane__preview-surface,
+.lunac-appearance-pane__preview-raised {
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__preview-accent {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-appearance-pane__size {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-appearance-pane__size-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__size-field > span:first-child {
+  flex: none;
+  white-space: nowrap;
+}
+
+.lunac-appearance-pane__size-field input[type="number"] {
+  flex: 1 1 84px;
+  min-width: 0;
+  width: 84px;
+  height: 26px;
+  padding: 0 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.lunac-appearance-pane__size-field input[type="number"]:focus {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-appearance-pane__size-unit {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-appearance-pane__size-note {
+  margin: 6px 0 0;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-appearance-pane__tunables {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.lunac-appearance-pane__tunable {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__tunable input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--lunac-accent);
+}
+
+.lunac-appearance-pane__tunable-value {
+  flex: none;
+  min-width: 38px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  text-align: right;
+}
+
+/* Personas */
+
+.lunac-personas {
+  display: flex;
+  gap: 12px;
+  min-height: 0;
+}
+
+.lunac-personas__list {
+  width: 220px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.lunac-personas__item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 5px;
+}
+
+.lunac-personas__item[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+}
+
+.lunac-personas__select {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-personas__name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+}
+
+.lunac-personas__excerpt {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-personas__editor {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lunac-personas__prompt {
+  width: 100%;
+  min-height: 140px;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  outline: none;
+  resize: vertical;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.lunac-personas__counter {
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  text-align: right;
+}
+
+.lunac-personas__counter[data-over="true"] {
+  color: var(--lunac-danger);
+}
+
+/* Usage & cost */
+
+.lunac-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.lunac-usage-card {
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-usage-card h3 {
+  margin: 0 0 8px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-usage-value {
+  color: var(--lunac-text);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.lunac-usage-label {
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-usage-breakdown {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 10.5px;
+}
+
+.lunac-usage-breakdown li {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 0;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-usage-message {
+  margin-top: 4px;
+  color: var(--lunac-success);
+  font-size: 10.5px;
+}
+
+/* Mind graph */
+
+.lunac-mind-stats {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.lunac-mind-stats div {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-mind-stats strong {
+  color: var(--lunac-text);
+  font-size: 16px;
+}
+
+.lunac-mind-stats span {
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+}
+
+.lunac-mind-status {
+  margin-left: 8px;
+  color: var(--lunac-success);
+  font-size: 10.5px;
+}
+
+.lunac-mind-proposal {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-mind-proposal[data-severity="critical"] {
+  border-left: 2px solid var(--lunac-danger);
+}
+
+.lunac-mind-proposal[data-severity="warning"] {
+  border-left: 2px solid var(--lunac-warning);
+}
+
+.lunac-mind-proposals {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-mind-proposal[data-selected="true"] {
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-mind-proposal__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-mind-proposal__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-mind-proposal__path {
+  max-width: 320px;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Cascadia Code", monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-mind-proposal__diff {
+  color: var(--lunac-success);
+}
+
+.lunac-mind-proposal__novelty {
+  color: var(--lunac-accent);
+}
+
+.lunac-mind-review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface);
+}
+
+.lunac-mind-review__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-mind-review__head h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-mind-review__switch {
+  display: flex;
+  gap: 2px;
+}
+
+.lunac-mind-review__switch button {
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-mind-review__switch button[data-active="true"] {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+}
+
+.lunac-mind-review__panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 8px;
+  min-height: 0;
+}
+
+.lunac-mind-review__left,
+.lunac-mind-review__right {
+  min-width: 0;
+}
+
+.lunac-mind-review__left {
+  padding: 6px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-mind-review__left pre {
+  margin: 0;
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Cascadia Code", monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-mind-review__rationale {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.lunac-mind-review__editor {
+  width: 100%;
+  min-height: 96px;
+  padding: 6px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text);
+  font-family: Consolas, "Cascadia Code", monospace;
+  font-size: 11px;
+  resize: vertical;
+}
+
+.lunac-mind-review__actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+

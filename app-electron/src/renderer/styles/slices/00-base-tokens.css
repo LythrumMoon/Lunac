@@ -1,0 +1,209 @@
+/*
+ * EM-05 design tokens and shared chrome.
+ *
+ * Values mirror app-flutter/lib/theme.dart:
+ *   background #16181B / surface #1B1E22 / surfaceNav #141518
+ *   surfaceRaised #222429 / surfaceHover #2A2D31
+ *   accent #CFC8BB / text #F2F1EE / textDim #C2C3C4 / textMuted #8B8E92
+ *
+ * No emoji, no gradients-as-decoration, no light theme.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* 3-tier dark surfaces: nav -> body -> raised. */
+  --lunac-background: #16181b;
+  --lunac-surface-nav: #141518;
+  --lunac-surface: #1b1e22;
+  --lunac-surface-raised: #222429;
+  --lunac-surface-hover: #2a2d31;
+  --lunac-surface-sunken: #101113;
+
+  /* Accent + status. */
+  --lunac-accent: #cfc8bb;
+  --lunac-accent-rgb: 207, 200, 187;
+  --lunac-text: #f2f1ee;
+  --lunac-text-dim: #c2c3c4;
+  --lunac-text-muted: #8b8e92;
+  --lunac-danger: #e06c6c;
+  --lunac-warning: #c6a86a;
+  --lunac-success: #6fcf97;
+  --lunac-info: #4fc1ff;
+  --lunac-terminal: #0b0b0c;
+  --lunac-scrim: rgba(0, 0, 0, 0.47);
+
+  /* 0.5px hairlines + 0.14 divider seam. */
+  --lunac-border-width: 0.5px;
+  --lunac-border: rgba(255, 255, 255, 0.12);
+  --lunac-divider: rgba(207, 200, 187, 0.14);
+
+  /* Geometry + motion. */
+  --lunac-radius: 8px;
+  --lunac-radius-sm: 6px;
+  --lunac-radius-md: 10px;
+  --lunac-window-header-height: 40px;
+  --lunac-hover-reveal-height: 28px;
+  --lunac-hover-reveal-label-gap: 8px;
+  --lunac-hover-reveal-radius: 6px;
+  --lunac-ease-out: cubic-bezier(0.33, 1, 0.68, 1);
+  --lunac-motion-fast: 180ms;
+  --lunac-motion-base: 280ms;
+
+  --lunac-font-ui: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+/* ------------------------------------------------------------------ */
+/* Component palettes                                                  */
+/* Keep raw colour values here; component styles read --lunac-* only.  */
+/* ------------------------------------------------------------------ */
+
+:root {
+  /* Shared RGB triplets for alpha compositing. */
+  --lunac-black-rgb: 0, 0, 0;
+  --lunac-white-rgb: 255, 255, 255;
+  --lunac-danger-rgb: 224, 108, 108;
+  --lunac-warning-rgb: 198, 168, 106;
+  --lunac-success-rgb: 111, 207, 151;
+  --lunac-info-rgb: 79, 193, 255;
+
+  /* Desktop pet console: dedicated warm-graphite palette. */
+  --lunac-pet-bg: #16181b;
+  --lunac-pet-surface: #1b1e22;
+  --lunac-pet-track: #2a2d31;
+  --lunac-pet-border: rgba(255, 255, 255, 0.12);
+  --lunac-pet-fg: #e8e5df;
+  --lunac-pet-muted: #9a948a;
+  --lunac-pet-accent: #cfc8bb;
+  --lunac-pet-accent-rgb: 207, 200, 187;
+  --lunac-pet-accent-strong: #ddd7cc;
+  --lunac-pet-danger: #e06c75;
+  --lunac-pet-placeholder: #6a655d;
+  --lunac-pet-dot: #4b4f55;
+  --lunac-pet-knob: #8b857b;
+  --lunac-pet-popover: #20242a;
+  --lunac-pet-radius: 8px;
+  --lunac-pet-radius-sm: 6px;
+  --lunac-pet-mono: "Cascadia Mono", Consolas, "JetBrains Mono", monospace;
+
+  /* Audio studio frosted-glass surfaces. */
+  --lunac-audio-glass: rgba(27, 30, 34, 0.72);
+  --lunac-audio-glass-deep: rgba(20, 21, 24, 0.86);
+  --lunac-audio-hairline: rgba(255, 255, 255, 0.1);
+
+  /* Tuning console obsidian / moonlight-silver palette. */
+  --lunac-tuning-ink-rgb: 8, 11, 16;
+  --lunac-tuning-steel-rgb: 155, 176, 199;
+  --lunac-tuning-steel-light-rgb: 180, 196, 214;
+  --lunac-tuning-silver-rgb: 220, 226, 234;
+  --lunac-tuning-slate-deep-rgb: 44, 54, 68;
+  --lunac-tuning-shadow-rgb: 4, 7, 11;
+  --lunac-tuning-graphite-rgb: 22, 27, 35;
+  --lunac-tuning-text-bright: #f2f6fb;
+  --lunac-tuning-text-soft: #eef3f9;
+  --lunac-tuning-danger-soft: #e6a6a6;
+  --lunac-tuning-meter-rgb: 24, 29, 37;
+  --lunac-tuning-meter-deep-rgb: 12, 15, 20;
+
+  /* Launcher polish surfaces. */
+  --lunac-surface-1: rgba(255, 255, 255, 0.04);
+  --lunac-surface-2: rgba(255, 255, 255, 0.06);
+
+  /* Music window vintage-vinyl palette. */
+  --lunac-music-ink: #dce8f7;
+  --lunac-music-primary: #9ec0e6;
+  --lunac-music-deep: #5a7ea8;
+  --lunac-music-bg: #0d0f12;
+  --lunac-music-text: #e8f1fc;
+  --lunac-music-text-muted: #b0c8e2;
+  --lunac-music-text-dim: #7f9fc4;
+  --lunac-music-text-bright: #dfeaf9;
+  --lunac-music-text-soft: #dde9f8;
+  --lunac-music-text-strong: #e6f0fc;
+  --lunac-music-text-faint: #b7cee7;
+  --lunac-music-text-dim-2: #90add1;
+  --lunac-music-text-dim-3: #bbd1e9;
+  --lunac-music-text-dim-4: #8aa8ca;
+  --lunac-music-text-dim-5: #8ca9cb;
+  --lunac-music-text-soft-2: #e5effb;
+  --lunac-music-text-soft-3: #e1ecfa;
+  --lunac-music-text-soft-4: #c7daef;
+  --lunac-music-text-soft-5: #b5cce4;
+  --lunac-music-text-soft-6: #dae6f6;
+  --lunac-music-text-soft-7: #b8cee6;
+  --lunac-music-text-soft-8: #cbdcf0;
+  --lunac-music-text-soft-9: #dbe8f7;
+  --lunac-music-text-soft-10: #bad0e8;
+  --lunac-music-text-soft-11: #dde8f7;
+  --lunac-music-ice-1: #edf4fe;
+  --lunac-music-ice-2: #9db9d9;
+  --lunac-music-ice-3: #f5f9ff;
+  --lunac-music-ice-4: #e2edfb;
+  --lunac-music-ice-5: #eaf2fd;
+  --lunac-music-vinyl-shine-1: #f8fbff;
+  --lunac-music-vinyl-shine-2: #c5d8ed;
+  --lunac-music-vinyl-shine-3: #8eabce;
+  --lunac-music-vinyl-shine-4: #f0f6fe;
+  --lunac-music-vinyl-shine-5: #87a7cc;
+  --lunac-music-vinyl-shine-6: #d8e4f4;
+  --lunac-music-vinyl-shine-7: #6f8fb8;
+  --lunac-music-text-bright-2: #f0f6ff;
+  --lunac-music-disc-1: #111214;
+  --lunac-music-disc-2: #08090a;
+  --lunac-music-disc-3: #101113;
+  --lunac-music-disc-4: #17181b;
+  --lunac-music-disc-5: #0c0d0f;
+  --lunac-music-disc-6: #1c1d20;
+  --lunac-music-disc-7: #17181a;
+  --lunac-music-disc-8: #050607;
+  --lunac-music-mini-bg-1: #14161a;
+  --lunac-music-mini-bg-2: #0b0c0e;
+  --lunac-music-queue-bg-1: #1a2028;
+  --lunac-music-queue-bg-2: #0b0d10;
+  --lunac-music-black: #000;
+  --lunac-music-primary-rgb: 158, 192, 230;
+  --lunac-music-ink-rgb: 220, 232, 247;
+  --lunac-music-ice-rgb: 236, 244, 253;
+  --lunac-music-slate-rgb: 46, 54, 66;
+  --lunac-music-slate-deep-rgb: 30, 38, 48;
+  --lunac-music-shadow-rgb: 18, 20, 24;
+  --lunac-music-shadow-deep-rgb: 10, 11, 13;
+  --lunac-music-shadow-ink-rgb: 8, 9, 10;
+  --lunac-music-shadow-ink-2-rgb: 8, 10, 12;
+  --lunac-music-panel-rgb: 16, 17, 20;
+  --lunac-music-panel-2-rgb: 24, 26, 30;
+  --lunac-music-panel-3-rgb: 13, 15, 18;
+  --lunac-music-panel-4-rgb: 12, 14, 17;
+  --lunac-music-panel-5-rgb: 12, 13, 15;
+  --lunac-music-panel-6-rgb: 22, 26, 32;
+  --lunac-music-panel-7-rgb: 46, 52, 60;
+  --lunac-music-panel-8-rgb: 12, 14, 18;
+  --lunac-music-panel-9-rgb: 14, 18, 24;
+  --lunac-music-panel-10-rgb: 24, 30, 40;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+/* Shared scrollbar (same numbers as the Flutter theme). */

@@ -762,7 +762,11 @@ describe("ChatInputCard 占位提示（Batch 5 / UI-1）", () => {
   });
 
   it("tokens.css 只在未聚焦的空正文上出占位文字", () => {
-    const css = readFileSync(resolve(__dirname, "../src/renderer/styles/tokens.css"), "utf8");
+    const stylesDir = resolve(__dirname, "../src/renderer/styles");
+    const entry = readFileSync(resolve(stylesDir, "tokens.css"), "utf8");
+    const css = entry.replace(/@import\s+"([^"]+)";/g, (_match, rel: string) =>
+      readFileSync(resolve(stylesDir, rel), "utf8"),
+    );
     // 聚焦态（无论有无内容）都不允许占位再叠在光标上。
     expect(css).toContain('.lunac-input-card__editor[data-empty="true"]:not(:focus)::before');
     expect(css).not.toMatch(/\.lunac-input-card__editor\[data-empty="true"\]::before/);
