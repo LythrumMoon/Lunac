@@ -563,6 +563,13 @@ export function LauncherWindow({
     () => themeStore.subscribe(() => setLauncherSizeState(themeStore.launcherSize)),
     [],
   );
+  // 里程碑 1：设置窗口的尺寸同样由「调整大小自动记忆」持久化。
+  // 进设置时用它当目标尺寸，用户手动拖动后再写回去，下次打开保持不变。
+  const [settingsSize, setSettingsSizeState] = useState(() => themeStore.settingsSize);
+  useEffect(
+    () => themeStore.subscribe(() => setSettingsSizeState(themeStore.settingsSize)),
+    [],
+  );
   // Batch 27：窗口被用户手动拉高/拉宽时不能再按内容高度把窗口弹回去。
   // `pushedSizeRef` 记住我们最后一次通过 `resizeLauncher` 推过去的尺寸，
   // 浏览器视口尺寸和它不一致就说明刚才是用户动过 OS 窗口边框。
@@ -583,6 +590,8 @@ export function LauncherWindow({
   }, []);
   const launcherWidth = launcherSize.width;
   const launcherHeight = launcherSize.height;
+  const settingsWidth = settingsSize.width;
+  const settingsHeight = settingsSize.height;
   const inputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
@@ -691,14 +700,50 @@ export function LauncherWindow({
   const hasDrawer = !settingsOpen && attachedFiles.length > 0;
   const totalWidth = hasDrawer ? launcherWidth + DRAWER_WIDTH : launcherWidth;
   // Batch 27：窗口视口高度一变就同步，用户手动拉高时结果区跟着变高。
+  // 里程碑 1：顺手把用户手动拖出来的尺寸记进 localStorage（300ms 防抖）。
+  // 只有 `launcherWindowWasManuallyResized` 为 true 时才写，
+  // 挂载首帧和我们自己 `resizeLauncher` 推的尺寸都不会覆盖用户偏好。
   useEffect(() => {
     if (typeof window === "undefined") {
       return;
     }
-    const sync = () => setWindowHeight(currentViewportHeight());
+    let persistTimer: number | null = null;
+    const sync = () => {
+      setWindowHeight(currentViewportHeight());
+      if (
+        !launcherWindowWasManuallyResized({
+          width: window.innerWidth,
+          height: window.innerHeight,
+        })
+      ) {
+        return;
+      }
+      if (persistTimer !== null) {
+        window.clearTimeout(persistTimer);
+      }
+      persistTimer = window.setTimeout(() => {
+        persistTimer = null;
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+        // 先登记：刚保存的尺寸就是用户拖出来的尺寸，后续 pushSize 不能把它弹回去。
+        lastPushedLauncherSize = { width, height };
+        if (settingsOpen) {
+          themeStore.setSettingsSize({ width, height });
+          return;
+        }
+        // 附件抽屉的 240px 不能算进主搜索框的基础宽度，否则下次开抽屉会多推一次。
+        const baseWidth = hasDrawer ? width - DRAWER_WIDTH : width;
+        themeStore.setLauncherSize({ width: baseWidth, height });
+      }, 300);
+    };
     window.addEventListener("resize", sync);
-    return () => window.removeEventListener("resize", sync);
-  }, []);
+    return () => {
+      window.removeEventListener("resize", sync);
+      if (persistTimer !== null) {
+        window.clearTimeout(persistTimer);
+      }
+    };
+  }, [settingsOpen, hasDrawer]);
 
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
   // Batch 29：用户拖动 OS 窗口底边拉高时，结果区必须立刻重新量高，
@@ -805,10 +850,12 @@ export function LauncherWindow({
     if (!resize) {
       return;
     }
-    // Settings uses a fixed 580px height so switching categories never resizes the window.
+    // 设置窗口沿用「调整大小自动记忆」里的尺寸（默认 920 × 680）。
     if (settingsOpen) {
-      lastPushedLauncherSize = { width: Math.max(launcherWidth, 920), height: 680 };
-      void resize(680, Math.max(launcherWidth, 920));
+      const targetW = Math.max(launcherWidth, settingsWidth);
+      const targetH = settingsHeight;
+      lastPushedLauncherSize = { width: targetW, height: targetH };
+      void resize(targetH, targetW);
       return;
     }
     const node = stageRef.current ?? rootRef.current;
@@ -846,6 +893,8 @@ export function LauncherWindow({
     totalWidth,
     launcherWidth,
     launcherHeight,
+    settingsWidth,
+    settingsHeight,
   ]);
 
   const setQuery = (value: string) => {

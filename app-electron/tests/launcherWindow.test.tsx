@@ -41,6 +41,7 @@ import {
   resetLauncherWindowSizeMemory,
 } from "../src/renderer/windows/launcher/LauncherWindow";
 import { filterBriefSearchResults } from "../src/renderer/windows/WindowRouter";
+import { themeStore } from "../src/renderer/stores/themeStore";
 
 const ICON_PNG = "iVBORw0KGgoAAAANSUhEUg==";
 
@@ -562,6 +563,152 @@ describe("LauncherWindow settings + attachments", () => {
       Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
       Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });
       (window as { lunac?: unknown }).lunac = previousLunac;
+    }
+  });
+
+  // 里程碑 1：用户手动拖动窗口边框后，尺寸必须经 300ms 防抖写进 localStorage。
+  it("remembers a manually resized launcher window in localStorage", () => {
+    const previousLunac = (window as { lunac?: unknown }).lunac;
+    (window as { lunac?: unknown }).lunac = { resizeLauncher: vi.fn().mockResolvedValue(true) };
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    const originalResizeObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+    const originalRect = Element.prototype.getBoundingClientRect;
+    const restoreWidth = window.localStorage.getItem("lunac.appearance.launcherWidth");
+    const restoreHeight = window.localStorage.getItem("lunac.appearance.launcherHeight");
+    themeStore.setLauncherSize({ width: 680, height: 400 });
+    // 基线在「设置好初始尺寸」之后取，这样断言看的是挂载首帧有没有乱写。
+    const previousWidth = window.localStorage.getItem("lunac.appearance.launcherWidth");
+    const previousHeight = window.localStorage.getItem("lunac.appearance.launcherHeight");
+    // 只有 `pushSize()` 真跑过一次，窗口尺寸才「有主」，之后视口变化才算用户拖动。
+    // jsdom 没有 ResizeObserver，也量不出容器高度，这里补一个最小替身。
+    class FakeResizeObserver {
+      constructor(private readonly callback: () => void) {}
+      observe(): void {
+        this.callback();
+      }
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver;
+    Element.prototype.getBoundingClientRect = function fakeRect() {
+      // 默认高度下 `pushSize()` 走「按内容测量」分支，所以量出 396 让它推 400。
+      return { height: 396, width: 680, top: 0, left: 0, right: 680, bottom: 396 } as DOMRect;
+    };
+    Object.defineProperty(window, "innerWidth", { value: 680, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 400, configurable: true });
+    vi.useFakeTimers();
+    try {
+      render(<LauncherWindow results={results} />);
+      // 挂载首帧没有手动拖动过：绝不能把默认尺寸写回去覆盖用户偏好。
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(window.localStorage.getItem("lunac.appearance.launcherWidth")).toBe(previousWidth);
+      expect(window.localStorage.getItem("lunac.appearance.launcherHeight")).toBe(previousHeight);
+
+      Object.defineProperty(window, "innerWidth", { value: 760, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: 620, configurable: true });
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        vi.advanceTimersByTime(299);
+      });
+      expect(window.localStorage.getItem("lunac.appearance.launcherHeight")).toBe(previousHeight);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(window.localStorage.getItem("lunac.appearance.launcherWidth")).toBe("760");
+      expect(window.localStorage.getItem("lunac.appearance.launcherHeight")).toBe("620");
+    } finally {
+      vi.useRealTimers();
+      Element.prototype.getBoundingClientRect = originalRect;
+      (globalThis as { ResizeObserver?: unknown }).ResizeObserver = originalResizeObserver;
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });
+      (window as { lunac?: unknown }).lunac = previousLunac;
+      themeStore.setLauncherSize({
+        width: restoreWidth === null ? 680 : Number(restoreWidth),
+        height: restoreHeight === null ? 400 : Number(restoreHeight),
+      });
+      // 原本没有这两个 key 就别留下残留：把 localStorage 恢复到「键不存在」的原样。
+      if (restoreWidth === null) {
+        window.localStorage.removeItem("lunac.appearance.launcherWidth");
+      }
+      if (restoreHeight === null) {
+        window.localStorage.removeItem("lunac.appearance.launcherHeight");
+      }
+    }
+  });
+
+  it("remembers a manually resized settings window and reopens it at that size", () => {
+    const resizeLauncher = vi.fn().mockResolvedValue(true);
+    const previousLunac = (window as { lunac?: unknown }).lunac;
+    (window as { lunac?: unknown }).lunac = { resizeLauncher };
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    const previousSettings = {
+      width: window.localStorage.getItem("lunac.appearance.settingsWidth"),
+      height: window.localStorage.getItem("lunac.appearance.settingsHeight"),
+      launcherWidth: window.localStorage.getItem("lunac.appearance.launcherWidth"),
+      launcherHeight: window.localStorage.getItem("lunac.appearance.launcherHeight"),
+    };
+    Object.defineProperty(window, "innerWidth", { value: 680, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 400, configurable: true });
+    themeStore.setLauncherSize({ width: 680, height: 400 });
+    themeStore.setSettingsSize({ width: 920, height: 680 });
+    vi.useFakeTimers();
+    try {
+      render(
+        <LauncherWindow results={results} settingsContent={<div>settings body</div>} />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "设置" }));
+      // 默认设置尺寸 920 x 680，视口跟着主进程推过去。
+      expect(resizeLauncher).toHaveBeenCalledWith(680, 920);
+
+      Object.defineProperty(window, "innerWidth", { value: 1040, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: 740, configurable: true });
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(window.localStorage.getItem("lunac.appearance.settingsWidth")).toBe("1040");
+      expect(window.localStorage.getItem("lunac.appearance.settingsHeight")).toBe("740");
+
+      // 关闭设置（回到 680 x 400），再打开时必须用记住的 1040 x 740。
+      Object.defineProperty(window, "innerWidth", { value: 680, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: 400, configurable: true });
+      fireEvent.keyDown(window, { key: "Escape" });
+      resizeLauncher.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "设置" }));
+      expect(resizeLauncher).toHaveBeenCalledWith(740, 1040);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });
+      (window as { lunac?: unknown }).lunac = previousLunac;
+      themeStore.setSettingsSize({
+        width: previousSettings.width === null ? 920 : Number(previousSettings.width),
+        height: previousSettings.height === null ? 680 : Number(previousSettings.height),
+      });
+      themeStore.setLauncherSize({
+        width:
+          previousSettings.launcherWidth === null ? 680 : Number(previousSettings.launcherWidth),
+        height:
+          previousSettings.launcherHeight === null ? 400 : Number(previousSettings.launcherHeight),
+      });
+      // 原本没有的 key 必须删掉，而不是写入默认值残留给后面的用例。
+      if (previousSettings.width === null) {
+        window.localStorage.removeItem("lunac.appearance.settingsWidth");
+      }
+      if (previousSettings.height === null) {
+        window.localStorage.removeItem("lunac.appearance.settingsHeight");
+      }
+      if (previousSettings.launcherWidth === null) {
+        window.localStorage.removeItem("lunac.appearance.launcherWidth");
+      }
+      if (previousSettings.launcherHeight === null) {
+        window.localStorage.removeItem("lunac.appearance.launcherHeight");
+      }
     }
   });
 

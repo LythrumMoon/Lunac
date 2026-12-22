@@ -38,6 +38,10 @@ export const BACKGROUND_OPACITY_KEY = "lunac.appearance.backgroundOpacity";
 export const LAUNCHER_WIDTH_KEY = "lunac.appearance.launcherWidth";
 /** Launcher window height in CSS px. */
 export const LAUNCHER_HEIGHT_KEY = "lunac.appearance.launcherHeight";
+/** Settings window width in CSS px (里程碑 1: 调整大小自动记忆). */
+export const SETTINGS_WIDTH_KEY = "lunac.appearance.settingsWidth";
+/** Settings window height in CSS px. */
+export const SETTINGS_HEIGHT_KEY = "lunac.appearance.settingsHeight";
 /** Persisted colour overrides, so every window and every restart agrees. */
 export const OVERRIDES_KEY = "lunac.appearance.overrides";
 
@@ -59,6 +63,12 @@ export const LAUNCHER_WIDTH_DEFAULT = 680;
 export const LAUNCHER_HEIGHT_MIN = 240;
 export const LAUNCHER_HEIGHT_MAX = 860;
 export const LAUNCHER_HEIGHT_DEFAULT = 400;
+export const SETTINGS_WIDTH_MIN = 760;
+export const SETTINGS_WIDTH_MAX = 1400;
+export const SETTINGS_WIDTH_DEFAULT = 920;
+export const SETTINGS_HEIGHT_MIN = 520;
+export const SETTINGS_HEIGHT_MAX = 1000;
+export const SETTINGS_HEIGHT_DEFAULT = 680;
 
 /** Every key whose change must wake the other open windows. */
 const APPEARANCE_KEYS: ReadonlySet<string> = new Set([
@@ -67,6 +77,8 @@ const APPEARANCE_KEYS: ReadonlySet<string> = new Set([
   BACKGROUND_OPACITY_KEY,
   LAUNCHER_WIDTH_KEY,
   LAUNCHER_HEIGHT_KEY,
+  SETTINGS_WIDTH_KEY,
+  SETTINGS_HEIGHT_KEY,
   OVERRIDES_KEY,
 ]);
 
@@ -96,6 +108,20 @@ export function clampLauncherHeight(value: number): number {
     return LAUNCHER_HEIGHT_DEFAULT;
   }
   return Math.round(Math.min(LAUNCHER_HEIGHT_MAX, Math.max(LAUNCHER_HEIGHT_MIN, value)));
+}
+
+export function clampSettingsWidth(value: number): number {
+  if (!Number.isFinite(value)) {
+    return SETTINGS_WIDTH_DEFAULT;
+  }
+  return Math.round(Math.min(SETTINGS_WIDTH_MAX, Math.max(SETTINGS_WIDTH_MIN, value)));
+}
+
+export function clampSettingsHeight(value: number): number {
+  if (!Number.isFinite(value)) {
+    return SETTINGS_HEIGHT_DEFAULT;
+  }
+  return Math.round(Math.min(SETTINGS_HEIGHT_MAX, Math.max(SETTINGS_HEIGHT_MIN, value)));
 }
 
 function readStoredItem(key: string): string | null {
@@ -329,6 +355,16 @@ export class ThemeStore {
     LAUNCHER_HEIGHT_DEFAULT,
     clampLauncherHeight,
   );
+  private settingsWidthValue: number = readStoredNumber(
+    SETTINGS_WIDTH_KEY,
+    SETTINGS_WIDTH_DEFAULT,
+    clampSettingsWidth,
+  );
+  private settingsHeightValue: number = readStoredNumber(
+    SETTINGS_HEIGHT_KEY,
+    SETTINGS_HEIGHT_DEFAULT,
+    clampSettingsHeight,
+  );
   private listeners = new Set<(resolved: ResolvedTheme) => void>();
   /** Pending in-memory overrides waiting for the next animation frame. */
   private pendingPreview: ThemeOverrides | null = null;
@@ -377,6 +413,10 @@ export class ThemeStore {
 
   get launcherSize(): LauncherSize {
     return { width: this.launcherWidthValue, height: this.launcherHeightValue };
+  }
+
+  get settingsSize(): LauncherSize {
+    return { width: this.settingsWidthValue, height: this.settingsHeightValue };
   }
 
   setBackgroundImage(image: string | null): void {
@@ -460,6 +500,17 @@ export class ThemeStore {
     this.launcherHeightValue = height;
     writeStoredItem(LAUNCHER_WIDTH_KEY, String(width));
     writeStoredItem(LAUNCHER_HEIGHT_KEY, String(height));
+    this.commit();
+  }
+
+  /** Persisted size of the settings window (adjust-and-remember). */
+  setSettingsSize(size: LauncherSize): void {
+    const width = clampSettingsWidth(size.width);
+    const height = clampSettingsHeight(size.height);
+    this.settingsWidthValue = width;
+    this.settingsHeightValue = height;
+    writeStoredItem(SETTINGS_WIDTH_KEY, String(width));
+    writeStoredItem(SETTINGS_HEIGHT_KEY, String(height));
     this.commit();
   }
 
@@ -633,6 +684,16 @@ export class ThemeStore {
       LAUNCHER_HEIGHT_KEY,
       LAUNCHER_HEIGHT_DEFAULT,
       clampLauncherHeight,
+    );
+    this.settingsWidthValue = readStoredNumber(
+      SETTINGS_WIDTH_KEY,
+      SETTINGS_WIDTH_DEFAULT,
+      clampSettingsWidth,
+    );
+    this.settingsHeightValue = readStoredNumber(
+      SETTINGS_HEIGHT_KEY,
+      SETTINGS_HEIGHT_DEFAULT,
+      clampSettingsHeight,
     );
     this.overrides = readStoredOverrides();
     this.commit();
