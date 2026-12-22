@@ -218,7 +218,8 @@ if ($pushRenderer) {
   } | ConvertTo-Json
   $manifestPath = Join-Path $hotRoot "current.json"
   $manifestTmp = "$manifestPath.tmp"
-  Set-Content -LiteralPath $manifestTmp -Value $manifest -Encoding UTF8
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($manifestTmp, $manifest + "`n", $utf8NoBom)
   Move-Item -LiteralPath $manifestTmp -Destination $manifestPath -Force
 
   $summary.Add("前端 -> $versionDir")
@@ -240,7 +241,8 @@ if ($pushDaemon) {
   } | ConvertTo-Json
   $infoPath = "$staging.json"
   $infoTmp = "$infoPath.tmp"
-  Set-Content -LiteralPath $infoTmp -Value $info -Encoding UTF8
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($infoTmp, $info + "`n", $utf8NoBom)
   Move-Item -LiteralPath $infoTmp -Destination $infoPath -Force
 
   $summary.Add("后端 -> $staging ($([math]::Round($byte.Length / 1MB, 2)) MB, sha256=$($hash.Substring(0, 12)))")

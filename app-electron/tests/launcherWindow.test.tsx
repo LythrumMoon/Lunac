@@ -38,6 +38,7 @@ import {
   launcherVisibleRowCapacity,
   loadLauncherShellIcon,
   resetLauncherIconEndpoint,
+  resetLauncherWindowSizeMemory,
 } from "../src/renderer/windows/launcher/LauncherWindow";
 import { filterBriefSearchResults } from "../src/renderer/windows/WindowRouter";
 
@@ -315,6 +316,8 @@ afterEach(() => {
   resetAutoStagedClipboard();
   clearLauncherIconCache();
   resetLauncherIconEndpoint();
+  // 手动尺寸记忆是模块级状态，跨用例必须先归零再删 window.lunac。
+  resetLauncherWindowSizeMemory();
   delete (window as unknown as { lunacWindow?: HideProbe }).lunacWindow;
   delete (window as unknown as { lunac?: unknown }).lunac;
 });
@@ -522,6 +525,39 @@ describe("LauncherWindow settings + attachments", () => {
       expect(resizeLauncher).toHaveBeenCalledWith(400, 680);
       // 这次是我们自己推的尺寸，不能被 Batch 27 的手动缩放探测误判。
       expect(launcherWindowWasManuallyResized({ width: 680, height: 400 })).toBe(false);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });
+      (window as { lunac?: unknown }).lunac = previousLunac;
+    }
+  });
+
+  it("widens the window by the drawer width when a manually sized window opens the attachment drawer", () => {
+    const resizeLauncher = vi.fn().mockResolvedValue(true);
+    const previousLunac = (window as { lunac?: unknown }).lunac;
+    (window as { lunac?: unknown }).lunac = { resizeLauncher };
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    // 用户手动拉高/拉宽过窗口：视口比任何一次 push 过的尺寸都大。
+    Object.defineProperty(window, "innerWidth", { value: 680, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 720, configurable: true });
+    try {
+      render(<LauncherWindow results={results} />);
+      resizeLauncher.mockClear();
+
+      const input = screen.getByRole("textbox", { name: "搜索" });
+      fireEvent.paste(input, {
+        clipboardData: { files: [{ name: "pasted.txt", path: "D:/pasted.txt" }] },
+      });
+      expect(screen.getByText("pasted.txt")).toBeTruthy();
+      // 手动缩放的窗口不会被内容高度弹回去，只跟着抽屉多吃 240px 宽。
+      expect(resizeLauncher).toHaveBeenCalledWith(720, 920);
+
+      resizeLauncher.mockClear();
+      Object.defineProperty(window, "innerWidth", { value: 920, configurable: true });
+      fireEvent.click(screen.getByRole("button", { name: "清空全部附件" }));
+      // 抽屉收起，宽度回退这 240px。
+      expect(resizeLauncher).toHaveBeenCalledWith(720, 680);
     } finally {
       Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
       Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });

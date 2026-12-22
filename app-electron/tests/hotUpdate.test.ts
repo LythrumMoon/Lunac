@@ -141,6 +141,17 @@ describe("resolveHotRendererEntry", () => {
     expect(parseHotRendererManifest("[]")).toBeNull();
     expect(readHotRendererManifest(freshDir("manifest-missing"))).toBeNull();
   });
+
+  it("tolerates a leading UTF-8 BOM", () => {
+    // PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写出 BOM，旧清单必须先剥掉再解析。
+    expect(
+      parseHotRendererManifest("\uFEFF" + JSON.stringify({ version: "v1", entry: "v1/index.html" })),
+    ).toEqual({
+      version: "v1",
+      entry: "v1/index.html",
+      builtAt: undefined,
+    });
+  });
 });
 
 /* -------------------------------------------------------------------------- */

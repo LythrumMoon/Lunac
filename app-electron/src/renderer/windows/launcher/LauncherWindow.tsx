@@ -115,6 +115,9 @@ let daemonIconEndpoint: Promise<{ base: string; token: string } | null> | null =
  */
 let lastPushedLauncherSize: { width: number; height: number } | null = null;
 
+/** 附件抽屉展开时给窗口额外留出的宽度，渲染与推尺寸共用同一个常量。 */
+const DRAWER_WIDTH = 240;
+
 /** 测试用：清掉手动尺寸的记忆，回到「按内容测量」的初始状态。 */
 export function resetLauncherWindowSizeMemory(): void {
   lastPushedLauncherSize = null;
@@ -686,7 +689,7 @@ export function LauncherWindow({
   }, [settingsOpen]);
 
   const hasDrawer = !settingsOpen && attachedFiles.length > 0;
-  const totalWidth = hasDrawer ? launcherWidth + 240 : launcherWidth;
+  const totalWidth = hasDrawer ? launcherWidth + DRAWER_WIDTH : launcherWidth;
   // Batch 27：窗口视口高度一变就同步，用户手动拉高时结果区跟着变高。
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -765,6 +768,35 @@ export function LauncherWindow({
     lastPushedLauncherSize = { width: restore.width, height: restore.height };
     void resize(restore.height, restore.width);
   }, [settingsOpen]);
+
+  // 手动拖过窗口边框后 `pushSize()` 会提前返回，附件抽屉的开合就没人管宽度了。
+  // 这里只跟随 `hasDrawer` 的切换增减 240px，保持用户手动拖出来的高度不动。
+  // 必须排在设置恢复之后：退出设置时 `settingsOpen` 和 `hasDrawer` 同时翻转，
+  // 由恢复 effect 先一次性推回原尺寸，这里再按恢复后的视口算，避免多推一次中间尺寸。
+  const previousHasDrawerRef = useRef(hasDrawer);
+  useEffect(() => {
+    const previous = previousHasDrawerRef.current;
+    if (previous === hasDrawer) {
+      return;
+    }
+    previousHasDrawerRef.current = hasDrawer;
+    if (settingsOpen) {
+      return;
+    }
+    const resize = (
+      window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined
+    )?.resizeLauncher;
+    if (typeof resize !== "function") {
+      return;
+    }
+    const height = window.innerHeight;
+    const nextWidth = hasDrawer
+      ? Math.max(totalWidth, window.innerWidth + DRAWER_WIDTH)
+      : Math.max(launcherWidth, window.innerWidth - DRAWER_WIDTH);
+    // 先登记再推：这次推尺寸是我们自己发起的，不能被当成手动拖动。
+    lastPushedLauncherSize = { width: nextWidth, height };
+    void resize(height, nextWidth);
+  }, [hasDrawer, settingsOpen, totalWidth, launcherWidth]);
 
   useEffect(() => {
     const resize = (
@@ -1259,7 +1291,7 @@ export function LauncherWindow({
         <div
           className="lunac-launcher-main"
           style={{
-            width: hasDrawer ? "calc(100% - 240px)" : "100%",
+            width: hasDrawer ? `calc(100% - ${DRAWER_WIDTH}px)` : "100%",
             minWidth: 0,
             height: "100%",
             minHeight: 0,

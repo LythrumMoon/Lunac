@@ -65,7 +65,8 @@ export function hotRendererManifestPath(lunacRoot: string): string {
 export function parseHotRendererManifest(raw: string): HotRendererManifest | null {
   let value: unknown;
   try {
-    value = JSON.parse(raw);
+    // hot-deploy.ps1 在 PowerShell 5.1 下曾写出带 BOM 的清单，先剥离可选 BOM 再解析。
+    value = JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
