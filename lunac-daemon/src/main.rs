@@ -193,6 +193,11 @@ fn run() -> Result<(), String> {
     // 两者兼备则自动拉起配对的 16ch 回环桥并把 Windows 默认播放设备切到 CABLE In 16ch，
     // 无需用户再进调音插件切扬声器或去系统声音设置手动切换。
     let audio_root = root.clone();
+    // Batch 19：开机自启动时 daemon 往往跑在 Audiosrv / VB-Cable / USB DAC 枚举完成
+    // 之前，只调一次 `set_mode` 会直接失败（或者拿 None 挑错设备），然后全局音频就永远
+    // 没接管。这里带上有界退避重试（1s→2s→3s→4s→5s）并带上持久化的物理输出选择；
+    // 等待期间每 100ms 看一次 shutdown，退出仍然是立即的。
+    let audio_shutdown = shutdown.clone();
     thread::spawn(move || {
         let tuning_raw = lunac_core::tuning::get_json(&audio_root);
         let dsp_enabled = serde_json::from_str::<serde_json::Value>(&tuning_raw)
@@ -206,19 +211,53 @@ fn run() -> Result<(), String> {
             .unwrap_or(false);
         let global_configured = lunac_core::global_audio::is_global_mode_configured(&audio_root);
         if dsp_enabled && global_configured {
-            match lunac_core::global_audio::set_mode(&audio_root, true, None, None) {
-                Ok(status) => {
-                    eprintln!(
-                        "[lunac-daemon] auto-enabled global DSP audio (cable={:?}, out={:?})",
-                        status.cable_input_name, status.selected_output
-                    );
+            let saved_output = lunac_core::global_audio::saved_selected_output(&audio_root);
+            let mut done = false;
+            for attempt in 1..=12u32 {
+                if audio_shutdown.load(Ordering::SeqCst) {
+                    eprintln!("[lunac-daemon] auto-enable global DSP cancelled (shutdown) at attempt {attempt}");
+                    return;
                 }
-                Err(err) => {
-                    eprintln!(
-                        "[lunac-daemon] auto-enable global DSP failed ({}): {}",
-                        err.code, err.error
-                    );
+                match lunac_core::global_audio::set_mode(
+                    &audio_root,
+                    true,
+                    saved_output.as_deref(),
+                    None,
+                ) {
+                    Ok(status) => {
+                        eprintln!(
+                            "[lunac-daemon] auto-enabled global DSP audio on attempt {attempt}/12 (cable={:?}, out={:?})",
+                            status.cable_input_name, status.selected_output
+                        );
+                        done = true;
+                        break;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[lunac-daemon] auto-enable global DSP attempt {attempt}/12 failed ({}): {}",
+                            err.code, err.error
+                        );
+                    }
                 }
+                if attempt == 12 {
+                    break;
+                }
+                // 有界退避：1s → 2s → 3s → 4s → 5s（封顶 5s）。
+                let wait_ms = (attempt.min(5) * 1000) as u64;
+                let mut waited_ms = 0u64;
+                while waited_ms < wait_ms {
+                    if audio_shutdown.load(Ordering::SeqCst) {
+                        eprintln!(
+                            "[lunac-daemon] auto-enable global DSP cancelled (shutdown) while waiting for retry {attempt}"
+                        );
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    waited_ms += 100;
+                }
+            }
+            if !done {
+                eprintln!("[lunac-daemon] auto-enable global DSP gave up after 12 attempts");
             }
         } else {
             let _ = lunac_core::global_audio::recover_default_output_on_startup(&audio_root);

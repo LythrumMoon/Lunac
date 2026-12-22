@@ -421,6 +421,21 @@ fn load_config(root: &Path) -> GlobalAudioConfig {
     cfg
 }
 
+/// 读回持久化的物理输出设备（`selected_output`），空值当作没选过。
+///
+/// Batch 19：开机自启动时 daemon 往往跑在 Audiosrv / VB-Cable / USB DAC 枚举完成
+/// 之前，`set_mode` 如果拿 `None` 去重新探测，就会挑到第一台碰巧枚举到的设备而不是
+/// 用户上次选好的那台。重试时始终带着这份持久化选择，才能真的切回用户要的扬声器。
+pub fn saved_selected_output(root: &Path) -> Option<String> {
+    let selected = load_config(root).selected_output?;
+    let trimmed = selected.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn save_config(root: &Path, cfg: &GlobalAudioConfig) -> Result<(), String> {
     let path = config_path(root);
     if let Some(dir) = path.parent() {
@@ -515,6 +530,22 @@ fn current_default_is_vbcable() -> bool {
             .find(|item| item.id == id)
             // 播放侧（CABLE Input）与录音侧（CABLE Output）都算虚拟声卡。
             .is_some_and(|item| is_vbcable_output(&item.name) || is_vbcable_input(&item.name)),
+        Err(_) => false,
+    }
+}
+
+/// 当前 Windows 默认播放设备是否**精确等于**配对的那块 VB-Cable 播放端。
+///
+/// Batch 19：`current_default_is_vbcable` 对普通 `CABLE Input` 与 `CABLE In 16ch`
+/// 都返回 true，于是两者之间被系统或别的软件换掉时守护完全看不见，配对端一旦错位
+/// 调音插件就收不到声音。这里改成拿 `current_default_output_id()` 与
+/// `resolve_cable_playback_endpoint(prefer_16ch)` 的真实 endpoint ID 逐个比对。
+fn current_default_is_exact_cable(prefer_16ch: bool) -> bool {
+    let Ok(current) = crate::audio_endpoint::current_default_output_id() else {
+        return false;
+    };
+    match crate::audio_endpoint::resolve_cable_playback_endpoint(prefer_16ch) {
+        Ok(endpoint) => current.eq_ignore_ascii_case(&endpoint.id),
         Err(_) => false,
     }
 }
@@ -1376,6 +1407,8 @@ fn bridge_loop(
 ) {
     let mut ready_sent = false;
     let mut backoff = STREAM_RESTART_DELAY;
+    // Batch 19：守护必须把默认设备切回「配对的那一块」虚拟声卡。
+    let prefer_16ch = is_vbcable_16ch(&cable_input_name);
     loop {
         if stop.load(Ordering::SeqCst) {
             running.store(false, Ordering::SeqCst);
@@ -1395,8 +1428,10 @@ fn bridge_loop(
                 // 常驻守护：重启重连成功后，确认系统默认播放设备仍指向配对的
                 // CABLE Input（用户可能在其他地方改过），否则系统声音就绕过了
                 // 调音桥。
-                if !current_default_is_vbcable() {
-                    let _ = set_windows_default_output(&cable_input_name);
+                if !current_default_is_exact_cable(prefer_16ch) {
+                    if let Err(err) = switch_default_output_to_cable(prefer_16ch) {
+                        eprintln!("lunac: 重连后切回默认播放设备失败：{err}");
+                    }
                 }
                 // 常驻守护：每隔 2 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
                 // CABLE Input；若被 Windows 或其他软件改回物理扬声器，立即重新接管。
@@ -1408,9 +1443,11 @@ fn bridge_loop(
                     guard_ticks = guard_ticks.wrapping_add(1);
                     if guard_ticks % 20 == 0
                         && !stop.load(Ordering::SeqCst)
-                        && !current_default_is_vbcable()
+                        && !current_default_is_exact_cable(prefer_16ch)
                     {
-                        let _ = set_windows_default_output(&cable_input_name);
+                        if let Err(err) = switch_default_output_to_cable(prefer_16ch) {
+                            eprintln!("lunac: 每 2s 守护切回默认播放设备失败：{err}");
+                        }
                     }
                 }
                 drop(streams);
