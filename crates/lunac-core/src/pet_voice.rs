@@ -98,6 +98,10 @@ fn default_github_url() -> String {
     "https://huggingface.co/KakaruHayate/GSV.CPP/tree/main/windows".to_string()
 }
 
+/// Batch 30：历史上写进用户 `pet-voice.json` 的旧仓库地址。
+/// 盘上已经存了这个值的配置不会被 `serde(default)` 覆盖，只能在 `normalize` 里迁移。
+const LEGACY_GITHUB_URL: &str = "https://github.com/LythrumMoon/lunac-plugins/releases";
+
 fn default_hf_url() -> String {
     "https://huggingface.co/KakaruHayate/GSV.CPP".to_string()
 }
@@ -164,7 +168,14 @@ impl PetVoiceConfig {
             "cpu" => "cpu".to_string(),
             _ => "vulkan".to_string(),
         };
-        if self.github_url.trim().is_empty() {
+        // 空值或历史遗留的旧仓库地址 ⇒ 迁移到新的默认下载页。
+        if self.github_url.trim().is_empty()
+            || self
+                .github_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(LEGACY_GITHUB_URL)
+        {
             self.github_url = default_github_url();
         }
         if self.hf_url.trim().is_empty() {
@@ -1074,6 +1085,20 @@ mod tests {
         assert_eq!(parsed.num_threads, THREADS_DEFAULT);
         assert_eq!(parsed.reference_audio, "D:/a.wav");
         assert_eq!(parsed.reference_text, "你好");
+    }
+
+    /// Batch 30：盘上遗留的旧仓库地址在 `normalize` 里迁移到新默认下载页，
+    /// 用户自己填的地址原样保留。
+    #[test]
+    fn legacy_github_url_is_migrated_and_custom_url_preserved() {
+        let legacy = parse(r#"{"githubUrl":"https://github.com/LythrumMoon/lunac-plugins/releases"}"#);
+        assert_eq!(legacy.github_url, default_github_url());
+        // 末尾多一个斜杠 / 大小写差异的旧值同样迁移。
+        let legacy_slash = parse(r#"{"githubUrl":"https://GitHub.com/LythrumMoon/lunac-plugins/releases/"}"#);
+        assert_eq!(legacy_slash.github_url, default_github_url());
+
+        let custom = parse(r#"{"githubUrl":"https://example.com/my/releases"}"#);
+        assert_eq!(custom.github_url, "https://example.com/my/releases");
     }
 
     /// 拼一段最小可解 WAV：16bit 单声道，`samples` 按给定幅度填充。
