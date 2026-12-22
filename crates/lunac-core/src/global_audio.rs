@@ -596,12 +596,66 @@ pub fn set_windows_default_output(_endpoint_id_or_name: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// 纯函数：从候选物理输出里挑出「没有记录可回退时」要切回的那台。
+///
+/// `candidates` 是 `(endpoint id, 友好名)`，调用方已经排掉所有 VB-Audio 端点；
+/// `saved_selected` 命中不到（没选过 / 设备已拔掉）时退回第一台物理输出。
+fn pick_fallback_output_id(
+    candidates: &[(&str, &str)],
+    saved_selected: Option<&str>,
+) -> Option<String> {
+    let wanted = saved_selected.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(wanted) = wanted {
+        if let Some(found) = candidates
+            .iter()
+            .find(|(id, name)| *id == wanted || *name == wanted)
+        {
+            return Some(found.0.to_string());
+        }
+    }
+    candidates.first().map(|(id, _)| (*id).to_string())
+}
+
+/// 没有「接管前」记录时的兜底回退：只有当前默认播放设备确实还陷在 VB-Cable 上，
+/// 才把它切回一台物理输出（优先用户上次选的那台），避免用户彻底没声音。
+///
+/// Batch 23：候选一律来自 `audio_endpoint::list_render_endpoints()` 的真实
+/// `IMMDevice` endpoint，**绝不用 cpal 的设备 ID**——`set_windows_default_output`
+/// 内部走 `resolve_render_endpoint`，只认 IMMDevice ID / 友好名。
+fn restore_fallback_default_output(root: &Path) -> Result<bool, String> {
+    if !current_default_is_vbcable() {
+        return Ok(false);
+    }
+    let endpoints = crate::audio_endpoint::list_render_endpoints()?;
+    let candidates: Vec<(&str, &str)> = endpoints
+        .iter()
+        .filter(|endpoint| !is_vbcable_output(&endpoint.name))
+        .map(|endpoint| (endpoint.id.as_str(), endpoint.name.as_str()))
+        .collect();
+    let Some(fallback) =
+        pick_fallback_output_id(&candidates, saved_selected_output(root).as_deref())
+    else {
+        eprintln!("[global-audio] fallback restore skipped: no physical output device found");
+        return Ok(false);
+    };
+    match set_windows_default_output(&fallback) {
+        Ok(()) => {
+            eprintln!("[global-audio] fallback restore default output -> {fallback}");
+            Ok(true)
+        }
+        Err(error) => {
+            eprintln!("[global-audio] fallback restore default output failed: {error}");
+            Err(error)
+        }
+    }
+}
+
 /// 把 Windows 默认播放设备恢复成接管前保存的那台物理设备，并清掉持久化记录。
 ///
 /// 返回 `Ok(true)` = 真的做了恢复；`Ok(false)` = 没有可恢复的记录（没接管过）。
 pub fn restore_default_output(root: &Path) -> Result<bool, String> {
     let Some(saved) = load_original_default_output(root) else {
-        return Ok(false);
+        return restore_fallback_default_output(root);
     };
     #[cfg(windows)]
     {
@@ -627,7 +681,9 @@ pub fn is_global_mode_configured(root: &Path) -> bool {
 /// `audio_mode`，这样下次启动若 `DSP 开关` 与 `global` 仍同时开启，可以自动重新接管。
 pub fn shutdown_keep_mode(root: &Path) {
     stop_bridge();
-    let _ = restore_default_output(root);
+    if let Err(error) = restore_default_output(root) {
+        eprintln!("[global-audio] shutdown restore default output failed: {error}");
+    }
 }
 
 /// daemon 启动时的自愈：上一次进程崩掉（或被强杀）可能把系统默认播放设备留在
@@ -2337,6 +2393,41 @@ mod tests {
         assert!(is_vbcable_input("cable OUTPUT"));
         assert!(is_vbcable_input("Voicemeeter Out B1 (VB-Audio VoiceMeeter VAIO)"));
         assert!(!is_vbcable_input("Microphone (Realtek High Definition Audio)"));
+    }
+
+    #[test]
+    fn fallback_output_selector_prefers_saved_then_first_physical() {
+        let candidates = [
+            ("{0.0.1}.render", "Speakers (Realtek High Definition Audio)"),
+            ("{0.0.2}.render", "Headphones (USB DAC)"),
+        ];
+
+        // 优先切回用户上次选的那台（ID 或友好名都认）。
+        assert_eq!(
+            pick_fallback_output_id(&candidates, Some("{0.0.2}.render")).as_deref(),
+            Some("{0.0.2}.render")
+        );
+        assert_eq!(
+            pick_fallback_output_id(&candidates, Some(" Headphones (USB DAC) ")).as_deref(),
+            Some("{0.0.2}.render")
+        );
+
+        // 没记录 / 记录已失效（设备拔掉）/ 空记录：退回第一台物理输出。
+        assert_eq!(
+            pick_fallback_output_id(&candidates, None).as_deref(),
+            Some("{0.0.1}.render")
+        );
+        assert_eq!(
+            pick_fallback_output_id(&candidates, Some("{9.9.9}.render")).as_deref(),
+            Some("{0.0.1}.render")
+        );
+        assert_eq!(
+            pick_fallback_output_id(&candidates, Some("   ")).as_deref(),
+            Some("{0.0.1}.render")
+        );
+
+        // 一台物理输出都没有：不硬切。
+        assert_eq!(pick_fallback_output_id(&[], Some("{0.0.2}.render")), None);
     }
 
     #[test]
