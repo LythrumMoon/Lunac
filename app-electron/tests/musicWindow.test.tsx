@@ -1415,6 +1415,41 @@ describe("MusicWindow playlist management", () => {
   });
 });
 
+describe("MusicWindow exit logic", () => {
+  it("keeps playing on minimize (document.hidden) and pauses only on a real hide push", async () => {
+    const postJson = vi.fn().mockResolvedValue({ ok: true });
+    const push: { visibility: ((payload: { kind: string; visible: boolean }) => void) | null } = {
+      visibility: null,
+    };
+    (window as unknown as { lunac: unknown }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+      onWindowVisibility: (callback: (payload: { kind: string; visible: boolean }) => void) => {
+        push.visibility = callback;
+        return () => {
+          push.visibility = null;
+        };
+      },
+    };
+    render(<MusicWindow tracks={tracks} storageKey={null} />);
+    fireEvent.click(screen.getByText("Song A"));
+    expect(screen.getByRole("button", { name: "暂停" })).toBeTruthy();
+    expect(push.visibility).toBeTruthy();
+
+    // Minimizing marks the document hidden in Chromium; playback must survive it.
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    expect(postJson).not.toHaveBeenCalledWith("/api/music/pause", expect.anything());
+    expect(screen.getByRole("button", { name: "暂停" })).toBeTruthy();
+    hiddenSpy.mockRestore();
+
+    // A genuine close/hide from the main process still pauses the daemon.
+    push.visibility?.({ kind: "music", visible: false });
+    await waitFor(() => expect(postJson).toHaveBeenCalledWith("/api/music/pause", {}));
+    await waitFor(() => expect(screen.getByRole("button", { name: "播放" })).toBeTruthy());
+  });
+});
+
 describe("MusicQueueWindow", () => {
   it("renders the persisted queue, marks the playing track and removes entries", () => {
     window.localStorage.setItem(

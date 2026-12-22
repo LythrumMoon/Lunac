@@ -1030,27 +1030,30 @@ export function MusicWindow({
   }, [onPlaybackChange]);
 
   /**
-   * 窗口被隐藏（关闭按钮 / 最小化到托盘）时让 daemon 停播。
+   * 音乐插件被真正隐藏/关闭（关闭按钮 / toggle / OS close）时让 daemon 停播。
    *
    * 主进程的 `onHidden` 钩子已经在关窗时打过一枪 `POST /api/music/pause`；这里
-   * 再补一条渲染层保险（窗口被 `document.hidden` 认为不可见时），并顺手把本地
+   * 再补一条渲染层保险（订阅主进程的 `window:visibility` 推送），并顺手把本地
    * UI 状态落到「已暂停」，避免下次打开看到假的「正在播放」。
+   *
+   * 注意：**只认主进程的显隐推送**，绝不监听 `document.hidden` /
+   * `visibilitychange` —— 最小化（`win.minimize()`）也会把文档标成 hidden，
+   * 那样会把正在播放的音乐一起掐掉；最小化必须继续播放。
    */
   useEffect(() => {
     if (onPlaybackChange) {
       return;
     }
-    const onVisibility = () => {
-      if (!document.hidden) {
+    const unsubscribe = window.lunac?.onWindowVisibility?.((payload) => {
+      if (payload?.kind !== "music" || payload.visible !== false) {
         return;
       }
       void pauseDaemonMusic();
       setPlaybackState((current) =>
         current.playing ? { ...current, playing: false } : current,
       );
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    });
+    return () => unsubscribe?.();
   }, [onPlaybackChange]);
 
   useEffect(
