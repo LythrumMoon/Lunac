@@ -769,7 +769,10 @@ function LauncherHost() {
       onOpenSettings={() => setSettingsOpen(true)}
       onOpenFile={(filePath) => {
         if (client && filePath) {
-          client.coreLaunch(filePath).catch(() => {});
+          // `coreLaunch` 是宿主的关键副作用，失败必须留痕，不允许静默吞掉。
+          client.coreLaunch(filePath).catch((error: unknown) => {
+            console.error("[launcher] 启动失败", filePath, error);
+          });
         }
       }}
       onAttachedFilesChange={setAttachedFiles}
