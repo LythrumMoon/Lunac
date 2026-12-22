@@ -962,6 +962,115 @@ pub fn run_runtime_smoke_gate(modified_files: &[PathBuf], cwd: &Path) -> Option<
     })
 }
 
+// ── ⑥ G3-2：跨层 / 复杂任务「写前 4 行契约」硬门禁（Pre-Write Contract）──
+
+/// 触发「写前契约」的**复杂任务词**：出现任何一个，说明这不是能一把梭的小改动。
+const COMPLEX_TASK_MARKERS: &[&str] = &[
+    "重构", "根治", "闪退", "闪烁", "体验", "refactor", "crash", "flicker",
+];
+
+/// 契约 4 项的判据：每一项给一组同义关键词，**四组全都命中**才算「已出契约」。
+const CONTRACT_GROUPS: &[&[&str]] = &[
+    // ① 整条调用链端点
+    &[
+        "调用链", "端点", "call chain", "endpoint", "producer", "消费者", "链路",
+    ],
+    // ② 单一状态源 / 不变量
+    &[
+        "不变量", "单一状态源", "单一数据源", "单一事实源", "invariant", "single source",
+        "唯一状态", "单调度源",
+    ],
+    // ③ 改动边界文件
+    &[
+        "边界文件", "边界", "改动文件", "touch", "boundary", "改动范围", "只改",
+    ],
+    // ④ 运行态验证命令
+    &[
+        "验证命令", "验证", "verify", "smoke", "cargo test", "npm run", "vitest",
+        "check:",
+    ],
+];
+
+/// 中文序号清单：`① ② ③ ④` 齐活 ⇒ 也算 4 项结构化契约。
+const CONTRACT_CIRCLED: &[&str] = &["①", "②", "③", "④"];
+
+/// 该路径落在哪一个**架构层**（返回层名；识别不出则 `None`）。
+///
+/// 层名刻意粗粒度：同一层里多个文件互改只算 1 层（普通单文件任务不误拦），
+/// 只有真的跨过 `main/` + `renderer/` 或 `app-electron/` + `crates/` 这类边界才 ≥ 2。
+fn arch_layer(path: &str) -> Option<&'static str> {
+    // 用 `contains` 而不是 `starts_with`：写类工具给的可能是绝对路径，前缀比较会全部漏判。
+    for (marker, layer) in [
+        ("app-electron/src/main/", "main"),
+        ("app-electron/src/renderer/", "renderer"),
+        ("app-electron/src/preload/", "preload"),
+        ("app-electron/", "app-electron"),
+        ("crates/", "crates"),
+        ("lunac-daemon/", "daemon"),
+        ("core-agent/", "core-agent"),
+    ] {
+        if path.contains(marker) {
+            return Some(layer);
+        }
+    }
+    None
+}
+
+/// G3-2：这一问是否需要「写前 4 行契约」。
+///
+/// 两条充分判据（任一成立即真）：
+///   1. `prompt` 含复杂任务词（重构 / 根治 / 闪退 / 闪烁 / 体验 / refactor / crash / flicker）；
+///   2. `target_paths` 同时跨越 **≥ 2 个架构层**（`main/` + `renderer/`、`app-electron/` +
+///      `crates/` / `lunac-daemon/` 等）。
+///
+/// 单文件 / 同层改动 ⇒ `false`，绝不误拦。
+pub fn requires_pre_write_contract(prompt: &str, target_paths: &[PathBuf]) -> bool {
+    let lower = prompt.to_lowercase();
+    if COMPLEX_TASK_MARKERS
+        .iter()
+        .any(|m| prompt.contains(m) || lower.contains(&m.to_lowercase()))
+    {
+        return true;
+    }
+    let mut layers: BTreeSet<&'static str> = BTreeSet::new();
+    for p in target_paths {
+        if let Some(layer) = arch_layer(&normalize_path(p)) {
+            layers.insert(layer);
+        }
+    }
+    layers.len() >= 2
+}
+
+/// G3-2：模型这段文字里是否已经给出「写前 4 行契约」。
+///
+/// 两种合法形态，任一成立即算：
+///   · **语义 4 项**：调用链/端点、不变量/单一状态源、边界文件、验证命令 —— 四组全中；
+///   · **结构化清单**：`① ② ③ ④` 四项俱全。
+///
+/// 只要命中就放行：这道门只挡「什么都没说就动手」，不做措辞审查。
+pub fn has_four_line_contract(assistant_text: &str) -> bool {
+    if CONTRACT_CIRCLED.iter().all(|m| assistant_text.contains(m)) {
+        return true;
+    }
+    let lower = assistant_text.to_lowercase();
+    CONTRACT_GROUPS.iter().all(|group| {
+        group
+            .iter()
+            .any(|m| assistant_text.contains(m) || lower.contains(&m.to_lowercase()))
+    })
+}
+
+/// G3-2：写前契约的 4 行模板提醒（短、可照抄）。
+pub fn pre_write_contract_nudge() -> String {
+    "[写前契约 · 4 行] 这次改动跨层 / 复杂，落盘前先用 4 行写清：\n\
+① 整条调用链端点：谁生产 → 走哪个路由/通道 → 谁消费 → 落到哪个 UI / 持久化；\n\
+② 单一状态源 / 不变量：唯一调度入口与必须始终成立的条件；\n\
+③ 改动边界文件：这次只动哪几个文件（列全路径）；\n\
+④ 运行态验证命令：改完拿哪条命令证明它真的通了。\n\
+写完这 4 行再发 Write / Edit / ApplyPatch。"
+        .to_string()
+}
+
 // ── 单测 ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1549,5 +1658,95 @@ mod tests {
         // 不在运行态范围 ⇒ 即便脚本存在也不跑。
         assert!(run_runtime_smoke_gate(&[PathBuf::from("docs/README.md")], &dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── ⑥ G3-2：写前 4 行契约硬门禁 ──
+
+    #[test]
+    fn pre_write_contract_is_required_for_complex_words_and_cross_layer_paths() {
+        for p in [
+            "把这个模块重构一下",
+            "根治一下这个闪退",
+            "窗口切换有闪烁",
+            "优化一下体验",
+            "please refactor this module",
+            "the app crash on startup",
+            "fix the flicker",
+        ] {
+            assert!(
+                requires_pre_write_contract(p, &[]),
+                "复杂任务词必须触发写前契约: {p}"
+            );
+        }
+
+        let cross = vec![
+            PathBuf::from("app-electron/src/main/index.ts"),
+            PathBuf::from("app-electron/src/renderer/windows/chat/Chat.tsx"),
+        ];
+        assert!(requires_pre_write_contract("改一下", &cross), "main + renderer 是跨层");
+        let cross_rust = vec![
+            PathBuf::from("app-electron/src/preload/index.ts"),
+            PathBuf::from("crates/lunac-core/src/lib.rs"),
+        ];
+        assert!(requires_pre_write_contract("改一下", &cross_rust), "app-electron + crates 是跨层");
+        let daemon = vec![
+            PathBuf::from("crates/lunac-core/src/pet/host.html"),
+            PathBuf::from("lunac-daemon/src/routes/pet.rs"),
+        ];
+        assert!(requires_pre_write_contract("改一下", &daemon), "crates + daemon 是跨层");
+    }
+
+    #[test]
+    fn simple_single_file_tasks_never_trigger_the_contract() {
+        for paths in [
+            vec![PathBuf::from("core-agent/src/quality_gates.rs")],
+            vec![PathBuf::from("app-electron/src/renderer/windows/chat/Chat.tsx")],
+            vec![
+                PathBuf::from("app-electron/src/renderer/windows/chat/Chat.tsx"),
+                PathBuf::from("app-electron/src/renderer/windows/chat/Panel.tsx"),
+            ],
+            vec![PathBuf::from("docs/README.md")],
+        ] {
+            assert!(
+                !requires_pre_write_contract("把 a.tsx 里的 X 改成 Y", &paths),
+                "普通单文件/同层任务不得误拦: {paths:?}"
+            );
+        }
+        // 没有路径、也没有复杂词 ⇒ 不拦。
+        assert!(!requires_pre_write_contract("把 a.tsx 里的 X 改成 Y", &[]));
+    }
+
+    #[test]
+    fn four_line_contract_is_detected_and_missing_contract_is_caught() {
+        // 语义 4 项齐活 ⇒ 放行（刻意**不用** ①②③④ 序号，只测语义判据）。
+        let good = "调用链：main 生产 → ipc lunac:x → preload 消费者 → Chat.tsx 渲染\n\
+不变量：单一状态源在 store，唯一调度入口 resizeLauncher\n\
+改动边界文件：只动 app-electron/src/main/index.ts 与 preload/index.ts\n\
+验证命令：npm run check:electron-smoke";
+        assert!(has_four_line_contract(good), "语义 4 项必须放行: {good}");
+
+        // 中文序号 ①..④ 结构化清单也算。
+        let circled = "计划：\n① 端点\n② 不变量\n③ 边界\n④ 验证";
+        assert!(has_four_line_contract(circled), "①..④ 清单必须放行");
+
+        // 什么都没说就动手 ⇒ 未命中。
+        for bad in [
+            "好的，我现在开始改。",
+            "先看一下 main 进程的 handler。",
+            "改完了，只动了 index.ts。",
+        ] {
+            assert!(
+                !has_four_line_contract(bad),
+                "没有 4 行契约不得放行: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_write_contract_nudge_lists_the_four_required_lines() {
+        let nudge = pre_write_contract_nudge();
+        for needle in ["①", "②", "③", "④", "调用链", "不变量", "边界文件", "验证命令"] {
+            assert!(nudge.contains(needle), "契约模板必须含 `{needle}`：{nudge}");
+        }
     }
 }

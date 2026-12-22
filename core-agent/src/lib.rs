@@ -448,6 +448,13 @@ fn self_review_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// G3-2：写前 4 行契约门禁。默认开；`LUNAC_PRE_WRITE_CONTRACT=0` 是唯一的关闸方式。
+fn pre_write_contract_enabled() -> bool {
+    std::env::var("LUNAC_PRE_WRITE_CONTRACT")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
 /// 纯判据：本回合改过代码文件 + 开关开着 + **本会话还没触发过** ⇒ 触发一次。
 fn should_trigger_self_review(modified_files_len: usize, already_fired: bool, enabled: bool) -> bool {
     enabled && !already_fired && modified_files_len > 0
@@ -2334,9 +2341,12 @@ fn build_system_prompt(
         ),
         // GuidedCore：只发结构化编码规则；桌面专用工具段整体省略。用户人格 / 技能清单 /
         // 环境块都是外部输入，最后套一道 < 10,000 字符的硬上限。
+        // G3-1：工程铁律（COMMANDER-PLAYBOOK 摘要）**紧跟静态体**，因此在截断之前 ——
+        // 力工脱离大脑独立运行时也能稳定拿到这 5 条；文本是编译期常量，逐字节稳定。
         harness::ToolProfile::GuidedCore => {
             let prompt = format!(
-                "{GUIDED_CORE_SYSTEM_PROMPT}{}{}{env}{skills}",
+                "{GUIDED_CORE_SYSTEM_PROMPT}{}{}{}{env}{skills}",
+                prompt_layout::ENGINEERING_LAWS,
                 code_symbols_guidance(),
                 persona_block(persona)
             );
@@ -2345,7 +2355,10 @@ fn build_system_prompt(
         // CleanCore：静态前缀必须 < 600 tokens。人格 / 环境 / 技能清单一律不进固定前缀
         // —— 它们是外部输入且会随会话变化，进来就保不住 token 预算与 Prompt Cache。
         // 需要环境信息时模型用 Cmd / PowerShell 现查；工具说明按需走 ToolGateway。
-        harness::ToolProfile::CleanCore => CLEAN_CORE_SYSTEM_PROMPT.to_string(),
+        harness::ToolProfile::CleanCore => format!(
+            "{CLEAN_CORE_SYSTEM_PROMPT}{}",
+            prompt_layout::ENGINEERING_LAWS
+        ),
     }
 }
 
@@ -12237,6 +12250,10 @@ fn run_query(
     // 提示词本身没有落点时才启用（见 `quality_gates::is_ambiguous_user_prompt`）。
     let ambiguous_prompt = quality_gates::is_ambiguous_user_prompt(prompt);
     let mut intent_converge_sent = false;
+    // G3-2：写前 4 行契约门禁是否已经拦过一次（整回合硬幂等）。
+    let mut pre_write_contract_enforced = false;
+    // G3-2：本回合**所有轮次**的助手正文拼起来（契约可能写在动手前的任意一轮）。
+    let mut contract_text = String::new();
     // ── Batch 5：跨层改动清单自查（收口前最多 1 次，绝不死循环）────────
     // `turn_modified_files` = 本回合写过的文件（只看写类工具入参，不扫盘）；
     // `turn_ran_ui_gate` = 本回合是否跑过 `check:ui-gate`；
@@ -13877,6 +13894,8 @@ fn run_query(
                 }
                 "text" if !b.text.is_empty() => {
                     final_text = b.text.clone();
+                    contract_text.push_str(&b.text);
+                    contract_text.push('\n');
                     let blk = json!({ "type": "text", "text": b.text });
                     display.push(blk.clone());
                     hist.push(blk);
@@ -13995,6 +14014,53 @@ fn run_query(
         }));
         if !hist.is_empty() {
             history.push(json!({ "role": "assistant", "content": hist }));
+        }
+
+        // ── G3-2：跨层 / 复杂任务的「写前 4 行契约」硬门禁（默认开）────────────
+        // 只在**首次**要落盘 Write / Edit / ApplyPatch 之前拦一次：本轮有写类工具、
+        // 且（任务命中复杂词 或 目标跨 ≥ 2 个架构层）、且模型这段文字里没写清
+        // ① 调用链端点 ② 不变量 / 单一状态源 ③ 边界文件 ④ 验证命令 ⇒ 不执行写操作，
+        // 改把 4 行模板作为一条 user 消息推进 history，让模型先补契约再动手。
+        // `pre_write_contract_enforced` 先置真 ⇒ 整回合最多拦 1 次（绝不死循环）。
+        // `LUNAC_PRE_WRITE_CONTRACT=0` 关闸；单文件 / 同层小改动不触发。
+        if pre_write_contract_enabled()
+            && !pre_write_contract_enforced
+            && !paused_now
+            && !turn_cancelled()
+            && calls
+                .iter()
+                .any(|(_, name, _)| is_file_edit_tool(name.as_str()))
+        {
+            let targets: Vec<PathBuf> = calls
+                .iter()
+                .filter(|(_, name, _)| is_file_edit_tool(name.as_str()))
+                .filter_map(|(_, _, input)| {
+                    input
+                        .get("file_path")
+                        .or_else(|| input.get("path"))
+                        .or_else(|| input.get("notebook_path"))
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                })
+                .collect();
+            if quality_gates::requires_pre_write_contract(&prompt, &targets)
+                && !quality_gates::has_four_line_contract(&contract_text)
+            {
+                pre_write_contract_enforced = true;
+                log::warn(format!(
+                    "写前契约门禁：跨层/复杂任务未先出 4 行契约，已拦下本轮 {} 个写调用",
+                    calls.len()
+                ));
+                emit(json!({
+                    "type": "system",
+                    "subtype": "pre_write_contract",
+                }));
+                history.push(json!({
+                    "role": "user",
+                    "content": quality_gates::pre_write_contract_nudge(),
+                }));
+                continue;
+            }
         }
 
         // 没有工具调用 ⇒ 本轮本应结束。但若用户在这段**最终回答流式期间**插入了消息，

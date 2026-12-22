@@ -48,6 +48,20 @@ pub const SPILL_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Spill directory relative to the data root.
 pub const SPILL_DIR: &str = "cache/tool-outputs";
 
+/// 「工程铁律」摘要（G3-1：把 `docs/COMMANDER-PLAYBOOK.md` 的核心不变量压成一段
+/// **静态、逐字节可复现**的文本，注入 core-agent 的固定系统提示词）。
+///
+/// 这里只允许出现**编译期常量**：不许有时间戳、绝对路径、环境变量、会话信息 ——
+/// 任何随运行变化的内容都会让 `ImmutablePrefix` 的 sha256 每轮漂移，把端点侧的
+/// prompt cache 整个打掉。文本长度还受 `ToolProfile::CleanCore` 的 < 600 tokens 约束。
+pub const ENGINEERING_LAWS: &str = "\n\
+# Engineering laws (COMMANDER-PLAYBOOK)\n\
+1. 四端闭环: producer -> route -> consumer -> UI/persistence.\n\
+2. 单调度源: one scheduling entry per IPC (resizeLauncher/setBounds); no competing useEffect.\n\
+3. DWM 安全红线: no Menu.popup(), no setBounds() on transparent WebGL, no showInactive() in console-message/IPC callbacks.\n\
+4. PowerShell 5.1 编码红线: BOM-free UTF-8 JSON; no // comments in .ps1.\n\
+5. 绝不强杀 running Lunac.exe / lunac-daemon.exe.\n";
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -569,6 +583,53 @@ mod tests {
         let mut changed_skill = base.clone();
         changed_skill.skill_catalog.push("gamma".to_string());
         assert_ne!(base.sha256(), changed_skill.sha256());
+    }
+
+    /// G3-1：固定前缀必须带上 `COMMANDER-PLAYBOOK` 的 5 条核心铁律，且两次构建
+    /// 逐字节完全一致（`ImmutablePrefix` 的 sha256 不漂移 ⇒ 端点侧 prompt cache 不炸）。
+    #[test]
+    fn engineering_laws_are_injected_and_the_prefix_stays_byte_stable() {
+        let forbidden = ["202", "C:\\", "D:\\", "workspace"];
+        let build = || {
+            ImmutablePrefix::new(
+                format!("static head{}", ENGINEERING_LAWS),
+                &[json!({"name": "Read", "input_schema": {"type": "object"}})],
+                &["alpha".to_string()],
+            )
+        };
+        let a = build();
+        let b = build();
+        assert_eq!(a.canonical_bytes(), b.canonical_bytes(), "前缀必须逐字节可复现");
+        assert_eq!(a.sha256(), b.sha256(), "同一前缀两次构建的 sha256 必须一致");
+
+        for needle in [
+            "四端闭环",
+            "producer -> route -> consumer",
+            "单调度源",
+            "resizeLauncher",
+            "setBounds",
+            "DWM 安全红线",
+            "Menu.popup()",
+            "showInactive()",
+            "BOM-free UTF-8",
+            "//",
+            "Lunac.exe",
+            "lunac-daemon.exe",
+        ] {
+            assert!(
+                a.system_prompt.contains(needle),
+                "固定前缀必须包含铁律关键词 `{needle}`"
+            );
+        }
+        assert_eq!(
+            a.system_prompt.matches("Engineering laws").count(),
+            1,
+            "铁律段只能出现一次"
+        );
+        // 静态常量里不许混进时间戳 / 绝对路径，否则每轮都会打掉前缀缓存。
+        for banned in forbidden {
+            assert!(!ENGINEERING_LAWS.contains(banned), "铁律段不得含动态内容 `{banned}`");
+        }
     }
 
     /// M8 gate experiment 1: 20 turns, moving tail reminders only, zero
