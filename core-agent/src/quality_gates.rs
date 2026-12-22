@@ -113,7 +113,15 @@ pub struct ClosureWarning {
 }
 
 /// 阻塞级分类：命中这些就值得让模型再收口修一轮。
-pub const BLOCKING_CATEGORIES: &[&str] = &["tsx-css-missing", "forbidden-pattern", "ipc-mismatch"];
+pub const BLOCKING_CATEGORIES: &[&str] = &[
+    "tsx-css-missing",
+    "forbidden-pattern",
+    "ipc-mismatch",
+    // G1-1：新增/改动的 `/api/...` 路由没有任何消费者。
+    "route-consumer-closure",
+    // G1-2：PowerShell 脚本 BOM 红线 / `//` 注释 / 语法错。
+    "ps1-and-bom-gate",
+];
 
 /// 渲染层根目录（相对仓库根）。
 const RENDERER_PREFIX: &str = "app-electron/src/renderer/";
@@ -351,7 +359,196 @@ fn only_in_test_or_data_attr(text: &str, class: &str) -> bool {
     !saw_real
 }
 
-/// 跨层改动清单自查：对**本次修改过的文件**做四项确定性检查。
+// ── G1-1 / G1-2 / G1-3 确定性闭环门禁的辅助函数 ─────────────────────
+
+/// 路由声明所在目录前缀（改了这里的 `.rs` 才算动了对外接口）。
+const ROUTE_PREFIX: &str = "lunac-daemon/src/routes/";
+/// 核心 crate 前缀：`/api/...` 路由也可能声明在这里。
+const CORE_CRATE_PREFIX: &str = "crates/lunac-core/src/";
+/// 前端消费者扫描根目录。
+const APP_SRC_PREFIX: &str = "app-electron/src";
+/// 桌宠 HTML 宿主也算一个消费者。
+const PET_HOST_HTML: &str = "crates/lunac-core/src/pet/host.html";
+
+/// G1-1：从 Rust 路由文件里提取声明的 `/api/...` 路径字面量（去重、保序）。
+///
+/// `#[cfg(test)]` 之后的整段跳过：测试里造的假路由不是真实对外接口。
+fn extract_api_routes(text: &str) -> Vec<String> {
+    let head = match text.find("#[cfg(test)]") {
+        Some(i) => &text[..i],
+        None => text,
+    };
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    let re = R.get_or_init(|| regex::Regex::new(r#""(/api/[A-Za-z0-9_\-./{}:]*)"#).unwrap());
+    let mut out: Vec<String> = Vec::new();
+    for cap in re.captures_iter(head) {
+        let route = cap[1].trim_end_matches('/').to_string();
+        // `/api` 这种空壳不算一条真实路由。
+        if route.len() > 5 && !out.contains(&route) {
+            out.push(route);
+        }
+    }
+    out
+}
+
+/// G1-1：把 `app-electron/src` 下所有 `.ts`/`.tsx`/`.js`/`.mjs`（排除 `tests/` 与
+/// `*.test.*`）与 `host.html` 的文本合并成一份消费者语料。
+fn load_route_consumers(cwd: &Path) -> String {
+    let mut buf = String::new();
+    let src = cwd.join(APP_SRC_PREFIX);
+    if src.is_dir() {
+        collect_consumer_text(&src, &mut buf);
+    }
+    if let Ok(html) = std::fs::read_to_string(cwd.join(PET_HOST_HTML)) {
+        buf.push_str(&html);
+        buf.push('\n');
+    }
+    buf
+}
+
+fn collect_consumer_text(dir: &Path, buf: &mut String) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if name == "tests" {
+                continue;
+            }
+            collect_consumer_text(&path, buf);
+        } else {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let wanted = matches!(ext, "ts" | "tsx" | "js" | "mjs");
+            if wanted && !name.contains(".test.") {
+                if let Ok(t) = std::fs::read_to_string(&path) {
+                    buf.push_str(&t);
+                    buf.push('\n');
+                }
+            }
+        }
+    }
+}
+
+/// G1-1：`route` 是否在消费者语料里被引用；带 `{param}` 的按前缀匹配。
+///
+/// 还要认 `host.html` 的占位源写法：`crates/lunac-core/src/pet/host.html` 里写的是
+/// `https://lunac.pet/fs/…`，由 `lunac-daemon/src/routes/pet.rs` 在响应时替换成
+/// `/api/pet/`。不认这一层，`/api/pet/**` 就会被阻塞级门禁误判成孤儿路由。
+fn route_has_consumer(route: &str, consumers: &str) -> bool {
+    static HOST_ALIAS: OnceLock<regex::Regex> = OnceLock::new();
+    let alias = HOST_ALIAS.get_or_init(|| {
+        regex::Regex::new(r"https?://lunac\.pet(/[A-Za-z0-9_\-./{}:]*)").unwrap()
+    });
+    let find = |needle: &str| -> bool {
+        consumers.contains(needle)
+            || alias
+                .captures_iter(consumers)
+                .any(|c| format!("/api/pet{}", &c[1]).contains(needle))
+    };
+    match route.find('{') {
+        Some(i) => {
+            let prefix = route[..i].trim_end_matches('/');
+            !prefix.is_empty() && find(prefix)
+        }
+        None => find(route),
+    }
+}
+
+/// G1-2：构造 PowerShell 脚本模板字符串的 `.ts` / `.rs` 文件判定。
+fn looks_like_ps_template(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("powershell")
+        || low.contains("move-item")
+        || low.contains("start-process")
+        || low.contains("set-content")
+}
+
+/// G1-2：`Set-Content … -Encoding UTF8` 写 JSON（PowerShell 5.1 会写 BOM）。
+fn set_content_utf8_json_line(text: &str) -> Option<(usize, String)> {
+    for (i, line) in text.lines().enumerate() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("set-content")
+            && low.contains("-encoding")
+            && (low.contains("utf8") || low.contains("utf-8"))
+            && low.contains("json")
+        {
+            return Some((i + 1, line.trim().to_string()));
+        }
+    }
+    None
+}
+
+/// G1-2：PowerShell 脚本里出现 C 风格 `//` 注释行（PS 只认 `#`）。
+///
+/// `inside_string` 为真时（`.ts` / `.rs` 里的脚本模板）只认字符串字面量开头的行，
+/// 否则会把宿主语言自己的 `//` 注释误判成 PS 注释。
+fn ps_slash_comment_line(text: &str, inside_string: bool) -> Option<(usize, String)> {
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let cand = if inside_string {
+            let stripped = trimmed.trim_start_matches(['"', '\'', '`']);
+            if stripped.len() == trimmed.len() {
+                continue;
+            }
+            stripped
+        } else {
+            trimmed
+        };
+        if cand.starts_with("//") {
+            return Some((i + 1, line.trim().to_string()));
+        }
+    }
+    None
+}
+
+/// G1-2：用 PowerShell 官方 Parser 校验 `.ps1` 语法零错误（仅 Windows 下执行）。
+fn powershell_parse_error(abs: &Path) -> Option<String> {
+    if !cfg!(windows) || !abs.is_file() {
+        return None;
+    }
+    let path = abs.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('{path}',[ref]$t,[ref]$e);\
+         if($e.Count -gt 0){{ $e | ForEach-Object {{ Write-Output $_.Message }}; exit 1 }}"
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        return None;
+    }
+    let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Some(if msg.is_empty() {
+        "PowerShell 语法解析失败".to_string()
+    } else {
+        msg.replace('\n', " ")
+    })
+}
+
+/// G1-3：统计每个宿主窗口副作用 IPC 被多少个独立的 `useEffect(` 块调用。
+fn ipc_use_effect_owners(text: &str) -> Vec<(&'static str, usize)> {
+    const IPS: &[&str] = &["resizeLauncher", "setBounds", "setAlwaysOnTop"];
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    let re = R.get_or_init(|| regex::Regex::new(r"useEffect\s*\(").unwrap());
+    let starts: Vec<usize> = re.find_iter(text).map(|m| m.end()).collect();
+    let chunks: Vec<&str> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let end = starts.get(i + 1).copied().unwrap_or(text.len());
+            &text[*s..end]
+        })
+        .collect();
+    IPS.iter()
+        .map(|ipc| (*ipc, chunks.iter().filter(|c| c.contains(ipc)).count()))
+        .collect()
+}
+
+/// 跨层改动清单自查：对**本次修改过的文件**做确定性检查
+/// （G1-1 / G1-2 / G1-3 三条闭环门禁 + 原有的 4 条提醒）。
 ///
 /// 返回的警告列表为空 = 没有发现漏环。调用方按 `BLOCKING_CATEGORIES` 决定是否要
 /// 挡下这次收口、让模型补一轮。
@@ -533,6 +730,110 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
             file: rel.clone(),
             message: "本回合改了 Rust 源码：请补跑 `cargo check --tests -j 1` 或 `scripts/check-backend-gate.ps1`（没跑过就等于没有回归证据）".to_string(),
         });
+    }
+
+    // (f) G1-1 route-consumer-closure（阻塞）：改了路由文件里声明的 `/api/...`，
+    //     前端 / 主进程 / host.html 里必须至少有一处真实消费者，否则就是孤儿路由。
+    //     只在 `app-electron/src` 存在时跑（独立 crate 的单测环境没有前端树，不误报）。
+    if cwd.join(APP_SRC_PREFIX).is_dir() {
+        let mut orphans: Vec<(String, String)> = Vec::new();
+        for (rel, text) in &files {
+            let is_route_file = under_prefix(rel, ROUTE_PREFIX) && rel.ends_with(".rs")
+                || under_prefix(rel, CORE_CRATE_PREFIX) && rel.ends_with(".rs");
+            if !is_route_file {
+                continue;
+            }
+            let routes = extract_api_routes(text);
+            if routes.is_empty() {
+                continue;
+            }
+            // 语料只在真的扫到路由字面量时才加载，避免无谓的全树 IO。
+            let consumers = load_route_consumers(cwd);
+            for route in routes {
+                if !route_has_consumer(&route, &consumers) {
+                    orphans.push((rel.clone(), route));
+                }
+            }
+        }
+        if !orphans.is_empty() {
+            let list = orphans
+                .iter()
+                .map(|(f, r)| format!("{r}（{f}）"))
+                .collect::<Vec<_>>()
+                .join("、");
+            warnings.push(ClosureWarning {
+                category: "route-consumer-closure",
+                file: orphans[0].0.clone(),
+                message: format!(
+                    "以下 `/api/...` 路由在前端 / 主进程 / host.html 里没有任何消费者：{list}。请补上调用方或删掉孤儿路由"
+                ),
+            });
+        }
+    }
+
+    // (g) G1-2 ps1-and-bom-gate（阻塞）：PowerShell 5.1 的 `Set-Content -Encoding UTF8`
+    //     会写出 BOM，Node/Rust 读 JSON 直接炸；PS 里写 `//` 注释是语法错（只认 `#`）。
+    //     还必须语法零错误 —— 用 PowerShell 官方 Parser 校验。
+    for (rel, text) in &files {
+        let abs = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            cwd.join(rel)
+        };
+        let is_ps1 = rel.ends_with(".ps1");
+        let is_ts_or_rs = rel.ends_with(".ts") || rel.ends_with(".rs");
+        if !is_ps1 && !(is_ts_or_rs && looks_like_ps_template(text)) {
+            continue;
+        }
+        if is_ps1 {
+            if let Some((ln, line)) = set_content_utf8_json_line(text) {
+                warnings.push(ClosureWarning {
+                    category: "ps1-and-bom-gate",
+                    file: rel.clone(),
+                    message: format!(
+                        "第 {ln} 行用 `Set-Content -Encoding UTF8` 写 JSON（PowerShell 5.1 会带 BOM）：{line} —— 必须改成 `New-Object System.Text.UTF8Encoding($false)` + `[System.IO.File]::WriteAllText`"
+                    ),
+                });
+            }
+        }
+        if let Some((ln, line)) = ps_slash_comment_line(text, !is_ps1) {
+            warnings.push(ClosureWarning {
+                category: "ps1-and-bom-gate",
+                file: rel.clone(),
+                message: format!(
+                    "PowerShell 脚本第 {ln} 行出现 C 风格 `//` 注释（PS 只认 `#`）：{line} —— 请改成 `#`"
+                ),
+            });
+        }
+        if is_ps1 {
+            if let Some(err) = powershell_parse_error(&abs) {
+                warnings.push(ClosureWarning {
+                    category: "ps1-and-bom-gate",
+                    file: rel.clone(),
+                    message: format!("PowerShell 语法校验未通过：{err}"),
+                });
+            }
+        }
+    }
+
+    // (h) G1-3 single-owner-ipc（非阻塞，渐进收紧）：同一个 `.tsx` 组件里 ≥2 个独立
+    //     `useEffect` 抢同一个宿主窗口副作用 IPC，就是在跨层状态上打地鼠。
+    for (rel, text) in &files {
+        if !(under_prefix(rel, RENDERER_PREFIX) && rel.ends_with(".tsx")) || rel.contains("/tests/")
+        {
+            continue;
+        }
+        for (ipc, owners) in ipc_use_effect_owners(text) {
+            if owners >= 2 {
+                warnings.push(ClosureWarning {
+                    category: "single-owner-ipc",
+                    file: rel.clone(),
+                    message: format!(
+                        "组件内有 {owners} 个独立的 `useEffect` 都在调 `{ipc}`：请收口成单一调度函数（唯一入口），禁止多个 effect 抢同一个窗口副作用"
+                    ),
+                });
+            }
+        }
     }
 
     warnings
@@ -914,6 +1215,168 @@ mod tests {
         assert!(
             !w.iter().any(|w| w.category == "rust-gate-reminder"),
             "只改文档不该提醒跑 Rust 门禁: {w:?}"
+        );
+    }
+
+    // ── G1-1 route-consumer-closure ──
+
+    #[test]
+    fn g1_1_orphan_api_route_is_blocking() {
+        let dir = tmp_dir("g1_1_orphan");
+        // 前端树存在 → 门禁才会启用。
+        write(
+            &dir,
+            "app-electron/src/renderer/api/client.ts",
+            "export const wired = () => fetch('/api/demo/wired');\n",
+        );
+        let rs = write(
+            &dir,
+            "lunac-daemon/src/routes/demo.rs",
+            "pub fn routes() { let a = \"/api/demo/orphan\"; let b = \"/api/demo/wired\"; }\n",
+        );
+        let w = audit_cross_layer_closure(&[rs], &dir);
+        let hit: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "route-consumer-closure")
+            .collect();
+        assert_eq!(hit.len(), 1, "孤儿路由必须报一条: {w:?}");
+        assert!(hit[0].message.contains("/api/demo/orphan"));
+        assert!(!hit[0].message.contains("/api/demo/wired"));
+        assert!(has_blocking_warning(&w), "孤儿路由必须是阻塞级: {w:?}");
+    }
+
+    #[test]
+    fn g1_1_wired_api_route_passes() {
+        let dir = tmp_dir("g1_1_wired");
+        write(
+            &dir,
+            "app-electron/src/renderer/api/client.ts",
+            "export const wired = () => fetch('/api/demo/wired');\n",
+        );
+        let rs = write(
+            &dir,
+            "lunac-daemon/src/routes/demo.rs",
+            "pub fn routes() { let b = \"/api/demo/wired\"; }\n",
+        );
+        let w = audit_cross_layer_closure(&[rs], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "route-consumer-closure"),
+            "有消费者的路由不得误报: {w:?}"
+        );
+    }
+
+    #[test]
+    fn g1_1_host_html_placeholder_alias_counts_as_consumer() {
+        let dir = tmp_dir("g1_1_host_alias");
+        // 前端树存在 → 门禁启用；桌宠宿主页在 host.html 里用占位源，daemon 响应时重写成 /api/pet/。
+        write(&dir, "app-electron/src/renderer/main.ts", "export const x = 1;\n");
+        write(
+            &dir,
+            "crates/lunac-core/src/pet/host.html",
+            "return 'https://lunac.pet/fs/' + out;\n",
+        );
+        let rs = write(
+            &dir,
+            "lunac-daemon/src/routes/pet.rs",
+            "pub fn routes() { let a = \"/api/pet/fs/{hex}\"; }\n",
+        );
+        let w = audit_cross_layer_closure(&[rs], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "route-consumer-closure"),
+            "host.html 占位源已覆盖的 /api/pet/** 不得误报: {w:?}"
+        );
+    }
+
+    // ── G1-2 ps1-and-bom-gate ──
+
+    #[test]
+    fn g1_2_set_content_utf8_json_is_blocking() {
+        let dir = tmp_dir("g1_2_bom");
+        let ps1 = write(
+            &dir,
+            "scripts/touch-json.ps1",
+            "$json = '{}'\nSet-Content -LiteralPath $p -Value $json -Encoding UTF8\n",
+        );
+        let w = audit_cross_layer_closure(&[ps1], &dir);
+        let hit: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "ps1-and-bom-gate")
+            .collect();
+        assert!(!hit.is_empty(), "Set-Content -Encoding UTF8 写 JSON 必须拦截: {w:?}");
+        assert!(
+            hit.iter().any(|h| h.message.contains("UTF8Encoding($false)")
+                && h.message.contains("WriteAllText")),
+            "提示必须给出无 BOM 写法: {hit:?}"
+        );
+        assert!(has_blocking_warning(&w));
+    }
+
+    #[test]
+    fn g1_2_slash_comment_in_powershell_is_blocking() {
+        let dir = tmp_dir("g1_2_slash");
+        let ps1 = write(
+            &dir,
+            "scripts/comment.ps1",
+            "// comment\nWrite-Output 'ok'\n",
+        );
+        let w = audit_cross_layer_closure(&[ps1], &dir);
+        assert!(
+            w.iter()
+                .any(|w| w.category == "ps1-and-bom-gate" && w.message.contains("//")),
+            "PS 里的 // 注释必须拦截: {w:?}"
+        );
+        assert!(has_blocking_warning(&w));
+    }
+
+    #[test]
+    fn g1_2_valid_bom_free_ps1_passes() {
+        let dir = tmp_dir("g1_2_ok");
+        let ps1 = write(
+            &dir,
+            "scripts/good.ps1",
+            "$enc = New-Object System.Text.UTF8Encoding($false)\n[System.IO.File]::WriteAllText($p, $json, $enc)\n# comment\nWrite-Output 'ok'\n",
+        );
+        let w = audit_cross_layer_closure(&[ps1], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "ps1-and-bom-gate"),
+            "无 BOM + # 注释 + 语法正确的 .ps1 不得报: {w:?}"
+        );
+    }
+
+    // ── G1-3 single-owner-ipc ──
+
+    #[test]
+    fn g1_3_two_use_effects_stealing_resize_launcher_both_warns() {
+        let dir = tmp_dir("g1_3_dup");
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/launcher/Panel.tsx",
+            "export function Panel({ a, b }: any) {\n  useEffect(() => { resizeLauncher(1); }, [a]);\n  useEffect(() => { resizeLauncher(2); }, [b]);\n  return <div />;\n}\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        let hit: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "single-owner-ipc")
+            .collect();
+        assert_eq!(hit.len(), 1, "同一组件 2 个 effect 抢 resizeLauncher 必须告警: {w:?}");
+        assert!(hit[0].message.contains("resizeLauncher"));
+        assert!(hit[0].message.contains('2'));
+        // 第一批只做 Warning，不阻塞收口。
+        assert!(!has_blocking_warning(&w), "single-owner-ipc 仍是告警级: {w:?}");
+    }
+
+    #[test]
+    fn g1_3_single_use_effect_owner_passes() {
+        let dir = tmp_dir("g1_3_one");
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/launcher/Panel.tsx",
+            "export function Panel({ a }: any) {\n  useEffect(() => { resizeLauncher(1); }, [a]);\n  return <div />;\n}\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "single-owner-ipc"),
+            "唯一调度入口不得误报: {w:?}"
         );
     }
 
