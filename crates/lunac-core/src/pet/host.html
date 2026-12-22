@@ -31,6 +31,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overf
 #bubble.err{color:#ff9a9a;border-color:rgba(255,120,120,.45);}
 #bubble.thinking #bubbleText::after{content:'\2026';animation:bubbleBlink 1s steps(2,end) infinite;}
 @keyframes bubbleBlink{50%{opacity:.25}}
+/* 气泡里的贴纸 / 表情（Batch 21）：容器跟文字同宽，图自己按上限缩放。 */
+#bubbleMedia:empty{display:none;}
+#bubbleMedia img{max-width:100%;max-height:180px;border-radius:8px;object-fit:contain;
+  display:block;margin-top:6px;}
 /* 气泡里的 AI 对话栏（CMD-035 Item 1）：跟随气泡底边，气泡长高它就往下让。 */
 #chatbar{position:fixed;left:8px;right:8px;bottom:8px;display:flex;gap:6px;align-items:center;
   padding:5px 6px;background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);
@@ -357,7 +361,7 @@ button.cons-btn:disabled{opacity:.45;cursor:default;}
   <div id="empty">还没有形象<br><span>在控制台里选一张图片或一个 Live2D 模型</span></div>
 </div>
 <div id="err"></div>
-<div id="bubble"><span id="bubbleText"></span></div>
+<div id="bubble"><span id="bubbleText"></span><div id="bubbleMedia"></div></div>
 <div id="chatbar">
   <input id="chatIn" placeholder="跟桌宠说点什么…" spellcheck="false" autocomplete="off" maxlength="2000">
   <button id="chatMic" title="语音输入（按住说话）" aria-label="语音输入">
@@ -1549,10 +1553,16 @@ function bubbleLayout() {
     }
   }
 }
+function bubbleClearMedia() {
+  var box = $('bubbleMedia');
+  if (!box) return;
+  while (box.firstChild) box.removeChild(box.firstChild);
+}
 function bubbleShow(text, cls) {
   var el = $('bubble');
   bubbleText = String(text == null ? '' : text);
   $('bubbleText').textContent = bubbleText;
+  bubbleClearMedia();
   el.className = 'on' + (cls ? ' ' + cls : '');
   bubbleLayout();
 }
@@ -1563,23 +1573,121 @@ function bubbleClear(ms) {
     if (bubbleTickTimer) { clearTimeout(bubbleTickTimer); bubbleTickTimer = 0; }
     $('bubble').className = '';
     $('bubbleText').textContent = '';
+    bubbleClearMedia();
     bubbleText = '';
     bubbleLayout();
     return;
   }
   bubbleTimer = setTimeout(function () { bubbleClear(0); }, ms);
 }
+
+// ── 气泡贴纸（Batch 21）────────────────────────────────────────
+// 只认三种地址：`https://`、本机 `http://127.0.0.1`、以及桌宠自己的
+// `lunac-asset://`。`javascript:` / `file://` / 任意 `data:` 一律拒 —— 图片来自
+// 模型输出，不能让它拿到窗口的执行面或本地文件面。
+var BUBBLE_MEDIA_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
+function bubbleUrlAllowed(raw) {
+  var url = String(raw == null ? '' : raw).trim();
+  if (!url) return false;
+  if (/^lunac-asset:\/\//i.test(url)) return true;
+  if (/^https:\/\//i.test(url)) return true;
+  // 本机 daemon 静态资源：只放行 loopback。
+  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(url);
+}
+/// 解析一段正文里的 `![alt](url)`：返回 `{ text, media }`，`text` 是把贴纸标记
+/// 剥掉之后的纯文字（气泡正文），`media` 是要渲染的图。纯函数，便于单测。
+function bubbleSplitMedia(source) {
+  var text = String(source == null ? '' : source);
+  var media = [];
+  BUBBLE_MEDIA_RE.lastIndex = 0;
+  var hit;
+  while ((hit = BUBBLE_MEDIA_RE.exec(text))) {
+    media.push({ alt: String(hit[1] || '').trim(), url: String(hit[2] || '') });
+  }
+  var plain = text.replace(BUBBLE_MEDIA_RE, '');
+  return { text: plain.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(), media: media };
+}
+function bubbleAppendImage(box, url, alt) {
+  var label = String(alt == null ? '' : alt).trim();
+  var fallback = function () {
+    // 失败就换回纯文字 `[表情: alt]`，绝不留下破图标。
+    var node = document.createElement('span');
+    node.textContent = '[表情' + (label ? ': ' + label : '') + ']';
+    box.appendChild(node);
+    bubbleLayout();
+  };
+  if (!bubbleUrlAllowed(url)) { fallback(); return; }
+  // 全程 createElement + 属性赋值：不用 innerHTML，模型输出里的标签只是文字。
+  var img = document.createElement('img');
+  img.alt = label;
+  img.decoding = 'async';
+  img.loading = 'eager';
+  img.style.maxWidth = '100%';
+  img.style.maxHeight = '180px';
+  img.style.borderRadius = '8px';
+  img.style.objectFit = 'contain';
+  img.style.display = 'block';
+  img.style.marginTop = '6px';
+  // 图解码完才知道真实高度：让窗口在那之后再向上长一次。
+  img.onload = function () { bubbleLayout(); };
+  img.onerror = function () {
+    if (img.parentNode === box) box.removeChild(img);
+    fallback();
+  };
+  img.src = url;
+  box.appendChild(img);
+}
+/// 把正文与贴纸一次性渲染进气泡（`say-media` 与 `say-done` 共用）。
+function bubblePaint(text, media) {
+  var el = $('bubble');
+  var box = $('bubbleMedia');
+  if (!el) return;
+  var plain = String(text == null ? '' : text);
+  bubbleText = plain;
+  $('bubbleText').textContent = plain;
+  bubbleClearMedia();
+  var list = media || [];
+  for (var i = 0; i < list.length; i++) {
+    // 一条消息最多一张贴纸：多余的丢掉，气泡不会被刷屏。
+    if (i > 0) break;
+    if (box) bubbleAppendImage(box, list[i].url, list[i].alt);
+  }
+  el.className = 'on';
+  bubbleLayout();
+}
+/// 结构化 `{ type: "say-media", text, url, alt }`：文字照常显示，贴纸跟在后头。
+function bubbleShowMedia(text, url, alt) {
+  bubblePaint(
+    bubbleSplitMedia(text).text,
+    url ? [{ url: String(url), alt: String(alt == null ? '' : alt) }] : []
+  );
+}
 function bubbleOn(m) {
+  if (m.type === 'say-media') {
+    bubbleShowMedia(m.text, m.url, m.alt);
+    if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = 0; }
+    bubbleTimer = setTimeout(function () { bubbleClear(0); }, 12000);
+    return;
+  }
   if (m.type === 'say') {
     // 整句：清掉旧内容再逐字吐出来（v1 的「打字机」，节奏受 speechRate 影响）。
     bubbleShow('', 'thinking');
     bubbleClear(0);
-    var text = String(m.text == null ? '' : m.text);
-    if (!text) { $('bubble').className = ''; bubbleLayout(); return; }
+    var raw = String(m.text == null ? '' : m.text);
+    if (!raw) { $('bubble').className = ''; bubbleLayout(); return; }
+    var split = bubbleSplitMedia(raw);
+    var text = split.text;
+    if (!text) { bubblePaint('', split.media); bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000); return; }
     var at = 0;
     bubbleShow('', '');
     (function tick() {
       if (at >= text.length) {
+        // 正文吐完了才上贴纸：打字机期间只走纯文字，不提前拉图。
+        if (split.media.length) {
+          var box = $('bubbleMedia');
+          if (box && !box.firstChild) bubbleAppendImage(box, split.media[0].url, split.media[0].alt);
+          bubbleLayout();
+        }
         bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000);
         return;
       }
@@ -1609,6 +1717,11 @@ function bubbleOn(m) {
   }
   if (m.type === 'say-done') {
     if (!bubbleText) { bubbleClear(0); return; }
+    // 整段到齐了：把正文里的 `![alt](url)` 抽出来渲染成真图（delta 期间只显示原文）。
+    var done = bubbleSplitMedia(bubbleText);
+    if (done.media.length || done.text !== bubbleText) {
+      bubblePaint(done.text, done.media);
+    }
     $('bubble').className = 'on';
     bubbleLayout();
     bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000);
@@ -1799,10 +1912,15 @@ function petChatStart(text) {
   function sendPrompt() {
     if (sent) return;
     sent = true;
+    // Batch 21：桌宠思考力度上限随请求一起送 —— 后端按轮覆盖 `thinking`，
+    // 主聊天的模型配置一个字节都不动。
+    var effort = (cfg && cfg.petThinkingEffort) || '';
+    var body = { prompt: prompt };
+    if (effort) body.thinkingEffort = String(effort);
     fetch(petChatUrl('/api/agent/pet/resume'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: prompt })
+      body: JSON.stringify(body)
     }).then(function (res) {
       if (!res.ok) throw new Error('agent');
     }).catch(function () {
@@ -1893,7 +2011,7 @@ window.chrome.webview.addEventListener('message', function (ev) {
     return;
   }
   if (m.type === 'say' || m.type === 'say-delta' || m.type === 'say-done'
-      || m.type === 'say-error') { bubbleOn(m); return; }
+      || m.type === 'say-error' || m.type === 'say-media') { bubbleOn(m); return; }
   if (m.type === 'context-menu' || m.type === 'alt-rclick') {
     // 菜单本体在宿主（原生 Win32）：这条消息只是让页面知道「菜单开了」。
     // 宿主点完菜单项会把具体动作（`reload-model` / `reset-shape` …）单发回来。
@@ -4952,7 +5070,8 @@ function consoleOn(m) {
     if (m.files && m.files.restored) reloadPending = true;
     return;
   }
-  if (m.type === 'say' || m.type === 'say-delta' || m.type === 'say-done' || m.type === 'say-error') {
+  if (m.type === 'say' || m.type === 'say-delta' || m.type === 'say-done' || m.type === 'say-error'
+      || m.type === 'say-media') {
     bubbleOn(m);
     return;
   }

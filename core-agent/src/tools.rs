@@ -2258,6 +2258,38 @@ pub fn pet_growth_tool() -> Value {
     })
 }
 
+/// `StickerSearch` 的 schema（Batch 21）。**不进 `defs()`** —— 由 `lib.rs` 按
+/// `LUNAC_PET_SLOT`（桌宠槽）条件追加，分发侧再用同一判据兜一道。
+///
+/// 桌宠想配一张表情时调它：只回**直链图片**（`https://` + `.png/.jpg/.jpeg/.webp/.gif`），
+/// 模型拿到后在回复里写一条 `![描述](url)`，气泡就会把它渲染成图。
+pub fn sticker_search_tool() -> Value {
+    json!({
+        "name": "StickerSearch",
+        "description": "Search the web for ONE sticker / reaction image to attach to your \
+            reply as the desktop pet. Read-only: it only reads the network and writes nothing. \
+            Returns up to 5 candidates as JSON `{ query, stickers: [{ title, imageUrl, sourceUrl }] }` \
+            where `imageUrl` is always a direct https image link you can embed. Use it when a \
+            mood clearly calls for a picture; then embed AT MOST ONE of the returned \
+            `imageUrl`s in your reply as markdown `![short description](url)`. If none of them \
+            fit (or the list is empty), just answer in words — never invent an image URL.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What the sticker should show, in a few words (e.g. \"开心 猫\" / \"confused dog\")."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "How many candidates to return (1-5, default 5)."
+                }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
 /// `PetPersonaSuggest` 的 schema（2026-10-13，人格地基）。**不进 `defs()`**，条件注册，
 /// **只在桌宠轮可调用**。
 ///
@@ -2815,6 +2847,9 @@ pub fn parallel_safe(name: &str) -> bool {
     matches!(
         name,
         "Read" | "Glob" | "Grep" | "WebSearch" | "WebFetch" | "TodoWrite"
+        // `StickerSearch`（Batch 21）：纯网络读取、不写盘、无副作用 ⇒ 与 `WebSearch`
+        // 同级，收进并行白名单。
+        | "StickerSearch"
         // `ImageMeasure`（§待办 3-19，2026-10-30）：纯读一个本地图片文件 + 纯 CPU 统计，
         // 不写盘、不发请求，也不依赖别的调用的先后 ⇒ 收进白名单。
         | "ImageMeasure"
@@ -2976,6 +3011,9 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
         // PetControl（桌宠动作，2026-10-10）：**不碰本机、不落盘、免审批** —— agent 侧只回一句
         // 回执，真正的效果由前端执行（见 `pet_control` 的函数注释）。
         "PetControl" => pet_control(input),
+        // StickerSearch（Batch 21）：桌宠专用贴纸直链搜索 —— 只读网络，免审批。
+        // 槽位闸在 `lib.rs` 的 `dispatch_tool`（非桌宠槽直接拒），这里只管实现。
+        "StickerSearch" => crate::sticker_search::run(input),
         // Preview（预览窗标签，2026-11-14）：与 `PetControl` 同型 —— 效果全在前端，
         // 结构化载荷由 main.rs 发成 `system/preview_open`。
         "Preview" => preview_tab(input),
@@ -7479,10 +7517,10 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
 // ── WebSearch ────────────────────────────────────────────────────
 
 /// 一条搜索结果
-struct SearchHit {
-    title: String,
-    url: String,
-    snippet: String,
+pub(crate) struct SearchHit {
+    pub(crate) title: String,
+    pub(crate) url: String,
+    pub(crate) snippet: String,
 }
 
 /// 一个兜底抓取源：`(显示名, 抓取函数)`。
@@ -7654,6 +7692,61 @@ fn web_search(input: &Value) -> Result<String, String> {
         Err(e) => {
             notes.push(e);
             Err(format!("WebSearch failed: {}", notes.join("；")))
+        }
+    }
+}
+
+/// 只取结构化结果（给 `StickerSearch` 这类**同源**工具用）。
+///
+/// 与 [`web_search`] 走**同一套**来源链（主源服务商 → 供应商直连 → 兜底抓取），
+/// 只是不回那串给人看的文本。之所以抽这一层而不是让调用方去解析 `format_hits`
+/// 的输出：解析「模型看的文本」来取 URL 既脆又容易把说明文字当成结果。
+///
+/// 一个来源都拿不到时返回 `Err`（调用方自己决定降级 —— `StickerSearch` 会退回空列表）。
+pub(crate) fn web_search_hits(query: &str, count: usize) -> Result<Vec<SearchHit>, String> {
+    let count = count.clamp(1, SEARCH_MAX_COUNT);
+    let provider = std::env::var("LUNAC_SEARCH_PROVIDER").unwrap_or_default();
+    let provider = provider.trim().to_ascii_lowercase();
+    let key = std::env::var("LUNAC_SEARCH_KEY").unwrap_or_default();
+    let key = key.trim().to_string();
+    let mut notes: Vec<String> = Vec::new();
+
+    if provider.is_empty() {
+        if let Some((sp, vkey)) = vendor_search() {
+            match provider_search(sp, query, count, &vkey) {
+                Ok(hits) if !hits.is_empty() => return Ok(hits),
+                Ok(_) => notes.push(format!("{}（供应商直连）返回 0 条结果", sp.name())),
+                Err(e) => notes.push(format!("{}（供应商直连）失败：{e}", sp.name())),
+            }
+        }
+    } else if let Some(sp) = SearchProvider::parse(&provider) {
+        // DeepSeek 的搜索与模型同源同 key：选了 deepseek 却没填搜索 key 时回落模型 key。
+        let key = if key.is_empty() && matches!(sp, SearchProvider::Deepseek) {
+            std::env::var("LUNAC_AGENT_TOKEN")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            key
+        };
+        if key.is_empty() {
+            notes.push("未配置搜索 API 密钥，已直接走兜底源".into());
+        } else {
+            match provider_search(sp, query, count, &key) {
+                Ok(hits) if !hits.is_empty() => return Ok(hits),
+                Ok(_) => notes.push(format!("{} 返回 0 条结果", sp.name())),
+                Err(e) => notes.push(format!("{} 失败：{e}", sp.name())),
+            }
+        }
+    } else {
+        notes.push(format!("未知的搜索服务商 `{provider}`"));
+    }
+
+    match scraped_search(query, count) {
+        Ok((_, hits)) => Ok(hits),
+        Err(e) => {
+            notes.push(e);
+            Err(notes.join("；"))
         }
     }
 }

@@ -45,7 +45,8 @@ fn default_state() -> Value {
             "topmost": true,
             "visible": true,
             "winW": 320.0,
-            "winH": 510.0
+            "winH": 510.0,
+            "petThinkingEffort": pet::PET_THINKING_EFFORT_DEFAULT
         },
         "proactive": {
             "enabled": false,
@@ -367,6 +368,10 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
             valid = false;
         }
     }
+    // Batch 21：桌宠思考力度只认 off / low / medium（其余回落 low）。`PetConfig::normalize`
+    // 已经过同一口径，这里只是把收敛后的值同步回 state / 回包。
+    cfg.pet_thinking_effort =
+        pet::normalize_pet_thinking_effort(&cfg.pet_thinking_effort);
 
     if let Err(error) = pet::save_config(root, &cfg) {
         return Response::error("500 Internal Server Error", error);
@@ -380,6 +385,11 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
         merge_object(map, &clean);
         map.insert("model".to_string(), json!(cfg.model));
         map.insert("image".to_string(), json!(cfg.image));
+        // 存的是**收敛后**的值，不是客户端原样传来的那个。
+        map.insert(
+            "petThinkingEffort".to_string(),
+            json!(cfg.pet_thinking_effort),
+        );
     }
     if let Err(error) = save_state(root, &state) {
         return Response::error("500 Internal Server Error", error);
@@ -760,7 +770,51 @@ fn proactive_post(root: &Path, body: &[u8]) -> Response {
         return Response::error("500 Internal Server Error", error);
     }
 
+    // Batch 21：把用户开关与节流同步进主动搭话引擎（进程内）。`cooldownSecs` 缺省时
+    // 引擎保持自己的默认值（300s），落盘那份 `intervalSec` 仍归 v1 语义。
+    if let Some(enabled) = merged.get("enabled").and_then(Value::as_bool) {
+        lunac_core::pet_proactive::set_enabled(enabled);
+    }
+    if let Some(secs) = merged.get("cooldownSecs").and_then(Value::as_u64) {
+        lunac_core::pet_proactive::set_cooldown_secs(secs);
+    }
+
     Response::ok(json!({ "ok": true, "proactive": merged }))
+}
+
+// ── 主动搭话引擎（Batch 21）───────────────────────────────────────
+//
+// 三个路由都只读写进程内那张事件表（`lunac_core::pet_proactive`），**不落盘** ——
+// 主动搭话是「这一次运行里发生了什么」的短期记忆。`proactive_post` 会把用户的
+// `enabled` / `cooldownSecs` 同步进引擎，在那之前引擎用默认值（开 + 300s）。
+
+/// `GET /api/pet/proactive/events` — 最近事件 + 剩余冷却 + pending 标志。
+fn proactive_events() -> Response {
+    Response::ok(json_value(lunac_core::pet_proactive::status_json()))
+}
+
+/// `POST /api/pet/proactive/test` — 立刻触发一条 `test` 事件（绕开冷却）。
+///
+/// 返回事件本体，控制台拿到后直接 `dispatchPetMessage({ type: "say", … })`
+/// 投到气泡上 —— 端到端测通「事件引擎 → 控制台 → 桌宠窗」。
+fn proactive_test(body: &[u8]) -> Response {
+    let payload = body_json(body).unwrap_or_else(|_| json!({}));
+    let summary = payload
+        .get("summary")
+        .or_else(|| payload.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match lunac_core::pet_proactive::record_event("test", summary) {
+        Some(event) => Response::ok(json!({ "ok": true, "event": event.to_json() })),
+        // `test` 绕开「关闭」与「冷却」两道闸，理论上到不了这里；真到了就如实报，
+        // 别假装成功让控制台 dispatch 一条不存在的消息。
+        None => Response::ok(json!({ "ok": false, "error": "主动搭话引擎没有响应" })),
+    }
+}
+
+/// `POST /api/pet/proactive/drain` — 取走尚未投递的事件（并标记已投递）。
+fn proactive_drain() -> Response {
+    Response::ok(json_value(lunac_core::pet_proactive::drain_json()))
 }
 
 fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
@@ -1196,6 +1250,10 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
 
         ("GET", "proactive") => proactive_get(root),
         ("POST", "proactive") => proactive_post(root, body),
+        // Batch 21：主动搭话引擎的事件表（进程内，不落盘）。
+        ("GET", "proactive/events") => proactive_events(),
+        ("POST", "proactive/test") => proactive_test(body),
+        ("POST", "proactive/drain") => proactive_drain(),
         ("GET", "voice") => voice_get(root),
         ("POST", "voice") => voice_post(root, body),
         ("POST", "voice/service") => voice_service(root, body),
@@ -1279,6 +1337,76 @@ mod tests {
         assert_eq!(state["proactive"]["enabled"], true);
         assert_eq!(state["voice"]["asr"], true);
         assert_eq!(state["persona"]["activePetPersonaId"], "pet-1");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Batch 21：`petThinkingEffort` 只接受 off / low / medium，默认 low；
+    /// 非法值必须被收敛后再落盘（不能原样写进 `pet-state.json`）。
+    #[test]
+    fn pet_thinking_effort_is_normalized_and_defaults_to_low() {
+        let root = temp_root("pet-effort");
+        assert_eq!(default_state()["config"]["petThinkingEffort"], "low");
+
+        for (input, want) in [
+            ("off", "off"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "low"),
+            ("", "low"),
+        ] {
+            let body = format!(r#"{{"petThinkingEffort":"{input}"}}"#);
+            let response = dispatch(&root, "POST", "config", "/api/pet/config", body.as_bytes());
+            assert_eq!(response.status, "200 OK");
+            assert!(
+                response.body.contains(&format!(r#""petThinkingEffort":"{want}""#)),
+                "input={input} want={want} body={}",
+                response.body
+            );
+            assert_eq!(load_state(&root)["config"]["petThinkingEffort"], want);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Batch 21：`proactive/test` 立刻产出一条事件（绕开冷却），`drain` 随后取走它，
+    /// `events` 报 pending 与冷却剩余。
+    #[test]
+    fn proactive_test_event_is_drainable_and_reported() {
+        let root = temp_root("proactive-events");
+        let response = dispatch(
+            &root,
+            "POST",
+            "proactive/test",
+            "/api/pet/proactive/test",
+            "{\"summary\":\"selftest\"}".as_bytes(),
+        );
+        assert_eq!(response.status, "200 OK");
+        let created: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["event"]["kind"], "test");
+        assert!(
+            created["event"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("selftest"),
+            "{}",
+            response.body
+        );
+
+        let events: Value =
+            serde_json::from_str(&dispatch(&root, "GET", "proactive/events", "", b"").body).unwrap();
+        assert_eq!(events["pending"], true);
+        assert!(events["events"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+        assert!(events["cooldownSecs"].as_u64().unwrap_or(0) >= 15);
+
+        let drained: Value =
+            serde_json::from_str(&dispatch(&root, "POST", "proactive/drain", "", b"{}").body)
+                .unwrap();
+        assert_eq!(drained["ok"], true);
+        assert!(!drained["events"].as_array().unwrap().is_empty());
+
+        let after: Value =
+            serde_json::from_str(&dispatch(&root, "GET", "proactive/events", "", b"").body).unwrap();
+        assert_eq!(after["pending"], false, "drain 之后不该再有未投递事件");
         let _ = std::fs::remove_dir_all(root);
     }
 

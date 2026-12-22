@@ -1892,6 +1892,9 @@ fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str
             set_env(env, "LUNAC_SECOND_REVIEW", "off");
             set_env(env, "LUNAC_PTC", "off");
             set_env(env, "LUNAC_SKILL_MEMORY", "off");
+            // Batch 21：桌宠槽专属工具（`StickerSearch`）的注册判据。显式注入而不是让
+            // core-agent 从日志目录名反推 —— 那条约定将来改个路径名就会静默失效。
+            set_env(env, "LUNAC_PET_SLOT", "1");
             // 远端 MCP 一律不连：桌宠人格用不到，连上反而多一条凭据面。
             drop_env(env, "LUNAC_MCP_FILE");
         }

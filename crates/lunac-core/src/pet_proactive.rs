@@ -1,0 +1,420 @@
+//! Desktop-pet proactive reaction engine (Batch 21).
+//!
+//! 事件驱动的主动搭话：后台把「真实发生过的事」记进来（插件依赖装完 / 装失败、
+//! 全局音频桥切不回默认播放设备…），气泡侧按需 `drain_pending()` 取走。
+//!
+//! 三条硬口径：
+//!   · **零 token** —— 默认消息走 `template_message` 本地模板，不调模型；
+//!   · **零轮询** —— 没有后台线程、没有定时器，只有事件到达时才写一条；
+//!   · **冷却闸** —— 距上次发起不足 `cooldown_secs` 就丢弃（`"test"` 是唯一例外）。
+//!
+//! 状态全在进程内的 `OnceLock<Mutex<ProactiveState>>` 里，判定逻辑全部落在
+//! `ProactiveState` 的方法上（纯函数、带 `now` 参数）—— 单测各建各的实例，
+//! 不碰进程级单例，并行跑不会互相干扰。
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+/// 冷却默认值（秒）——5 分钟。
+pub const DEFAULT_COOLDOWN_SECS: u64 = 300;
+/// 冷却下限（秒）。低于它等于没有闸门，事件一来就会刷屏。
+pub const MIN_COOLDOWN_SECS: u64 = 15;
+/// 冷却上限（秒）。用户填多大都按它截断。
+pub const MAX_COOLDOWN_SECS: u64 = 3600;
+/// 事件环形缓冲上限 —— 只留最近 20 条。
+pub const MAX_EVENTS: usize = 20;
+
+/// 合法的事件种类。未知种类一律按 `"test"` 处理（最保守：不进模板分支）。
+pub const KINDS: [&str; 7] = [
+    "chat_done",
+    "chat_error",
+    "download_done",
+    "download_error",
+    "audio_disconnect",
+    "idle",
+    "test",
+];
+
+/// 一条主动事件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProactiveEvent {
+    pub id: u64,
+    pub kind: String,
+    pub title: String,
+    pub message: String,
+    pub at: u64,
+    pub delivered: bool,
+}
+
+impl ProactiveEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "message": self.message,
+            "at": self.at,
+            "delivered": self.delivered,
+        })
+    }
+}
+
+/// 主动搭话的运行时状态。
+pub struct ProactiveState {
+    enabled: bool,
+    cooldown_secs: u64,
+    last_fired_at: Option<u64>,
+    next_id: u64,
+    events: VecDeque<ProactiveEvent>,
+}
+
+impl Default for ProactiveState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cooldown_secs: DEFAULT_COOLDOWN_SECS,
+            last_fired_at: None,
+            next_id: 1,
+            events: VecDeque::new(),
+        }
+    }
+}
+
+impl ProactiveState {
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn set_cooldown_secs(&mut self, secs: u64) {
+        self.cooldown_secs = clamp_cooldown(secs);
+    }
+
+    /// 距下一次允许发起还差多少秒（0 = 已解禁 / 从没发过）。
+    pub fn cooldown_remaining(&self, now: u64) -> u64 {
+        match self.last_fired_at {
+            Some(last) => self.cooldown_secs.saturating_sub(now.saturating_sub(last)),
+            None => 0,
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.events.iter().any(|event| !event.delivered)
+    }
+
+    /// 记一条事件。被「关闭」或「冷却」挡下时返回 `None`。
+    ///
+    /// 两条闸门的口径：
+    ///   · `enabled` 是用户对「自主搭话」的开关 —— 真实事件（下载完成 / 音频断开…）
+    ///     必须尊重它：关掉就是不许角色自己开口。
+    ///   · `cooldown` 是节流闸 —— 只被显式 `"test"` 绕开。
+    ///
+    /// `"test"` 同时绕过两条：它是用户在控制台亲手点的「测一下」，本来就是显式请求，
+    /// 关着开关时点它也得有反应，否则那颗按钮就是个死键。
+    pub fn record(&mut self, kind: &str, summary: &str, now: u64) -> Option<ProactiveEvent> {
+        let kind = normalize_kind(kind);
+        let is_test = kind == "test";
+        if !self.enabled && !is_test {
+            return None;
+        }
+        if !is_test && self.cooldown_remaining(now) > 0 {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let event = ProactiveEvent {
+            id,
+            title: title_for(&kind),
+            message: template_message(&kind, summary),
+            kind,
+            at: now,
+            delivered: false,
+        };
+        self.last_fired_at = Some(now);
+        self.events.push_back(event.clone());
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+        Some(event)
+    }
+
+    /// 取走所有未投递的事件（并标记为已投递）。
+    pub fn drain_pending(&mut self) -> Vec<ProactiveEvent> {
+        let mut taken = Vec::new();
+        for event in self.events.iter_mut() {
+            if !event.delivered {
+                event.delivered = true;
+                taken.push(event.clone());
+            }
+        }
+        taken
+    }
+
+    pub fn status_json(&self, now: u64) -> String {
+        let events: Vec<Value> = self.events.iter().map(ProactiveEvent::to_json).collect();
+        json!({
+            "ok": true,
+            "enabled": self.enabled,
+            "cooldownSecs": self.cooldown_secs,
+            "cooldownRemaining": self.cooldown_remaining(now),
+            "pending": self.has_pending(),
+            "events": events,
+        })
+        .to_string()
+    }
+
+    pub fn drain_json(&mut self) -> String {
+        let items: Vec<Value> = self
+            .drain_pending()
+            .iter()
+            .map(ProactiveEvent::to_json)
+            .collect();
+        json!({ "ok": true, "events": items }).to_string()
+    }
+}
+
+fn state() -> &'static Mutex<ProactiveState> {
+    static STATE: OnceLock<Mutex<ProactiveState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ProactiveState::default()))
+}
+
+fn with_state<T>(f: impl FnOnce(&mut ProactiveState) -> T) -> T {
+    let mut guard = match state().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    f(&mut guard)
+}
+
+/// 当前 unix 秒。取不到就返回 0（宁可冷却闸失灵，也不能 panic）。
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 把任意输入收敛成合法冷却值（clamp 到 `15..=3600`）。
+pub fn clamp_cooldown(value: u64) -> u64 {
+    value.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS)
+}
+
+/// 事件种类归一：只认白名单里的值，其余一律 `"test"`。
+pub fn normalize_kind(kind: &str) -> String {
+    let lower = kind.trim().to_ascii_lowercase();
+    if KINDS.contains(&lower.as_str()) {
+        lower
+    } else {
+        "test".to_string()
+    }
+}
+
+fn title_for(kind: &str) -> String {
+    match kind {
+        "chat_done" => "对话完成",
+        "chat_error" => "对话出错",
+        "download_done" => "下载完成",
+        "download_error" => "下载失败",
+        "audio_disconnect" => "音频已断开",
+        "idle" => "空闲陪伴",
+        _ => "主动搭话",
+    }
+    .to_string()
+}
+
+/// 本地模板消息 —— **不调模型，0 token**。
+///
+/// `summary` 是事件附带的短说明（插件名 / 报错摘要），模板只负责把「发生了什么事」
+/// 说成人话；空摘要退回一句通用的。
+pub fn template_message(kind: &str, summary: &str) -> String {
+    let detail = summary.trim();
+    match normalize_kind(kind).as_str() {
+        "chat_done" if detail.is_empty() => "刚才那轮聊完啦。".to_string(),
+        "chat_done" => format!("刚才那轮聊完啦：{detail}"),
+        "chat_error" if detail.is_empty() => "刚才那轮好像出问题了，要不要再看看？".to_string(),
+        "chat_error" => format!("刚才那轮好像出问题了：{detail}"),
+        "download_done" if detail.is_empty() => "下载装好啦，可以用了。".to_string(),
+        "download_done" => format!("「{detail}」装好啦，可以用了。"),
+        "download_error" if detail.is_empty() => "刚才那个下载没成功，等会儿再试试吧。".to_string(),
+        "download_error" => format!("「{detail}」没装成功，等会儿再试试吧。"),
+        "audio_disconnect" if detail.is_empty() => "音频好像断开了，我盯着呢。".to_string(),
+        "audio_disconnect" => format!("音频好像断开了：{detail}"),
+        "idle" if detail.is_empty() => "你在忙吗？我在这儿陪着你呢。".to_string(),
+        "idle" => detail.to_string(),
+        // `test` 以及任何未知种类
+        _ if detail.is_empty() => "主动搭话测试：我一直都在哦。".to_string(),
+        _ => format!("主动搭话测试：{detail}"),
+    }
+}
+
+/// 记录一条事件（进程级）。被关闭 / 冷却挡下时返回 `None`。
+///
+/// 调用方**永远不需要**为它的失败做处理：主动搭话是锦上添花，绝不能反过来
+/// 让真正的事情（装依赖 / 切音频）失败。
+pub fn record_event(kind: &str, summary: &str) -> Option<ProactiveEvent> {
+    let now = now_secs();
+    with_state(|state| state.record(kind, summary, now))
+}
+
+/// 关掉 / 打开事件闸。控制台把 `proactive.enabled` 同步进来。
+pub fn set_enabled(enabled: bool) {
+    with_state(|state| state.set_enabled(enabled));
+}
+
+/// 设置冷却（自动 clamp 到 `15..=3600`）。
+pub fn set_cooldown_secs(secs: u64) {
+    with_state(|state| state.set_cooldown_secs(secs));
+}
+
+/// 还有多少秒才允许下一条主动消息（0 = 已解禁 / 从没发过）。
+pub fn cooldown_remaining() -> u64 {
+    let now = now_secs();
+    with_state(|state| state.cooldown_remaining(now))
+}
+
+/// 是否有尚未投递的事件。
+pub fn has_pending() -> bool {
+    with_state(|state| state.has_pending())
+}
+
+/// 取走所有未投递的事件（并标记为已投递）。
+pub fn drain_pending() -> Vec<ProactiveEvent> {
+    with_state(|state| state.drain_pending())
+}
+
+/// `GET /api/pet/proactive/events` 的载荷：最近事件 + 剩余冷却 + pending 标志。
+pub fn status_json() -> String {
+    let now = now_secs();
+    with_state(|state| state.status_json(now))
+}
+
+/// `POST /api/pet/proactive/drain` 的载荷。
+pub fn drain_json() -> String {
+    with_state(|state| state.drain_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个用例一个独立实例 —— 不碰进程级单例，并行跑不会互相干扰。
+    fn fresh() -> ProactiveState {
+        ProactiveState::default()
+    }
+
+    #[test]
+    fn cooldown_clamps_to_the_allowed_range() {
+        assert_eq!(clamp_cooldown(0), MIN_COOLDOWN_SECS);
+        assert_eq!(clamp_cooldown(14), MIN_COOLDOWN_SECS);
+        assert_eq!(clamp_cooldown(300), 300);
+        assert_eq!(clamp_cooldown(99_999), MAX_COOLDOWN_SECS);
+    }
+
+    #[test]
+    fn unknown_kinds_fall_back_to_test() {
+        assert_eq!(normalize_kind("chat_done"), "chat_done");
+        assert_eq!(normalize_kind("  IDLE "), "idle");
+        assert_eq!(normalize_kind("nope"), "test");
+        assert_eq!(normalize_kind(""), "test");
+    }
+
+    #[test]
+    fn templates_are_local_and_never_empty() {
+        for kind in KINDS {
+            let empty = template_message(kind, "");
+            assert!(!empty.trim().is_empty(), "{kind} 的空摘要模板不能为空");
+            let with_summary = template_message(kind, "  hello  ");
+            assert!(with_summary.contains("hello"), "{kind}: {with_summary}");
+        }
+        assert!(template_message("download_done", "pet").contains("pet"));
+        assert!(template_message("nope", "x").starts_with("主动搭话测试"));
+    }
+
+    #[test]
+    fn cooldown_gate_blocks_a_second_event_but_test_bypasses_it() {
+        let mut state = fresh();
+        let t0 = 1_000;
+        assert!(state.record("chat_done", "a", t0).is_some());
+        assert!(
+            state.record("chat_done", "b", t0 + 10).is_none(),
+            "冷却期内第二条应被丢弃"
+        );
+        assert!(
+            state.record("chat_done", "c", t0 + DEFAULT_COOLDOWN_SECS).is_some(),
+            "冷却结束后应恢复"
+        );
+        assert!(
+            state.record("test", "手动", t0 + DEFAULT_COOLDOWN_SECS + 1).is_some(),
+            "test 必须绕开冷却"
+        );
+    }
+
+    #[test]
+    fn disabled_state_drops_real_events_but_keeps_the_manual_test() {
+        let mut state = fresh();
+        state.set_enabled(false);
+        assert!(
+            state.record("download_done", "pet", 10).is_none(),
+            "关掉主动搭话后，真实事件不该自己开口"
+        );
+        assert!(!state.has_pending());
+        assert!(
+            state.record("test", "手动", 10).is_some(),
+            "手动测试是显式请求，关着开关也要有反应"
+        );
+        state.set_enabled(true);
+        // `test` 也算一次「刚发过」，所以真实事件要等过冷却。
+        let after_cooldown = 10 + DEFAULT_COOLDOWN_SECS;
+        assert!(state.record("download_done", "pet", after_cooldown).is_some());
+        assert!(
+            state.record("download_done", "pet", after_cooldown + 10).is_none(),
+            "打开开关后冷却闸照常生效"
+        );
+    }
+
+    #[test]
+    fn ring_buffer_is_capped_at_twenty_events() {
+        let mut state = fresh();
+        // test 绕开冷却，可以一口气打满环形缓冲。
+        for i in 0..(MAX_EVENTS + 7) {
+            assert!(state.record("test", &format!("第 {i} 条"), i as u64).is_some());
+        }
+        assert_eq!(state.events.len(), MAX_EVENTS);
+        let first = state.events.front().expect("非空");
+        assert!(
+            first.message.contains("第 7 条"),
+            "最老的 7 条应被挤出去，实际队首是：{}",
+            first.message
+        );
+    }
+
+    #[test]
+    fn drain_marks_events_delivered_and_clears_pending() {
+        let mut state = fresh();
+        state.record("test", "一", 1);
+        assert!(state.has_pending());
+        let taken = state.drain_pending();
+        assert_eq!(taken.len(), 1);
+        assert!(!state.has_pending(), "drain 之后不该再有未投递事件");
+        assert!(state.drain_pending().is_empty(), "第二次 drain 应为空");
+    }
+
+    #[test]
+    fn status_json_reports_events_and_cooldown() {
+        let mut state = fresh();
+        state.record("test", "你好", 1_000);
+        let raw = state.status_json(1_010);
+        let parsed: Value = serde_json::from_str(&raw).expect("status_json 是合法 JSON");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["pending"], true);
+        assert_eq!(parsed["events"][0]["kind"], "test");
+        assert_eq!(parsed["cooldownSecs"], DEFAULT_COOLDOWN_SECS);
+        assert_eq!(
+            parsed["cooldownRemaining"],
+            DEFAULT_COOLDOWN_SECS - 10,
+            "剩余冷却 = 冷却值 - 已过去的时间"
+        );
+    }
+}

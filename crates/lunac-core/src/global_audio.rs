@@ -1458,6 +1458,8 @@ fn bridge_loop(
                 if !current_default_is_exact_cable(prefer_16ch) {
                     if let Err(err) = switch_default_output_to_cable(prefer_16ch) {
                         eprintln!("lunac: 重连后切回默认播放设备失败：{err}");
+                        // Batch 21：音频桥接不回来 = 真实断连，交给桌宠主动搭话（0 token）。
+                        crate::pet_proactive::record_event("audio_disconnect", &err);
                     }
                 }
                 // 常驻守护：每隔 2 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
@@ -1474,6 +1476,8 @@ fn bridge_loop(
                     {
                         if let Err(err) = switch_default_output_to_cable(prefer_16ch) {
                             eprintln!("lunac: 每 2s 守护切回默认播放设备失败：{err}");
+                            // Batch 21：同上，事件闸 + 冷却会把它压成低频提示。
+                            crate::pet_proactive::record_event("audio_disconnect", &err);
                         }
                     }
                 }

@@ -85,6 +85,11 @@ pub struct PetConfig {
     pub win_w: f64,
     #[serde(default = "default_win_h")]
     pub win_h: f64,
+    /// 桌宠对话的思考力度上限（Batch 21）：`off` | `low` | `medium`。
+    ///
+    /// 只作用于桌宠槽（`SLOT_PET`）—— 主聊天的模型配置一个字节都不动。
+    #[serde(default = "default_pet_thinking_effort")]
+    pub pet_thinking_effort: String,
     /// v1 其它配置字段（原样保留）。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -401,6 +406,27 @@ fn default_win_w() -> f64 {
 fn default_win_h() -> f64 {
     PET_WIN_H_DEFAULT
 }
+/// 桌宠思考力度默认值（Batch 21）：`low`。
+pub const PET_THINKING_EFFORT_DEFAULT: &str = "low";
+/// 桌宠思考力度的全部合法档位。
+pub const PET_THINKING_EFFORTS: [&str; 3] = ["off", "low", "medium"];
+
+fn default_pet_thinking_effort() -> String {
+    PET_THINKING_EFFORT_DEFAULT.to_string()
+}
+
+/// 收敛桌宠思考力度：只认 `off` / `low` / `medium`，其余（含空）一律回落 `low`。
+///
+/// **纯函数**：配置读侧、控制台 POST、以及 `/api/agent/pet/resume` 的实际透传
+/// 都走同一个口径，不会出现「控制台显示 low、实际按 medium 跑」的分叉。
+pub fn normalize_pet_thinking_effort(value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    if PET_THINKING_EFFORTS.contains(&lower.as_str()) {
+        lower
+    } else {
+        PET_THINKING_EFFORT_DEFAULT.to_string()
+    }
+}
 
 impl Default for PetConfig {
     fn default() -> Self {
@@ -418,6 +444,7 @@ impl Default for PetConfig {
             pos_y: None,
             win_w: PET_WIN_W_DEFAULT,
             win_h: PET_WIN_H_DEFAULT,
+            pet_thinking_effort: default_pet_thinking_effort(),
             extra: Map::new(),
         }
     }
@@ -454,6 +481,7 @@ impl PetConfig {
         // v1 的口径：`model` 优先；两者都空 = 没有形象（窗口显示空状态提示）。
         self.image = self.image.trim().to_string();
         self.model = self.model.trim().to_string();
+        self.pet_thinking_effort = normalize_pet_thinking_effort(&self.pet_thinking_effort);
         self
     }
 

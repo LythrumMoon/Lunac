@@ -40,6 +40,29 @@ fn config_roundtrip_keeps_field_names() {
     assert_eq!(again.image, "C:/pet.gif");
 }
 
+/// Batch 21：桌宠思考力度只认三档，默认 `low`。
+#[test]
+fn pet_thinking_effort_defaults_to_low_and_only_accepts_three_values() {
+    assert_eq!(parse_config("{}").pet_thinking_effort, "low");
+    for ok in ["off", "low", "medium", " MEDIUM "] {
+        assert_eq!(
+            parse_config(&format!(r#"{{"petThinkingEffort":"{ok}"}}"#)).pet_thinking_effort,
+            normalize_pet_thinking_effort(ok),
+        );
+    }
+    assert_eq!(
+        parse_config(r#"{"petThinkingEffort":"high"}"#).pet_thinking_effort,
+        "low",
+        "high 不在桌宠三档里，必须回落 low"
+    );
+    assert_eq!(
+        parse_config(r#"{"petThinkingEffort":""}"#).pet_thinking_effort,
+        "low"
+    );
+    assert_eq!(normalize_pet_thinking_effort(" Off "), "off");
+    assert_eq!(normalize_pet_thinking_effort("bogus"), "low");
+}
+
 #[test]
 fn proactive_defaults_match_v1() {
     let value = normalize_proactive(None, None);

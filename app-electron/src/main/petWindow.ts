@@ -90,11 +90,13 @@ export interface PetWindowLike {
   focus?(): void;
 }
 
-/** Console → live display message (`play-motion` / `play-chain` / `chat-open`). */
+/** Console → live display message (`play-motion` / `play-chain` / `chat-open` / `say`). */
 export interface PetDispatchMessage {
   type: string;
   /** Motion / chain id; falls back to the display name in the live page. */
   id?: string;
+  /** Batch 21: bubble body for `{ type: "say" }` (proactive test). */
+  text?: string;
 }
 
 export type PetWindowFactory = (
@@ -570,10 +572,12 @@ export class PetWindowController {
     if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
       return false;
     }
-    const payload = JSON.stringify({ type: message.type, id: message.id ?? "" }).replace(
-      /</g,
-      "\\u003c",
-    );
+    const payload = JSON.stringify({
+      type: message.type,
+      id: message.id ?? "",
+      // Batch 21: the bubble body for `{ type: "say" }`.
+      text: message.text ?? "",
+    }).replace(/</g, "\\u003c");
     const code =
       `(function(){try{var m=${payload};` +
       `var send=window.__lunacPetDispatchMessage;` +
@@ -586,7 +590,7 @@ export class PetWindowController {
       `if(idx<0)return false;` +
       `send({type:m.type==="play-motion"?"motions-play":"chains-play",index:idx});` +
       `return true;}` +
-      `send({type:m.type});return true;}catch(e){return false;}})()`;
+      `send({type:m.type,text:m.text});return true;}catch(e){return false;}})()`;
     return this.runScript(window, code);
   }
 

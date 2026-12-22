@@ -353,6 +353,9 @@ fn install_deps(root: &Path, body: &[u8]) -> Response {
         // `active = false`，界面上的圆环就永远转下去。
         let _ = deps_monitor.join();
         let state = lunac_core::plugin_market::install_state();
+        // Batch 21：真实安装结果 → 桌宠主动搭话（0 token 本地模板；record_event 永不 panic、
+        // 也不返回 Result，所以这一行不可能让安装失败）。
+        let mut pet_kind = "download_done";
         match result {
             Ok(_) => update_progress(|progress| {
                 progress.active = false;
@@ -364,6 +367,7 @@ fn install_deps(root: &Path, body: &[u8]) -> Response {
             }),
             Err(error) => {
                 let friendly = friendly_market_error(&error);
+                pet_kind = "download_error";
                 update_progress(|progress| {
                     progress.active = false;
                     progress.phase = "error".to_string();
@@ -372,6 +376,7 @@ fn install_deps(root: &Path, body: &[u8]) -> Response {
                 });
             }
         }
+        lunac_core::pet_proactive::record_event(pet_kind, &worker_id);
     });
     Response::ok(json!({ "ok": true, "queued": true }))
 }

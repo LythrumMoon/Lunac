@@ -256,6 +256,14 @@
   background: var(--lunac-pet-accent);
 }
 
+/* Batch 21: a compact segmented group of pills (桌宠思考力度). */
+.lunac-pet-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .lunac-pet-status {
   display: inline-flex;
   align-items: center;

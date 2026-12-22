@@ -204,6 +204,39 @@ fn user_prompt_from_request(value: &Value) -> Option<String> {
     None
 }
 
+/// Build the `{"type":"user"}` line for a plain prompt request, applying the
+/// desktop pet's thinking-effort cap when the request is a pet chat turn.
+///
+/// Batch 21: the pet chat window POSTs `/api/agent/pet/resume`, which lands here
+/// as `slot == "pet"`. The cap comes from `petThinkingEffort` in the pet config
+/// and is carried as the per-turn `thinking` field core-agent already honours
+/// (`thinking_override_from`) — so the **main chat's model config is untouched**:
+/// the override is purely per-turn and scoped to this slot.
+fn pet_scoped_user_line(root: &Path, slot: &str, value: &Value, prompt: String) -> String {
+    let mut line = json!({
+        "type": "user",
+        "message": { "role": "user", "content": prompt },
+    });
+    if slot == agent::SLOT_PET {
+        let effort = if let Some(explicit) = value
+            .get("thinkingEffort")
+            .or_else(|| value.get("thinking"))
+            .and_then(Value::as_str)
+        {
+            // 调用方显式给了就按它（仍然只认桌宠那三档）。
+            lunac_core::pet::normalize_pet_thinking_effort(explicit)
+        } else {
+            lunac_core::pet::normalize_pet_thinking_effort(
+                &lunac_core::pet::load_config(root).pet_thinking_effort,
+            )
+        };
+        if let Some(map) = line.as_object_mut() {
+            map.insert("thinking".to_string(), json!(effort));
+        }
+    }
+    line.to_string()
+}
+
 fn request_session_id(value: &Value) -> Option<String> {
     for key in ["session_id", "sessionId", "session"] {
         if let Some(text) = value.get(key).and_then(Value::as_str) {
@@ -1366,11 +1399,7 @@ fn send(root: &Path, slot: &str, body: &[u8], approval: bool) -> Response {
     // Electron client sends explicitly.
     let line = if line.trim().is_empty() && !approval {
         match user_prompt_from_request(&value) {
-            Some(prompt) => json!({
-                "type": "user",
-                "message": { "role": "user", "content": prompt },
-            })
-            .to_string(),
+            Some(prompt) => pet_scoped_user_line(root, slot, &value, prompt),
             None => line,
         }
     } else {

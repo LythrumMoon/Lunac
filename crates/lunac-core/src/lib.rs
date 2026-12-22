@@ -127,6 +127,7 @@ pub mod ocr;
 // 公开路径 `lunac_core::pet::*` 100% 不变。
 mod pet_model_file;
 pub mod pet;
+pub mod pet_proactive;
 mod pet_asr;
 pub mod pet_voice;
 mod plan_archive;

@@ -31,6 +31,26 @@ export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "persona", label: "人格" },
 ];
 
+export type PetThinkingEffort = "off" | "low" | "medium";
+
+/** Batch 21: the pet chat's thinking-effort cap — `off` / `low` / `medium`. */
+export const PET_THINKING_EFFORTS: ReadonlyArray<{ id: PetThinkingEffort; label: string }> = [
+  { id: "off", label: "关闭" },
+  { id: "low", label: "低" },
+  { id: "medium", label: "中" },
+];
+
+/** Circular normaliser: unknown / missing values fall back to `low`. */
+export function normalizePetThinkingEffort(value: unknown): PetThinkingEffort {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return raw === "off" || raw === "medium" ? raw : "low";
+}
+
+/** Human label for a thinking-effort tier (used in the toast / status line). */
+export function effortLabel(effort: PetThinkingEffort): string {
+  return PET_THINKING_EFFORTS.find((item) => item.id === effort)?.label ?? "低";
+}
+
 export interface PetConfigState {
   image?: string;
   model?: string;
@@ -43,6 +63,8 @@ export interface PetConfigState {
   visible?: boolean;
   winW?: number;
   winH?: number;
+  /** Batch 21: 桌宠对话的思考力度上限（不影响主聊天的模型配置）。 */
+  petThinkingEffort?: PetThinkingEffort;
 }
 
 export interface ProactiveSettings {
@@ -205,7 +227,12 @@ type PetBridge = {
     kind: "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
     payload?: unknown;
   }) => Promise<unknown>;
-  dispatchPetMessage?: (message: { type: string; id?: string }) => Promise<unknown>;
+  /** `text` carries the bubble body for `{ type: "say" }` (Batch 21 proactive test). */
+  dispatchPetMessage?: (message: {
+    type: string;
+    id?: string;
+    text?: string;
+  }) => Promise<unknown>;
   /** B-PET-3: focuses / opens the in-pet chatbar. */
   openPetChat?: () => Promise<unknown>;
   /** Phase 8: transparent collaboration overlay highlight (auto-hides). */
@@ -808,6 +835,12 @@ export function PetConsole({
   const [noticeError, setNoticeError] = useState(false);
   const [proactiveOverlay, setProactiveOverlay] = useState<boolean>(readProactiveOverlay);
   const [overlayStop, setOverlayStop] = useState("");
+  // Batch 21: 桌宠思考力度上限 + 主动搭话测试的最近一条事件。
+  const [petEffort, setPetEffort] = useState<PetThinkingEffort>(
+    normalizePetThinkingEffort(externalConfig?.petThinkingEffort),
+  );
+  const [proactiveTestBusy, setProactiveTestBusy] = useState(false);
+  const [proactiveLast, setProactiveLast] = useState("");
   // Live2D runtime readiness: `null` = still checking, so no card flashes in.
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [engineNotice, setEngineNotice] = useState("");
@@ -1123,6 +1156,7 @@ export function PetConsole({
         }
         if (payload.config) {
           setLocalConfig(payload.config);
+          setPetEffort(normalizePetThinkingEffort(payload.config.petThinkingEffort));
           // Batch 13：进入控制台时，若上次是「显示中」且已经有可用形象，
           // 立刻把显示窗拉起来（宿主已在 `lunac:window` 里试过一次，这里兜底
           // 配置来自 daemon、宿主当时还没有 model / image 的情况）。
@@ -1244,6 +1278,53 @@ export function PetConsole({
     setProactiveOverlay(next);
     writeProactiveOverlay(next);
     flash(next ? "已开启覆层圈选提示" : "已关闭覆层圈选提示");
+  };
+
+  /**
+   * Batch 21: 桌宠思考力度上限（`off` / `low` / `medium`）。
+   *
+   * 只改桌宠那一槽的思考力度 —— 落 `petThinkingEffort` 进 pet 配置，
+   * 主聊天的模型配置一个字节都不动（后端在 `/api/agent/pet/resume` 那一轮
+   * 按轮覆盖 `thinking`）。
+   */
+  const commitPetEffort = (next: PetThinkingEffort) => {
+    setPetEffort(next);
+    saveConfig({ petThinkingEffort: next }, `桌宠思考力度已设为「${effortLabel(next)}」`);
+  };
+
+  /**
+   * Batch 21: 端到端测一遍主动搭话 —— 后端产出一条 `test` 事件（绕开冷却），
+   * 控制台拿到事件正文就直接 `dispatchPetMessage({ type: "say" })` 投到气泡。
+   */
+  const testProactive = () => {
+    if (proactiveTestBusy) {
+      return;
+    }
+    setProactiveTestBusy(true);
+    petPost<{ ok?: boolean; event?: { message?: string } }>("/api/pet/proactive/test", {})
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
+        }
+        const message = payload?.event?.message ?? "";
+        if (!message) {
+          flash("主动搭话没有返回消息", true);
+          return;
+        }
+        setProactiveLast(message);
+        const bridge = petBridge();
+        const dispatched = bridge?.dispatchPetMessage?.({ type: "say", text: message });
+        if (dispatched) {
+          dispatched.catch(() => undefined);
+        }
+        flash("已触发一次主动搭话");
+      })
+      .catch((error: Error) => reportFailure("测试主动搭话", error))
+      .finally(() => {
+        if (mounted.current) {
+          setProactiveTestBusy(false);
+        }
+      });
   };
 
   /**
@@ -2166,6 +2247,21 @@ export function PetConsole({
                 </span>
               ) : null}
             </div>
+            <div className="lunac-pet-row">
+              <button
+                type="button"
+                className="lunac-pet-btn"
+                onClick={testProactive}
+                disabled={proactiveTestBusy}
+              >
+                测试主动搭话
+              </button>
+              {proactiveLast ? (
+                <span className="lunac-pet-note" role="status">
+                  最近一次：{proactiveLast}
+                </span>
+              ) : null}
+            </div>
             <div className="lunac-pet-note">
               事件驱动 + 零空闲差分哨兵；圈选提示只在触发时短暂出现，按 Esc 急停。
             </div>
@@ -2464,6 +2560,31 @@ export function PetConsole({
             </div>
             <div className="lunac-pet-row">
               <ToggleSwitch on={resume} label="开机自动恢复热键状态" onChange={commitResume} />
+            </div>
+            <div className="lunac-pet-field">
+              <span className="lunac-pet-field__label">桌宠思考力度</span>
+              <div
+                className="lunac-pet-pills"
+                role="group"
+                aria-label="桌宠思考力度"
+                data-effort={petEffort}
+              >
+                {PET_THINKING_EFFORTS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="lunac-pet-pill"
+                    data-active={petEffort === item.id ? "true" : "false"}
+                    aria-pressed={petEffort === item.id}
+                    onClick={() => commitPetEffort(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="lunac-pet-note">
+              只影响桌宠对话，主聊天的模型配置不会被改动。
             </div>
           </Card>
         ) : null}

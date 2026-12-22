@@ -198,8 +198,8 @@ declare global {
       closePetWindow?(): Promise<boolean>;
       /** Bounds / topmost / clickThrough / visible / model / image. */
       updatePetWindow?(patch: Record<string, unknown>): Promise<boolean>;
-      /** B-PET-2: console → live display message (`play-motion` / `play-chain`). */
-      dispatchPetMessage?(message: { type: string; id?: string }): Promise<boolean>;
+      /** B-PET-2: console → live display message (`play-motion` / `play-chain`); Batch 21: `say` + text. */
+      dispatchPetMessage?(message: { type: string; id?: string; text?: string }): Promise<boolean>;
       /** B-PET-3: open / focus the in-pet chatbar. */
       openPetChat?(): Promise<boolean>;
       /**

@@ -346,8 +346,8 @@ contextBridge.exposeInMainWorld("lunac", {
     kind: "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
     payload?: unknown;
   }): Promise<boolean> => ipcRenderer.invoke("lunac:pet-incremental", message),
-  /** B-PET-3: open / focus the in-pet chatbar (`chat-open`). */
-  dispatchPetMessage: (message: { type: string; id?: string }): Promise<boolean> =>
+  /** B-PET-3: open / focus the in-pet chatbar (`chat-open`); Batch 21: `say` + text. */
+  dispatchPetMessage: (message: { type: string; id?: string; text?: string }): Promise<boolean> =>
     ipcRenderer.invoke("lunac:pet-dispatch", message),
   openPetChat: (): Promise<boolean> => ipcRenderer.invoke("lunac:pet-chat-open"),
   // Phase 8 / Wave P8-2: transparent collaboration overlay. Showing a

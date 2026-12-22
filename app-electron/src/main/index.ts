@@ -1490,10 +1490,12 @@ function dispatchPetMessage(raw?: unknown): boolean {
     return false;
   }
   const id = typeof source.id === "string" ? source.id : undefined;
+  // Batch 21: `{ type: "say", text }` — the bubble body for a proactive message.
+  const text = typeof source.text === "string" ? source.text : undefined;
   if (!petController?.isOpen) {
     return false;
   }
-  return petController.dispatch({ type, id });
+  return petController.dispatch({ type, id, text });
 }
 
 async function runSmoke(root: string): Promise<void> {

@@ -133,6 +133,10 @@ mod screenshot;
 // `ImageDiff`（§待。3-28.5 第二步，2026-11-16）：golden 图逐像素比对，给占。/ 包围。/
 // 平均绝对差。只读、免审批；尺寸不同直接报错（绝不缩放）。
 mod image_diff;
+// `StickerSearch`（Batch 21）：桌宠专用贴纸搜索 —— 复用 WebSearch 那套来源链，
+// 但只回**直链图片**（https + .png/.jpg/.jpeg/.webp/.gif）。只读网络、免审批，
+// 且只在桌宠槽注册（见 `lib.rs` 的条件注册与 `dispatch_tool` 的槽位闸）。
+mod sticker_search;
 // `DesktopUi`（CMD-093，Stage 4B）：Windows UIA 语义手 —— 原始 `user32.dll` FFI 枚举
 // 顶层窗口 / 子控件 / 桌面快照，外加可逆的 `focus_window`。三件读动作自动放行；
 // focus 走审批并返回 Observe-After-Act 的 `PostStateDelta`（连续零变化会短路提示）。
@@ -2291,6 +2295,19 @@ fn build_system_prompt(
     }
 }
 
+/// `StickerSearch` 的使用提示（Batch 21，只在桌宠槽追加）。
+///
+/// 措辞强调三件事：**何时用**（情绪合适才用，不硬凑）、**用几次**（最多一张）、
+/// **怎么用**（把 `imageUrl` 原样写进 `![描述](url)`，绝不自己编 URL）。
+const STICKER_SEARCH_HINT: &str = "\n\n# Stickers (desktop pet)\n\
+When a mood in your reply clearly calls for a picture (a happy dance, a confused shrug, a \
+comforting hug), you may call `StickerSearch` with a few words describing what you want \
+(e.g. \"开心 猫\"). It is read-only and returns up to 5 candidates whose `imageUrl` is a \
+direct https image link. Embed AT MOST ONE of them in your reply as markdown \
+`![short description](url)` — the bubble renders it as a picture. Do not call it every turn: \
+only when the picture genuinely fits. Never invent or guess an image URL, and never embed a \
+URL that `StickerSearch` did not return to you in this turn.\n";
+
 /// `GuidedCore` 系统提示词的硬上限（字符）。取 9,999 是为了严格满足 `< 10,000`；
 /// `take` 按 `char` 截断，不会切开 UTF-8。
 const GUIDED_CORE_MAX_PROMPT_CHARS: usize = 9_999;
@@ -3034,6 +3051,19 @@ fn turn_memory_scope(msg: &Value) -> tools::MemoryScope {
     }
 }
 
+/// 本进程是不是**桌宠槽**（Batch 21）。
+///
+/// 判据是宿主注入的 `LUNAC_PET_SLOT`（`lunac_core::agent::apply_slot_env` 给
+/// `SLOT_PET` 设 `1`）。用它而不是猜槽位名：`StickerSearch` 只在桌宠槽注册，
+/// 主聊天 / 侧对话的工具面逐字节不变。
+///
+/// 子代理（`LUNAC_SUBAGENT_DEPTH >= 1`）一律不算：它们继承父进程环境，而子代理的
+/// 工具面本来就该是父代理的净子集 —— 不在这里再挡一道，桌宠派出的子代理会多出一件。
+fn pet_slot_enabled() -> bool {
+    crate::log::is_truthy(&std::env::var("LUNAC_PET_SLOT").unwrap_or_default())
+        && !harness::subagent_depth_reached()
+}
+
 // ── 思考开关：跨模型自适应 ───────────────────────────────────────
 //
 // lunac 的思考只有**开 / 关**两档（2026-09-15 由 fast/think/deep 收敛而来），
@@ -3115,11 +3145,17 @@ fn thinking_from_env_values(effort: Option<&str>, legacy: Option<&str>) -> Think
 }
 
 /// 「按轮思考覆盖」（2026-10-09）：用户消息里带 `"thinking":"off"` ⇒ 该轮**强制关** thinking，
-/// 与全局开关（`LUNAC_THINKING` / `cfg.thinking`）无关。**只认 `off`** —— 其余值（含 `on`）
-/// 一律返回 `None` = 不覆盖、用全局档。目的只有一个：让桌宠那一轮不烧推理 token。
+/// 与全局开关（`LUNAC_THINKING` / `cfg.thinking`）无关。目的只有一个：让桌宠那一轮不烧推理 token。
+///
+/// Batch 21：桌宠的思考力度上限现在是用户可选的（`off` / `low` / `medium`），
+/// 因此按轮覆盖也接受 `low` / `medium` —— 语义仍是「**只在本轮**生效」，
+/// 全局档（`LUNAC_THINKING_EFFORT` / `cfg.thinking`）一个字节都不动。
+/// 其余值（含 `on` / `high`）仍返回 `None` = 不覆盖、用全局档。
 fn thinking_override_from(value: Option<&str>) -> Option<Thinking> {
-    match value.map(str::trim) {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("off") | Some("0") | Some("false") => Some(Thinking::Disabled),
+        Some("low") => Some(Thinking::Budget(THINKING_EFFORT_LOW)),
+        Some("medium") => Some(Thinking::Budget(THINKING_EFFORT_MEDIUM)),
         _ => None,
     }
 }
@@ -6709,6 +6745,11 @@ where
     // 没有生效策略时 `format_frozen_policy_block` 返回 `None`，此处一个字节都不追加。
     let mut system_prompt =
         build_system_prompt(tool_profile, &user_persona, &env_section, &skills_section);
+    // `StickerSearch` 的使用提示（Batch 21）：只在桌宠槽追加 —— 其它槽的工具面与
+    // 固定前缀**逐字节不变**（没有被注册的工具就不该出现在提示词里，规则 18 ⑤）。
+    if pet_slot_enabled() {
+        system_prompt.push_str(STICKER_SEARCH_HINT);
+    }
     {
         let data_root = install_root_dir().unwrap_or_else(|| tools_ctx.cwd.clone());
         let workspace_hash = telemetry::workspace_hash(&tools_ctx.cwd);
@@ -6764,6 +6805,12 @@ where
     if persona_suggest_on {
         tool_defs.push(tools::persona_suggestion_tool());
         tool_names.push("PetPersonaSuggest".into());
+    }
+    // `StickerSearch`（Batch 21）：桌宠槽专属 —— 宿主给桌宠槽注入 `LUNAC_PET_SLOT=1`
+    // 才注册，主聊天 / 侧对话 / 子代理的工具面一个字节都不变。运行时也只认桌宠轮。
+    if pet_slot_enabled() && !cli.disallowed.iter().any(|d| d == "StickerSearch") {
+        tool_defs.push(tools::sticker_search_tool());
+        tool_names.push("StickerSearch".into());
     }
     // PTC / Code Mode（§待。3-28.15）：**条件注册** —。宿主开。`LUNAC_PTC=on` 才注册。
     // 关着时模型完全看不到 `RunScript`（注册了就等于在固定前缀里放一件不该出现的工具）。
@@ -10974,6 +11021,16 @@ fn dispatch_tool(
         if mcp_target {
             return gateway_mcp(tctx, mcp_bridge, op, tool, input);
         }
+    }
+    // `StickerSearch`（Batch 21）：只在**桌宠槽**可用 —— 判据与条件注册同源
+    // （`pet_slot_enabled`）。注册侧已经收口，这一道是分发侧的兜底：`tools::run`
+    // 对任何名字都放手，没有这一条，未注册的工具照样能被模型调起来。
+    if name == "StickerSearch" && !pet_slot_enabled() {
+        return Err(
+            "StickerSearch is only available in the desktop-pet chat slot; it does not apply to \
+             normal chat."
+                .into(),
+        );
     }
     if !mcp::is_mcp(name) {
         return tools::run(tctx, name, input);
@@ -17386,6 +17443,23 @@ mod tests {
         assert_eq!(append_specialist_directive(base.clone(), "  \n\t "), base);
     }
 
+    /// Batch 21: `StickerSearch` 只在桌宠槽可用 —— 槽位判据是 `LUNAC_PET_SLOT`。
+    ///
+    /// 测的是纯判据（`pet_slot_enabled`）与分发侧那道闸。改 env 会污染同进程其它用例，
+    /// 所以这里只钉「没有这个变量 ⇒ 判否」这一半，并在分发侧验「非桌宠槽必被拒」。
+    #[test]
+    fn sticker_search_is_gated_to_the_pet_slot() {
+        // 测试进程里不设 `LUNAC_PET_SLOT` ⇒ 判据为假（主聊天 / 侧对话 / 子代理同理）。
+        assert!(!pet_slot_enabled(), "非桌宠槽不该被认成桌宠槽");
+        let ctx = test_ctx();
+        let err = dispatch_tool(&ctx, None, &[], "StickerSearch", &json!({"query": "猫"}))
+            .expect_err("非桌宠槽调用 StickerSearch 必须被拒");
+        assert!(
+            err.contains("desktop-pet"),
+            "拒绝理由要说清是槽位限制：{err}"
+        );
+    }
+
     /// 计划相位的状态机（A7）：只有两件工具能翻转它，且**出口只认批准**。
     ///
     /// 「被拒」那条路径不在这里测 —— 它压根到不了 `dispatch_tool`：`run_one_tool` 见到
@@ -18806,10 +18880,10 @@ mod tests {
         }
     }
 
-    /// 「按轮思考覆盖」（2026-10-09）：**只认 `off`** —— 其余值一律 `None`（用全局开关）。
-    /// 桌宠轮靠它强制关 thinking；按轮「开」刻意不支持（全局开关已经能开）。
+    /// 「按轮思考覆盖」：`off` / `low` / `medium` 三档（Batch 21 起桌宠可选上限），
+    /// 其余值一律 `None`（用全局开关）。按轮「开高档」刻意不支持 —— 全局开关已经能开。
     #[test]
-    fn per_turn_thinking_override_only_turns_things_off() {
+    fn per_turn_thinking_override_caps_the_pet_tier_only() {
         for off in ["off", " 0 ", "false"] {
             assert_eq!(
                 thinking_override_from(Some(off)),
@@ -18817,7 +18891,15 @@ mod tests {
                 "{off} 应为「按轮关」"
             );
         }
-        for other in ["on", "", "8192", "whatever"] {
+        assert_eq!(
+            thinking_override_from(Some("low")),
+            Some(Thinking::Budget(THINKING_EFFORT_LOW))
+        );
+        assert_eq!(
+            thinking_override_from(Some(" MEDIUM ")),
+            Some(Thinking::Budget(THINKING_EFFORT_MEDIUM))
+        );
+        for other in ["on", "", "8192", "whatever", "high"] {
             assert_eq!(thinking_override_from(Some(other)), None, "{other:?} 不该覆盖");
         }
         assert_eq!(thinking_override_from(None), None, "不带字段 ⇒ 用全局开关");
