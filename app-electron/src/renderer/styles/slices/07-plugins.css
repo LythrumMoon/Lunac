@@ -2575,6 +2575,11 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 /* 鈹€鈹€ v3 Mascot, Antigravity Pills, v2 Modals, Preview Switcher & Toolbox 鈹€鈹€ */
 .lunac-launcher-stage {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
   margin: 0 auto;
   padding-top: 52px;
 }

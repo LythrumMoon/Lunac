@@ -446,7 +446,7 @@ describe("LauncherWindow asks for transparent 680px shell", () => {
   it("uses the 680px width and 50px search bar", () => {
     const { container } = render(<LauncherWindow results={results} />);
     const root = container.querySelector<HTMLElement>(".lunac-launcher")!;
-    expect(root.style.width).toBe("680px");
+    expect(root.style.width).toBe("100%");
     expect(root.querySelector<HTMLElement>(".lunac-launcher__searchbar")!.style.height).toBe(
       "50px",
     );

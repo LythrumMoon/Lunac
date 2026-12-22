@@ -1127,7 +1127,7 @@ export function LauncherWindow({
           <section
             ref={rootRef}
             className={className ? `lunac-launcher ${className}` : "lunac-launcher"}
-            style={{ width: launcherWidth }}
+            style={{ width: "100%", height: settingsOpen ? "100%" : undefined }}
             onDragOver={(event) => event.preventDefault()}
             onDrop={handleDrop}
             draggable={false}
