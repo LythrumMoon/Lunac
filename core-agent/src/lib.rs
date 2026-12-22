@@ -423,6 +423,59 @@ fn is_file_edit_tool(name: &str) -> bool {
     FILE_EDIT_TOOLS.contains(&name)
 }
 
+/// ── Batch 25 · 轻量自查闸（单次，可选退出）────────────────────────────
+/// 只对**代码类扩展名**的落盘文件触发；`.md` / `.txt` 之类的纯文档不触发。
+/// 判据走路径字符串，不扫盘、不依赖 git。
+fn is_reviewable_code_path(path: &str) -> bool {
+    const REVIEWABLE_EXTENSIONS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".ps1", ".py",
+        ".json",
+    ];
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    REVIEWABLE_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
+}
+
+/// 默认开；`LUNAC_SELF_REVIEW=0` 是唯一的关闸方式。
+fn self_review_enabled() -> bool {
+    std::env::var("LUNAC_SELF_REVIEW")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// 纯判据：本回合改过代码文件 + 开关开着 + **本会话还没触发过** ⇒ 触发一次。
+fn should_trigger_self_review(modified_files_len: usize, already_fired: bool, enabled: bool) -> bool {
+    enabled && !already_fired && modified_files_len > 0
+}
+
+/// 截断到 `MAX` 条并把剩下的只报个数（避免把整份改动清单塞进上下文）。
+fn build_self_review_prompt(files: &[String]) -> String {
+    const MAX_LISTED: usize = 10;
+    let mut out = String::from("在收尾前做一次快速自查，只查这四点：\n");
+    out.push_str("1. 状态/基线被覆盖（例如为了临时验证而改到配置或基线数值）；\n");
+    out.push_str("2. 错误处理（吞掉报错，或把更具体的上游错误覆盖掉）；\n");
+    out.push_str("3. 成对层一致性（前后端 / CSS 与 JS / Rust 与 TS / 常量两处对齐）；\n");
+    out.push_str("4. 回退安全（临时状态能否干净恢复）。\n");
+    if !files.is_empty() {
+        out.push_str("\n本回合改动的文件：\n");
+        for f in files.iter().take(MAX_LISTED) {
+            out.push_str("- ");
+            out.push_str(f);
+            out.push('\n');
+        }
+        if files.len() > MAX_LISTED {
+            out.push_str(&format!("- …另有 {} 个文件\n", files.len() - MAX_LISTED));
+        }
+    }
+    out.push_str("If everything is clean, summarize briefly without extra edits. If you spot a real bug, fix it now and re-verify.");
+    out
+}
+
 /// 会引入「新证据」的调用：同一组参数再次出现时，`no_progress` 才计数。
 fn is_evidence_tool(name: &str) -> bool {
     matches!(
@@ -12194,6 +12247,9 @@ fn run_query(
     // `cargo test` / `check-backend-gate`）。跑过 ⇒ 不再提醒补跑（见跨层自查那处过滤）。
     let mut turn_ran_rust_gate = false;
     let mut turn_closure_audited = false;
+    // ── Batch 25 · 轻量自查闸（单次，`LUNAC_SELF_REVIEW=0` 关）────────────
+    // 严格限一次：置真后本会话不会再触发第二次（绝不循环）。
+    let mut self_review_fired = false;
     // ── 外部依赖缓存空转（CMD-112）──────────────────────────────
     // 连续「本轮有工具调用命中了 `.cargo/registry` 之类缓存路径」且没写工作区文件的轮数；
     // 第 3 轮软提示、第 6 轮强提醒、第 10 轮起每 6 轮交还控制权（CMD-117）。
@@ -14055,6 +14111,30 @@ fn run_query(
                 }));
                 continue;
             }
+            // ── Batch 25 · 轻量自查闸（单次）────────────────────────────
+            // 只在本回合**确实改过代码类文件**时问一次：「有没有把临时改动留在盘上」。
+            // `self_review_fired` 先置真 ⇒ 本会话绝不会触发第二次（不循环）。
+            let review_files: Vec<String> = turn_modified_files
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|p| is_reviewable_code_path(p))
+                .collect();
+            if should_trigger_self_review(
+                review_files.len(),
+                self_review_fired,
+                self_review_enabled(),
+            ) {
+                self_review_fired = true;
+                eprintln!(
+                    "[self-review] triggered once for {} modified file(s)",
+                    review_files.len()
+                );
+                history.push(json!({
+                    "role": "user",
+                    "content": build_self_review_prompt(&review_files),
+                }));
+                continue;
+            }
             set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
             break;
         }
@@ -15361,6 +15441,68 @@ fn finish_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Batch 25 · 轻量自查闸 ──────────────────────────────────────────
+
+    #[test]
+    fn self_review_code_path_extensions() {
+        for p in [
+            "src/lib.rs",
+            "app/web/main.ts",
+            "ui/App.tsx",
+            "a/b.js",
+            "x.jsx",
+            "m.mjs",
+            "c.cjs",
+            "styles/app.css",
+            "index.html",
+            "scripts/setup.ps1",
+            "tools/run.py",
+            "package.json",
+            r"D:\cc\proj\src\main.rs",
+        ] {
+            assert!(is_reviewable_code_path(p), "{p} 应视为代码文件");
+        }
+        for p in ["README.md", "notes.txt", "", "   ", ".rs", "dir/"] {
+            assert!(!is_reviewable_code_path(p), "{p} 不应视为代码文件");
+        }
+    }
+
+    #[test]
+    fn self_review_trigger_matrix() {
+        // 没改文件 ⇒ 不触发
+        assert!(!should_trigger_self_review(0, false, true));
+        // 已触发过 ⇒ 永不二次
+        assert!(!should_trigger_self_review(3, true, true));
+        // 关闸 ⇒ 不触发
+        assert!(!should_trigger_self_review(3, false, false));
+        // 三条件齐备 ⇒ 触发
+        assert!(should_trigger_self_review(1, false, true));
+        assert!(should_trigger_self_review(3, false, true));
+    }
+
+    #[test]
+    fn self_review_prompt_lists_files_and_checklist() {
+        let files: Vec<String> = (0..12).map(|i| format!("src/f{i}.rs")).collect();
+        let prompt = build_self_review_prompt(&files);
+        // 只列前 10 条，其余只报个数
+        for i in 0..10 {
+            assert!(prompt.contains(&format!("src/f{i}.rs")), "缺 f{i}");
+        }
+        assert!(!prompt.contains("src/f10.rs"));
+        assert!(!prompt.contains("src/f11.rs"));
+        assert!(prompt.contains("另有 2 个文件"), "应报剩余个数：{prompt}");
+        // 四条清单 + 收尾语
+        for needle in [
+            "状态/基线被覆盖",
+            "错误处理",
+            "成对层一致性",
+            "回退安全",
+            "If everything is clean, summarize briefly without extra edits. If you spot a real bug, fix it now and re-verify.",
+        ] {
+            assert!(prompt.contains(needle), "缺 {needle}：{prompt}");
+        }
+    }
 
     // ── CMD-042 ①：出错收尾的「部分提交」边界 ─────────────────────────
 
