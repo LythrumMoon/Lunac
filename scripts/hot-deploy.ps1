@@ -36,13 +36,58 @@ if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
 }
 
 if ($pushRenderer) {
+  $appElectronDir = Join-Path $repoRoot "app-electron"
+  $needRendererBuild = $false
   if (-not (Test-Path -LiteralPath $rendererIndex -PathType Leaf)) {
-    Write-Host "[hot-deploy] 缺少前端产物：$rendererIndex（先跑 app-electron 的 npm run build）" -ForegroundColor Red
-    exit 1
+    Write-Host "[hot-deploy] 缺少前端产物：$rendererIndex，正在执行 app-electron 的 npm run build..." -ForegroundColor Yellow
+    $needRendererBuild = $true
+  } elseif ((Get-Item -LiteralPath $rendererIndex).Length -le 0) {
+    Write-Host "[hot-deploy] 前端入口是空文件：$rendererIndex，正在执行 app-electron 的 npm run build..." -ForegroundColor Yellow
+    $needRendererBuild = $true
+  } else {
+    # 防止把旧的 dist/renderer 当成新产物推出去：对比 app-electron 前端源码的最新修改时间
+    # （排除 node_modules/、dist/、out/、release/ 构建产物目录）。
+    $rendererMtime = (Get-Item -LiteralPath $rendererIndex).LastWriteTimeUtc
+    $rendererSources = New-Object System.Collections.ArrayList
+    $rendererSrcDir = Join-Path $appElectronDir "src"
+    if (Test-Path -LiteralPath $rendererSrcDir -PathType Container) {
+      $srcFiles = Get-ChildItem -Path $rendererSrcDir -Recurse -File -Include *.ts,*.tsx,*.js,*.jsx,*.css,*.html,*.json,*.png,*.webp,*.svg -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch "\\(node_modules|dist|out|release)\\" }
+      foreach ($srcFile in @($srcFiles)) {
+        if ($srcFile) { [void]$rendererSources.Add($srcFile) }
+      }
+    }
+    foreach ($rendererCfgName in @("index.html", "vite.config.ts", "vite.config.mjs", "package.json", "tsconfig.main.json", "tsconfig.json")) {
+      $rendererCfgPath = Join-Path $appElectronDir $rendererCfgName
+      if (Test-Path -LiteralPath $rendererCfgPath -PathType Leaf) {
+        [void]$rendererSources.Add((Get-Item -LiteralPath $rendererCfgPath))
+      }
+    }
+    $newestRenderer = $rendererSources | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($newestRenderer -and $newestRenderer.LastWriteTimeUtc -gt $rendererMtime) {
+      $relSource = $newestRenderer.FullName.Substring($repoRoot.Length).TrimStart('\', '/')
+      $srcStamp = $newestRenderer.LastWriteTimeUtc.ToString("yyyy-MM-dd HH:mm:ss'Z'")
+      Write-Host "[hot-deploy] 警告：检测到前端源码比现存 renderer 产物更新 ($relSource @ $srcStamp)，正在重新构建..." -ForegroundColor Yellow
+      $needRendererBuild = $true
+    }
   }
-  if ((Get-Item -LiteralPath $rendererIndex).Length -le 0) {
-    Write-Host "[hot-deploy] 前端入口是空文件：$rendererIndex" -ForegroundColor Red
-    exit 1
+  if ($needRendererBuild) {
+    Push-Location $appElectronDir
+    npm run build
+    $buildCode = $LASTEXITCODE
+    Pop-Location
+    if ($buildCode -ne 0) {
+      Write-Host "[hot-deploy] 前端重新构建失败 (exit=$buildCode)，中止推送" -ForegroundColor Red
+      exit $buildCode
+    }
+    if (-not (Test-Path -LiteralPath $rendererIndex -PathType Leaf)) {
+      Write-Host "[hot-deploy] 前端构建后仍缺少产物：$rendererIndex" -ForegroundColor Red
+      exit 1
+    }
+    if ((Get-Item -LiteralPath $rendererIndex).Length -le 0) {
+      Write-Host "[hot-deploy] 前端构建后入口仍是空文件：$rendererIndex" -ForegroundColor Red
+      exit 1
+    }
   }
 }
 
