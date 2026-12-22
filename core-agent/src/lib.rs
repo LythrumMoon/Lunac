@@ -14046,13 +14046,21 @@ fn run_query(
                 // 本回合已经跑过 `check:ui-gate` 就不再提醒跑它（提醒本身是幂等的，
                 // 只是没必要往上下文里多塞一行）。
                 // 同理：本回合已经跑过 Rust 门禁就不再提醒补跑（`rust-gate-reminder`）。
-                let audit: Vec<quality_gates::ClosureWarning> = found
+                let mut audit: Vec<quality_gates::ClosureWarning> = found
                     .into_iter()
                     .filter(|w| {
                         !(w.category == "ui-gate-reminder" && turn_ran_ui_gate)
                             && !(w.category == "rust-gate-reminder" && turn_ran_rust_gate)
                     })
                     .collect();
+                // G2-1：改动落在真实运行态目录（app-electron / crates / lunac-daemon /
+                // scripts/hot-deploy.ps1）时，收口前强制实跑一遍 L1 运行态冒烟；
+                // 失败就以阻塞级 `runtime-smoke-failed` 打回模型修复。
+                if let Some(smoke) =
+                    quality_gates::run_runtime_smoke_gate(&turn_modified_files, &tctx.cwd)
+                {
+                    audit.push(smoke);
+                }
                 let nudge = quality_gates::format_closure_audit_nudge(&audit);
                 if nudge.is_some() {
                     emit(json!({

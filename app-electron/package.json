@@ -18,6 +18,7 @@
     "check:ui-gate": "node scripts/ui-visual-gate.mjs",
     "check:silent-swallow": "node scripts/silent-swallow-gate.mjs",
     "check:runtime-smoke": "node scripts/smoke-runtime.mjs",
+    "check:electron-smoke": "node scripts/smoke-electron-ui.mjs",
     "dist": "npm run build && electron-builder"
   },
   "dependencies": {

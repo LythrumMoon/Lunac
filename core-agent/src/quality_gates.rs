@@ -121,6 +121,8 @@ pub const BLOCKING_CATEGORIES: &[&str] = &[
     "route-consumer-closure",
     // G1-2：PowerShell 脚本 BOM 红线 / `//` 注释 / 语法错。
     "ps1-and-bom-gate",
+    // G2-1：L1 运行态冒烟（`npm run check:runtime-smoke`）实跑失败。
+    "runtime-smoke-failed",
 ];
 
 /// 渲染层根目录（相对仓库根）。
@@ -865,6 +867,101 @@ pub fn has_blocking_warning(warnings: &[ClosureWarning]) -> bool {
         .any(|w| BLOCKING_CATEGORIES.contains(&w.category))
 }
 
+// ── ④ G2-1：L1 运行态冒烟门禁（Runtime Smoke Gate）──────────────
+
+/// 运行态冒烟脚本（相对仓库根）。
+const RUNTIME_SMOKE_SCRIPT: &str = "app-electron/scripts/smoke-runtime.mjs";
+
+/// 改动路径是否落在「真实运行态」范围：Electron 壳 / Rust crate / daemon /
+/// 热部署脚本。纯文档、core-agent 自身、脚本之外的改动都不触发（避免噪音）。
+pub fn should_run_runtime_smoke(modified_files: &[PathBuf]) -> bool {
+    modified_files.iter().any(|p| {
+        let raw = p.to_string_lossy().replace('\\', "/");
+        let s = raw.trim_start_matches("./");
+        s.starts_with("app-electron/")
+            || s.starts_with("crates/")
+            || s.starts_with("lunac-daemon/")
+            || s == "scripts/hot-deploy.ps1"
+    })
+}
+
+/// 把子进程输出压成「最后几行」失败摘要（给模型看的，不要整段日志）。
+fn tail_summary(stdout: &[u8], stderr: &[u8], max_lines: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for chunk in [stdout, stderr] {
+        for line in String::from_utf8_lossy(chunk).lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                lines.push(t.to_string());
+            }
+        }
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join(" | ")
+}
+
+/// G2-1：本回合改到真实运行态目录时，强制自动执行 `npm run check:runtime-smoke`
+/// 的同一条脚本（`node scripts/smoke-runtime.mjs`）。
+///
+/// 返回 `None` = 不需要跑 / 跳过 / 通过；返回 `Some` = 失败，调用方把它并进
+/// `audit` 列表，由 `runtime-smoke-failed` 阻塞级分类统一打回模型。
+///
+/// 前三条短路（环境变量关闭 / 改动不在范围 / 脚本不存在）保证这条门禁在
+/// 仓库结构不同或单测环境里不会误伤。
+pub fn run_runtime_smoke_gate(modified_files: &[PathBuf], cwd: &Path) -> Option<ClosureWarning> {
+    if let Ok(v) = std::env::var("LUNAC_RUNTIME_SMOKE") {
+        let v = v.trim().to_ascii_lowercase();
+        if v == "0" || v == "false" {
+            return None;
+        }
+    }
+    if !should_run_runtime_smoke(modified_files) {
+        return None;
+    }
+    if !cwd.join(RUNTIME_SMOKE_SCRIPT).is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("node");
+    cmd.current_dir(cwd.join("app-electron"));
+    cmd.arg("scripts/smoke-runtime.mjs");
+    // 仅单测用来注入自定义参数；生产环境该变量不存在。
+    if let Ok(extra) = std::env::var("LUNAC_RUNTIME_SMOKE_ARGS") {
+        for part in extra.split_whitespace() {
+            if !part.is_empty() {
+                cmd.arg(part);
+            }
+        }
+    }
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            return Some(ClosureWarning {
+                category: "runtime-smoke-failed",
+                file: RUNTIME_SMOKE_SCRIPT.to_string(),
+                message: format!("无法启动 `node scripts/smoke-runtime.mjs`：{e}"),
+            })
+        }
+    };
+    if out.status.success() {
+        return None;
+    }
+    let code = out
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let summary = tail_summary(&out.stdout, &out.stderr, 6);
+    Some(ClosureWarning {
+        category: "runtime-smoke-failed",
+        file: RUNTIME_SMOKE_SCRIPT.to_string(),
+        message: if summary.is_empty() {
+            format!("运行态冒烟失败（exit {code}），输出为空")
+        } else {
+            format!("运行态冒烟失败（exit {code}）：{summary}")
+        },
+    })
+}
+
 // ── 单测 ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1399,5 +1496,58 @@ mod tests {
         assert!(text.contains("1. [tsx-css-missing] a.tsx"));
         assert!(text.contains("2. [ipc-mismatch] preload/index.ts"));
         assert!(text.contains("ui-gate-reminder"));
+    }
+
+    // ── ④ G2-1：L1 运行态冒烟门禁 ──
+
+    #[test]
+    fn runtime_smoke_triggers_only_for_runtime_paths() {
+        for p in [
+            "app-electron/src/main/index.ts",
+            "crates/lunac-core/src/pet/host.html",
+            "lunac-daemon/src/routes/pet.rs",
+            "scripts/hot-deploy.ps1",
+        ] {
+            assert!(
+                should_run_runtime_smoke(&[PathBuf::from(p)]),
+                "应触发运行态冒烟: {p}"
+            );
+        }
+        assert!(!should_run_runtime_smoke(&[PathBuf::from("docs/README.md")]));
+        assert!(!should_run_runtime_smoke(&[
+            PathBuf::from("docs/README.md"),
+            PathBuf::from("core-agent/src/lib.rs"),
+        ]));
+    }
+
+    #[test]
+    fn runtime_smoke_gate_blocks_on_failing_script() {
+        let dir = tmp_dir("smoke_fail");
+        write(
+            &dir,
+            "app-electron/scripts/smoke-runtime.mjs",
+            "console.log('[FAIL] demo check');\nconsole.error('boom: daemon did not answer');\nprocess.exit(3);\n",
+        );
+        let w = run_runtime_smoke_gate(&[PathBuf::from("crates/lunac-core/src/lib.rs")], &dir)
+            .expect("失败脚本必须返回阻塞级警告");
+        assert_eq!(w.category, "runtime-smoke-failed");
+        assert!(BLOCKING_CATEGORIES.contains(&w.category));
+        assert!(w.message.contains("boom"), "摘要应带最后几行：{}", w.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_smoke_gate_passes_on_green_script() {
+        let dir = tmp_dir("smoke_ok");
+        write(
+            &dir,
+            "app-electron/scripts/smoke-runtime.mjs",
+            "console.log('[PASS] demo check');\nprocess.exit(0);\n",
+        );
+        assert!(run_runtime_smoke_gate(&[PathBuf::from("app-electron/src/main/index.ts")], &dir)
+            .is_none());
+        // 不在运行态范围 ⇒ 即便脚本存在也不跑。
+        assert!(run_runtime_smoke_gate(&[PathBuf::from("docs/README.md")], &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
