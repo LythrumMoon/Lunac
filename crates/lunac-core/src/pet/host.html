@@ -3673,6 +3673,19 @@ function playMotionEntry(motion, loop) {
     return;
   }
   if (index < 0) return;
+  // 显示窗（已经拿到 `handle`）**必须**直接播，绝不能再把 `motions-play` 发回去：
+  // 那会被同一条消息监听器接住 → 又进 `playMotionEntry` → 无限自激（卡死 / 闪退）。
+  if (handle && (typeof handle.playMotion === 'function' || typeof handle.playChain === 'function')) {
+    try {
+      if (loop && typeof handle.playChain === 'function') {
+        handle.playChain([{ index: index, ms: 2600, hardMs: 3100 }], true);
+      } else if (typeof handle.playMotion === 'function') {
+        handle.playMotion('Lunac', index, 1);
+      }
+    } catch (e) {}
+    return;
+  }
+  // 只有**没有** `handle` 的独立控制台窗口才走这条转发。
   consPost({
     type: 'motions-play',
     index: index,
