@@ -239,8 +239,13 @@ pub mod protocol;
 // M1（2026-12-08）：本地精确 Tokenizer（o200k_base / cl100k_base，OnceLock 惰性初始化）
 // 与在线校准器 / 预算探针。纯函数 + 纯内存，冷启动零开销。
 mod tokens;
+// G4-1（P2）：长任务卡死早停 + 阶段进度摘要。纯状态机、零 IO。
+mod stall_guard;
+
 // Keep every call site in this file unqualified (`Compact`, `compact_history`, ...).
 use compaction::*;
+// 同上：卡死早停状态机（`StallGuard` / `StallAction` / `format_stage_progress`）不加前缀。
+use stall_guard::*;
 // 同上：审批相关符号（`Decision` / `Pending` / `await_approval` / …）一律不加前缀。
 use approval::*;
 
@@ -421,6 +426,18 @@ enum NoEditAction {
 
 fn is_file_edit_tool(name: &str) -> bool {
     FILE_EDIT_TOOLS.contains(&name)
+}
+
+/// 写工具判据的对外别名：`stall_guard.rs` 复用它，保证「什么算写操作」只有
+/// `FILE_EDIT_TOOLS` 一处权威来源（`Edit` / `NotebookEdit` 不可被漏判）。
+pub(crate) fn is_write_tool(name: &str) -> bool {
+    is_file_edit_tool(name)
+}
+
+/// 纯只读工具判据（G4-1 成对层对齐：`stall_guard.rs` 与主循环阶段摘要都从这一处
+/// 取值，不再各自硬编码工具名）。
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    is_evidence_tool(name)
 }
 
 /// ── Batch 25 · 轻量自查闸（单次，可选退出）────────────────────────────
@@ -12275,6 +12292,10 @@ fn run_query(
     // 2026-12-06：同类报错循环熔断状态（防连续 14 轮死磕同一个环境报错）。
     let mut same_error_fp: Option<String> = None;
     let mut same_error_streak: usize = 0;
+    // ── G4-1（P2）：长任务卡死早停状态机（同类报错连续重复 / 连续只读空转）──────
+    // 默认开启；`LUNAC_STALL_GUARD=0` 可关闸。纯内存状态机，见 `stall_guard.rs`。
+    let stall_guard_on = stall_guard_enabled();
+    let mut stall_guard = StallGuard::new();
     // 进展判据：同一组 Read/Glob/Grep 参数反复出现才计「无新证据」。
     let mut evidence_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut no_progress_rounds: usize = 0;
@@ -15146,6 +15167,67 @@ fn run_query(
                 }
             }
             SameErrorAction::PivotHint | SameErrorAction::Handback | SameErrorAction::None => {}
+        }
+
+        // ── G4-1（P2）：长任务卡死早停（同类报错连续 2 次 / 连续只读 6 轮）──────
+        // 纯状态机（`stall_guard.rs`）。默认开启，`LUNAC_STALL_GUARD=0` 关闸。
+        // 不用等 15–20 分钟的空转：触发即硬收口，把阻塞摘要交回外层。
+        if !interrupted {
+            let round_tool_names: Vec<String> =
+                calls.iter().map(|(_, name, _)| name.clone()).collect();
+            // 阶段判据与 `stall_guard.rs` / `FILE_EDIT_TOOLS` 同源，避免两处硬编码漂移。
+            let stall_action = if stall_guard_on {
+                stall_guard.observe_round(&round_tool_names, cur_err_fp.as_deref())
+            } else {
+                StallAction::None
+            };
+            // 阶段进度摘要：只落 stderr，绝不污染 stdout JSON 流。
+            let stage = if round_edited {
+                "edit"
+            } else if !round_tool_names.is_empty()
+                && round_tool_names.iter().all(|n| is_read_only_tool(n))
+            {
+                "read"
+            } else {
+                "test"
+            };
+            if stall_guard_on {
+                elog!(
+                    "{}",
+                    format_stage_progress(
+                        stage,
+                        &format!(
+                            "round={} tools={} err_streak={} ro_streak={}",
+                            rounds,
+                            round_tool_names.len(),
+                            stall_guard.same_error_streak(),
+                            stall_guard.read_only_streak(),
+                        )
+                    )
+                );
+            }
+            if let StallAction::EarlyStop { reason, summary } = stall_action {
+                append_hard_stop(&mut final_text, &format!("本轮已提前停止：{summary}"));
+                emit(json!({
+                    "type": "system",
+                    "subtype": "stall_guard_early_stop",
+                    "reason": reason,
+                    "summary": summary,
+                    "rounds": rounds,
+                }));
+                append_hint_to_last_tool_result(history, CUT_OFF_NOTE);
+                log::warn(format!("卡死早停（{reason}）：{summary}"));
+                elog!("{}", format_stage_progress("test", &format!("stall_guard={reason}")));
+                save_checkpoint(
+                    checkpointing,
+                    question_seq,
+                    task_budget.used,
+                    approval,
+                    history.as_slice(),
+                );
+                set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
+                break;
+            }
         }
 
         // ── 工具连续失败熔断（2026-11-15）────────────────────────────
