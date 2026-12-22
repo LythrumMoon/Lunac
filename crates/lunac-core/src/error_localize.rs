@@ -340,7 +340,9 @@ pub fn classify_error(raw: &str) -> LocalizedError {
         );
     }
 
-    // DNS / 镜像不可达。
+    // DNS / 域名解析失败（只认真正的解析失败特征 —— 不能按 `"hf-mirror"` /
+    // `"huggingface"` / `"github"` / `"mirror"` 这类宽泛子串匹配，否则 404 / 超时 /
+    // 断流会被整片吞成「无法连接镜像源」）。
     if hit(
         &lowered,
         &[
@@ -349,10 +351,6 @@ pub fn classify_error(raw: &str) -> LocalizedError {
             "could not resolve",
             "name or service not known",
             "nodename nor servname",
-            "hf-mirror",
-            "huggingface",
-            "github",
-            "mirror",
         ],
     ) {
         return LocalizedError::of(ErrorKind::MirrorUnreachable, "无法连接镜像源，请切换镜像后重试");
@@ -430,6 +428,33 @@ mod tests {
         assert_eq!(
             classify_error("github release 503").message,
             "下载服务暂时不可用，请稍后重试"
+        );
+    }
+
+    #[test]
+    fn mirror_host_names_alone_do_not_swallow_into_mirror_unreachable() {
+        // 只出现 `hf-mirror` / `huggingface` / `github` / `mirror` 这类主机名子串，
+        // 不能再被吞成「无法连接镜像源，请切换镜像后重试」。
+        for raw in [
+            "huggingface repo metadata mismatch",
+            "hf-mirror response body truncated",
+            "github api returned an unexpected payload",
+            "mirror manifest schema version 9 unsupported",
+        ] {
+            let localized = classify_error(raw);
+            assert_ne!(
+                localized.message, "无法连接镜像源，请切换镜像后重试",
+                "{raw} 不该落到宽泛的镜像源兜底"
+            );
+        }
+        // 真正的 DNS 解析失败仍然照旧归类。
+        assert_eq!(
+            classify_error("could not resolve host: hf-mirror.com").kind,
+            ErrorKind::MirrorUnreachable
+        );
+        assert_eq!(
+            classify_error("nodename nor servname provided, or not known").kind,
+            ErrorKind::MirrorUnreachable
         );
     }
 

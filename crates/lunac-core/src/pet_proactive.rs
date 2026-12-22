@@ -152,6 +152,33 @@ impl ProactiveState {
         taken
     }
 
+    /// 取走已有真实事件；若一条都没有且开关打开、冷却已满，就自己产出一条
+    /// `"idle"` 空闲陪伴（0 token 本地模板）并立即标成已投递。
+    ///
+    /// 首次调用（`last_fired_at` 为空）只把 `now` 记成计时起点、返回空数组 ——
+    /// 避免一打开桌宠就立刻开口，等满一个用户设定的冷却周期才搭话。
+    pub fn drain_or_idle(&mut self, now: u64) -> Vec<ProactiveEvent> {
+        let taken = self.drain_pending();
+        if !taken.is_empty() {
+            return taken;
+        }
+        if !self.enabled {
+            return Vec::new();
+        }
+        if self.last_fired_at.is_none() {
+            self.last_fired_at = Some(now);
+            return Vec::new();
+        }
+        if self.cooldown_remaining(now) > 0 {
+            return Vec::new();
+        }
+        if self.record("idle", "", now).is_none() {
+            return Vec::new();
+        }
+        // `record` 已把 `last_fired_at` 推进到 `now`；紧接着取走这条 idle 并标记已投递。
+        self.drain_pending()
+    }
+
     pub fn status_json(&self, now: u64) -> String {
         let events: Vec<Value> = self.events.iter().map(ProactiveEvent::to_json).collect();
         json!({
@@ -168,6 +195,15 @@ impl ProactiveState {
     pub fn drain_json(&mut self) -> String {
         let items: Vec<Value> = self
             .drain_pending()
+            .iter()
+            .map(ProactiveEvent::to_json)
+            .collect();
+        json!({ "ok": true, "events": items }).to_string()
+    }
+
+    pub fn drain_or_idle_json(&mut self, now: u64) -> String {
+        let items: Vec<Value> = self
+            .drain_or_idle(now)
             .iter()
             .map(ProactiveEvent::to_json)
             .collect();
@@ -295,6 +331,13 @@ pub fn drain_json() -> String {
     with_state(|state| state.drain_json())
 }
 
+/// `POST /api/pet/proactive/drain` 的载荷（带空闲陪伴自动触发）：先取真实事件，
+/// 没有且冷却已满时产出一条 `"idle"`（0 token 本地模板）。
+pub fn drain_or_idle_json() -> String {
+    let now = now_secs();
+    with_state(|state| state.drain_or_idle_json(now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +442,68 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert!(!state.has_pending(), "drain 之后不该再有未投递事件");
         assert!(state.drain_pending().is_empty(), "第二次 drain 应为空");
+    }
+
+    #[test]
+    fn drain_or_idle_first_poll_only_starts_the_clock() {
+        let mut state = fresh();
+        let t0 = 5_000;
+        assert!(
+            state.drain_or_idle(t0).is_empty(),
+            "首次 poll 只记计时起点，不立刻刷屏"
+        );
+        assert_eq!(state.last_fired_at, Some(t0));
+        assert!(!state.has_pending(), "不应留下未投递事件");
+    }
+
+    #[test]
+    fn drain_or_idle_returns_real_events_first() {
+        let mut state = fresh();
+        state.record("download_done", "pet", 100);
+        let taken = state.drain_or_idle(100);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].kind, "download_done");
+        assert!(taken[0].delivered, "取走的事件必须已标记投递");
+        assert!(!state.has_pending());
+    }
+
+    #[test]
+    fn drain_or_idle_waits_for_cooldown_then_emits_idle() {
+        let mut state = fresh();
+        let t0 = 2_000;
+        assert!(state.drain_or_idle(t0).is_empty(), "首次 poll 起钟");
+        assert!(
+            state.drain_or_idle(t0 + 10).is_empty(),
+            "冷却未满时不该产出 idle"
+        );
+        let ready_at = t0 + DEFAULT_COOLDOWN_SECS;
+        let taken = state.drain_or_idle(ready_at);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].kind, "idle");
+        assert!(taken[0].delivered);
+        assert_eq!(
+            state.last_fired_at,
+            Some(ready_at),
+            "产出后应推进 last_fired_at"
+        );
+        assert!(state.drain_or_idle(ready_at + 1).is_empty(), "下一轮冷却重新计时");
+        let again = state.drain_or_idle(ready_at + DEFAULT_COOLDOWN_SECS);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].kind, "idle");
+    }
+
+    #[test]
+    fn drain_or_idle_never_emits_idle_when_disabled() {
+        let mut state = fresh();
+        state.set_enabled(false);
+        let t0 = 3_000;
+        assert!(state.drain_or_idle(t0).is_empty());
+        assert!(state.drain_or_idle(t0 + 10).is_empty());
+        assert!(
+            state.drain_or_idle(t0 + DEFAULT_COOLDOWN_SECS * 4).is_empty(),
+            "关掉开关后绝不产出 idle"
+        );
+        assert!(!state.has_pending());
     }
 
     #[test]

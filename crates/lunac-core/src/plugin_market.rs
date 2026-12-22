@@ -2109,7 +2109,7 @@ pub fn list_installed(plugins_root: &Path) -> Vec<InstalledPlugin> {
 /// 镜像配置文件名：`<exe 根>/config/plugins/registry.json`。
 pub const REGISTRY_FILE: &str = "registry.json";
 /// 内置的「前缀代理」型 GitHub 加速器（`<前缀><原始 https 地址>`）。
-pub const BUILTIN_GH_PREFIXES: [&str; 2] = ["https://gh-proxy.com/", "https://ghfast.top/"];
+pub const BUILTIN_GH_PREFIXES: [&str; 1] = ["https://gh-proxy.com/"];
 
 /// 市场注册表配置（`config/plugins/registry.json`）。
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -2223,6 +2223,11 @@ pub fn candidate_urls(
     }
     for u in github_fallbacks(primary.trim(), extra_prefixes) {
         push(u);
+    }
+    // HuggingFace：直连 `huggingface.co` 永远排第 1 位，`hf-mirror.com` 只是
+    // 直连失败时的回退（追加在候选末尾，不影响用户直连）。
+    if let Some(rest) = primary.trim().strip_prefix("https://huggingface.co/") {
+        push(format!("https://hf-mirror.com/{rest}"));
     }
     out
 }
@@ -3799,6 +3804,24 @@ mod tests {
         assert_eq!(
             urls.len(),
             urls.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            "候选地址必须去重"
+        );
+    }
+
+    #[test]
+    fn candidate_urls_keeps_huggingface_direct_first_and_appends_hf_mirror() {
+        let primary = "https://huggingface.co/Qwen/Qwen2.5-1.5B/resolve/main/model.safetensors";
+        let urls = candidate_urls(primary, &[], &[]);
+        assert_eq!(urls[0], primary, "直连 huggingface.co 必须排第 1 位");
+        assert_eq!(
+            urls.last().map(String::as_str),
+            Some("https://hf-mirror.com/Qwen/Qwen2.5-1.5B/resolve/main/model.safetensors"),
+            "hf-mirror.com 只能作为末尾回退"
+        );
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            urls.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            urls.len(),
             "候选地址必须去重"
         );
     }

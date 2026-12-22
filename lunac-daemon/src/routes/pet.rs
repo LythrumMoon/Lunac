@@ -377,6 +377,34 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
         return Response::error("500 Internal Server Error", error);
     }
 
+    // Batch B：主动搭话的开关与冷却周期也随 `POST /api/pet/config` 同步进进程内引擎，
+    // 这样频次在控制台改完立刻生效（落盘照旧由 `pet.json` 负责）。放在 `save_config`
+    // 成功之后 —— 落盘失败时不能把引擎改成磁盘上并不存在的那份配置。
+    if let Some(secs) = clean
+        .get("proactiveCooldownSecs")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            clean
+                .get("proactive")
+                .and_then(|proactive| proactive.get("cooldownSecs"))
+                .and_then(Value::as_u64)
+        })
+    {
+        lunac_core::pet_proactive::set_cooldown_secs(secs);
+    }
+    if let Some(enabled) = clean
+        .get("proactiveEnabled")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            clean
+                .get("proactive")
+                .and_then(|proactive| proactive.get("enabled"))
+                .and_then(Value::as_bool)
+        })
+    {
+        lunac_core::pet_proactive::set_enabled(enabled);
+    }
+
     // Keep `pet-state.json` in sync for older daemon consumers / tests. Merge
     // the requested patch (rather than serializing `PetConfig`) so numeric
     // representations such as `winW: 420` survive unchanged.
@@ -814,7 +842,7 @@ fn proactive_test(body: &[u8]) -> Response {
 
 /// `POST /api/pet/proactive/drain` — 取走尚未投递的事件（并标记已投递）。
 fn proactive_drain() -> Response {
-    Response::ok(json_value(lunac_core::pet_proactive::drain_json()))
+    Response::ok(json_value(lunac_core::pet_proactive::drain_or_idle_json()))
 }
 
 fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
@@ -1407,6 +1435,48 @@ mod tests {
         let after: Value =
             serde_json::from_str(&dispatch(&root, "GET", "proactive/events", "", b"").body).unwrap();
         assert_eq!(after["pending"], false, "drain 之后不该再有未投递事件");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Batch B：`POST /api/pet/config` 携带 `proactiveCooldownSecs` / `proactiveEnabled`
+    /// 或嵌套 `proactive.{cooldownSecs,enabled}` 时，必须立刻同步进进程内主动搭话引擎。
+    #[test]
+    fn config_route_syncs_proactive_frequency_into_the_engine() {
+        let root = temp_root("proactive-config-sync");
+        let response = dispatch(
+            &root,
+            "POST",
+            "config",
+            "/api/pet/config",
+            br#"{"proactiveCooldownSecs":77,"proactiveEnabled":true}"#,
+        );
+        assert_eq!(response.status, "200 OK");
+        let events: Value =
+            serde_json::from_str(&dispatch(&root, "GET", "proactive/events", "", b"").body).unwrap();
+        assert_eq!(events["cooldownSecs"], 77, "顶层数字字段要同步进引擎");
+        assert_eq!(events["enabled"], true, "顶层布尔字段要同步进引擎");
+
+        let nested = dispatch(
+            &root,
+            "POST",
+            "config",
+            "/api/pet/config",
+            br#"{"proactive":{"cooldownSecs":42,"enabled":false}}"#,
+        );
+        assert_eq!(nested.status, "200 OK");
+        let events: Value =
+            serde_json::from_str(&dispatch(&root, "GET", "proactive/events", "", b"").body).unwrap();
+        assert_eq!(events["cooldownSecs"], 42, "嵌套 proactive 也要同步进引擎");
+        assert_eq!(events["enabled"], false);
+
+        // 复位，避免进程级状态影响后续用例。
+        let _ = dispatch(
+            &root,
+            "POST",
+            "config",
+            "/api/pet/config",
+            br#"{"proactive":{"cooldownSecs":300,"enabled":true}}"#,
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
