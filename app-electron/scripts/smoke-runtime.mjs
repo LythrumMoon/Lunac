@@ -372,7 +372,7 @@ async function checkDaemon(exePath, dataDir) {
   console.log("\n── C. 隔离端口真实 lunac-daemon.exe HTTP 冒烟 ──");
   const child = spawn(exePath, ["--port", "0"], {
     env: { ...process.env, LUNAC_DATA_DIR: dataDir },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
 
