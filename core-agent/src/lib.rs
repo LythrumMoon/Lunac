@@ -1704,6 +1704,7 @@ non-interactively.\n\
 \n\
 Search code with Grep / Glob first instead of paging through files with PowerShell.\n\
 When several reads are independent, issue them as parallel Read calls in the same round.\n\
+When inspecting multiple independent files or searches, batch all Read/Grep/Glob calls in parallel in a single turn instead of one per turn.\n\
 Large/multi-project workspace: pick the target subdirectory first and pass it as Grep/Glob `path`; never \
 scan `backups`/`_attic`/`toolchains`. Vague request: 1-2 rounds to locate core candidates; never >15 \
 rounds without an edit -- if unsure, list verified candidates and ask.\n\
@@ -6568,6 +6569,7 @@ where
         skill_scope: None,
         // BE-1 P1-5：同一会话内复用「已读窗口」签名，重复 Read 只回短桩。
         read_cache: Default::default(),
+        read_seq: Default::default(),
         // M9：会话级文件乐观锁账本（Read / ReadSymbol 记录，写前校验 sha256）。
         read_ledger: Default::default(),
     };
@@ -12970,6 +12972,22 @@ fn run_query(
                 local_est.set(raw);
             }
 
+            // Batch 24·M1#1：滚动折叠——比尾部更旧的大块 `tool_result` 换成一行指针。
+            // 只改正文、保留 `tool_use_id` 与消息条数 ⇒ 配对不破。历史没超过尾部保留
+            // 条数时整段跳过，小对话与改造前逐字节一致。
+            if history.len() > FOLD_KEEP_RECENT_MSGS {
+                let folded = fold_stale_tool_results(
+                    history,
+                    FOLD_KEEP_RECENT_MSGS,
+                    FOLD_MIN_CHARS,
+                );
+                if folded > 0 {
+                    log::info(format!(
+                        "滚动折叠：折叠 {folded} 个旧 tool_result（尾部保留 {FOLD_KEEP_RECENT_MSGS} 条）"
+                    ));
+                }
+            }
+
             // Plan A · P1-A：OpenAI 兼容端点必须发 OpenAI 请求体；Anthropic 路径
             // **原样**发 `body`（`wire_body` 就是 `&body`），逐字节不变。
             let openai_body: Option<Value> =
@@ -16282,6 +16300,7 @@ mod tests {
             memory_scope: tools::MemoryScope::Global,
             skill_scope: None,
             read_cache: Default::default(),
+        read_seq: Default::default(),
             read_ledger: Default::default(),
         }
     }

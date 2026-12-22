@@ -1369,6 +1369,103 @@ pub(crate) fn foldable_chars_since(history: &[Value], start: usize) -> usize {
     total
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Batch 24 · M1 #1：旧 `tool_result` 的滚动折叠（每次发请求前调用，纯函数）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 滚动折叠默认保留的尾部消息条数（≈ 6 轮：assistant `tool_use` + user `tool_result`）。
+pub(crate) const FOLD_KEEP_RECENT_MSGS: usize = 12;
+/// `tool_result` 正文超过该字符数才算「值得折叠的大块」（与 `ELIDE_TOOL_RESULT_CHARS` 同口径）。
+pub(crate) const FOLD_MIN_CHARS: usize = 2_000;
+/// 折叠后单行指针里保留的首行预览长度。
+pub(crate) const FOLD_PREVIEW_CHARS: usize = 120;
+/// 折叠指针的前缀：既用来生成，也用来判「已经折叠过」（幂等）。
+pub(crate) const FOLD_PREFIX: &str = "[folded old tool result (";
+
+/// 一条 `tool_result` 的正文文本：既支持纯字符串，也支持块数组（拼文本块、忽略图片）。
+fn tool_result_body_text(block: &Value) -> Option<String> {
+    match block.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if p.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        out.push_str(t);
+                    }
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 折叠指针本体：`[folded old tool result (N chars): <首行预览>]`（保证单行）。
+pub(crate) fn folded_tool_result_pointer(chars: usize, body: &str) -> String {
+    let first_line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let preview = cap_chars(first_line, FOLD_PREVIEW_CHARS);
+    format!("{FOLD_PREFIX}{chars} chars): {preview}]")
+}
+
+/// 滚动折叠：把「足够旧」的大块 `tool_result` 正文换成一行指针。
+///
+/// * **最后 `keep_recent_msgs` 条消息原样不动** —— 模型正在用的证据必须逐字保留；
+/// * 只换**正文**，`tool_use_id` / `is_error` / 消息条数 / 块顺序都不动 ⇒ Anthropic 的
+///   `tool_use ↔ tool_result` 配对与 OpenAI 的消息映射都不会被破坏；
+/// * `is_error == true` 的失败证据永不折叠（与 `compact_history` 的 L4 口径一致）；
+/// * 幂等：已经折叠过的（正文以 `FOLD_PREFIX` 开头）不再折第二次。
+///
+/// 返回被折叠的块数。
+pub(crate) fn fold_stale_tool_results(
+    history: &mut [Value],
+    keep_recent_msgs: usize,
+    min_chars: usize,
+) -> usize {
+    let tail_start = history.len().saturating_sub(keep_recent_msgs);
+    if tail_start == 0 {
+        return 0;
+    }
+    let mut folded = 0usize;
+    for msg in history.iter_mut().take(tail_start) {
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            if block.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let Some(body) = tool_result_body_text(block) else {
+                continue;
+            };
+            if body.starts_with(FOLD_PREFIX) {
+                continue;
+            }
+            let chars = body.chars().count();
+            if chars <= min_chars {
+                continue;
+            }
+            let pointer = folded_tool_result_pointer(chars, &body);
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("content".to_string(), Value::String(pointer));
+                folded += 1;
+            }
+        }
+    }
+    folded
+}
+
 /// 压缩历史。`measured_tokens` = 上一轮实测的上下文体积（0 = 未知），只进日志。
 pub(crate) fn compact_history(
     history: &mut Vec<Value>,
@@ -5262,5 +5359,119 @@ core-agent/src/main.rs
         assert!(nfp.is_none());
         assert_eq!(ns, 0);
         assert_eq!(act, SameErrorAction::None);
+    }
+
+    // ── Batch 24 · M1 #1：滚动折叠 `fold_stale_tool_results` ──────────────
+
+    /// 造一条 `tool_result` 的 user 消息（Anthropic 线格式）。
+    fn fold_tr_msg(id: &str, body: &str, is_error: bool) -> Value {
+        let mut blk = json!({"type":"tool_result","tool_use_id":id,"content":body});
+        if is_error {
+            blk["is_error"] = json!(true);
+        }
+        json!({"role":"user","content":[blk]})
+    }
+
+    /// 造一条配对的 assistant `tool_use` 消息。
+    fn fold_tu_msg(id: &str, name: &str) -> Value {
+        json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":{}}]})
+    }
+
+    #[test]
+    fn fold_stale_tool_results_recent_messages_untouched() {
+        // 10 条 = 5 轮；keep_recent=6 ⇒ 只有前 4 条（= 前 2 轮）允许被折。
+        let big = format!("first line\n{}", "x".repeat(5_000));
+        let mut h: Vec<Value> = Vec::new();
+        for i in 0..3 {
+            h.push(fold_tu_msg(&format!("u{i}"), "Read"));
+            h.push(fold_tr_msg(&format!("u{i}"), &big, false));
+        }
+        // 尾部 4 条（2 轮）再压 2 条凑满 10 条 —— 它们必须一字不改。
+        for i in 3..5 {
+            h.push(fold_tu_msg(&format!("u{i}"), "Read"));
+            h.push(fold_tr_msg(&format!("u{i}"), &big, false));
+        }
+        assert_eq!(h.len(), 10);
+        let tail_before: Vec<Value> = h[4..].to_vec();
+
+        let n = fold_stale_tool_results(&mut h, 6, 2_000);
+        // 前 4 条里恰好 2 个 tool_result 被折。
+        assert_eq!(n, 2);
+        assert_eq!(h.len(), 10, "折叠绝不增删消息（保配对）");
+        assert_eq!(h[4..].to_vec(), tail_before, "最近 keep_recent 条一字不动");
+        // 折叠后每条旧 tool_result 都变一行指针。
+        let folded = h[1]["content"][0]["content"].as_str().unwrap();
+        assert!(folded.starts_with(FOLD_PREFIX));
+        assert!(!folded.contains('\n'), "折叠后必须是单行");
+        assert!(folded.contains("first line"));
+    }
+
+    #[test]
+    fn fold_stale_tool_results_error_untouched() {
+        let big = format!("boom\n{}", "e".repeat(5_000));
+        let mut h = vec![
+            fold_tu_msg("e1", "Cmd"),
+            fold_tr_msg("e1", &big, true),
+            fold_tu_msg("u2", "Read"),
+            fold_tr_msg("u2", &big, false),
+            fold_tu_msg("u3", "Read"),
+            fold_tr_msg("u3", "ok", false),
+        ];
+        let n = fold_stale_tool_results(&mut h, 2, 2_000);
+        assert_eq!(n, 1, "只有非错误的大块被折");
+        assert_eq!(
+            h[1]["content"][0]["content"].as_str().unwrap(),
+            big.as_str(),
+            "is_error 的失败证据永不折叠"
+        );
+        assert!(h[3]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(FOLD_PREFIX));
+        // 短文本不动。
+        assert_eq!(h[5]["content"][0]["content"].as_str().unwrap(), "ok");
+    }
+
+    #[test]
+    fn fold_stale_tool_results_keeps_tool_use_id() {
+        let big = "  Lorem ipsum dolor\n".to_string() + &"y".repeat(4_000);
+        let mut h = vec![
+            fold_tu_msg("toolu_abc", "Read"),
+            fold_tr_msg("toolu_abc", &big, false),
+            fold_tu_msg("toolu_tail", "Read"),
+            fold_tr_msg("toolu_tail", "tiny", false),
+        ];
+        let n = fold_stale_tool_results(&mut h, 2, 2_000);
+        assert_eq!(n, 1);
+        let blk = &h[1]["content"][0];
+        assert_eq!(blk["tool_use_id"].as_str(), Some("toolu_abc"), "配对 id 保留");
+        assert_eq!(blk["type"].as_str(), Some("tool_result"));
+        let pointer = blk["content"].as_str().unwrap();
+        assert_eq!(
+            pointer,
+            format!(
+                "[folded old tool result ({} chars): Lorem ipsum dolor]",
+                big.chars().count()
+            )
+        );
+        // 指针长度受控（首行预览 <= 120 字符）。
+        assert!(pointer.chars().count() < 200);
+    }
+
+    #[test]
+    fn fold_stale_tool_results_is_idempotent() {
+        let big = "header\n".to_string() + &"z".repeat(4_000);
+        let mut h = vec![
+            fold_tu_msg("a", "Read"),
+            fold_tr_msg("a", &big, false),
+            fold_tu_msg("b", "Read"),
+            fold_tr_msg("b", &big, false),
+        ];
+        let first = fold_stale_tool_results(&mut h, 0, 2_000);
+        assert_eq!(first, 2);
+        let snapshot = h.clone();
+        let second = fold_stale_tool_results(&mut h, 0, 2_000);
+        assert_eq!(second, 0, "已折叠的不得再折");
+        assert_eq!(h, snapshot, "第二次调用必须零改动");
     }
 }

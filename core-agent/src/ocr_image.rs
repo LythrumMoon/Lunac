@@ -256,6 +256,7 @@ mod tests {
             memory_scope: crate::tools::MemoryScope::Global,
             skill_scope: None,
             read_cache: Default::default(),
+        read_seq: Default::default(),
             read_ledger: Default::default(),
         }
     }

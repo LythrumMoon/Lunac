@@ -32,7 +32,6 @@
 #[cfg(windows)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -185,6 +184,80 @@ pub const SANDBOX_TIER_ENV: &str = "LUNAC_SANDBOX_MODE";
 
 /// 用户态 Job 限额档的**诚实横幅**（`docs/forbidden.md` §禁用 1：绝不把用户态说成内核沙箱）。
 pub const JOB_ONLY_BANNER: &str = "[sandbox: job-only | 无内核隔离，仅 Job 4GiB 限额]";
+
+// ── Batch 24·M1#3：降级警告「每进程只说一次」─────────────────────────
+//
+// 之前每一次 `Cmd` / `PowerShell` 都把整段 `job_only` 降级说明拼进 tool_result
+// （header + honesty_note + banner + tail 四行），几十轮下来白烧几千 token 且每次
+// 都改写前缀尾部。改成：**第一次**说全，之后成功调用只说一句短提醒，失败调用仍保留
+// 可诊断的短提醒（错误场景必须看得到「这一跑并没有内核隔离」）。
+
+/// `job_only` 全量降级警告是否已经发过（进程级，只发一次）。
+pub static JOB_ONLY_WARNED: AtomicBool = AtomicBool::new(false);
+/// `restricted_token` 全量降级警告是否已经发过（进程级，只发一次）。
+pub static RESTRICTED_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// 一次 `job_only` 降级警告的措辞（首行 + 细说）。
+pub const JOB_ONLY_SHORT: &str = "[sandbox] degraded: job_only (no kernel isolation)";
+
+/// `restricted_token` 降级警告的措辞。
+pub const RESTRICTED_SHORT: &str = "[sandbox] degraded: restricted_token";
+
+/// M1#3 的**纯函数**核心：按「是否第一次」和「这次成功与否」决定警告文案。
+///
+/// 放在纯函数里是为了单测能直接驱动两条分支（不依赖进程级状态，也不污染其它用例）。
+/// 返回 `None` = 这一次不必再说什么（成功 + 已经说过）。
+pub fn degradation_warning(
+    level: SandboxLevel,
+    failed: bool,
+    first: bool,
+) -> Option<String> {
+    let (full, short) = match level {
+        SandboxLevel::AppContainer => return None,
+        SandboxLevel::RestrictedToken => (
+            "\n[sandbox] degraded: restricted_token — admin privileges are stripped, but the \
+             whole disk stays READABLE and outbound network is NOT kernel-blocked. Do not call \
+             this run kernel-isolated.",
+            RESTRICTED_SHORT,
+        ),
+        SandboxLevel::JobOnly => (
+            "\n[sandbox] degraded: job_only — NO kernel filesystem or network isolation; only \
+             process-tree kill and timeout are enforced. Do not call this run sandboxed.",
+            JOB_ONLY_SHORT,
+        ),
+    };
+    if first {
+        Some(full.to_string())
+    } else if failed {
+        Some(format!("\n{short}"))
+    } else {
+        None
+    }
+}
+
+/// 认领一个「首播」名额（`true` = 这是第一次）。
+///
+/// 标志由调用方传入：生产走下面那两个进程级 static，单测自带一个局部 `AtomicBool`，
+/// 这样「只发一次」的逻辑可测且不与其它用例抢全局状态。
+pub fn claim_warning_once(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::Relaxed)
+}
+
+/// 该档位对应的「已经警告过」标志（`AppContainer` 是真内核隔离，没有降级警告）。
+fn warning_flag(level: SandboxLevel) -> Option<&'static AtomicBool> {
+    match level {
+        SandboxLevel::AppContainer => None,
+        SandboxLevel::RestrictedToken => Some(&RESTRICTED_WARNED),
+        SandboxLevel::JobOnly => Some(&JOB_ONLY_WARNED),
+    }
+}
+
+/// 认领本进程的「首播」名额：`true` = 这一次该说全量降级说明。
+///
+/// `AppContainer` 恒为 `false`（它没有降级说明要节流）。
+pub fn claim_degradation_warning(level: SandboxLevel) -> bool {
+    warning_flag(level).map(claim_warning_once).unwrap_or(false)
+}
 
 /// `Cmd` / `PowerShell` 的隔离策略档。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

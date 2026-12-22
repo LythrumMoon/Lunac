@@ -266,6 +266,13 @@ impl MemoryScope {
 pub struct Ctx {
     /// 进程工作目录 —— src-tauri 用它传「AI 工作区」
     pub cwd: PathBuf,
+    /// Batch 24·M1#2：会话级「工具读取序号」——每次真正读文件 +1。
+    ///
+    /// `ReadCacheEntry::seq` 与它相减就是「这条缓存写入之后又消化了多少次工具读取」，
+    /// 超过 [`READ_CACHE_FRESH_TOOL_READS`] 就允许模型重读（原文可能已被滚动折叠折掉）。
+    /// 放在 `Ctx` 里而不是全局静态：子代理 / fork 克隆共享同一份 `Arc`，而单测里每个
+    /// 上下文各自一份，互不干扰。
+    pub read_seq: Arc<Mutex<u64>>,
     /// 可访问目录：`--add-dir` 追加的 + 工具输出落盘目录（见 `prepare_output_dir`）
     pub add_dirs: Vec<PathBuf>,
     /// `--permission-mode plan` → 只读（**启动时定死**的用户档位）
@@ -395,7 +402,7 @@ pub struct ReadCacheKey {
     pub limit: usize,
 }
 
-/// `Read` 未变更短桩的缓存值（BE-1 P1-5）。
+/// `Read` 未变更短桩的缓存值（BE-1 P1-5；Batch 24·M1#2 加新鲜度窗口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadCacheEntry {
     /// 文件修改时间的纳秒值（拿不到时记 0，仍由 `len` 兜底）。
@@ -404,6 +411,36 @@ pub struct ReadCacheEntry {
     pub len: u64,
     /// 上次实际返回给模型的行数（短桩里回显）。
     pub lines: usize,
+    /// Batch 24·M1#2：这条缓存写入时的进程级「工具读取序号」。
+    ///
+    /// 用来判「原文还热不热」：滚动折叠 / 上下文压缩可能已经把那次 Read 的结果从上下文里
+    /// 换成了指针，此时再回短桩会逼模型去重跑命令 —— 所以超过
+    /// [`READ_CACHE_FRESH_TOOL_READS`] 次工具读取后短桩自动失效，让它安全地重读一次。
+    pub seq: u64,
+}
+
+/// Batch 24·M1#2：短桩的新鲜度窗口 —— 缓存条目只在最近这么多次「工具读取」内有效。
+pub const READ_CACHE_FRESH_TOOL_READS: u64 = 6;
+
+/// 取下一个会话级工具读取序号（每次真正读文件时 +1）。
+pub(crate) fn next_read_cache_seq(ctx: &Ctx) -> u64 {
+    match ctx.read_seq.lock() {
+        Ok(mut n) => {
+            *n += 1;
+            *n
+        }
+        Err(_) => 0,
+    }
+}
+
+/// 当前会话级工具读取序号（只读，用于新鲜度判定）。
+pub(crate) fn current_read_cache_seq(ctx: &Ctx) -> u64 {
+    ctx.read_seq.lock().map(|n| *n).unwrap_or(0)
+}
+
+/// Batch 24·M1#2：这条缓存还「新鲜」吗（写入以来消化的工具读取数不超过窗口）。
+pub(crate) fn read_cache_entry_fresh(ctx: &Ctx, entry: &ReadCacheEntry) -> bool {
+    current_read_cache_seq(ctx).saturating_sub(entry.seq) <= READ_CACHE_FRESH_TOOL_READS
 }
 
 /// 一次读取的文件签名（M9 文件乐观锁）。
@@ -709,7 +746,8 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 (workspace-write, no network); the tool result says which isolation level \
                 actually took effect. Long-running commands are killed on timeout. \
                 Do NOT pipe into interactive pagers (`| more`, `less`) — output is already \
-                captured non-interactively, and a pager will hang until the timeout.",
+                captured non-interactively, and a pager will hang until the timeout. \
+                On Windows, prefer `npx vitest run --pool=threads` when running vitest tests.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -728,7 +766,8 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 actually took effect. Use this instead of Cmd on Windows when you need cmdlets or \
                 .ps1 syntax. Long-running commands are killed on timeout. Do NOT pipe into \
                 interactive pagers (`| more`, `less`) — output is already captured \
-                non-interactively, and a pager will hang until the timeout.",
+                non-interactively, and a pager will hang until the timeout. \
+                On Windows, prefer `npx vitest run --pool=threads` when running vitest tests.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -4707,6 +4746,11 @@ pub fn unchanged_read_stub(ctx: &Ctx, input: &Value) -> Option<String> {
     if previous.mtime_nanos != mtime_nanos || previous.len != len {
         return None;
     }
+    // Batch 24·M1#2：太老的条目不再回短桩 —— 那次 Read 的原文可能已被滚动折叠 /
+    // 压缩换成指针，此时让真正的 `Read` 重读一次才安全。
+    if !read_cache_entry_fresh(ctx, &previous) {
+        return None;
+    }
     Some(format!(
         "[unchanged since previous Read in this session (path={}, offset={offset}, \
          limit={limit}, {} lines); reuse prior context and proceed to Edit/ApplyPatch]",
@@ -4887,7 +4931,10 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
             .ok()
             .and_then(|cache| cache.get(&key).copied());
         if let Some(previous) = cached {
-            if previous.mtime_nanos == mtime_nanos && previous.len == len {
+            // Batch 24·M1#2：新鲜窗口内的未变更短路；过期条目走下面的真读并刷新。
+            if previous.mtime_nanos == mtime_nanos && previous.len == len
+                && read_cache_entry_fresh(ctx, &previous)
+            {
                 return Ok(format!(
                     "[unchanged since previous Read in this session (path={}, offset={offset}, \
                      limit={limit}, {} lines); reuse prior context and proceed to Edit/ApplyPatch]",
@@ -4967,6 +5014,7 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
                 mtime_nanos,
                 len,
                 lines: returned_lines,
+                seq: next_read_cache_seq(ctx),
             },
         );
     }
@@ -5996,19 +6044,24 @@ fn is_sandbox_init_failure(code: Option<i32>) -> bool {
 
 /// 降级提示：只拼在**本次 `tool_result` 的尾部**，绝不进系统提示词前缀
 /// （P-CLEAN-1 前置对齐：前缀缓存必须逐字节冻结）。
-fn sandbox_degradation_tail(level: crate::sandbox_win::SandboxLevel) -> Option<&'static str> {
-    match level {
-        crate::sandbox_win::SandboxLevel::AppContainer => None,
-        crate::sandbox_win::SandboxLevel::RestrictedToken => Some(
-            "\n[sandbox] degraded: restricted_token — admin privileges are stripped, but the \
-             whole disk stays READABLE and outbound network is NOT kernel-blocked. Do not call \
-             this run kernel-isolated.",
-        ),
-        crate::sandbox_win::SandboxLevel::JobOnly => Some(
-            "\n[sandbox] degraded: job_only — NO kernel filesystem or network isolation; only \
-             process-tree kill and timeout are enforced. Do not call this run sandboxed.",
-        ),
-    }
+///
+/// Batch 24·M1#3 之后生产路径走 [`sandbox_degradation_tail_for`]（每进程只播一次全量）；
+/// 这个「永远给全量」的形态只剩单测在用，故 `#[cfg(test)]`，且文本仍只有一份来源。
+#[cfg(test)]
+fn sandbox_degradation_tail(level: crate::sandbox_win::SandboxLevel) -> Option<String> {
+    crate::sandbox_win::degradation_warning(level, true, true)
+}
+
+/// Batch 24·M1#3：按「第一次 / 成功 / 失败」决定这次的降级尾巴（`None` = 不必再说）。
+///
+/// `first` 由调用方在**拼正文之前**用 [`crate::sandbox_win::claim_degradation_warning`]
+/// 认领（同一次调用里正文与尾巴必须用同一个判断）。
+fn sandbox_degradation_tail_for(
+    level: crate::sandbox_win::SandboxLevel,
+    exit_code: Option<i32>,
+    first: bool,
+) -> Option<String> {
+    crate::sandbox_win::degradation_warning(level, !matches!(exit_code, Some(0)), first)
 }
 
 struct SandboxRun {
@@ -6070,14 +6123,19 @@ fn run_command_sandboxed(
             sink("stderr", line);
         }
     }
+    // Batch 24·M1#3：整段降级说明每进程只播一次；之后成功调用只留一行 header。
+    let first_degradation_warning =
+        crate::sandbox_win::claim_degradation_warning(outcome.meta.level);
     let mut text = outcome.header(mode, false);
     text.push('\n');
-    text.push_str(&sandbox.honesty_note());
-    // forbidden.md §禁用 1：用户态档必须如实写「无内核隔离」，绝不自称沙箱。
-    if let Some(banner) = policy.banner() {
-        if outcome.meta.level == crate::sandbox_win::SandboxLevel::JobOnly {
-            text.push('\n');
-            text.push_str(banner);
+    if first_degradation_warning {
+        text.push_str(&sandbox.honesty_note());
+        // forbidden.md §禁用 1：用户态档必须如实写「无内核隔离」，绝不自称沙箱。
+        if let Some(banner) = policy.banner() {
+            if outcome.meta.level == crate::sandbox_win::SandboxLevel::JobOnly {
+                text.push('\n');
+                text.push_str(banner);
+            }
         }
     }
     if outcome.meta.truncated {
@@ -6099,8 +6157,10 @@ fn run_command_sandboxed(
             text.push('\n');
         }
     }
-    if let Some(tail) = sandbox_degradation_tail(outcome.meta.level) {
-        text.push_str(tail);
+    if let Some(tail) =
+        sandbox_degradation_tail_for(outcome.meta.level, outcome.meta.exit_code, first_degradation_warning)
+    {
+        text.push_str(&tail);
     }
     Ok(SandboxRun {
         text,
@@ -6651,18 +6711,23 @@ fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
         }
     }
 
+    // Batch 24·M1#3：整段降级说明每进程只播一次；之后成功调用只留一行 header。
+    let first_degradation_warning =
+        crate::sandbox_win::claim_degradation_warning(outcome.meta.level);
     let mut text = outcome.header(mode, network);
     text.push('\n');
-    text.push_str(&sandbox.honesty_note());
-    text.push('\n');
-    // 降级到「没有内核边界」那一级时，头部的 `mode=` / `net=` 只是**请求的档位**，
-    // 没有任何东西在执行它 —— 这一句必须单独出现，否则模型会拿 `mode=read-only`
-    // 当既成事实（那一行本身是准确的，但它回答的是「要什么」，不是「关住了什么」）。
-    if !outcome.meta.level.is_kernel_confined() {
-        text.push_str(
-            "[sandbox] mode= and net= above are the REQUESTED profile; this level does not \
-             enforce either of them.\n",
-        );
+    if first_degradation_warning {
+        text.push_str(&sandbox.honesty_note());
+        text.push('\n');
+        // 降级到「没有内核边界」那一级时，头部的 `mode=` / `net=` 只是**请求的档位**，
+        // 没有任何东西在执行它 —— 这一句必须单独出现，否则模型会拿 `mode=read-only`
+        // 当既成事实（那一行本身是准确的，但它回答的是「要什么」，不是「关住了什么」）。
+        if !outcome.meta.level.is_kernel_confined() {
+            text.push_str(
+                "[sandbox] mode= and net= above are the REQUESTED profile; this level does not \
+                 enforce either of them.\n",
+            );
+        }
     }
     if outcome.meta.truncated {
         text.push_str(&format!(
@@ -6683,8 +6748,12 @@ fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
         }
     }
     // 诚实降级提示只跟这一次 `tool_result` 走（尾部），不进系统提示词前缀。
-    if let Some(tail) = sandbox_degradation_tail(outcome.meta.level) {
-        text.push_str(tail);
+    if let Some(tail) = sandbox_degradation_tail_for(
+        outcome.meta.level,
+        outcome.meta.exit_code,
+        first_degradation_warning,
+    ) {
+        text.push_str(&tail);
         text.push('\n');
     }
     Ok(apply_budget("SandboxExec", text))
@@ -11745,6 +11814,7 @@ mod tests {
             skill_scope: None,
             // 每个测试上下文各自一份读缓存，避免用例之间串状态。
             read_cache: Default::default(),
+        read_seq: Default::default(),
             read_ledger: Default::default(),
         }
     }
@@ -12555,6 +12625,49 @@ mod tests {
         assert!(relaxed.command_whitelist.iter().any(|c| c == "python"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Batch 24·M1#3：`job_only` 降级警告**每进程只播一次**；之后成功调用不再重复，
+    /// 失败调用仍保留一句短提醒（错误现场必须看得到「这一跑没有内核隔离」）。
+    #[test]
+    fn job_only_warning_emits_full_once_then_quiet_on_success() {
+        use crate::sandbox_win::{claim_warning_once, degradation_warning, SandboxLevel};
+        use std::sync::atomic::AtomicBool;
+
+        // 自带局部标志：不与其它用例抢进程级 static。
+        let flag = AtomicBool::new(false);
+
+        // ① 第一次：完整多行降级警告。
+        let first = claim_warning_once(&flag);
+        assert!(first, "第一次必须认领到首播名额");
+        let full = degradation_warning(SandboxLevel::JobOnly, false, first)
+            .expect("第一次必须给出完整警告");
+        assert!(full.contains("degraded: job_only"), "{full}");
+        assert!(full.contains("NO kernel filesystem or network isolation"), "{full}");
+        assert!(full.contains("Do not call this run sandboxed"), "{full}");
+
+        // ② 第二次且成功（exit=0）：什么都不说。
+        let second = claim_warning_once(&flag);
+        assert!(!second, "第二次不得再认领");
+        assert!(
+            degradation_warning(SandboxLevel::JobOnly, false, second).is_none(),
+            "成功调用不得重复降级警告"
+        );
+
+        // ③ 之后失败（exit != 0）：仍保留短提醒，便于诊断。
+        let third = claim_warning_once(&flag);
+        assert!(!third);
+        let short = degradation_warning(SandboxLevel::JobOnly, true, third)
+            .expect("失败调用必须保留短提醒");
+        assert!(short.contains("degraded: job_only"), "{short}");
+        assert!(
+            !short.contains("Do not call this run sandboxed"),
+            "短提醒不该再贴整段：{short}"
+        );
+
+        // ④ 真内核隔离档（appcontainer）压根没有降级警告要节流。
+        assert!(degradation_warning(SandboxLevel::AppContainer, true, true).is_none());
+        assert!(degradation_warning(SandboxLevel::AppContainer, true, false).is_none());
     }
 
     /// 统一分发内核的安全闸 + 诚实降级提示只出现在 tool_result 尾部。
@@ -15917,6 +16030,100 @@ mod tests {
             "文件变更后必须重新返回全文：{third}"
         );
         assert!(!third.starts_with("[unchanged"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Batch 24·M1#2：Read 未变更去重的三条硬要求 —— 首次/二次读、写类失效、区间不撞。
+    #[test]
+    fn read_cache_dedup_first_second_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("lunac-read-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("dedup.txt");
+        fs::write(&target, "alpha\nbravo\ncharlie\ndelta\n").unwrap();
+        let ctx = test_ctx();
+        let input = json!({
+            "file_path": target.display().to_string(),
+            "offset": 1,
+            "limit": 10,
+        });
+
+        // ① 第一次读：全文。
+        let first = read(&ctx, &input).unwrap();
+        assert!(first.contains("1\talpha") && first.contains("4\tdelta"));
+
+        // ② 立即重读同一窗口：未变更短桩（且写明文件长度）。
+        let second = read(&ctx, &input).unwrap();
+        assert!(
+            second.starts_with("[unchanged since previous Read in this session"),
+            "第二次同窗口读取必须回短桩，实得：{second}"
+        );
+
+        // ③ 写类工具失效后必须重放全文（同一路径、同一窗口）。
+        invalidate_read_cache(&ctx, &target);
+        let third = read(&ctx, &input).unwrap();
+        assert!(
+            third.contains("1\talpha"),
+            "失效后必须重新返回全文：{third}"
+        );
+        assert!(!third.starts_with("[unchanged"));
+
+        // ④ 又回到短桩（失效后那次真读刷新了条目）。
+        let fourth = read(&ctx, &input).unwrap();
+        assert!(fourth.starts_with("[unchanged since previous Read in this session"));
+
+        // ⑤ 不同行区间不撞：读到不同窗口必须拿全文。
+        let other = json!({
+            "file_path": target.display().to_string(),
+            "offset": 3,
+            "limit": 2,
+        });
+        let window = read(&ctx, &other).unwrap();
+        assert!(window.contains("3\tcharlie") && window.contains("4\tdelta"));
+        assert!(!window.starts_with("[unchanged"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Batch 24·M1#2：短桩的新鲜度窗口 —— 超过 `READ_CACHE_FRESH_TOOL_READS` 次工具读取后
+    /// 自动失效，让模型能安全地重读（rolling fold / 压缩可能已经把那次的原文折掉了）。
+    #[test]
+    fn read_cache_stub_expires_after_freshness_window() {
+        let dir = std::env::temp_dir().join(format!("lunac-read-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("fresh.txt");
+        fs::write(&target, "one\ntwo\nthree\n").unwrap();
+        let ctx = test_ctx();
+        let input = json!({
+            "file_path": target.display().to_string(),
+            "offset": 1,
+            "limit": 10,
+        });
+
+        let first = read(&ctx, &input).unwrap();
+        assert!(first.contains("1\tone"));
+        // 新鲜窗口内：短桩。
+        assert!(read(&ctx, &input)
+            .unwrap()
+            .starts_with("[unchanged since previous Read in this session"));
+
+        // 推进会话级读取序号，把条目推到窗口之外。
+        let seq_before = current_read_cache_seq(&ctx);
+        *ctx.read_seq.lock().unwrap() += READ_CACHE_FRESH_TOOL_READS + 2;
+        assert!(current_read_cache_seq(&ctx) > seq_before + READ_CACHE_FRESH_TOOL_READS);
+
+        // 过期 ⇒ 必须重放全文并刷新条目（之后又回到短桩）。
+        let refreshed = read(&ctx, &input).unwrap();
+        assert!(
+            refreshed.contains("1\tone"),
+            "过期条目必须重放全文：{refreshed}"
+        );
+        assert!(!refreshed.starts_with("[unchanged"));
+        assert!(read(&ctx, &input)
+            .unwrap()
+            .starts_with("[unchanged since previous Read in this session"));
 
         let _ = fs::remove_dir_all(&dir);
     }
