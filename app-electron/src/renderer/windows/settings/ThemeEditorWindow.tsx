@@ -88,12 +88,34 @@ export function ThemeEditorWindow({ initialScene = "launcher" }: ThemeEditorWind
     if (!HEX_PATTERN.test(next)) {
       return;
     }
+    // A settled edit supersedes anything the drag path is still holding back.
+    themeStore.flushOverrides();
     const patch: ThemeOverrides = {};
     patch[key] = next;
     themeStore.setOverrides(patch);
   };
 
+  /** Native `<input type="color">` fires 60+ `change` events a second while the
+   *  picker is dragged: `themeStore.previewOverrides` batches one paint per
+   *  animation frame and debounces the `localStorage` write that wakes the
+   *  other windows. `onBlur` / `onPointerUp` settles the pick. */
+  const previewColor = (key: keyof ThemeTokens, value: string) => {
+    const next = value.trim().toLowerCase();
+    if (!HEX_PATTERN.test(next)) {
+      return;
+    }
+    const patch: ThemeOverrides = {};
+    patch[key] = next;
+    themeStore.previewOverrides(patch);
+  };
+
+  const settle = () => {
+    themeStore.flushOverrides();
+    themeStore.flushBackgroundSettings();
+  };
+
   const resetAll = () => {
+    themeStore.discardPendingEdits();
     themeStore.reset();
     themeStore.setBackgroundImage(null);
     themeStore.setBackgroundBlur(BACKGROUND_BLUR_DEFAULT);
@@ -209,8 +231,10 @@ export function ThemeEditorWindow({ initialScene = "launcher" }: ThemeEditorWind
                   step={1}
                   value={background.blur}
                   onChange={(event) =>
-                    themeStore.setBackgroundBlur(Number(event.target.value))
+                    themeStore.previewBackgroundBlur(Number(event.target.value))
                   }
+                  onPointerUp={settle}
+                  onBlur={settle}
                 />
                 <span className="lunac-theme-editor__value" data-testid="theme-editor-blur-value">
                   {background.blur}px
@@ -230,8 +254,10 @@ export function ThemeEditorWindow({ initialScene = "launcher" }: ThemeEditorWind
                   step={1}
                   value={Math.round(background.opacity * 100)}
                   onChange={(event) =>
-                    themeStore.setBackgroundOpacity(Number(event.target.value) / 100)
+                    themeStore.previewBackgroundOpacity(Number(event.target.value) / 100)
                   }
+                  onPointerUp={settle}
+                  onBlur={settle}
                 />
                 <span
                   className="lunac-theme-editor__value"
@@ -252,7 +278,9 @@ export function ThemeEditorWindow({ initialScene = "launcher" }: ThemeEditorWind
                       type="color"
                       aria-label={`${field.label}颜色`}
                       value={tokens[field.key]}
-                      onChange={(event) => updateColor(field.key, event.target.value)}
+                      onChange={(event) => previewColor(field.key, event.target.value)}
+                      onBlur={settle}
+                      onPointerUp={settle}
                     />
                     <input
                       className="lunac-theme-editor__hex"

@@ -825,9 +825,20 @@
   isolation: isolate;
 }
 
+/* Layer 3（前景）：正文流与空态欢迎区（引言 + 三个快捷提示胶囊）必须压在
+   毛玻璃 scrim（`z-index: 1`）之上。以前正文流只到 `z-index: 1`、与 scrim
+   同级，而 scrim 在 DOM 里排在后面，于是 `backdrop-filter` 直接糊在空态引言
+   上。抬到 `z-index: 2` 后，无论背景模糊强度 / 透明度怎么调，文字与快捷
+   按钮都不受背景参数影响。 */
 .lunac-chat-window__stream-wrap > .lunac-chat-stream {
   position: relative;
-  z-index: 1;
+  z-index: 2;
+}
+
+/* 欢迎区的居中定位来自 05-chat-window-preview.css 的 `position: absolute;
+   inset: 0`，这里只抬层叠顺序，不改它的定位。 */
+.lunac-chat-window__stream-wrap > .lunac-chat-window__welcome {
+  z-index: 2;
 }
 
 .lunac-themed-backdrop--chat {

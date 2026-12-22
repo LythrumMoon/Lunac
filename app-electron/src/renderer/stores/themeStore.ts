@@ -41,6 +41,12 @@ export const LAUNCHER_HEIGHT_KEY = "lunac.appearance.launcherHeight";
 /** Persisted colour overrides, so every window and every restart agrees. */
 export const OVERRIDES_KEY = "lunac.appearance.overrides";
 
+/** Debounce window for high-frequency drags (native `<input type="color">`
+ * fires 60+ `change` events a second, range sliders fire per pixel step):
+ * the in-memory preview updates at once, while the `localStorage` write —
+ * which wakes every other open window over `storage` — waits for the pause. */
+const PREVIEW_PERSIST_DEBOUNCE_MS = 120;
+
 export const BACKGROUND_BLUR_MIN = 0;
 export const BACKGROUND_BLUR_MAX = 32;
 export const BACKGROUND_BLUR_DEFAULT = 12;
@@ -257,6 +263,28 @@ export function tokensToCssVariables(tokens: ThemeTokens): Record<string, string
   };
 }
 
+/** One frame of paint, or the fallback task when rAF is missing (jsdom). */
+function nextFrame(run: () => void): number {
+  if (typeof requestAnimationFrame === "function") {
+    return requestAnimationFrame(() => run());
+  }
+  return setTimeout(run, 0) as unknown as number;
+}
+
+function cancelFrame(handle: number): void {
+  if (typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(handle);
+    return;
+  }
+  clearTimeout(handle);
+}
+
+function clearTimer(handle: number | null): void {
+  if (handle !== null) {
+    clearTimeout(handle);
+  }
+}
+
 /** `--lunac-bg-image` value: `none` without a picture, `url("...")` with one. */
 export function backgroundImageCssValue(image: string | null): string {
   const trimmed = (image ?? "").trim();
@@ -302,6 +330,14 @@ export class ThemeStore {
     clampLauncherHeight,
   );
   private listeners = new Set<(resolved: ResolvedTheme) => void>();
+  /** Pending in-memory overrides waiting for the next animation frame. */
+  private pendingPreview: ThemeOverrides | null = null;
+  private previewFrame: number | null = null;
+  /** Pending debounced persist (localStorage + cross-window broadcast). */
+  private pendingPersistKeys: Array<keyof ThemeTokens> = [];
+  private persistTimer: number | null = null;
+  private previewBackground: { blur?: number; opacity?: number } = {};
+  private persistBackgroundTimer: number | null = null;
 
   constructor() {
     // A fresh window (or a restart) adopts whatever the last edit persisted;
@@ -357,6 +393,58 @@ export class ThemeStore {
     this.commit();
   }
 
+  /** Slider drag path: applies to the document at once, writes `localStorage`
+   * (and so wakes the other windows) only once the drag settles. */
+  previewBackgroundBlur(blur: number): void {
+    const next = clampBackgroundBlur(blur);
+    if (this.persistBackgroundTimer !== null && next === this.backgroundBlurValue) {
+      return;
+    }
+    this.backgroundBlurValue = next;
+    this.previewBackground.blur = next;
+    this.scheduleBackgroundPersist();
+    this.commit();
+  }
+
+  /** Slider drag path for the backdrop opacity (same contract as blur). */
+  previewBackgroundOpacity(opacity: number): void {
+    const next = clampBackgroundOpacity(opacity);
+    if (this.persistBackgroundTimer !== null && next === this.backgroundOpacityValue) {
+      return;
+    }
+    this.backgroundOpacityValue = next;
+    this.previewBackground.opacity = next;
+    this.scheduleBackgroundPersist();
+    this.commit();
+  }
+
+  private scheduleBackgroundPersist(): void {
+    clearTimer(this.persistBackgroundTimer);
+    this.persistBackgroundTimer = setTimeout(() => {
+      this.persistBackgroundTimer = null;
+      this.flushBackgroundSettings();
+    }, PREVIEW_PERSIST_DEBOUNCE_MS) as unknown as number;
+  }
+
+  /** Write the background sliders the debounce is still holding back. */
+  flushBackgroundSettings(): void {
+    if (this.persistBackgroundTimer !== null) {
+      clearTimeout(this.persistBackgroundTimer);
+      this.persistBackgroundTimer = null;
+    }
+    const { blur, opacity } = this.previewBackground;
+    this.previewBackground = {};
+    if (blur === undefined && opacity === undefined) {
+      return;
+    }
+    if (blur !== undefined) {
+      writeStoredItem(BACKGROUND_BLUR_KEY, String(this.backgroundBlurValue));
+    }
+    if (opacity !== undefined) {
+      writeStoredItem(BACKGROUND_OPACITY_KEY, String(this.backgroundOpacityValue));
+    }
+  }
+
   setBackgroundOpacity(opacity: number): void {
     const next = clampBackgroundOpacity(opacity);
     this.backgroundOpacityValue = next;
@@ -386,13 +474,103 @@ export class ThemeStore {
     return this.commit();
   }
 
+  /**
+   * Drag path for `<input type="color">`: the colour lands as a CSS variable
+   * on the next animation frame (coalescing the 60+ events a second a native
+   * picker emits into at most one paint per frame), while the `localStorage`
+   * write — the one that wakes every other open window — is debounced. A
+   * settled drag (picker closed / focus left) calls `flushThemeEdits()`, which
+   * writes immediately so the choice is never lost.
+   */
+  previewOverrides(overrides: ThemeOverrides): void {
+    this.pendingPreview = { ...(this.pendingPreview ?? {}), ...overrides };
+    if (this.previewFrame !== null) {
+      return;
+    }
+    this.previewFrame = nextFrame(() => {
+      this.previewFrame = null;
+      const pending = this.pendingPreview;
+      this.pendingPreview = null;
+      if (pending === null) {
+        return;
+      }
+      this.overrides = { ...this.overrides, ...pending };
+      this.scheduleOverridesPersist(Object.keys(pending) as Array<keyof ThemeTokens>);
+      this.commit();
+    });
+  }
+
+  /** `localStorage` + cross-window sync for colour overrides, debounced. */
+  private scheduleOverridesPersist(keys: Array<keyof ThemeTokens>): void {
+    for (const key of keys) {
+      if (!this.pendingPersistKeys.includes(key)) {
+        this.pendingPersistKeys.push(key);
+      }
+    }
+    clearTimer(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flushOverrides();
+    }, PREVIEW_PERSIST_DEBOUNCE_MS) as unknown as number;
+  }
+
+  /** Write the overrides the debounce is still holding back (also re-applies
+   * the CSS variables, so an externally-triggered flush sees the final value). */
+  flushOverrides(): void {
+    if (this.persistTimer !== null) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.pendingPreview !== null) {
+      this.overrides = { ...this.overrides, ...this.pendingPreview };
+      for (const key of Object.keys(this.pendingPreview) as Array<keyof ThemeTokens>) {
+        if (!this.pendingPersistKeys.includes(key)) {
+          this.pendingPersistKeys.push(key);
+        }
+      }
+      this.pendingPreview = null;
+    }
+    if (this.previewFrame !== null) {
+      cancelFrame(this.previewFrame);
+      this.previewFrame = null;
+    }
+    if (this.pendingPersistKeys.length === 0) {
+      return;
+    }
+    this.pendingPersistKeys = [];
+    this.persistOverrides();
+    this.commit();
+  }
+
+  /** Drop any pending edit: used by "reset" so a stale debounce cannot win. */
+  discardPendingEdits(): void {
+    if (this.persistTimer !== null) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.persistBackgroundTimer !== null) {
+      clearTimeout(this.persistBackgroundTimer);
+      this.persistBackgroundTimer = null;
+    }
+    if (this.previewFrame !== null) {
+      cancelFrame(this.previewFrame);
+      this.previewFrame = null;
+    }
+    this.pendingPersistKeys = [];
+    this.pendingPreview = null;
+    this.previewBackground = {};
+  }
+
   reset(): ResolvedTheme {
+    // A drag still in flight must not win over the reset.
+    this.discardPendingEdits();
     this.overrides = {};
     this.persistOverrides();
     return this.commit();
   }
 
   resetToken(...keys: (keyof ThemeTokens)[]): ResolvedTheme {
+    this.flushOverrides();
     for (const key of keys) {
       delete this.overrides[key];
     }

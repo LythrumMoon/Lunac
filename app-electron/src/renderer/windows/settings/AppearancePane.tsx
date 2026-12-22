@@ -137,6 +137,8 @@ export function AppearancePane({
     if (!HEX_PATTERN.test(next)) {
       return;
     }
+    // A settled edit supersedes anything the drag path is still holding back.
+    themeStore.flushOverrides();
     const patch = { ...overrides, [key]: next };
     setOverrides(patch);
     const stored: ThemeOverrides = {};
@@ -146,7 +148,31 @@ export function AppearancePane({
     onChange?.(result.tokens, result.adjusted);
   };
 
+  /** Native `<input type="color">` fires 60+ `change` events a second while the
+   *  picker is dragged: paint the preview every frame, but hold the `localStorage`
+   *  write back to the store's debounce so the other windows are not woken per
+   *  pixel. `onBlur` / `onPointerUp` settles it. */
+  const preview = (key: keyof ThemeTokens, value: string) => {
+    const next = value.trim().toLowerCase();
+    if (!HEX_PATTERN.test(next)) {
+      return;
+    }
+    const patch = { ...overrides, [key]: next };
+    const stored: ThemeOverrides = {};
+    stored[key] = next;
+    themeStore.previewOverrides(stored);
+    setOverrides(patch);
+    const result = resolveTheme(patch);
+    onChange?.(result.tokens, result.adjusted);
+  };
+
+  const settle = () => {
+    themeStore.flushOverrides();
+    themeStore.flushBackgroundSettings();
+  };
+
   const resetToken = (key: keyof ThemeTokens) => {
+    themeStore.flushOverrides();
     themeStore.resetToken(key);
     const next: ThemeOverrides = { ...seed.current };
     delete next[key];
@@ -156,6 +182,7 @@ export function AppearancePane({
   };
 
   const resetAll = () => {
+    themeStore.discardPendingEdits();
     themeStore.reset();
     themeStore.setBackgroundImage(null);
     themeStore.setBackgroundBlur(BACKGROUND_BLUR_DEFAULT);
@@ -265,7 +292,11 @@ export function AppearancePane({
                   max={BACKGROUND_BLUR_MAX}
                   step={1}
                   value={background.blur}
-                  onChange={(event) => themeStore.setBackgroundBlur(Number(event.target.value))}
+                  onChange={(event) =>
+                    themeStore.previewBackgroundBlur(Number(event.target.value))
+                  }
+                  onPointerUp={settle}
+                  onBlur={settle}
                 />
                 <span className="lunac-theme-editor__value">{background.blur}px</span>
               </label>
@@ -283,8 +314,10 @@ export function AppearancePane({
                   step={1}
                   value={Math.round(background.opacity * 100)}
                   onChange={(event) =>
-                    themeStore.setBackgroundOpacity(Number(event.target.value) / 100)
+                    themeStore.previewBackgroundOpacity(Number(event.target.value) / 100)
                   }
+                  onPointerUp={settle}
+                  onBlur={settle}
                 />
                 <span className="lunac-theme-editor__value">
                   {Math.round(background.opacity * 100)}%
@@ -353,7 +386,9 @@ export function AppearancePane({
                         type="color"
                         aria-label={`${field.label}颜色`}
                         value={tokens[field.key]}
-                        onChange={(event) => update(field.key, event.target.value)}
+                        onChange={(event) => preview(field.key, event.target.value)}
+                        onBlur={settle}
+                        onPointerUp={settle}
                       />
                       <input
                         className="lunac-appearance-pane__hex"
