@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 
 /**
  * 包 2：Release 运行态热更新核心。
@@ -493,6 +495,129 @@ async function rollbackDaemon(input: {
     log(`rolled back the binary but the previous daemon failed to start: ${restart.reason}`);
   }
   return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 主壳（app.asar）：staging / 重启原子替换                                     */
+/* -------------------------------------------------------------------------- */
+
+export const APP_ASAR_STAGING = "app.asar.staging";
+export const APP_ASAR_STAGING_META = "app.asar.staging.json";
+
+/** `<lunacRoot>\resources\app.asar.staging`，由 `scripts/hot-deploy.ps1 -IncludeAsar` 落盘。 */
+export function appAsarStagingPath(lunacRoot: string): string {
+  return path.join(lunacRoot, "resources", APP_ASAR_STAGING);
+}
+
+/**
+ * 只有 staging 是真实文件且大于 1 MB 才认为「有待替换的主壳」——
+ * 半拷的文件永远不会让重启路径换成空壳。
+ */
+export function hasPendingAppAsarStaging(lunacRoot: string): boolean {
+  try {
+    const stat = fs.statSync(appAsarStagingPath(lunacRoot));
+    return stat.isFile() && stat.size > 1024 * 1024;
+  } catch {
+    return false;
+  }
+}
+
+export interface AppAsarSwapScriptOptions {
+  /** 已安装的 Lunac 根目录（其下应有 `resources\app.asar.staging`）。 */
+  lunacRoot: string;
+  /** 退出后要重新拉起的可执行文件（通常是 `process.execPath`）。 */
+  exePath: string;
+  /** 当前 Electron 主进程 pid，脚本等它退出后才动 `app.asar`。 */
+  pid: number;
+}
+
+function quotePowerShellSingle(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * 生成纯 PowerShell 5.1 的换壳脚本：等旧进程退出 -> 备份并替换 `app.asar`
+ * （失败回滚 `.old`）-> 清理 staging 元数据 -> 重新拉起应用 -> 自删脚本。
+ */
+export function buildAppAsarSwapScript(options: AppAsarSwapScriptOptions): string {
+  const lunacRoot = quotePowerShellSingle(options.lunacRoot);
+  const exePath = quotePowerShellSingle(options.exePath);
+  const targetPid = Number.isFinite(options.pid) ? Math.trunc(options.pid) : 0;
+  return [
+    `$ErrorActionPreference = "Stop"`,
+    `$lunacRoot = ${lunacRoot}`,
+    `$exePath = ${exePath}`,
+    `$targetPid = ${targetPid}`,
+    `$resources = Join-Path $lunacRoot "resources"`,
+    `$staging = Join-Path $resources "${APP_ASAR_STAGING}"`,
+    `$target = Join-Path $resources "app.asar"`,
+    `$backup = Join-Path $resources "app.asar.old"`,
+    `$meta = Join-Path $resources "${APP_ASAR_STAGING_META}"`,
+    `for ($i = 0; $i -lt 60; $i++) {`,
+    `  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }`,
+    `  Start-Sleep -Milliseconds 250`,
+    `}`,
+    // 换壳整体包在 try/finally 里：即使备份/替换抛错（文件被锁、.old 只读），
+    // 也必须把应用重新拉起来并自删脚本，绝不能留下「应用没退出也没重启」的死状态。
+    `try {`,
+    `  if (Test-Path -LiteralPath $staging) {`,
+    `    if (Test-Path -LiteralPath $target) {`,
+    `      Copy-Item -LiteralPath $target -Destination $backup -Force`,
+    `    }`,
+    `    $swapped = $false`,
+    `    try {`,
+    `      Move-Item -LiteralPath $staging -Destination $target -Force`,
+    `      $swapped = $true`,
+    `    } catch {`,
+    `      $swapped = $false`,
+    `    }`,
+    `    if (-not $swapped) {`,
+    `      if (Test-Path -LiteralPath $backup) {`,
+    `        Move-Item -LiteralPath $backup -Destination $target -Force`,
+    `      }`,
+    `    } else {`,
+    `      # 只有换壳真的成功才清元数据；失败时 staging 还在，元数据留着便于下次重试。`,
+    `      if (Test-Path -LiteralPath $meta) {`,
+    `        Remove-Item -LiteralPath $meta -Force -ErrorAction SilentlyContinue`,
+    `      }`,
+    `    }`,
+    `  }`,
+    `} finally {`,
+    `  Start-Process -FilePath $exePath`,
+    `  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue`,
+    `}`,
+    ``,
+  ].join("\r\n");
+}
+
+/**
+ * 把换壳脚本写进临时目录并以 detached 方式拉起：主进程立刻退出，脚本独立跑完
+ * 替换与重新拉起。失败返回 false，调用方回退到 `app.relaunch()`。
+ */
+export function spawnDetachedAppAsarSwapper(options: AppAsarSwapScriptOptions): boolean {
+  try {
+    const scriptPath = path.join(
+      os.tmpdir(),
+      `lunac-asar-swap-${process.pid}-${Date.now()}.ps1`,
+    );
+    fs.writeFileSync(scriptPath, buildAppAsarSwapScript(options), "utf8");
+    spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+      ],
+      { detached: true, stdio: "ignore", windowsHide: true },
+    ).unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /* -------------------------------------------------------------------------- */

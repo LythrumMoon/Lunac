@@ -12,7 +12,9 @@
 param(
   [string]$TargetDir = "D:\Lunac",
   [switch]$RendererOnly,
-  [switch]$DaemonOnly
+  [switch]$DaemonOnly,
+  # 强制重打主壳暂存（resources\app.asar.staging）：即使主壳源码看起来没变。
+  [switch]$IncludeAsar
 )
 
 $ErrorActionPreference = "Stop"
@@ -246,6 +248,94 @@ if ($pushDaemon) {
   Move-Item -LiteralPath $infoTmp -Destination $infoPath -Force
 
   $summary.Add("后端 -> $staging ($([math]::Round($byte.Length / 1MB, 2)) MB, sha256=$($hash.Substring(0, 12)))")
+}
+
+# 主壳暂存：把 fresh 的 app-electron\dist 与已安装 app.asar 里的其余内容重打包成
+# resources\app.asar.staging。主进程下次「立即重启」时由脱离父进程的换壳脚本原子替换，
+# 所以这里只落 staging，绝不动正在被占用的 app.asar。
+if ($pushRenderer -and -not $DaemonOnly) {
+  $resourcesDir = Join-Path $TargetDir "resources"
+  $asarTarget = Join-Path $resourcesDir "app.asar"
+  $asarStaging = Join-Path $resourcesDir "app.asar.staging"
+  $asarCmd = Join-Path $repoRoot "app-electron\node_modules\.bin\asar.cmd"
+
+  $needAsar = [bool]$IncludeAsar
+  if (-not $needAsar -and (Test-Path -LiteralPath $asarTarget -PathType Leaf)) {
+    $asarTime = (Get-Item -LiteralPath $asarTarget).LastWriteTimeUtc
+    $asarWatched = @(
+      (Join-Path $repoRoot "app-electron\src\main"),
+      (Join-Path $repoRoot "app-electron\src\preload"),
+      (Join-Path $repoRoot "app-electron\package.json")
+    )
+    foreach ($watch in $asarWatched) {
+      if (-not (Test-Path -LiteralPath $watch)) { continue }
+      $watchItem = Get-Item -LiteralPath $watch
+      if ($watchItem.PSIsContainer) {
+        $newer = Get-ChildItem -LiteralPath $watch -Recurse -File |
+          Where-Object { $_.LastWriteTimeUtc -gt $asarTime } |
+          Select-Object -First 1
+        if ($newer) { $needAsar = $true; break }
+      } elseif ($watchItem.LastWriteTimeUtc -gt $asarTime) {
+        $needAsar = $true
+        break
+      }
+    }
+  }
+
+  if ($needAsar) {
+    if (-not (Test-Path -LiteralPath $asarCmd -PathType Leaf)) {
+      Write-Host "[hot-deploy] 缺少 asar CLI：$asarCmd，跳过主壳暂存" -ForegroundColor Yellow
+    } elseif (-not (Test-Path -LiteralPath $asarTarget -PathType Leaf)) {
+      Write-Host "[hot-deploy] 目标缺少 $asarTarget，跳过主壳暂存" -ForegroundColor Yellow
+    } else {
+      $asarStageDir = Join-Path $env:TEMP "lunac-asar-stage-$stamp"
+      $asarDistSource = Join-Path $repoRoot "app-electron\dist"
+      try {
+        if (Test-Path -LiteralPath $asarStageDir) {
+          Remove-Item -LiteralPath $asarStageDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $asarStageDir -Force | Out-Null
+        & $asarCmd extract $asarTarget $asarStageDir | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "asar extract 失败 (exit=$LASTEXITCODE)" }
+
+        # fresh dist 整体覆盖解包目录里的旧 dist：先删再拷，避免残留旧文件。
+        $stageDist = Join-Path $asarStageDir "dist"
+        if (Test-Path -LiteralPath $stageDist) {
+          Remove-Item -LiteralPath $stageDist -Recurse -Force
+        }
+        Copy-Item -LiteralPath $asarDistSource -Destination $stageDist -Recurse -Force
+
+        $asarTmp = "$asarStaging.tmp"
+        if (Test-Path -LiteralPath $asarTmp) {
+          Remove-Item -LiteralPath $asarTmp -Force
+        }
+        & $asarCmd pack $asarStageDir $asarTmp | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "asar pack 失败 (exit=$LASTEXITCODE)" }
+        Move-Item -LiteralPath $asarTmp -Destination $asarStaging -Force
+
+        $asarItem = Get-Item -LiteralPath $asarStaging
+        $asarHash = (Get-FileHash -LiteralPath $asarStaging -Algorithm SHA256).Hash.ToLowerInvariant()
+        $asarMeta = [ordered]@{
+          version = "v$stamp"
+          sha256  = $asarHash
+          builtAt = (Get-Date).ToString("o")
+        } | ConvertTo-Json
+        $asarMetaPath = Join-Path $resourcesDir "app.asar.staging.json"
+        $asarMetaTmp = "$asarMetaPath.tmp"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($asarMetaTmp, $asarMeta + "`n", $utf8NoBom)
+        Move-Item -LiteralPath $asarMetaTmp -Destination $asarMetaPath -Force
+
+        $summary.Add("主壳暂存 -> $asarStaging ($([math]::Round($asarItem.Length / 1MB, 2)) MB, sha256=$($asarHash.Substring(0, 12)))")
+      } catch {
+        Write-Host "[hot-deploy] 主壳暂存失败：$($_.Exception.Message)" -ForegroundColor Yellow
+      } finally {
+        if (Test-Path -LiteralPath $asarStageDir) {
+          Remove-Item -LiteralPath $asarStageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  }
 }
 
 # 外置脚本热推成功后同步「已热推」记录：源码目录带 .git 时把当前提交写进已安装

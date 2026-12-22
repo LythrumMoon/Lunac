@@ -7,9 +7,12 @@ import {
   HotUpdateCoordinator,
   MIN_DAEMON_BYTES,
   agentIsBusy,
+  appAsarStagingPath,
+  buildAppAsarSwapScript,
   daemonOldPath,
   daemonStagingInfoPath,
   daemonStagingPath,
+  hasPendingAppAsarStaging,
   hotRendererDir,
   hotRendererManifestPath,
   isSafeHotEntry,
@@ -655,5 +658,86 @@ describe("回滚闭环：替换失败自动恢复 .old 且原服务保持可用"
     expect(readMarker(daemonOldPath(current))).toBe("OLD-1");
     expect(service.running).toBe("NEW-3");
     expect(service.starts).toEqual(["BAD-1", "OLD-1", "NEW-3"]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 主壳（app.asar）staging 与重启换壳脚本                                       */
+/* -------------------------------------------------------------------------- */
+
+describe("hasPendingAppAsarStaging", () => {
+  it("appAsarStagingPath 落在 <root>\\resources 下", () => {
+    expect(appAsarStagingPath("D:\\Lunac")).toBe(path.join("D:\\Lunac", "resources", "app.asar.staging"));
+  });
+
+  it("缺失、过小（< 1 MB）都返回 false，真实文件 > 1 MB 才返回 true", () => {
+    const root = freshDir("asar-staging");
+    const staging = appAsarStagingPath(root);
+    // 目录都不存在：不能抛异常。
+    expect(hasPendingAppAsarStaging(root)).toBe(false);
+
+    fs.mkdirSync(path.dirname(staging), { recursive: true });
+    fs.writeFileSync(staging, Buffer.alloc(4096));
+    expect(hasPendingAppAsarStaging(root)).toBe(false);
+
+    // 恰好 1 MB 也不算（必须是严格大于）。
+    fs.writeFileSync(staging, Buffer.alloc(1024 * 1024));
+    expect(hasPendingAppAsarStaging(root)).toBe(false);
+
+    fs.writeFileSync(staging, Buffer.alloc(1024 * 1024 + 1));
+    expect(hasPendingAppAsarStaging(root)).toBe(true);
+  });
+
+  it("同名目录不会被当成待替换的主壳", () => {
+    const root = freshDir("asar-staging-dir");
+    fs.mkdirSync(appAsarStagingPath(root), { recursive: true });
+    expect(hasPendingAppAsarStaging(root)).toBe(false);
+  });
+});
+
+describe("buildAppAsarSwapScript", () => {
+  const lunacRoot = "C:\\Users\\张三\\AppData\\Local\\Programs\\Lunac O'Brien";
+  const exePath = `${lunacRoot}\\Lunac.exe`;
+  const script = buildAppAsarSwapScript({ lunacRoot, exePath, pid: 4321 });
+
+  it("等旧进程退出、备份 .old、替换 staging 并在失败时回滚", () => {
+    expect(script).toContain('$ErrorActionPreference = "Stop"');
+    expect(script).toContain("$targetPid = 4321");
+    expect(script).toContain("for ($i = 0; $i -lt 60; $i++) {");
+    expect(script).toContain("if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }");
+    expect(script).toContain("Start-Sleep -Milliseconds 250");
+    expect(script).toContain("app.asar.staging");
+    expect(script).toContain("app.asar.old");
+    expect(script).toContain('Copy-Item -LiteralPath $target -Destination $backup -Force');
+    expect(script).toContain('Move-Item -LiteralPath $staging -Destination $target -Force');
+    expect(script).toContain('Move-Item -LiteralPath $backup -Destination $target -Force');
+    expect(script).toContain("app.asar.staging.json");
+    expect(script).toContain("Start-Process -FilePath $exePath");
+    expect(script).toContain("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue");
+  });
+
+  it("换壳失败也必须重新拉起应用（重新拉起与自删在 finally 里）", () => {
+    const finallyAt = script.indexOf("} finally {");
+    expect(finallyAt).toBeGreaterThan(-1);
+    expect(script.indexOf("Start-Process -FilePath $exePath")).toBeGreaterThan(finallyAt);
+    expect(
+      script.indexOf("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue"),
+    ).toBeGreaterThan(finallyAt);
+    // 元数据只在换壳成功后清理：留在 else 分支里，而不是无条件删。
+    const metaAt = script.indexOf("app.asar.staging.json");
+    expect(script.indexOf("$swapped = $true")).toBeLessThan(script.indexOf("if (Test-Path -LiteralPath $meta)"));
+    expect(metaAt).toBeGreaterThan(-1);
+  });
+
+  it("生成的脚本里没有 JS 风格的行首 // 注释（PowerShell 5.1 会报错）", () => {
+    expect(script).not.toMatch(/^\s*\/\//m);
+  });
+
+  it("路径里的单引号被 PowerShell 单引号转义（含中文/空格）", () => {
+    // `O'Brien` -> `O''Brien`，中文与空格原样保留。
+    expect(script).toContain("'C:\\Users\\张三\\AppData\\Local\\Programs\\Lunac O''Brien'");
+    expect(script).toContain("'C:\\Users\\张三\\AppData\\Local\\Programs\\Lunac O''Brien\\Lunac.exe'");
+    // 未转义的单引号会提前结束字符串字面量：检查不出现落单的形式。
+    expect(script).not.toContain("O'Brien'");
   });
 });

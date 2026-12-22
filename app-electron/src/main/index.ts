@@ -17,7 +17,9 @@ import { CrashReporter, type CrashPayload } from "./crashes";
 import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
 import {
   HotUpdateCoordinator,
+  hasPendingAppAsarStaging,
   probeDaemonBusy,
+  spawnDetachedAppAsarSwapper,
   type HotUpdateStatus,
 } from "./hotUpdate";
 import { pluginScopeForWindowKind } from "../shared/crashScope";
@@ -1672,6 +1674,20 @@ async function bootstrap(): Promise<void> {
     }
     quitting = true;
     daemon?.stop();
+    // 有待替换的主壳（`resources\app.asar.staging`）时交给脱离父进程的换壳脚本：
+    // 它等本进程退出后原子替换 `app.asar` 再重新拉起。绝不能同时调 `app.relaunch()`，
+    // 否则会在换壳完成前把旧 `app.asar` 拉起来。
+    if (
+      hasPendingAppAsarStaging(root) &&
+      spawnDetachedAppAsarSwapper({
+        lunacRoot: root,
+        exePath: process.execPath,
+        pid: process.pid,
+      })
+    ) {
+      app.exit(0);
+      return true;
+    }
     app.relaunch();
     app.exit(0);
     return true;
