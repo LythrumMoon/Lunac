@@ -2006,10 +2006,6 @@ export function PreviewPanel({
                   sourceSessionId={sideChat.sourceSessionId}
                   sourceSessionTitle={sideChat.sourceSessionTitle}
                   onJumpToSource={sideChat.onJumpToSource}
-                  usageTokens={sideChat.usageTokens}
-                  contextLimit={sideChat.contextLimit}
-                  onOpenUsageSettings={sideChat.onOpenUsageSettings}
-                  onOpenContextTab={sideChat.onOpenContextTab ?? openContextTab}
                   pending={sideChatPending ?? sideChat.pending ?? null}
                   onPendingConsumed={() => {
                     setSideChatPending(null);

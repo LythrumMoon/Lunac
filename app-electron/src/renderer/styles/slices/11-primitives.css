@@ -248,10 +248,9 @@
   position: absolute;
   inset: 0;
   z-index: 2;
-  background: rgba(
-    var(--lunac-black-rgb),
-    calc(0.74 - 0.34 * var(--lunac-bg-opacity, 0.35))
-  );
+  /* Batch 15：蒙版与图片层同向随滑块走——滑块 0% 时蒙版为 0，露出 Layer 0 的
+     `var(--lunac-surface)` 原色；100% 时为 0.34。 */
+  background: rgba(var(--lunac-black-rgb), calc(0.34 * var(--lunac-bg-opacity, 0.35)));
   pointer-events: none;
 }
 

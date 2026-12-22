@@ -429,14 +429,21 @@ contextBridge.exposeInMainWorld("lunac", {
     at: number;
     width: number;
     height: number;
+    mode?: string;
   } | null> => ipcRenderer.invoke("lunac:screenshot-last-saved"),
   /** 新截屏已保存（覆层确认 / 全屏模式），工具箱刷新历史用。 */
   onScreenshotSaved: (
-    callback: (payload: { path: string; at: number; width: number; height: number }) => void,
+    callback: (payload: {
+      path: string;
+      at: number;
+      width: number;
+      height: number;
+      mode?: string;
+    }) => void,
   ): (() => void) => {
     const listener = (
       _event: IpcRendererEvent,
-      payload: { path: string; at: number; width: number; height: number },
+      payload: { path: string; at: number; width: number; height: number; mode?: string },
     ) => {
       if (payload && typeof payload.path === "string") {
         callback(payload);

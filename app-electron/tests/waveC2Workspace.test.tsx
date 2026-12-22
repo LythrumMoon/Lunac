@@ -73,12 +73,15 @@ describe("P4 side chat as a workspace tab", () => {
     render(
       <PreviewPanel projects={projects} storageKey={null} sideChat={sideChatBinding()} />,
     );
+    // Slice 2：空的 SideChatController 一开始不建 tab，靠「侧对话 → 面板」动作开出来。
+    fireEvent.click(pickPreviewAction("侧对话", "面板"));
     const tab = screen.getByRole("tab", { name: /侧对话/ });
     fireEvent.click(tab);
     expect(tab.getAttribute("aria-selected")).toBe("true");
     expect(screen.getByTestId("side-chat-drawer")).toBeTruthy();
     // Closing the tab falls back to the workspace, and the tab can come back.
-    fireEvent.click(within(tab).getByRole("button", { name: "关闭 侧对话" }));
+    // 新建会话的 tab 标题由会话名（「新侧对话」）驱动，关闭按钮跟着它走。
+    fireEvent.click(within(tab).getByRole("button", { name: /关闭.*侧对话/ }));
     expect(screen.queryByTestId("side-chat-drawer")).toBeNull();
     expect(screen.queryByRole("tab", { name: /侧对话/ })).toBeNull();
 

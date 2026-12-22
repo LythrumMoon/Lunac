@@ -7307,9 +7307,8 @@ mod windows_host {
                     // 下载本身是同步阻塞的：丢到 work 线程，本线程专职 400ms 报一次进度。
                     let work = std::thread::spawn(move || {
                         let plugins = crate::plugin_market::plugins_dir(&root);
-                        // 先登记索引请求（取不到索引也要继续：包已经在盘上、只缺依赖
-                        // 的情况（用户删过 gsv 目录）索引帮不上忙）。
-                        let _ = crate::plugin_market::fetch_index_with_config(&root);
+                        // 包已经在盘上、只缺依赖（用户删过 gsv 目录）：直接读本地清单下依赖，
+                        // 不再先拉远程索引，免得旧 WebView 的下载卡在取索引上。
                         crate::plugin_market::install_dependencies_for("pet", &plugins)
                     });
                     loop {

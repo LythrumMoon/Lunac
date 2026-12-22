@@ -324,6 +324,9 @@ fn params_round_trip_and_drop_broken_entries() {
         .is_file());
 
     // 坏 JSON ⇒ 空表（不 panic）。
+    // 单文件 `lunac.pet.json` 的 `pinnedParams` 是权威读源：不移掉的话坏 sidecar
+    // 根本轮不到，读回来的还是生效的旧条目。
+    let _ = std::fs::remove_file(dir.join("lunac.pet.json"));
     std::fs::write(dir.join("lunac-live2d").join(SIDECAR_PARAMS), "{{{").unwrap();
     assert!(read_params(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);

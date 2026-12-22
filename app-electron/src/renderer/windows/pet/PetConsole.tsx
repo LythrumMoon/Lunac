@@ -808,6 +808,8 @@ export function PetConsole({
   const [voiceError, setVoiceError] = useState("");
   // 本次下载是否已在后端快照里露过面（用来区分「还没开始」和「已经结束」）。
   const voiceSawProgress = useRef(false);
+  // 用户自己点了取消：收尾时不能再把「仍然没就绪」当成失败摆在脸上。
+  const voiceCancelledByUser = useRef(false);
   const live = useMarketInstallProgress(daemon);
   const [params, setParams] = useState<ParamRow[]>(() =>
     FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })),
@@ -948,6 +950,7 @@ export function PetConsole({
    */
   const installVoiceModel = () => {
     setVoiceError("");
+    voiceCancelledByUser.current = false;
     if (!daemon) {
       // 纯展示宿主（测试 / 预览）没有后端可下载：给一句实话，不放外链。
       setVoiceError("当前环境不能下载语音运行包");
@@ -1023,8 +1026,19 @@ export function PetConsole({
     let cancelled = false;
     petGet<PetStateResponse>("/api/pet/status")
       .then((payload) => {
-        if (!cancelled && mounted.current && payload?.voiceStatus) {
+        if (cancelled || !mounted.current) {
+          return;
+        }
+        if (payload?.voiceStatus) {
           setVoiceState(payload.voiceStatus);
+        }
+        // 依赖下载已经结束，但运行包仍未就绪：不许静静地回到按钮，说句实话
+        // （若已有更具体的后端报错，不覆盖它）。
+        if (payload?.voiceStatus?.assetsReady === false && !voiceCancelledByUser.current) {
+          setVoiceError(
+            (prev) =>
+              prev || "依赖下载已结束，但语音运行包仍未就绪，请检查目录或改用浏览器下载",
+          );
         }
       })
       .catch(() => undefined);
@@ -2141,7 +2155,9 @@ export function PetConsole({
                   <div className="lunac-dependency-card__desc">
                     {voiceDownloading
                       ? voiceProgress && voiceProgress.active
-                        ? "正在下载语音运行包，完成后即可启动语音服务"
+                        ? (voiceProgress.count ?? 0) > 1 && (voiceProgress.index ?? 0) > 0
+                          ? `正在下载第 ${voiceProgress.index}/${voiceProgress.count} 项，完成后即可启动语音服务`
+                          : "正在下载语音运行包，完成后即可启动语音服务"
                         : "正在连接下载源…"
                       : voiceError}
                   </div>
@@ -2157,6 +2173,7 @@ export function PetConsole({
                     onPauseChange={(next) => void live.setPaused(next)}
                     onCancel={() => {
                       void live.cancel();
+                      voiceCancelledByUser.current = true;
                       setVoiceDownloading(false);
                     }}
                   />

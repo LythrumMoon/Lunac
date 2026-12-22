@@ -548,7 +548,8 @@ export class DaemonClient {
     id?: string,
     signal?: AbortSignal,
   ): Promise<{ ok?: boolean; path?: string; id?: string }> {
-    return this.postJson("/api/core/launch", id ? { path, id } : { path }, signal);
+    // keepalive：收起/隐藏启动器窗口会把普通 fetch 掐断，启动请求必须活到发完。
+    return this.postJsonKeepalive("/api/core/launch", id ? { path, id } : { path }, signal);
   }
 
   coreWorkspace(signal?: AbortSignal): Promise<{ ok?: boolean; path?: string; locked?: boolean }> {

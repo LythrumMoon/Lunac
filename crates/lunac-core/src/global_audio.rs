@@ -1371,7 +1371,7 @@ fn bridge_loop(
     restart: Arc<AtomicBool>,
     telemetry: Arc<Telemetry>,
     ready: mpsc::Sender<Result<(), String>>,
-    root: PathBuf,
+    _root: PathBuf,
     cable_input_name: String,
 ) {
     let mut ready_sent = false;

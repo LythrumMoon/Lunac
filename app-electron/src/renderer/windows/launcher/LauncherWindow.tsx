@@ -922,7 +922,11 @@ export function LauncherWindow({
     }
     onActivateResult?.(result);
     // Item 3: plugin rows, app rows and file rows all dismiss the launcher.
-    if (result.kind === "plugin" || result.kind === "app" || result.kind === "file") {
+    // 宿主接管了隐藏时机（dispatch / launch 之后）时，这里不能再抢着收起。
+    if (
+      !onActivateResult &&
+      (result.kind === "plugin" || result.kind === "app" || result.kind === "file")
+    ) {
       leaveLauncher();
     }
   };
@@ -1323,10 +1327,12 @@ export function LauncherWindow({
                       }
                       onActivateResult?.(item);
                       // Item 3: click / double-click launch dismisses the launcher.
+                      // 宿主接管隐藏时机时（onActivateResult 已提供）不抢跑。
                       if (
-                        item.kind === "plugin" ||
-                        item.kind === "app" ||
-                        item.kind === "file"
+                        !onActivateResult &&
+                        (item.kind === "plugin" ||
+                          item.kind === "app" ||
+                          item.kind === "file")
                       ) {
                         leaveLauncher();
                       }

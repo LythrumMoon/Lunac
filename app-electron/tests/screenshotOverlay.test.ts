@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   MAX_CAPTURE_BYTES,
+  OVERLAY_BRIDGE_SENTINEL,
   OVERLAY_WINDOW_KIND,
   SCREENSHOT_DELAY_MS,
   ScreenshotOverlayController,
@@ -43,6 +44,33 @@ describe("screenshot overlay main-process module", () => {
     const preview = previewHtml(PNG_DATA_URL);
     expect(preview).toContain(PNG_DATA_URL);
     expect(preview).toContain("已复制到剪贴板");
+  });
+
+  it("BATCH15: falls back to a chunked console sentinel when the preload bridge is absent", () => {
+    const html = overlayHtml({ mode: "region", png: "AAAA" });
+    // 回传必须有一条不依赖 preload 桥的兜底通道。
+    expect(html).toContain(OVERLAY_BRIDGE_SENTINEL);
+    expect(html).toContain("__lunacShotCommit");
+    expect(html).toContain("__lunacShotCancel");
+    expect(html).toContain('type: "chunk"');
+  });
+
+  it("BATCH15: tags every saved payload with the screenshot mode", async () => {
+    const saved: Array<{ path: string; mode?: string }> = [];
+    const controller = new ScreenshotOverlayController({
+      root: "C:/tmp/root",
+      electron: {},
+      delayMs: SCREENSHOT_DELAY_MS,
+      previewMs: 0,
+      save: (_root, _data, _dir) => ({ ok: true, path: "C:/tmp/root/shot.png" }),
+      notify: (payload) => saved.push({ path: payload.path, mode: payload.mode }),
+    });
+    const result = await controller.persist(PNG_DATA_URL, 10, 10, "ModuleData/screenshot/", {
+      mode: "window",
+    });
+    expect(result?.mode).toBe("window");
+    expect(saved[0]?.mode).toBe("window");
+    controller.dispose();
   });
 
   it("fails gracefully when Electron is unavailable (no crash, plain error)", async () => {

@@ -642,7 +642,9 @@ function LauncherHost() {
         : item.id;
       if (item.id === "fixed:web-search") {
         if (item.path && client) {
-          client.coreLaunch(item.path, "web-home").catch(() => {});
+          client.coreLaunch(item.path, "web-home").catch((error: unknown) => {
+            console.error("[launcher] 启动失败", item.path, error);
+          });
           hideLauncherWindow();
         }
         return;
@@ -675,7 +677,9 @@ function LauncherHost() {
           .then(() => {
             loadRecency();
           })
-          .catch(() => {})
+          .catch((error: unknown) => {
+            console.error("[launcher] 启动失败", item.path, error);
+          })
           // Item 3: launching an app or opening a file dismisses the launcher.
           .finally(() => {
             hideLauncherWindow();
@@ -693,7 +697,9 @@ function LauncherHost() {
       }
       const slash = Math.max(target.lastIndexOf("\\"), target.lastIndexOf("/"));
       const directory = slash > 0 ? target.slice(0, slash) : target;
-      client.coreLaunch(directory).catch(() => {});
+      client.coreLaunch(directory).catch((error: unknown) => {
+        console.error("[launcher] 启动失败", directory, error);
+      });
     },
     [client],
   );
@@ -718,7 +724,9 @@ function LauncherHost() {
         .then(() => {
           loadRecency();
         })
-        .catch(() => {})
+        .catch((error: unknown) => {
+          console.error("[launcher] 启动失败", command, error);
+        })
         .finally(() => {
           hideLauncherWindow();
         });
