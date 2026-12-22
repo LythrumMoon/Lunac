@@ -49,6 +49,7 @@ import { CustomLaunchModal } from "./CustomLaunchModal";
 import {
   MAX_VISIBLE_ROWS,
   DETAIL_VISIBLE_ROWS,
+  RESULT_ROW_HEIGHT,
   ResultDetailPane,
   ResultList,
   filterLauncherResults,
@@ -59,6 +60,8 @@ import {
 
 export const LAUNCHER_WIDTH = 680;
 export const SEARCH_BAR_HEIGHT = 50;
+/** Batch 27：`.lunac-launcher-stage` 的 `padding-top`，用于估算结果区高度。 */
+export const LAUNCHER_STAGE_TOP_PADDING = 52;
 /** Item 2: matches `.lunac-launcher__split[data-detailed="true"]` height. */
 export const DETAIL_SPLIT_HEIGHT = 604;
 
@@ -104,6 +107,42 @@ export function hideLauncherWindow(target?: LauncherHideHost): void {
 type ShellIconResolver = (path: string) => Promise<string | null>;
 
 let daemonIconEndpoint: Promise<{ base: string; token: string } | null> | null = null;
+
+/**
+ * Batch 27：记住我们最后一次通过 `resizeLauncher` 推给主进程的视口尺寸。
+ * 用户的 OS 窗口边框一旦被拖动，`window.innerWidth/innerHeight` 就和这个值
+ * 对不上——组件据此判断「窗口是用户手动改大的」，不再把窗口弹回默认高度。
+ */
+let lastPushedLauncherSize: { width: number; height: number } | null = null;
+
+/** 测试用：清掉手动尺寸的记忆，回到「按内容测量」的初始状态。 */
+export function resetLauncherWindowSizeMemory(): void {
+  lastPushedLauncherSize = null;
+}
+
+function currentViewportHeight(): number {
+  const value = typeof window === "undefined" ? 0 : window.innerHeight;
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** 视口比「我们推过去的尺寸」高（或宽度变过）＝ 用户手动动过窗口边框。 */
+export function launcherWindowWasManuallyResized(viewport: { width: number; height: number }): boolean {
+  if (!lastPushedLauncherSize) {
+    return false;
+  }
+  const heightDiff = Math.abs(viewport.height - lastPushedLauncherSize.height);
+  const widthDiff = Math.abs(viewport.width - lastPushedLauncherSize.width);
+  // 1px 容差吸收 DPI 取整，避免把正常 push 误判成手动 resize。
+  return heightDiff > 1 || widthDiff > 1;
+}
+
+/** Batch 27：容器高度换算成「能完整显示几行结果」，最少保留紧凑的五行。 */
+export function launcherVisibleRowCapacity(resultsAreaHeight: number): number {
+  if (!Number.isFinite(resultsAreaHeight) || resultsAreaHeight <= 0) {
+    return MAX_VISIBLE_ROWS;
+  }
+  return Math.max(MAX_VISIBLE_ROWS, Math.floor(resultsAreaHeight / RESULT_ROW_HEIGHT));
+}
 
 function daemonIconBase(): Promise<{ base: string; token: string } | null> {
   if (daemonIconEndpoint) {
@@ -433,6 +472,11 @@ export interface LauncherWindowProps {
    */
   clearToken?: number;
   className?: string;
+  /**
+   * Batch 27：组件把「按容器高度算出来的可见行数」回传给宿主，
+   * WindowRouter 据此决定空查询要在 AI / 网页两行上面放几条历史项。
+   */
+  onVisibleRowsChange?: (rows: number) => void;
 }
 
 export type LauncherDetailScope =
@@ -490,6 +534,7 @@ export function LauncherWindow({
   settingsContent,
   clearToken = 0,
   className,
+  onVisibleRowsChange,
 }: LauncherWindowProps) {
   const [internalQuery, setInternalQuery] = useState(defaultQuery);
   const [internalSettings, setInternalSettings] = useState(defaultSettingsOpen);
@@ -515,6 +560,11 @@ export function LauncherWindow({
     () => themeStore.subscribe(() => setLauncherSizeState(themeStore.launcherSize)),
     [],
   );
+  // Batch 27：窗口被用户手动拉高/拉宽时不能再按内容高度把窗口弹回去。
+  // `pushedSizeRef` 记住我们最后一次通过 `resizeLauncher` 推过去的尺寸，
+  // 浏览器视口尺寸和它不一致就说明刚才是用户动过 OS 窗口边框。
+  // 这个值存在模块级，`ResizeObserver` 每次重新订阅都能继续沿用手动尺寸。
+  const [windowHeight, setWindowHeight] = useState(() => currentViewportHeight());
   // Batch 8（Memo-1）：主搜索要匹配随手便签，所以这里持有一份只读镜像。
   const [memos, setMemos] = useState<MemoEntry[]>([]);
   useEffect(() => {
@@ -637,8 +687,33 @@ export function LauncherWindow({
 
   const hasDrawer = !settingsOpen && attachedFiles.length > 0;
   const totalWidth = hasDrawer ? launcherWidth + 240 : launcherWidth;
-  // Item 2: detailed search pages by the 604px split, compact mode by five rows.
-  const pageRows = detailedSearch ? DETAIL_VISIBLE_ROWS : MAX_VISIBLE_ROWS;
+  // Batch 27：窗口视口高度一变就同步，用户手动拉高时结果区跟着变高。
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const sync = () => setWindowHeight(currentViewportHeight());
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, []);
+
+  const resultsScrollRef = useRef<HTMLDivElement | null>(null);
+  // Batch 27：可见行数 = 结果区实际高度 / 行高，默认高度下仍是紧凑五行。
+  const resultsAreaHeight = useMemo(() => {
+    const measured = resultsScrollRef.current?.clientHeight ?? 0;
+    if (measured > 0) {
+      return measured;
+    }
+    // jsdom / 首帧拿不到布局：用视口高度减掉搜索栏与 padding 估算。
+    return Math.max(0, windowHeight - SEARCH_BAR_HEIGHT - LAUNCHER_STAGE_TOP_PADDING);
+  }, [windowHeight, visibleResults.length, attachedFiles.length, detailedSearch, settingsOpen]);
+  const visibleCapacity = launcherVisibleRowCapacity(resultsAreaHeight);
+  useEffect(() => {
+    onVisibleRowsChange?.(visibleCapacity);
+  }, [onVisibleRowsChange, visibleCapacity]);
+  // Item 2: detailed search pages by the 604px split, compact mode by the
+  // measured row capacity (never below the compact five-row default).
+  const pageRows = detailedSearch ? DETAIL_VISIBLE_ROWS : visibleCapacity;
 
   useEffect(() => {
     const resize = (
@@ -649,6 +724,7 @@ export function LauncherWindow({
     }
     // Settings uses a fixed 580px height so switching categories never resizes the window.
     if (settingsOpen) {
+      lastPushedLauncherSize = { width: Math.max(launcherWidth, 920), height: 680 };
       void resize(680, Math.max(launcherWidth, 920));
       return;
     }
@@ -661,9 +737,19 @@ export function LauncherWindow({
       if (h <= 0) {
         return;
       }
+      // Batch 27：用户已经手动拉过 OS 窗口边框时，绝不能用内容高度把窗口弹回去。
+      if (
+        launcherWindowWasManuallyResized({
+          width: window.innerWidth,
+          height: window.innerHeight,
+        })
+      ) {
+        return;
+      }
       // Batch 6（Launcher-1）：「界面大小」里保存的高度直接决定窗口高度；
       // 还停在默认值时保持原来的「按内容测量」行为，紧凑列表不会被硬拉高。
       const height = launcherHeight === LAUNCHER_HEIGHT_DEFAULT ? h + 4 : launcherHeight;
+      lastPushedLauncherSize = { width: totalWidth, height };
       void resize(height, totalWidth);
     };
     pushSize();
@@ -1292,6 +1378,7 @@ export function LauncherWindow({
                 data-detailed={detailedSearch ? "true" : "false"}
               >
                 <div
+                  ref={resultsScrollRef}
                   className="lunac-launcher__results-scroll"
                   data-backdrop={hasBackdropPicture ? "picture" : "solid"}
                 >
@@ -1311,6 +1398,7 @@ export function LauncherWindow({
                     results={visibleResults}
                     selectedIndex={selected}
                     detailed={detailedSearch}
+                    maxRows={visibleCapacity}
                     onSelect={(index) => {
                       setSelected(index);
                       const result = visibleResults[index];

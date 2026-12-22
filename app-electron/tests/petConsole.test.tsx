@@ -311,4 +311,29 @@ describe("PetConsole", () => {
       )).toBe(true);
     });
   });
+
+  it("BATCH27: lists motions from the daemon's { ok, files } payload", async () => {
+    // `/api/pet/motions` 回的是 `pet::motion_files_json` 的 `{ ok, files: [...] }`，
+    // 不是 `{ motions: [...] }`；以前动作页永远停在「还没有动作」。
+    const getJson = vi.fn(async (route: string) => {
+      if (route === "/api/pet/motions") {
+        return {
+          ok: true,
+          files: [
+            { name: "lunac_charm_01_fan", path: "E:/m/lunac_charm_01_fan.motion3.json" },
+            { name: "lunac_idle_wide", path: "E:/m/lunac_idle_wide.motion3.json" },
+          ],
+        };
+      }
+      return {};
+    });
+    (window as unknown as { lunac?: unknown }).lunac = { getJson };
+    render(<PetConsole />);
+    fireEvent.click(screen.getByRole("tab", { name: "动作" }));
+    await vi.waitFor(() => {
+      expect(screen.getByLabelText("播放 lunac_charm_01_fan")).toBeTruthy();
+    });
+    expect(screen.queryByText("还没有动作")).toBeNull();
+    expect(screen.getByLabelText("播放 lunac_idle_wide")).toBeTruthy();
+  });
 });

@@ -326,16 +326,21 @@ export const FIXED_WEB_RESULT: LauncherResult = {
 };
 
 /**
- * Empty-query layout: top 4 are strictly the most recently opened items
+ * Empty-query layout: top rows are strictly the most recently opened items
  * (apps/files/commands the user actually opened), then the fixed AI and web
- * rows. Untouched system settings never enter the top 4; if recency has fewer
- * than 4 entries we fall back to indexed apps only.
+ * rows. Untouched system settings never enter those top rows; if recency has
+ * fewer entries we fall back to indexed apps only.
+ *
+ * Batch 27: `maxRecent` defaults to 4 (compact五行的历史行为)，窗口被拉高时
+ * 宿主可以传入更大的值，把 AI / 网页两行上面的空间填满。
  */
 export function buildEmptyQueryResults(
   recentIds: readonly string[],
   knownResults: readonly LauncherResult[],
   builtins: readonly LauncherResult[] = [],
+  maxRecent = 4,
 ): LauncherResult[] {
+  const rowLimit = Math.max(0, Math.floor(maxRecent));
   const known = new Map<string, LauncherResult>();
   for (const item of [...builtins, ...knownResults]) {
     known.set(item.id, item);
@@ -374,25 +379,25 @@ export function buildEmptyQueryResults(
     }
     resolved.push(item);
     seen.add(item.id);
-    if (resolved.length >= 4) {
+    if (resolved.length >= rowLimit) {
       break;
     }
   }
 
-  if (resolved.length < 4) {
+  if (resolved.length < rowLimit) {
     for (const app of knownResults) {
       if (app.kind !== "app" || seen.has(app.id)) {
         continue;
       }
       resolved.push(app);
       seen.add(app.id);
-      if (resolved.length >= 4) {
+      if (resolved.length >= rowLimit) {
         break;
       }
     }
   }
 
-  return [...resolved.slice(0, 4), ai, web];
+  return [...resolved.slice(0, rowLimit), ai, web];
 }
 
 export function moveSelection(index: number, delta: number, count: number): number {
@@ -428,6 +433,11 @@ export interface ResultListProps {
   emptyText?: string;
   /** Item 2: detailed search renders every row and scrolls the list itself. */
   detailed?: boolean;
+  /**
+   * Batch 27：紧凑模式下容器高度能完整显示的行数。窗口被用户拉高时可以
+   * 大于 `MAX_VISIBLE_ROWS`；detailed 模式忽略它（照旧渲染全部行）。
+   */
+  maxRows?: number;
 }
 
 export interface ResultIconProps {
@@ -839,8 +849,20 @@ export function ResultList({
   onLoadIcon,
   emptyText = "没有匹配结果",
   detailed = false,
+  maxRows,
 }: ResultListProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
+  // Batch 27：紧凑模式不再写死五行——容器能装几行（至少五行）就渲染几行，
+  // 窗口被用户拉高时多出来的结果不再被截断掉。
+  const rows = detailed
+    ? results
+    : results.slice(
+        0,
+        Math.max(
+          MAX_VISIBLE_ROWS,
+          Math.floor(maxRows !== undefined && Number.isFinite(maxRows) ? maxRows : 0),
+        ),
+      );
 
   // Item 2: keep the keyboard selection inside the detailed split viewport.
   useEffect(() => {
@@ -859,7 +881,7 @@ export function ResultList({
     } else if (bottom > node.scrollTop + node.clientHeight) {
       node.scrollTop = bottom - node.clientHeight;
     }
-  }, [selectedIndex, results.length, detailed]);
+  }, [selectedIndex, results.length, detailed, rows.length]);
 
   if (results.length === 0) {
     return <div className="lunac-launcher__empty">{emptyText}</div>;
@@ -872,7 +894,7 @@ export function ResultList({
       aria-label="搜索结果"
       data-detailed={detailed ? "true" : "false"}
     >
-      {results.map((result, index) => (
+      {rows.map((result, index) => (
         <div
           key={`${result.id}:${index}`}
           role="option"

@@ -101,6 +101,7 @@ import {
 } from "./launcher/LauncherWindow";
 import {
   buildEmptyQueryResults,
+  MAX_VISIBLE_ROWS,
   type LauncherResult,
 } from "./launcher/ResultList";
 import type { CustomLaunchEntry } from "./launcher/customLaunches";
@@ -318,6 +319,8 @@ function LauncherHost() {
   const [detailScope, setDetailScope] = useState<LauncherDetailScope>("all");
   const [detailedRefresh, setDetailedRefresh] = useState(0);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  /** Batch 27：LauncherWindow 按结果区高度回传的可见行数（默认紧凑五行）。 */
+  const [launcherVisibleRows, setLauncherVisibleRows] = useState(MAX_VISIBLE_ROWS);
   /** 模块 5：交接预填后清空搜索栏与附件条（递增令牌，按键传给 LauncherWindow）。 */
   const [clearToken, setClearToken] = useState(0);
   const iconCache = useRef(new Map<string, string | null>());
@@ -472,7 +475,13 @@ function LauncherHost() {
 
   const results = useMemo<LauncherResult[]>(() => {
     if (query.trim().length === 0) {
-      return buildEmptyQueryResults(recentIds, dynamicResults, BUILTIN_PLUGINS);
+      // Batch 27：窗口被拉高时，AI / 网页两行上面最多填满 `visibleRows - 2` 条。
+      return buildEmptyQueryResults(
+        recentIds,
+        dynamicResults,
+        BUILTIN_PLUGINS,
+        Math.max(4, launcherVisibleRows - 2),
+      );
     }
     let merged: LauncherResult[];
     if (detailedSearch) {
@@ -510,7 +519,15 @@ function LauncherHost() {
       merged = filterBriefSearchResults(dynamicResults, BUILTIN_PLUGINS);
     }
     return merged;
-  }, [detailScope, detailedSearch, dynamicResults, fileResults, query, recentIds]);
+  }, [
+    detailScope,
+    detailedSearch,
+    dynamicResults,
+    fileResults,
+    query,
+    recentIds,
+    launcherVisibleRows,
+  ]);
 
   const handleReadClipboard = useCallback(async () => {
     if (!client) {
@@ -766,6 +783,7 @@ function LauncherHost() {
         setDetailScope(scope);
       }}
       onRefreshDetailedSearch={() => setDetailedRefresh((count) => count + 1)}
+      onVisibleRowsChange={setLauncherVisibleRows}
       onOpenSettings={() => setSettingsOpen(true)}
       onOpenFile={(filePath) => {
         if (client && filePath) {

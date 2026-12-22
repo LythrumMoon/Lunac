@@ -93,7 +93,9 @@ fn yes_bool() -> bool {
 }
 
 fn default_github_url() -> String {
-    "https://github.com/LythrumMoon/lunac-plugins/releases".to_string()
+    // Batch 27：`lunac-plugins` 的 releases 里只有旧的 zipvoice 模型，
+    // 真正能直接用的 GPT-SoVITS 一体包在 GSV.CPP 的 windows 目录。
+    "https://huggingface.co/KakaruHayate/GSV.CPP/tree/main/windows".to_string()
 }
 
 fn default_hf_url() -> String {

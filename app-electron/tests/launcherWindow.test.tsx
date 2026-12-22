@@ -23,6 +23,8 @@ import {
   DETAIL_VISIBLE_ROWS,
   ICON_CACHE_LIMIT,
   MAX_VISIBLE_ROWS,
+  RESULT_ROW_HEIGHT,
+  buildEmptyQueryResults,
   clearLauncherIconCache,
   displayTitleWithoutExtension,
   fetchLauncherIcon,
@@ -32,6 +34,7 @@ import {
 } from "../src/renderer/windows/launcher/ResultList";
 import {
   buildLauncherIconUrl,
+  launcherVisibleRowCapacity,
   loadLauncherShellIcon,
   resetLauncherIconEndpoint,
 } from "../src/renderer/windows/launcher/LauncherWindow";
@@ -787,6 +790,39 @@ describe("Launcher detailed search result capacity", () => {
     expect(screen.getAllByRole("option")[DETAIL_VISIBLE_ROWS].getAttribute("data-selected")).toBe(
       "true",
     );
+  });
+
+  it("scales the visible row capacity with the container height", () => {
+    // Batch 27：紧凑模式下窗口被拉高就多显示几行，默认高度仍是五行。
+    expect(launcherVisibleRowCapacity(0)).toBe(MAX_VISIBLE_ROWS);
+    expect(launcherVisibleRowCapacity(RESULT_ROW_HEIGHT * 5)).toBe(5);
+    expect(launcherVisibleRowCapacity(RESULT_ROW_HEIGHT * 9 + 12)).toBe(9);
+  });
+
+  it("fills the taller window with recent rows above the pinned AI and web rows", () => {
+    const known: LauncherResult[] = Array.from({ length: 8 }, (_, index) => ({
+      id: `app:C:/apps/App${index}.exe`,
+      kind: "app" as const,
+      title: `App${index}`,
+      path: `C:/apps/App${index}.exe`,
+    }));
+    const rows = buildEmptyQueryResults(
+      known.map((item) => item.id),
+      known,
+      [],
+      6,
+    );
+    expect(rows).toHaveLength(8);
+    expect(rows.map((row) => row.title).slice(0, 6)).toEqual([
+      "App0",
+      "App1",
+      "App2",
+      "App3",
+      "App4",
+      "App5",
+    ]);
+    expect(rows[rows.length - 2].id).toBe("plugin:chat");
+    expect(rows[rows.length - 1].id).toBe("fixed:web-search");
   });
 });
 

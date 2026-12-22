@@ -2305,10 +2305,14 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-launcher__results {
-  /* Item 2: compact mode keeps the clean five-row cap; detailed search
-     overrides this variable instead of duplicating a hard-coded height. */
-  --lunac-launcher-results-max-height: calc(5 * 56px);
-  max-height: var(--lunac-launcher-results-max-height);
+  /* Batch 27：不再写死「五行封顶」。窗口被用户拉高时结果区填满剩余空间并
+     自己滚动；可见行数由 LauncherWindow 按容器高度动态计算，默认高度下
+     仍然只暴露紧凑的五行，观感不变。 */
+  --lunac-launcher-results-max-height: none;
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
   border: 0;
   border-top: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 0;

@@ -90,4 +90,76 @@ describe("screenshot overlay main-process module", () => {
   it("exposes a stable window kind for the preload commit bridge", () => {
     expect(OVERLAY_WINDOW_KIND).toBe("screenshot-overlay");
   });
+
+  it("BATCH27: accepts the Electron 33 (event, level, message) console sentinel", async () => {
+    // Electron 33.4.11 传 `(event, level: number, message, line, sourceId)`；
+    // 旧写法 `(event, details: { message })` 会把整条哨兵吞掉。
+    const listeners: Array<(...args: unknown[]) => void> = [];
+    const loaded: string[] = [];
+    const destroyed: string[] = [];
+    class FakeBrowserWindow {
+      webContents = {
+        on: (channel: string, listener: (...args: unknown[]) => void) => {
+          if (channel === "console-message") {
+            listeners.push(listener);
+          }
+        },
+        focus: () => {},
+      };
+      loadFile = (file: string) => {
+        loaded.push(file);
+        return Promise.resolve();
+      };
+      loadURL = (url: string) => {
+        loaded.push(url);
+        return Promise.resolve();
+      };
+      setAlwaysOnTop = () => {};
+      once = () => {};
+      on = () => {};
+      isDestroyed = () => false;
+      setBounds = () => {};
+      show = () => {};
+      focus = () => {};
+      destroy = () => destroyed.push("destroy");
+    }
+    const saved: string[] = [];
+    const controller = new ScreenshotOverlayController({
+      root: "C:/tmp/root",
+      electron: {
+        BrowserWindow: FakeBrowserWindow as unknown as never,
+        screen: {
+          getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+          getDisplayNearestPoint: () => ({
+            id: 1,
+            bounds: { x: 0, y: 0, width: 100, height: 100 },
+            scaleFactor: 1,
+          }),
+        },
+        desktopCapturer: {
+          getSources: async () => [
+            {
+              display_id: "1",
+              thumbnail: { toDataURL: () => PNG_DATA_URL },
+            },
+          ],
+        },
+      } as never,
+      delayMs: 0,
+      previewMs: 0,
+      save: (_root, _data, _dir) => ({ ok: true, path: "C:/tmp/root/shot.png" }),
+      notify: (payload) => saved.push(payload.path),
+    });
+    const started = await controller.start("region", "ModuleData/screenshot/");
+    expect(started.ok).toBe(true);
+    expect(loaded.length).toBe(1);
+    // 覆层页写到临时文件里，不再塞进一条巨长的 data: URL。
+    expect(loaded[0]).toContain("lunac-shot-overlay-");
+    expect(listeners.length).toBe(1);
+    // Electron 33 签名：level 是数字，message 在第三个参数。
+    listeners[0]({}, 1, `${OVERLAY_BRIDGE_SENTINEL}${JSON.stringify({ type: "cancel" })}`);
+    expect(destroyed.length).toBe(1);
+    expect(saved).toHaveLength(0);
+    controller.dispose();
+  });
 });

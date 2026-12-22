@@ -1548,10 +1548,29 @@ export function PetConsole({
       return;
     }
     let cancelled = false;
-    petGet<{ motions?: PetMotionEntry[] }>("/api/pet/motions")
+    // Batch 27：`/api/pet/motions` 回的是 `{ ok, files: [{ path, name }] }`
+    // （`pet::motion_files_json`），不是 `{ motions: [...] }`。以前只读 `motions`
+    // 字段，`Array.isArray(undefined)` 恒假，动作页永远停在「还没有动作」。
+    petGet<{ motions?: PetMotionEntry[]; files?: Array<{ path?: string; name?: string }> }>(
+      "/api/pet/motions",
+    )
       .then((payload) => {
-        if (!cancelled && mounted.current && Array.isArray(payload?.motions)) {
+        if (cancelled || !mounted.current) {
+          return;
+        }
+        if (Array.isArray(payload?.motions)) {
           setDaemonMotions(payload.motions);
+          return;
+        }
+        if (Array.isArray(payload?.files)) {
+          setDaemonMotions(
+            payload.files
+              .map((file) => ({
+                id: file.path ?? file.name ?? "",
+                name: file.name ?? file.path ?? "",
+              }))
+              .filter((entry) => entry.id.length > 0),
+          );
         }
       })
       .catch(() => undefined);
@@ -2324,6 +2343,10 @@ export function PetConsole({
                 <span className="lunac-pet-note">
                   缺少 gsv_server / .gguf（放入{" "}
                   {voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}）
+                </span>
+                {/* Batch 27：说清真实的包体与来源，免得用户照着旧地址找半天。 */}
+                <span className="lunac-pet-note">
+                  GSV.CPP 一体包约 3.16 GB，需可访问 HuggingFace 或配置代理
                 </span>
                 <button type="button" className="lunac-pet-btn" onClick={copyVoiceModelDir}>
                   复制目录

@@ -18,6 +18,8 @@
  * 推给渲染层。全程不碰系统截屏，也不依赖任何三方 npm 包。
  */
 
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /** 支持的截屏模式（与 `ScreenshotPane.tsx` 的 `ShotMode` 一致）。 */
@@ -143,6 +145,8 @@ export class ScreenshotOverlayController {
   private latest: ScreenshotSavedPayload | null = null;
   private overlayDir = "";
   private overlayMode: ScreenshotMode = "region";
+  /** Batch 27：覆层 HTML 的临时文件路径（关闭覆层时删除，不留在磁盘上）。 */
+  private overlayTempFile = "";
   /** console 哨兵分片重组用的状态（见 `handleOverlaySentinel`）。 */
   private chunkId = "";
   private chunks: string[] = [];
@@ -183,6 +187,22 @@ export class ScreenshotOverlayController {
     this.overlay = null;
     if (win && !win.isDestroyed()) {
       win.destroy();
+    }
+    // Batch 27：临时 HTML 文件跟着覆层一起清掉。
+    this.removeOverlayTempFile();
+  }
+
+  /** 删掉 `openOverlay` 写出的临时 HTML；缺失 / 被占用都不算错误。 */
+  private removeOverlayTempFile(): void {
+    const file = this.overlayTempFile;
+    this.overlayTempFile = "";
+    if (!file) {
+      return;
+    }
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // 临时文件删不掉不影响截屏主流程，忽略即可。
     }
   }
 
@@ -435,10 +455,20 @@ export class ScreenshotOverlayController {
      * 「复制 / 保存 PNG / OCR / 取消」就点了没反应。这里再挂一条 `console.log`
      * 哨兵通道：覆层页优先用 preload 桥，桥不在才走哨兵（见 overlayHtml）。
      */
-    win.webContents.on("console-message", (_event, details) => {
-      const text = (details as { message?: unknown } | undefined)?.message;
-      this.handleOverlaySentinel(typeof text === "string" ? text : "");
-    });
+    // Batch 27：Electron 33.4.11 传的是 `(event, level: number, message, line,
+    // sourceId)`，不再是 `(event, details: { message })`。两种签名都收。
+    win.webContents.on(
+      "console-message",
+      (_event: unknown, levelOrDetails: unknown, legacyMessage?: unknown) => {
+        const text =
+          typeof legacyMessage === "string"
+            ? legacyMessage
+            : typeof (levelOrDetails as { message?: unknown } | undefined)?.message === "string"
+              ? (levelOrDetails as { message: string }).message
+              : "";
+        this.handleOverlaySentinel(text);
+      },
+    );
     win.once("ready-to-show", () => {
       if (!win.isDestroyed()) {
         win.setBounds(bounds);
@@ -456,7 +486,28 @@ export class ScreenshotOverlayController {
     });
     const png = frame.dataUrl.slice(frame.dataUrl.indexOf(",") + 1);
     const html = overlayHtml({ mode, png });
-    void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    /**
+     * Batch 27：几 MB 的 `data:` URL 在 Electron 33 里会被截断，覆层页缺半截
+     * 图片直接白屏。改成写临时文件 + `loadFile`，关闭覆层时删掉（见
+     * `removeOverlayTempFile`）；测试桩没有 `loadFile` 时退回 `loadURL`。
+     */
+    const tmpHtml = path.join(
+      os.tmpdir(),
+      `lunac-shot-overlay-${process.pid}-${Date.now()}.html`,
+    );
+    try {
+      fs.writeFileSync(tmpHtml, html, "utf8");
+      this.overlayTempFile = tmpHtml;
+      if (typeof win.loadFile === "function") {
+        void win.loadFile(tmpHtml);
+      } else {
+        void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      }
+    } catch {
+      // 临时文件写不出来（或 loadFile 同步抛错）也不能让覆层开不了，直接退回
+      // data URL。已经落盘的文件路径要留着，`closeOverlay` 才能把它删掉。
+      void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    }
     this.overlay = win;
     this.overlayDir = saveDir ?? "";
     this.overlayMode = mode;
