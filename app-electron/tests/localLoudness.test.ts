@@ -78,37 +78,43 @@ describe("loudnessGain", () => {
     expect(loudnessGain("off", -8)).toBe(1);
   });
 
-  it("brings a quiet track up to the target and a loud one down", () => {
-    // 原始 -20 LUFS → 标准 -14 LUFS ⇒ +6 dB。
-    expect(loudnessGain("standard", -20)).toBeCloseTo(dbToLinear(6), 4);
-    // 原始 -9 LUFS → 标准 -14 LUFS ⇒ -5 dB。
-    expect(loudnessGain("standard", -9)).toBeCloseTo(dbToLinear(-5), 4);
-    // 响亮档整体比标准档高 3 dB，并且两者对同一首歌的相对响度不同。
-    expect(LOUDNESS_TARGETS.loud - LOUDNESS_TARGETS.standard).toBe(3);
-    expect(loudnessGain("loud", -20)).toBeGreaterThan(loudnessGain("standard", -20));
+  it("lifts a quiet track to the -11 LUFS target (Spotify Loud)", () => {
+    // M-2：默认目标从 -14 提到 -11 LUFS；原始 -20 LUFS ⇒ +9 dB。
+    expect(LOUDNESS_TARGETS.standard).toBe(-11);
+    expect(LOUDNESS_TARGETS.loud).toBe(-11);
+    expect(loudnessGain("standard", -20)).toBeCloseTo(dbToLinear(9), 4);
   });
 
-  it("clamps the compensation and ignores silent tracks", () => {
+  it("never cuts a track that already sits at or above -11 LUFS", () => {
+    // M-2 只抬弱不压强：-11 LUFS 之上不再往下砍增益（下限 1.0），峰值交给限幅器。
+    expect(loudnessGain("standard", -11)).toBeCloseTo(1, 6);
+    expect(loudnessGain("standard", -9)).toBeCloseTo(1, 6);
+    expect(loudnessGain("loud", 5)).toBeCloseTo(1, 6);
+    expect(loudnessGain("standard", -9)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("clamps the positive compensation at +16 dB and ignores silent tracks", () => {
+    // M-2：弱音最大正向补偿从 +12 dB（×4.0）放宽到 +16 dB（×6.3）。
+    expect(MAX_GAIN_DB).toBe(16);
     const capped = loudnessGain("standard", -60);
     expect(capped).toBeCloseTo(dbToLinear(MAX_GAIN_DB), 4);
-    const floored = loudnessGain("loud", 5);
-    expect(floored).toBeCloseTo(dbToLinear(-MAX_GAIN_DB), 4);
+    expect(capped).toBeCloseTo(6.3, 1);
     expect(loudnessGain("standard", -70)).toBe(1);
     expect(loudnessGain("standard", Number.NaN)).toBe(1);
   });
 
-  it("keeps two tracks of different loudness at the same output level", () => {
+  it("raises a quiet track to the target but leaves a loud one untouched", () => {
     const quiet = dbToLinear(-20) * loudnessGain("standard", -20);
-    const loud = dbToLinear(-9) * loudnessGain("standard", -9);
-    expect(linearToDb(quiet)).toBeCloseTo(-14, 4);
-    expect(linearToDb(loud)).toBeCloseTo(-14, 4);
+    expect(linearToDb(quiet)).toBeCloseTo(-11, 4);
+    // 本来就比 -11 响的现代曲目不降增益（只抬弱不压强）。
+    expect(linearToDb(dbToLinear(-9) * loudnessGain("standard", -9))).toBeCloseTo(-9, 4);
   });
 });
 
 describe("soft limiter", () => {
-  it("caps peaks at -1 dBTP", () => {
-    expect(LIMITER_CEILING_DB).toBe(-1);
-    expect(LIMITER_CEILING_LINEAR).toBeCloseTo(0.8913, 4);
+  it("caps peaks at -0.45 dBTP", () => {
+    expect(LIMITER_CEILING_DB).toBe(-0.45);
+    expect(LIMITER_CEILING_LINEAR).toBeCloseTo(0.95, 3);
     const curve = limiterCurve(257);
     for (const value of curve) {
       expect(Math.abs(value)).toBeLessThanOrEqual(LIMITER_CEILING_LINEAR + 1e-6);
@@ -131,7 +137,7 @@ describe("soft limiter", () => {
 describe("persistence", () => {
   it("round-trips the mode and falls back to standard for junk values", () => {
     const storage = memoryStorage();
-    // 自动响度平衡默认常开（-14 LUFS）：没存过偏好就是 standard，不再是 off。
+    // 自动响度平衡默认常开（-11 LUFS）：没存过偏好就是 standard，不再是 off。
     expect(readLoudnessMode(storage)).toBe("standard");
     writeLoudnessMode("loud", storage);
     expect(storage.getItem(LOUDNESS_STORAGE_KEY)).toBe("loud");

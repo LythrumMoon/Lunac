@@ -129,10 +129,10 @@ export const DEFAULT_PLAYBACK: PlaybackState = {
   path: "",
   title: "",
   positionMs: 0,
-  // 0.7 of the slider = unity gain on the non-linear curve
-  // (`lunac-core::player::slider_to_gain`, 2.0 × 0.7² ≈ 0.98), so a fresh install
-  // sounds exactly as loud as before while keeping headroom above it.
-  volume: 0.7,
+  // 0.56 of the slider = unity gain on the non-linear curve
+  // (`lunac-core::player::slider_to_gain`, 3.16 × 0.56² ≈ 0.99), so a fresh install
+  // sounds exactly as loud as before while 56%–100% is the loudness push region.
+  volume: 0.56,
   mode: "off",
   playing: false,
 };

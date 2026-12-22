@@ -50,8 +50,9 @@ fn default_state() -> Value {
             "title": "",
             "positionMs": 0,
             // 必须与 `lunac-core::player::DEFAULT_VOLUME` 一致：增益是
-            // `2.0 × 滑块²`，0.8 会得到 1.28 倍（过响），0.7 才是单位增益。
-            "volume": 0.7,
+            // `3.16 × 滑块²`，0.56 才是单位增益（`3.16 × 0.56² ≈ 0.99`），
+            // 往上 44% 是高响度推力区。
+            "volume": 0.56,
             "mode": "off",
             "playing": false
         }
@@ -417,16 +418,17 @@ fn player_response(raw: String) -> Response {
     }
 }
 
-/// Music-1：响度档位 → 前级增益（与用户音量滑块独立相乘）。
+/// Music-1/M-2：响度档位 → 前级增益（与用户音量滑块独立相乘）。
 ///
-/// 三档刻意拉开差距，且都在 `loudness_gain` 的合法范围内（`0.25..=3.0`）：
+/// 三档刻意拉开差距，且都在 `loudness_gain` 的合法范围内（`0.25..=6.3`）：
 ///   · `off`（关）= 1.0（原样，不加响度）；
-///   · `standard`（标准 / -14 LUFS）= 1.4；
+///   · `standard`（标准）= 1.0（只抬弱不压强：≥ -11 LUFS 的曲目不往下砍，
+///     真正增益由前端按实测 LUFS 算）；
 ///   · `loud`（响亮 / -11 LUFS）= 2.0。
 fn loudness_gain_for_mode(mode: &str) -> Option<f32> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "off" => Some(1.0),
-        "standard" => Some(1.4),
+        "standard" => Some(1.0),
         "loud" => Some(2.0),
         _ => None,
     }
@@ -695,8 +697,8 @@ mod tests {
     fn default_music_state_has_playback_and_spotify() {
         let state = default_state();
         assert_eq!(state["playback"]["playing"], false);
-        // 与 lunac_core::player::DEFAULT_VOLUME 同步：0.7 才是单位增益。
-        assert_eq!(state["playback"]["volume"], 0.7);
+        // 与 lunac_core::player::DEFAULT_VOLUME 同步：0.56 才是单位增益。
+        assert_eq!(state["playback"]["volume"], 0.56);
         assert_eq!(
             state["playback"]["volume"].as_f64().unwrap() as f32,
             lunac_core::player::default_volume()
@@ -959,11 +961,11 @@ mod tests {
     fn loudness_route_applies_gain_and_exposes_it_in_the_player_dto() {
         let root = temp_root("loudness");
         assert_eq!(loudness_gain_for_mode("off"), Some(1.0));
-        assert_eq!(loudness_gain_for_mode("standard"), Some(1.4));
+        assert_eq!(loudness_gain_for_mode("standard"), Some(1.0));
         assert_eq!(loudness_gain_for_mode("loud"), Some(2.0));
         assert_eq!(loudness_gain_for_mode("nope"), None);
 
-        // 按档位：响亮 > 标准 > 关。
+        // 按档位：响亮 > 标准 ≥ 关（M-2：标准档不再往下砍增益，只抬弱不压强）。
         let mut gains = Vec::new();
         for mode in ["off", "standard", "loud"] {
             let body = format!(r#"{{ "mode": "{mode}" }}"#);
@@ -976,13 +978,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("loudnessGain missing: {}", response.body));
             gains.push(gain);
         }
-        assert!(gains[0] < gains[1] && gains[1] < gains[2], "三档必须听得出差异：{gains:?}");
+        assert!(
+            gains[0] <= gains[1] && gains[1] <= gains[2] && gains[0] < gains[2],
+            "响亮档必须大于关档：{gains:?}"
+        );
 
         // 显式 gain：超过合法范围被夹紧，非法请求 400。
         let response = dispatch(&root, "POST", "loudness", "", br#"{ "gain": 9.0 }"#);
         assert_eq!(response.status, "200 OK", "{}", response.body);
         let value: Value = serde_json::from_str(&response.body).unwrap();
-        assert!(value["data"]["loudnessGain"].as_f64().unwrap() <= 3.0);
+        assert!(value["data"]["loudnessGain"].as_f64().unwrap() <= 6.31);
         let bad = dispatch(&root, "POST", "loudness", "", br#"{}"#);
         assert_eq!(bad.status, "400 Bad Request", "{}", bad.body);
         // 还原默认。

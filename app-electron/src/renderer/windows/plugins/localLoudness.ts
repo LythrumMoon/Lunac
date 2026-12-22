@@ -4,19 +4,19 @@
  * 只作用于本地播放层：不介入 Spotify 在线流，也不触碰调音页的 EQ / 空间音频
  * 配置。链路形状固定为
  *
- *   source → gain(增益归一) → compressor(软限幅 -1 dBTP) → destination
+ *   source → gain(增益归一) → compressor(软限幅 -0.45 dBTP) → destination
  *
  * 这里只放纯计算与持久化，Web Audio 节点由 `MusicWindow` 组装，因此本模块可以
  * 在 jsdom / node 环境里直接单测。
  */
 
-/** 响度归一档位：关 / 标准 -14 LUFS / 响亮 -11 LUFS。 */
+/** 响度归一档位：关 / 标准 -11 LUFS / 响亮（同一目标，更强的限幅推力）。 */
 export type LoudnessMode = "off" | "standard" | "loud";
 
-/** 各档位目标响度（LUFS）。`off` 只做透明旁路。 */
+/** 各档位目标响度（LUFS）。`off` 只做透明旁路；标准档对齐 Spotify Loud 的 `-11 LUFS`。 */
 export const LOUDNESS_TARGETS: Record<LoudnessMode, number> = {
   off: 0,
-  standard: -14,
+  standard: -11,
   loud: -11,
 };
 
@@ -31,7 +31,7 @@ export const LOUDNESS_MODES: ReadonlyArray<{ id: LoudnessMode; label: string }> 
 export const LOUDNESS_STORAGE_KEY = "lunac.music.loudness";
 
 /**
- * 自动响度平衡的默认档位：Spotify 式的 `-14 LUFS`。
+ * 自动响度平衡的默认档位：Spotify Loud 式的 `-11 LUFS`（只抬弱不压强）。
  *
  * 底栏上的 关 / 标准 / 响亮 三档按钮已经撤掉（只留静音 + 单音量滑块），响度
  * 平衡默认常开，很小声的文件在 100% 音量下也能听清。
@@ -41,14 +41,14 @@ export const DEFAULT_LOUDNESS_MODE: LoudnessMode = "standard";
 /** 曲目响度缓存的持久化键。 */
 export const LOUDNESS_CACHE_KEY = "lunac.music.loudness.cache";
 
-/** 软限幅上限：-1 dBTP，换算成线性幅度（≈0.8913）。 */
-export const LIMITER_CEILING_DB = -1;
+/** 软限幅上限：-0.45 dBTP（与 `player.rs` 的 `0.95` 上顶同步）。 */
+export const LIMITER_CEILING_DB = -0.45;
 
 /** 线性幅度上限，DynamicsCompressorNode 的峰值目标。 */
 export const LIMITER_CEILING_LINEAR = dbToLinear(LIMITER_CEILING_DB);
 
-/** 增益归一的最大补偿幅度，避免把极安静的曲目推到噪声底。 */
-export const MAX_GAIN_DB = 12;
+/** 增益归一的最大正向补偿幅度（`+16 dB` ≈ ×6.3），避免把极安静的曲目推到噪声底。 */
+export const MAX_GAIN_DB = 16;
 
 /** 每次切歌增益过渡时长（毫秒）。 */
 export const GAIN_RAMP_MS = 30;
@@ -148,7 +148,10 @@ export function estimateLufs(channels: readonly (ArrayLike<number> | undefined)[
  * 目标响度下的线性增益。
  *
  * `off` 返回 1（完全旁路）；未知响度（-70 及以下，等价静音或解不出数据）也
- * 返回 1，宁可不补偿也不要把噪声抬起来。补偿量上限 ±`MAX_GAIN_DB`。
+ * 返回 1，宁可不补偿也不要把噪声抬起来。
+ *
+ * **只抬弱不压强**：已在目标（-11 LUFS）之上的现代曲目不再往下砍增益，下限保持
+ * `1.0`，峰值交给后级限幅器；弱音最多正向补偿 `MAX_GAIN_DB`（现 `+16 dB`）。
  */
 export function loudnessGain(mode: LoudnessMode, measuredLufs: number): number {
   if (mode === "off") {
@@ -158,13 +161,14 @@ export function loudnessGain(mode: LoudnessMode, measuredLufs: number): number {
     return 1;
   }
   const target = LOUDNESS_TARGETS[mode];
-  const delta = Math.max(-MAX_GAIN_DB, Math.min(MAX_GAIN_DB, target - measuredLufs));
+  // 负向不砍（下限 0 dB ⇒ 增益 ≥ 1.0），正向最多 +MAX_GAIN_DB。
+  const delta = Math.min(MAX_GAIN_DB, Math.max(0, target - measuredLufs));
   return dbToLinear(delta);
 }
 
 /**
  * 软限幅器参数：4:1 压缩 + 快攻击慢释放，膝点压在目标响度上方一点。
- * 峰值由 `LIMITER_CEILING_LINEAR`（-1 dBTP）兜住，绝不削波。
+ * 峰值由 `LIMITER_CEILING_LINEAR`（-0.45 dBTP）兜住，绝不削波。
  */
 export function limiterSettings(mode: LoudnessMode): {
   thresholdDb: number;
@@ -185,7 +189,7 @@ export function limiterSettings(mode: LoudnessMode): {
 
 /**
  * 本地播放链路：`createLoudnessLeveller()` 建 `GainNode + DynamicsCompressorNode`
- * + 一颗 -1 dBTP 软限幅 WaveShaper。任何一步失败都不影响本地播放本身，只是响度
+ * + 一颗 -0.45 dBTP 软限幅 WaveShaper。任何一步失败都不影响本地播放本身，只是响度
  * 统一回落到透明增益。
  */
 export interface LoudnessLeveller {
@@ -209,7 +213,7 @@ export function createLoudnessLeveller(
   limiter.ratio.value = settings.ratio;
   limiter.attack.value = settings.attackSec;
   limiter.release.value = settings.releaseSec;
-  // 峰值永不越过 -1 dBTP：compressor 负责主压缩，WaveShaper 只兜底。
+  // 峰值永不越过 -0.45 dBTP：compressor 负责主压缩，WaveShaper 只兜底。
   const ceiling = context.createWaveShaper();
   ceiling.curve = limiterCurve() as Float32Array<ArrayBuffer>;
   ceiling.oversample = "2x";
@@ -237,7 +241,7 @@ export function createLoudnessLeveller(
   };
 }
 
-/** -1 dBTP 软限幅曲线（tanh 形状），把越过上限的采样压回限幅值。 */
+/** -0.45 dBTP 软限幅曲线（tanh 形状），把越过上限的采样压回限幅值。 */
 export function limiterCurve(samples = 1024): Float32Array {
   const curve = new Float32Array(samples);
   const ceiling = LIMITER_CEILING_LINEAR;

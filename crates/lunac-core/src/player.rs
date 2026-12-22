@@ -33,27 +33,32 @@ use crate::tuning::{self, TuningShared};
 /// **这是「音量条位置」不是线性增益**：界面给的 0–1 经 [`slider_to_gain`] 换成真正的
 /// 放大倍数。线性映射听感是「小档不觉得变、大档一步炸」，所以改成幂曲线。
 ///
-/// 0.7 是刻意的：`2.0 × 0.7² = 0.98`，默认仍是单位增益（不改变老用户的听感），
-/// 往上那 30% 才是新增的、能追平 Spotify 响度的增益区间。
-const DEFAULT_VOLUME: f32 = 0.7;
+/// 0.56 是刻意的：`3.16 × 0.56² ≈ 0.99`，默认仍是单位增益（不改变老用户的听感），
+/// 往上那 44% 全部是高响度推力区（`+10 dB` 满档）。
+const DEFAULT_VOLUME: f32 = 0.56;
 const DEFAULT_VOLUME_BITS: u32 = DEFAULT_VOLUME.to_bits();
 /// 音量条的感知曲线指数：档位 `t` → 增益 `t.powf(2.0)`（每档 ≈ 二次增长）。
 const VOLUME_CURVE_EXPONENT: f32 = 2.0;
-/// 满档放大倍数。本地文件普遍比 Spotify 归一化 + 限幅后的响度低 3–6dB，
-/// 所以满档给 +6dB（×2.0）才能追平；超过 1.0 的部分由 [`soft_limit`] 压住，不硬削波。
-const VOLUME_MAX_GAIN: f32 = 2.0;
+/// 满档放大倍数。对齐 Spotify Loud 档（`-11 LUFS`）后本地文件还要再追 10dB，
+/// 所以满档给 +10dB（×3.16）；超过膝点的部分由 [`LimitState`] 包络限幅压住，不硬削波。
+const VOLUME_MAX_GAIN: f32 = 3.16;
 /// `.webm` 抽出来的音轨缓存保留份数。
 const WEBM_AUDIO_KEEP: usize = 20;
 
 /// 音乐响度前级增益的出厂值（`1.0` = 不额外提噪）。
 const DEFAULT_LOUDNESS_GAIN: f32 = 1.0;
 const DEFAULT_LOUDNESS_GAIN_BITS: u32 = DEFAULT_LOUDNESS_GAIN.to_bits();
-/// 响度前级增益的允许范围（`-12 dB` … `+12 dB`）：+12 dB 上限让原本很小声的素材
+/// 响度前级增益的允许范围（`-12 dB` … `+16 dB`）：+16 dB（×6.3）上限让原本很小声的素材
 /// 在 100% 音量下也能听清；再大只会把素材全部推进限幅器。
 const LOUDNESS_GAIN_MIN: f32 = 0.25;
-const LOUDNESS_GAIN_MAX: f32 = 4.0;
-/// `-1 dBTP` 项（`10^(-1/20) = 0.89125`）：软限幅的上顶，绝不超出这个峰值。
-const SOFT_LIMIT_CEILING: f32 = 0.89125;
+const LOUDNESS_GAIN_MAX: f32 = 6.3;
+/// `-0.45 dBTP` 项（`10^(-0.45/20) ≈ 0.95`）：限幅器的上顶，绝不超出这个峰值。
+const SOFT_LIMIT_CEILING: f32 = 0.95;
+/// 限幅膝点（`-1.4 dB`）：≤ 它的样本原样线性通过，零染色、全通透。
+const LIMIT_KNEE: f32 = 0.85;
+/// 包络限幅器的攻击 / 释放时间常数（毫秒）：3–5ms 抓住瞬态、80–120ms 平滑回落。
+const LIMIT_ATTACK_MS: f32 = 4.0;
+const LIMIT_RELEASE_MS: f32 = 100.0;
 
 /// 音量条档位（0–1）→ 线性增益。非线性：听感提升均匀，满档 = [`VOLUME_MAX_GAIN`]。
 pub fn slider_to_gain(slider: f32) -> f32 {
@@ -68,6 +73,25 @@ pub fn slider_to_gain(slider: f32) -> f32 {
 /// 首启拿到的仍是旧的 0.8（增益 1.28 倍，明显偏响）。
 pub fn default_volume() -> f32 {
     DEFAULT_VOLUME
+}
+
+/// M-1：「跟随调音 EQ」开关的落盘位置（`config/music/music.json` 的
+/// `follow_tuning_eq`，**默认 false**）。
+///
+/// 未配置 / 读不出来 / 解析失败都算 `false`（直通），因为默认必须解耦。
+fn follow_tuning_eq_enabled(root: &Path) -> bool {
+    let path = crate::paths::config_read_path(root, "music", "music.json");
+    let configured = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("follow_tuning_eq").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    if !configured {
+        return false;
+    }
+    // 全局 DSP 模式开着时强制旁路内嵌链：否则同一段音乐会被内嵌链 +
+    // 虚拟声卡全局链连砍两刀（双重 DSP）。
+    !crate::global_audio::is_global_mode_configured(root)
 }
 
 /// 响度前级增益（`0.25..=4.0`，原子量存位模式）。与用户音量滑块**独立相乘**。
@@ -98,30 +122,91 @@ pub fn gain_to_slider(gain: f32) -> f32 {
         .min(1.0)
 }
 
-/// 软限幅：±0.7 以内原样通过，超过的余量用 `tanh` 压到 1.0 以下。
+/// 透明包络峰值限幅器的**瞬时**增益（膝点 [`LIMIT_KNEE`] → 顶 [`SOFT_LIMIT_CEILING`]）。
 ///
-/// 满档 ×2.0 的增益会把本来就接近满量程的素材推过 0dBFS；硬削波是刺耳失真，
-/// 这里换成平滑压缩 —— 听感是「更响但不破」。
+/// ±0.85（`-1.4 dB`）以内原样通过 —— 绝大多数素材的正文都在这条线以下，听感零染色；
+/// 越过膝点的峰值按比例压回去，`mapped.abs()` 永远不会超过 [`SOFT_LIMIT_CEILING`]。
 fn soft_limit(sample: f32) -> f32 {
-    const KNEE: f32 = 0.7;
     let magnitude = sample.abs();
-    if magnitude <= KNEE {
+    if magnitude <= LIMIT_KNEE {
         return sample;
     }
-    // 上顶钉在 -1 dBTP（[`SOFT_LIMIT_CEILING`]）：满档 ×2 与响度前级叠加后
-    // 再大的峰值也不会越过这个门限，听感上「更响但不爆」。
-    let over = (magnitude - KNEE) / (SOFT_LIMIT_CEILING - KNEE);
-    let mapped = KNEE + (SOFT_LIMIT_CEILING - KNEE) * over.tanh();
+    let over = (magnitude - LIMIT_KNEE) / (SOFT_LIMIT_CEILING - LIMIT_KNEE);
+    let mapped = LIMIT_KNEE + (SOFT_LIMIT_CEILING - LIMIT_KNEE) * over.tanh();
     mapped.copysign(sample)
 }
 
-/// 纯函数：把一个样本按 `volume_gain × loudness_gain` 放大后做 -1 dBTP 软限幅。
+/// 轻量包络峰值限幅器（单样本状态）：把瞬时 `tanh` 换成「攻击 4ms / 释放 100ms」
+/// 的增益包络，满档 ×3.16 时不硬削波、也不会像纯瞬时那样把峰值切成毛刺。
 ///
-/// 小信号（乘完仍 ≤ 0.7）原样线性放大，大信号被 tanh 软膝压回 [`SOFT_LIMIT_CEILING`]
-/// 以内 —— 这是「关 / 标准 / 响亮」能听出差别又不削波的根据。
+/// 系数按**采样率**现算（`exp(-1 / (τ · fs))`）：44.1k / 48k / 96k 的时间常数一致。
+struct LimitState {
+    /// 当前生效的线性增益（`1.0` = 不压）。
+    gain: f32,
+    attack: f32,
+    release: f32,
+    rate: u32,
+}
+
+impl LimitState {
+    fn new(rate: u32) -> Self {
+        let rate = rate.max(1);
+        let fs = rate as f32;
+        Self {
+            gain: 1.0,
+            attack: (-1.0 / (LIMIT_ATTACK_MS / 1000.0 * fs)).exp(),
+            release: (-1.0 / (LIMIT_RELEASE_MS / 1000.0 * fs)).exp(),
+            rate,
+        }
+    }
+
+    /// 采样率变了就重算系数（同一台播放器可能换曲时换采样率）。
+    fn ensure_rate(&mut self, rate: u32) {
+        if rate.max(1) != self.rate {
+            *self = Self::new(rate);
+        }
+    }
+
+    /// 喂一个已乘完增益的样本，得到限幅后的样本（绝不超出 [`SOFT_LIMIT_CEILING`]）。
+    fn process(&mut self, sample: f32) -> f32 {
+        let magnitude = sample.abs();
+        // 目标增益：膝点以内 1.0（完全直通），越过膝点的按膝点曲线反算。
+        let target = if magnitude <= LIMIT_KNEE {
+            1.0
+        } else {
+            soft_limit(magnitude) / magnitude
+        };
+        // 压得更狠就走攻击（快），放回去走释放（慢）—— 包络只平滑、不产生过冲。
+        let coefficient = if target < self.gain {
+            self.attack
+        } else {
+            self.release
+        };
+        self.gain = target + (self.gain - target) * coefficient;
+        if self.gain > 1.0 {
+            self.gain = 1.0;
+        }
+        // 保险丝：包络之后仍钉死上顶，任何瞬态都不可能越过 -0.45 dBTP。
+        let limited = sample * self.gain;
+        if limited.abs() > SOFT_LIMIT_CEILING {
+            soft_limit(limited)
+        } else {
+            limited
+        }
+    }
+
+    fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+}
+
+/// 纯函数（无状态瞬时版）：把一个样本按 `volume_gain × loudness_gain` 放大后做限幅。
+///
+/// 小信号（乘完仍 ≤ [`LIMIT_KNEE`]）原样线性放大，大信号被软膝压回
+/// [`SOFT_LIMIT_CEILING`] 以内 —— 单测与「无状态」调用点用它；真播放走 [`LimitState`]。
 pub fn apply_loudness_gain(sample: f32, volume_gain: f32, loudness_gain: f32) -> f32 {
     let gained = sample * volume_gain * loudness_gain;
-    if gained.abs() <= 0.7 {
+    if gained.abs() <= LIMIT_KNEE {
         gained
     } else {
         soft_limit(gained)
@@ -486,14 +571,26 @@ impl<S: Source> Source for TuningSource<S> {
 
 // ── 播放 ──────────────────────────────────────────────────────────────
 
-/// 音量档位 × 响度前级增益 → -1 dBTP 软限幅。**套在调音链之后**（用户音量不该
-/// 改动调音链的测量口径），所以增益自己写一层 `Source`，不用 `Player::set_volume`
-///（那个是纯乘、满档 ×2.0 会硬削波）。
+/// 响度 / 限幅阶段（M-1 的 `MusicLoudnessStage`）：音量档位 × 响度前级增益 →
+/// 透明包络限幅。**套在输出链最末端**，用户音量不改调音链的测量口径，所以增益
+/// 自己写一层 `Source`，不用 `Player::set_volume`（那个是纯乘，满档会硬削波）。
 ///
-/// Music-1：`volume`（0.0..=1.0 滑块）与 `loudness_gain`（0.25..=4.0）独立相乘，
-/// 后者不再被 `min(1.0)` 砍平。每个样本重读两个原子量 ⇒ 改响度即时生效。
+/// Music-1/M-3：`volume`（0.0..=1.0 滑块，二次曲线，满档 ×3.16 = +10dB）与
+/// `loudness_gain`（0.25..=6.3，对应 -12dB…+16dB）独立相乘；每个样本重读两个
+/// 原子量 ⇒ 改音量 / 响度即时生效，不用重建播放链路。
 struct SoftLimitSource<S: Source> {
     inner: S,
+    limiter: LimitState,
+}
+
+impl<S: Source> SoftLimitSource<S> {
+    fn new(inner: S) -> Self {
+        let rate = inner.sample_rate().get();
+        Self {
+            inner,
+            limiter: LimitState::new(rate),
+        }
+    }
 }
 
 impl<S: Source> Iterator for SoftLimitSource<S> {
@@ -501,8 +598,10 @@ impl<S: Source> Iterator for SoftLimitSource<S> {
 
     fn next(&mut self) -> Option<Sample> {
         let sample = self.inner.next()?;
+        self.limiter.ensure_rate(self.inner.sample_rate().get());
         // 每次取样都读一次档位：改音量立刻生效，不用重建播放链路。
-        Some(apply_loudness_gain(sample as f32, gain(), loudness_gain()) as Sample)
+        let gained = sample as f32 * gain() * loudness_gain();
+        Some(self.limiter.process(gained) as Sample)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -528,6 +627,8 @@ impl<S: Source> Source for SoftLimitSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        // 跳转后包络状态作废（否则上一处的压缩量会拖到新位置）。
+        self.limiter.reset();
         self.inner.try_seek(pos)
     }
 }
@@ -552,8 +653,16 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
             format!("解不开 {}：{e}", requested.display())
         }
     })?;
-    // 调音状态要在**拿 SESSION 锁之前**取：首次访问会读盘，别把读盘塞进临界区。
-    let tuning_shared = tuning::shared_handle(root);
+    // M-1：本地音乐默认走独立直通输出链 `Decoder → MusicLoudnessStage → Output`，
+    // 不再默认串联内嵌 `TuningSource`（否则全局 DSP 模式下会被内嵌链 + 虚拟声卡
+    // 全局链连砍两刀，调音页的负 `PREAMP` 也会把音乐插件的最大响度拉下去）。
+    // 只有显式开了「跟随调音 EQ」且没开全局 DSP 时才挂内嵌链。
+    let follow_tuning = follow_tuning_eq_enabled(root);
+    let tuning_shared = if follow_tuning {
+        Some(tuning::shared_handle(root))
+    } else {
+        None
+    };
 
     let mut guard = SESSION.lock().map_err(|e| e.to_string())?;
     // 设备沿用上一首的（没有才开新的）；Player 换一条新的 ⇒ 旧的那首被 drop 掉。
@@ -568,10 +677,18 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
         }
     };
     let player = rodio::Player::connect_new(sink.mixer());
-    // 音量交给 `SoftLimitSource`（非线性 + 响度前级 + 软限幅）；`Player::set_volume` 保持 1.0 直通。
-    player.append(SoftLimitSource {
-        inner: TuningSource::new(decoder, tuning_shared, root.to_path_buf()),
-    });
+    // 音量交给 `SoftLimitSource`（非线性 + 响度前级 + 包络限幅）；`Player::set_volume` 保持 1.0 直通。
+    match tuning_shared {
+        Some(shared) => {
+            player.append(SoftLimitSource::new(TuningSource::new(
+                decoder,
+                shared,
+                root.to_path_buf(),
+            )));
+        }
+        // 默认直通：解码器直接进响度/限幅层，不碰调音分页的任何配置。
+        None => player.append(SoftLimitSource::new(decoder)),
+    }
     if !autoplay {
         player.pause();
     }
@@ -866,11 +983,14 @@ mod tests {
 
     #[test]
     fn volume_slider_is_non_linear_and_reaches_the_gain_ceiling() {
-        // 满档 = +6dB，正是「追平 Spotify 响度」的那个上限
+        // M-3：满档 = +10dB（×3.16），对齐 Spotify Loud 后的推力上限
         assert!((slider_to_gain(1.0) - VOLUME_MAX_GAIN).abs() < 1e-6);
-        assert!((slider_to_gain(1.0) - 2.0).abs() < 1e-6);
-        // 半档只有满档增益的四分之一 —— 线性映射会是 0.5，那是「小档听不出变化」的来源
-        assert!((slider_to_gain(0.5) - 0.5).abs() < 1e-6);
+        assert!((slider_to_gain(1.0) - 3.16).abs() < 1e-6);
+        // 出厂档位仍是 0 dB：3.16 × 0.56² ≈ 0.99
+        let default_gain = slider_to_gain(DEFAULT_VOLUME);
+        assert!((default_gain - 1.0).abs() < 0.02, "出厂档位应为单位增益：{default_gain}");
+        // 半档增益 = 3.16 × 0.25 = 0.79（二次曲线）
+        assert!((slider_to_gain(0.5) - 0.79).abs() < 1e-4);
         // 单调不减
         let mut previous = -1.0;
         for step in 0..=100 {
@@ -897,35 +1017,35 @@ mod tests {
     #[test]
     fn soft_limit_never_exceeds_full_scale_and_keeps_quiet_samples() {
         // 静音段原样通过（不能在安静段落加失真）
-        for sample in [-0.5f32, -0.1, 0.0, 0.25, 0.7] {
+        for sample in [-0.85f32, -0.5, -0.1, 0.0, 0.25, 0.7, 0.85] {
             assert!((soft_limit(sample) - sample).abs() < 1e-6, "sample {sample}");
         }
-        // 满档 ×2 的尖峰被压回来，且仍有动态（不是硬削成一条直线）
+        // 满档高增益的尖峰被压回来，且仍有动态（不是硬削成一条直线）
         let hot = (soft_limit(1.0) as f32).abs();
         let hotter = (soft_limit(2.0) as f32).abs();
-        assert!(hot < 1.0, "soft_limit(1.0) = {hot}");
-        assert!(hotter < 1.0 && hotter > hot, "{hot} < {hotter} < 1.0");
+        assert!(hot > LIMIT_KNEE, "soft_limit(1.0) = {hot}");
+        assert!(hotter <= SOFT_LIMIT_CEILING && hotter > hot, "{hot} < {hotter} <= 0.95");
         // 符号不能丢，否则左右声道相位/静音检测会坏
         assert!(soft_limit(-1.5) < 0.0);
     }
 
-    /// Music-1：`gain = 2.0` 时小信号真实放大 2 倍，大信号被平滑限幅在 0.892 之内。
+    /// Music-1/M-3：`gain = 2.0` 时小信号真实放大 2 倍，大信号被平滑限幅在 0.95 之内。
     #[test]
     fn soft_limit_source_scales_quiet_samples_and_clamps_hot_ones() {
         let _serial = LOUDNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // 小信号（0.1 × 2 = 0.2，仍在 0.7 膝点内）⇒ 真正的 2 倍放大。
+        // 小信号（0.1 × 2 = 0.2，仍在 0.85 膝点内）⇒ 真正的 2 倍放大。
         let quiet = apply_loudness_gain(0.1, 1.0, 2.0);
         assert!((quiet - 0.2).abs() < 1e-6, "小信号必须真放大 2 倍，得到 {quiet}");
 
-        // 大信号：0.6 × 2 = 1.2 ⇒ 被软限幅压在 -1 dBTP 以下。
+        // 大信号：0.6 × 2 = 1.2 ⇒ 被软限幅压在 -0.45 dBTP（0.95）以下。
         let hot = apply_loudness_gain(0.6, 1.0, 2.0);
-        assert!(hot > 0.7, "大信号仍应有动态：{hot}");
-        assert!(hot <= 0.892, "大信号必须被限幅在 0.892 以内：{hot}");
+        assert!(hot > LIMIT_KNEE, "大信号仍应有动态：{hot}");
+        assert!(hot <= SOFT_LIMIT_CEILING, "大信号必须被限幅在 0.95 以内：{hot}");
 
         // 极端峰值 / 负半周：仍不超过上顶，符号不丢。
         for sample in [1.0f32, 2.0, -1.0, -3.0] {
             let out = apply_loudness_gain(sample, 1.0, 2.0);
-            assert!(out.abs() <= 0.892, "{sample} -> {out} 超出 -1 dBTP");
+            assert!(out.abs() <= SOFT_LIMIT_CEILING, "{sample} -> {out} 超出 -0.45 dBTP");
             assert_eq!(out.signum(), sample.signum(), "符号必须保持");
         }
 
@@ -939,7 +1059,7 @@ mod tests {
         VOLUME.store(1.0f32.to_bits(), Ordering::Relaxed);
         let expected = 0.1 * gain() * 2.0;
         let source = buffer_source(vec![0.1, 0.15], 1, 8_000).expect("buffer");
-        let mut limited = SoftLimitSource { inner: source };
+        let mut limited = SoftLimitSource::new(source);
         let first = limited.next().expect("sample");
         assert!((first - expected).abs() < 1e-4, "SoftLimitSource 输出 {first}，期望 {expected}");
         assert!(first > 0.1, "前级增益 2.0 必须让输出高于原始样本：{first}");
@@ -959,5 +1079,83 @@ mod tests {
         assert!((loudness_gain() - LOUDNESS_GAIN_MIN).abs() < 1e-6, "NAN 必须保持当前值");
         let restored = set_loudness_gain(DEFAULT_LOUDNESS_GAIN);
         assert!((restored - 1.0).abs() < 1e-6);
+    }
+
+    /// M-3：弱音前级增益上限放宽到 `+16 dB`（×6.3），对齐 M-2 的「只抬弱不压强」。
+    #[test]
+    fn loudness_gain_ceiling_is_plus_16db() {
+        let _serial = LOUDNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = set_loudness_gain(6.3);
+        assert!((loudness_gain() - 6.3).abs() < 1e-6, "弱音最大正向补偿应到 ×6.3");
+        let _ = set_loudness_gain(DEFAULT_LOUDNESS_GAIN);
+    }
+
+    /// M-3：出厂滑块位置 0.56 必须落在单位增益上，56%–100% 全部是推力区。
+    #[test]
+    fn default_slider_position_is_unity_gain_and_top_is_loud() {
+        assert!((DEFAULT_VOLUME - 0.56).abs() < 1e-6);
+        let unity = slider_to_gain(DEFAULT_VOLUME);
+        assert!((unity - 1.0).abs() < 0.02, "0.56 应约为 1.0：{unity}");
+        assert!(slider_to_gain(1.0) > unity * 3.0, "满档应高出出厂档位约 10dB");
+        assert!(slider_to_gain(0.8) > unity, "56% 以上都应是正向推力");
+    }
+
+    /// M-3：包络限幅器的系数按采样率计算（44.1k / 48k 的时间常数一致）。
+    #[test]
+    fn envelope_limiter_coefficients_follow_the_sample_rate() {
+        let at_44k = LimitState::new(44_100);
+        let at_96k = LimitState::new(96_000);
+        // 采样率越高，每个样本走得越少 ⇒ 系数越接近 1。
+        assert!(at_44k.attack < 0.9995 && at_44k.attack > 0.9, "{}", at_44k.attack);
+        assert!(at_96k.attack > at_44k.attack);
+        assert!(at_44k.release > at_44k.attack, "释放必须比攻击慢");
+        assert!(at_44k.release < 1.0 && at_44k.release > 0.99);
+
+        // 换采样率时重算系数，而不是沿用上一首的。
+        let mut state = LimitState::new(44_100);
+        let old = state.attack;
+        state.ensure_rate(96_000);
+        assert!(state.attack > old);
+    }
+
+    /// M-3：包络限幅器满格不超 0.95、膝点以下完全透明、尖峰后能平滑回落。
+    #[test]
+    fn envelope_limiter_is_transparent_below_the_knee_and_never_clips() {
+        let mut state = LimitState::new(48_000);
+
+        // 1) 膝点以下（含 0.85）原样直通：攻击阶段也不能把正文染色。
+        for sample in [0.0f32, 0.1, -0.4, 0.85] {
+            let out = state.process(sample);
+            assert!((out - sample).abs() < 1e-6, "{sample} -> {out} 不该被染色");
+        }
+
+        // 2) 满档 ×3.16 的尖峰：包络压住，且永远不越过上顶。
+        let mut state = LimitState::new(48_000);
+        let mut worst = 0.0f32;
+        for index in 0..48_000 {
+            let level = if index % 2 == 0 { 3.0 } else { -3.0 };
+            let out = state.process(level);
+            worst = worst.max(out.abs());
+            assert!(out.abs() <= SOFT_LIMIT_CEILING, "第 {index} 个样本越界：{out}");
+        }
+        assert!(worst > 0.85, "满格仍要有响度（不是压成静音）：{worst}");
+        assert!(worst <= SOFT_LIMIT_CEILING);
+
+        // 3) 尖峰之后回到弱音：增益慢慢释放回 1.0（不是一步跳回）。
+        let mut state = LimitState::new(48_000);
+        let _ = state.process(3.0);
+        let first_after = state.process(0.2);
+        assert!(first_after < 0.2, "刚压完的下一拍还没放回来：{first_after}");
+        for _ in 0..48_000 {
+            let _ = state.process(0.0);
+        }
+        let settled = state.process(0.2);
+        assert!((settled - 0.2).abs() < 1e-3, "释放后应回到直通：{settled}");
+
+        // 4) 跳转 / 换曲后状态复位。
+        let mut state = LimitState::new(48_000);
+        let _ = state.process(-3.0);
+        state.reset();
+        assert!((state.process(0.2) - 0.2).abs() < 1e-6);
     }
 }
