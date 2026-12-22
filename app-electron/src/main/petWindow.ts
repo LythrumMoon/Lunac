@@ -142,6 +142,13 @@ export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
 
 export const PET_WINDOW_MARGIN = 24;
 
+/** Batch 20：气泡最大高度（与 `pet/host.html` 的 `#bubble{max-height}` 同值）。 */
+export const BUBBLE_MAX_HEIGHT = 260;
+/** 气泡与形象之间的间隙。 */
+const BUBBLE_GAP = 8;
+/** 小于这个高度差就不重设窗口 bounds，避免逐字打字时反复 reflow。 */
+const BUBBLE_RESIZE_MIN_DELTA = 4;
+
 export function positionPetWindow(
   config: PetWindowConfig,
   workArea: WorkArea,
@@ -729,6 +736,12 @@ export class PetWindowController {
       }
       return;
     }
+    // Batch 20：气泡长高了 —— 保持窗口**底边不动**地向上长，直到顶到工作区上沿。
+    if (type === "pet-bubble-resize") {
+      const raw = typeof message.bubbleHeight === "number" ? message.bubbleHeight : 0;
+      this.applyBubbleHeight(raw);
+      return;
+    }
     // 语音页字段 / 运行包下载走宿主通道（页面没有 Bearer 头）。
     if (type === "voice-request") {
       const action = typeof message.action === "string" ? message.action : "status";
@@ -743,6 +756,43 @@ export class PetWindowController {
     if (type === "voice-download") {
       this.onHostAction?.({ type: "voice-download" });
     }
+  }
+
+  /**
+   * Batch 20：气泡占高变化时让窗口**向上**长高（底边 `y + height` 不动）。
+   *
+   * 页面上气泡钉在顶部、形象贴底，所以只有往上长才不遮住模型；上限是显示器
+   * `workArea.y`，下限是配置里的基准高（否则下次拖拽会把窗口越拖越矮）。高度变化
+   * 不足 4px 就不重设 bounds，避免逐字打字时反复 reflow。
+   */
+  private applyBubbleHeight(rawBubbleHeight: number): void {
+    const window = this.window;
+    if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+      return;
+    }
+    const bubble = Math.max(
+      0,
+      Math.min(Math.round(Number.isFinite(rawBubbleHeight) ? rawBubbleHeight : 0), BUBBLE_MAX_HEIGHT),
+    );
+    // 基准高只从配置里读，**绝不回写** `this.config`：否则气泡一长高，基准高就被
+    // 撑大，气泡清空后窗口再也缩不回去。
+    const configured = Number(this.config.winH);
+    const baseHeight = Math.max(80, Math.round(Number.isFinite(configured) ? configured : 510));
+    const desired = baseHeight + (bubble > 0 ? bubble + BUBBLE_GAP : 0);
+    const bounds = window.getBounds();
+    const bottom = bounds.y + bounds.height;
+    const maxHeight = Math.max(baseHeight, bottom - this.workArea.y);
+    const height = Math.max(baseHeight, Math.min(desired, maxHeight));
+    if (Math.abs(height - bounds.height) < BUBBLE_RESIZE_MIN_DELTA) {
+      return;
+    }
+    const next = {
+      x: bounds.x,
+      y: Math.round(bottom - height),
+      width: bounds.width,
+      height,
+    };
+    window.setBounds(next);
   }
 
   /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */

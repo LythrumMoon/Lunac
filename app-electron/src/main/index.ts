@@ -1080,7 +1080,7 @@ function createTray(): Tray {
     Menu.buildFromTemplate([
       { label: "显示 Lunac", click: () => pool?.open("launcher") },
       { label: "显示宠物", click: () => openPetWindow() },
-      { label: "隐藏宠物", click: () => petController?.close() },
+      { label: "隐藏宠物", click: () => hidePetByUser() },
       { type: "separator" },
       { label: "退出 Lunac", click: () => app.quit() },
     ]),
@@ -1348,8 +1348,33 @@ function showPetContextMenu(): void {
     },
     { label: "打开对话", click: () => openPetChat() },
     { type: "separator" },
-    { label: "隐藏桌宠", click: () => controller.close() },
+    { label: "隐藏桌宠", click: () => hidePetByUser() },
   ]).popup();
+}
+
+/**
+ * Batch 20: tells the Pet Console that the display window appeared / vanished,
+ * so the 「显示桌宠」 pill always matches the real display window (it used to
+ * stay lit after the pet was hidden from the display window's own menu).
+ */
+function notifyPetVisibility(visible: boolean): void {
+  const consoleWindow = pool?.get("pet-console");
+  if (!consoleWindow || consoleWindow.isDestroyed()) {
+    return;
+  }
+  consoleWindow.webContents.send("window:visibility", { kind: "pet", visible });
+}
+
+/**
+ * Hides the display window because the user asked for it (tray item, pet
+ * context menu, console button) — never from `before-quit`, where persisting
+ * `visible: false` would make the pet start hidden on the next launch.
+ */
+function hidePetByUser(): void {
+  petController?.close();
+  notifyPetVisibility(false);
+  // Best-effort: the in-memory controller already reflects the hide.
+  void postPetConfig({ visible: false }).catch(() => undefined);
 }
 
 /**
@@ -1389,6 +1414,7 @@ function openPetWindow(rawConfig?: unknown): boolean {
   // 已存在且原本隐藏的窗口，由 `open()` → `applyVisibility` 触发一次防抖重绑定。
   const alreadyOpen = controller.isOpen;
   const window = controller.open(petHostUrl(daemon?.handshake ?? null));
+  notifyPetVisibility(true);
   if (alreadyOpen) {
     return true;
   }
@@ -1798,7 +1824,7 @@ async function bootstrap(): Promise<void> {
         }
       } else if (action === "close") {
         if (kind === "pet") {
-          petController?.close();
+          hidePetByUser();
         } else {
           pool.hide(kind);
         }
@@ -1808,7 +1834,7 @@ async function bootstrap(): Promise<void> {
       } else if (action === "toggle") {
         if (kind === "pet") {
           if (petController?.isOpen) {
-            petController.close();
+            hidePetByUser();
           } else {
             openPetWindow();
           }

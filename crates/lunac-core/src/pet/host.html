@@ -22,7 +22,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overf
 #err{position:fixed;left:8px;right:8px;bottom:8px;display:none;font:11px/1.55 system-ui,sans-serif;
   color:#ff9a9a;background:rgba(30,30,34,.94);border:1px solid rgba(255,120,120,.42);
   border-radius:8px;padding:6px 9px;word-break:break-all;}
-#bubble{position:fixed;left:8px;right:8px;top:8px;max-height:52%;overflow:hidden;display:none;
+#bubble{position:fixed;left:8px;right:8px;top:8px;max-height:260px;overflow-y:auto;display:none;
   font:12px/1.6 system-ui,'Microsoft YaHei',sans-serif;color:#f3f0ea;
   background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);border-radius:10px;
   padding:8px 11px;word-break:break-word;white-space:pre-wrap;
@@ -1520,22 +1520,33 @@ function typeDelay() {
   rate = Math.max(1, Math.min(4, rate));
   return Math.max(6, Math.round(28 * 2 / rate));
 }
-/// 气泡底边 / 对话栏顶边跟随：气泡是 `top:8px;max-height:52%`，长到多高就压多低
-/// 对话栏，两者永不重叠（v1 的 `bubble` 与输入框是同一个 flex 列）。
+/// 气泡三区上长布局（Batch 20）：形象（`#stage`）与对话栏（`#chatbar`）永远贴底，
+/// 气泡只占它们**上方**那条带（`top:8px`，高度上限 260px，超出就在气泡里滚）。
+/// 气泡高度一变就上报 `pet-bubble-resize`，宿主据此把窗口**底边不动地向上长高**
+/// —— 多出来的顶部空间就是气泡的地盘，因此它永远不压在 Live2D 的脸 / 身体上。
+var bubblePostedHeight = -1;
+/// 气泡高度上限（与 CSS `#bubble{max-height}` 同值）：宿主窗口按它往上长，
+/// 超过这个高度就在气泡内部滚动，不再吃掉形象的高度。
+var BUBBLE_MAX_HEIGHT = 260;
 function bubbleLayout() {
   var bubble = $('bubble');
   var bar = $('chatbar');
-  if (!bar) return;
-  var shown = bubble && bubble.classList.contains('on');
-  var h = shown ? Math.min(bubble.offsetHeight || 0, Math.round(window.innerHeight * 0.52)) : 0;
-  bar.style.bottom = '';
-  if (shown) {
-    // 气泡占住顶部 8px + 高度 + 6px 间隙；对话栏不许高过它。
-    var top = 8 + h + 6;
-    var room = window.innerHeight - top - 8;
-    bar.style.maxHeight = Math.max(30, room) + 'px';
-  } else {
-    bar.style.maxHeight = '';
+  if (bar) { bar.style.maxHeight = ''; }
+  if (!bubble) return;
+  var shown = bubble.classList.contains('on');
+  var h = shown ? Math.round(bubble.offsetHeight || 0) : 0;
+  if (h > BUBBLE_MAX_HEIGHT) { h = BUBBLE_MAX_HEIGHT; }
+  // 气泡出现时把 `#stage` 压到气泡**下方**（红框 / 模型区），否则窗口向上长高后
+  // `inset:0` 的 `#stage` 会跟着向上铺，Live2D 就会被气泡压住。
+  var stage = $('stage');
+  if (stage) { stage.style.top = shown ? (8 + h + 8) + 'px' : ''; }
+  if (h !== bubblePostedHeight) {
+    bubblePostedHeight = h;
+    if (window.__lunacPetHostEvent) {
+      window.__lunacPetHostEvent({ type: 'pet-bubble-resize', bubbleHeight: h });
+    } else {
+      post({ type: 'pet-bubble-resize', bubbleHeight: h });
+    }
   }
 }
 function bubbleShow(text, cls) {
@@ -1582,6 +1593,13 @@ function bubbleOn(m) {
   if (m.type === 'say-delta') {
     // 增量：追加到现有气泡；没有气泡就开一个（并进入「思考中」）。
     if (!bubbleText) bubbleShow('', 'thinking');
+    // Batch 20：「思考中…」只是占位符，绝不能被当成正文拼进最终回答。
+    var placeholder = $('bubble').classList.contains('thinking') ||
+      bubbleText === '思考中...' || bubbleText === '思考中';
+    if (placeholder) {
+      bubbleText = '';
+      $('bubble').className = 'on';
+    }
     bubbleText += String(m.text == null ? '' : m.text);
     $('bubbleText').textContent = bubbleText;
     $('bubble').className = 'on';

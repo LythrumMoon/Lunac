@@ -221,6 +221,14 @@ type PetBridge = {
   onCollabEmergencyStop?: (
     callback: (reason: "escape" | "mouse_move" | "manual") => void,
   ) => () => void;
+  /**
+   * Batch 20: window show / hide notifications from the main process. The pet
+   * display window is closed by the tray item and by its own context menu, so
+   * without this the 「显示桌宠」 pill kept reporting the stale state.
+   */
+  onWindowVisibility?: (
+    callback: (payload: { kind?: string; visible?: boolean }) => void,
+  ) => () => void;
 };
 
 function petBridge(): PetBridge | undefined {
@@ -1275,6 +1283,23 @@ export function PetConsole({
       if (mounted.current) {
         setOverlayStop(reason === "escape" ? "已急停覆层（Esc）" : "已急停覆层");
       }
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, []);
+
+  // Batch 20 — 「显示桌宠」必须反映真实显示窗状态：从托盘 / 显示窗右键菜单隐藏后
+  // 主进程会推一次 `window:visibility`，这里立刻把 `config.visible` 对上。
+  useEffect(() => {
+    const unsubscribe = petBridge()?.onWindowVisibility?.((payload) => {
+      if (!mounted.current || payload?.kind !== "pet") {
+        return;
+      }
+      const visible = payload.visible !== false;
+      setLocalConfig((current) =>
+        current.visible === visible ? current : { ...current, visible },
+      );
     });
     return () => {
       unsubscribe?.();

@@ -388,6 +388,38 @@ describe("PetWindowController loadURL mode", () => {
     expect(actions.at(-1)?.type).toBe("bounds-commit");
     expect(controller.currentConfig.winW).toBe(360);
   });
+
+  it("grows upward for a bubble and shrinks back to the base height when it clears", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "host.html",
+      preload: "preload.js",
+      workArea,
+      initialConfig: { winW: 320, winH: 510 },
+    });
+    const window = controller.open() as unknown as FakeWindow;
+    const base = window.getBounds();
+    const baseBottom = base.y + base.height;
+
+    controller.handleHostEvent({ type: "pet-bubble-resize", bubbleHeight: 100 });
+    const expanded = window.getBounds();
+    expect(expanded.height).toBe(510 + 100 + 8);
+    expect(expanded.y + expanded.height).toBe(baseBottom);
+    // 气泡长高不得回写配置里的基准高 / 基准 y。
+    expect(controller.currentConfig.winH).toBe(510);
+    expect(controller.currentConfig.winY).toBeUndefined();
+
+    controller.handleHostEvent({ type: "pet-bubble-resize", bubbleHeight: 0 });
+    const collapsed = window.getBounds();
+    expect(collapsed.height).toBe(510);
+    expect(collapsed.y).toBe(base.y);
+    expect(collapsed.y + collapsed.height).toBe(baseBottom);
+  });
 });
 
 describe("PetWindowController chatbar bridge", () => {

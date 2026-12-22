@@ -335,18 +335,45 @@ fn matched_cable<'a>(probe: &'a DeviceProbe) -> Option<(&'a DeviceEntry, &'a Dev
 ///
 /// 16 声道版优先，其次普通版；两档都要求两侧同版本 —— 严禁「普通 CABLE Input +
 /// 16ch CABLE Output」这种错配（那样系统声音进一个设备、我们却从另一个设备采）。
+///
+/// Batch 20：单线缆版 VB-Audio 只暴露 `CABLE In 16ch` / `CABLE Input`（两个播放
+/// 端点）与**唯一一个** `CABLE Output`（没有 `CABLE Output 16ch`）。这种机器上
+/// 「同版本严格配对」永远配不上，于是补一档：机器上根本不存在 16ch 录音端点时，
+/// 允许 `16ch 播放 + 普通录音` 配对（同一根虚拟线缆，不会错配到别台设备）。
+/// 一旦存在 16ch 录音端点，仍然严格同版本 —— 那种「16ch 播放 + 普通录音」才是
+/// 真错配。
 pub fn pair_cable_names(outputs: &[String], inputs: &[String]) -> Option<(String, String)> {
-    for want_16ch in [true, false] {
-        let playback = outputs.iter().find(|name| {
-            is_cable_playback(name) && is_vbcable_16ch(name) == want_16ch
-        });
-        let capture =
-            inputs.iter().find(|name| is_cable_capture(name) && is_vbcable_16ch(name) == want_16ch);
+    let strict = |want_16ch: bool| -> Option<(String, String)> {
+        let playback = outputs
+            .iter()
+            .find(|name| is_cable_playback(name) && is_vbcable_16ch(name) == want_16ch)?;
+        let capture = inputs
+            .iter()
+            .find(|name| is_cable_capture(name) && is_vbcable_16ch(name) == want_16ch)?;
+        Some((playback.clone(), capture.clone()))
+    };
+
+    // ① 严格同版本：16ch 配 16ch。
+    if let Some(pair) = strict(true) {
+        return Some(pair);
+    }
+    // ② 单线缆兜底：机器上压根没有 16ch 录音端点时，16ch 播放配普通录音。
+    let has_16ch_capture = inputs
+        .iter()
+        .any(|name| is_cable_capture(name) && is_vbcable_16ch(name));
+    if !has_16ch_capture {
+        let playback = outputs
+            .iter()
+            .find(|name| is_cable_playback(name) && is_vbcable_16ch(name));
+        let capture = inputs
+            .iter()
+            .find(|name| is_cable_capture(name) && !is_vbcable_16ch(name));
         if let (Some(playback), Some(capture)) = (playback, capture) {
             return Some((playback.clone(), capture.clone()));
         }
     }
-    None
+    // ③ 严格普通版配对。
+    strict(false)
 }
 
 fn detect_vbcable(probe: &DeviceProbe) -> (Option<String>, Option<String>, bool) {
@@ -1622,7 +1649,10 @@ pub fn set_mode(
         },
         buffer_profile: profile.clone(),
     };
-    let selected_output = Some(target.name.clone());
+    // Batch 20：持久化精确的 endpoint ID（而不是泛化的友好名）。同名/改名场景下
+    // 名字会变，ID 不会；`status()` 会把 ID 映回友好名给 UI，`find_output` 也是
+    // 「先比 id 再比 name」，所以 ID 与旧版遗留的名字两种取值都能无缝沿用。
+    let selected_output = Some(target.id.clone());
     // 接管前的原始物理默认设备：只记一次（已有记录就不覆盖，否则第二次开启
     // 会把「CABLE Input」当成原始设备记下来，回退就回到虚拟声卡了）。
     // 当前默认设备已经是 VB-Cable 时不记（那是上一次没清干净的残留）。
@@ -2343,9 +2373,17 @@ mod tests {
         );
         assert_eq!(pair, Some((big_in.clone(), big_out.clone())));
 
-        // 只有普通版输出端：绝不能拿 16ch 的 CABLE Input 去配普通 CABLE Output。
+        // 只有普通版输出端：Batch 20 起这是「单线缆 VB-Audio」的正规形态
+        // （机器上不存在 16ch 录音端点），16ch 播放端配唯一那根 CABLE Output。
         let pair = pair_cable_names(&[big_in.clone()], &[plain_out.clone()]);
-        assert_eq!(pair, None);
+        assert_eq!(pair, Some((big_in.clone(), plain_out.clone())));
+
+        // 只要 16ch 录音端点在，就绝不允许「16ch 播放 + 普通录音」的错配。
+        let pair = pair_cable_names(
+            &[big_in.clone()],
+            &[plain_out.clone(), big_out.clone()],
+        );
+        assert_eq!(pair, Some((big_in.clone(), big_out.clone())));
 
         // 普通版成对时正常配对。
         let pair = pair_cable_names(&[plain_in.clone()], &[plain_out.clone(), big_out.clone()]);
@@ -2357,6 +2395,49 @@ mod tests {
         assert_eq!(
             pair_cable_names(&outputs, &inputs),
             Some((outputs[0].clone(), inputs[0].clone()))
+        );
+    }
+
+    #[test]
+    fn single_cable_16ch_playback_pairs_with_plain_capture() {
+        // 真实单线缆 VB-Audio：播放侧有 `CABLE In 16ch` 与 `CABLE Input` 两个端点，
+        // 录音侧只有唯一一个 `CABLE Output`（没有 `CABLE Output 16ch`）。
+        let outputs = [
+            "CABLE In 16ch (VB-Audio Virtual Cable)".to_string(),
+            "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+        ];
+        let inputs = ["CABLE Output (VB-Audio Virtual Cable)".to_string()];
+        assert_eq!(
+            pair_cable_names(&outputs, &inputs),
+            Some((outputs[0].clone(), inputs[0].clone()))
+        );
+
+        // 没有 16ch 播放端点时，普通版配对不受影响。
+        let plain_outputs = ["CABLE Input (VB-Audio Virtual Cable)".to_string()];
+        assert_eq!(
+            pair_cable_names(&plain_outputs, &inputs),
+            Some((plain_outputs[0].clone(), inputs[0].clone()))
+        );
+
+        // 只要存在 16ch 录音端点，就严格同版本配对，绝不退化成
+        // 「16ch 播放 + 普通录音」。
+        let mixed_inputs = [
+            "CABLE Output (VB-Audio Virtual Cable)".to_string(),
+            "CABLE Output-16ch (VB-Audio Virtual Cable)".to_string(),
+        ];
+        assert_eq!(
+            pair_cable_names(&[outputs[0].clone()], &mixed_inputs),
+            Some((
+                outputs[0].clone(),
+                "CABLE Output-16ch (VB-Audio Virtual Cable)".to_string()
+            ))
+        );
+        assert_eq!(
+            pair_cable_names(&[outputs[1].clone()], &mixed_inputs),
+            Some((
+                outputs[1].clone(),
+                "CABLE Output (VB-Audio Virtual Cable)".to_string()
+            ))
         );
     }
 

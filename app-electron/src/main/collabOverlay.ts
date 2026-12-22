@@ -207,6 +207,13 @@ export interface OverlayWindowLike {
   setIgnoreMouseEvents(ignore: boolean, options?: { forward?: boolean }): void;
   setAlwaysOnTop(alwaysOnTop: boolean): void;
   setBounds(bounds: OverlayRect): void;
+  /**
+   * Optional: top-left of the overlay document in screen DIP. When the adapter
+   * wraps the highlight in a compact window instead of a fullscreen surface, the
+   * script coordinates must be relative to that window, not to the display.
+   * Defaults to the target display origin.
+   */
+  documentOrigin?(): { x: number; y: number };
   /** Optional: paints the highlight label inside the overlay document. */
   executeJavaScript?(code: string): Promise<unknown> | void;
 }
@@ -362,13 +369,18 @@ export class CollabOverlayController {
       window.setIgnoreMouseEvents(true);
       window.setAlwaysOnTop(true);
       window.setBounds(rect);
-      // The document is display-local, so the highlight moves relative to the
-      // display origin (multi-monitor / negative-origin safe).
+      // The document coordinates are relative to wherever the overlay window
+      // actually sits: the display origin for a fullscreen surface, or the
+      // compact padded box when the adapter wraps just the highlight.
+      const origin = window.documentOrigin?.() ?? {
+        x: Math.round(finiteOr(display.bounds?.x, 0)),
+        y: Math.round(finiteOr(display.bounds?.y, 0)),
+      };
       this.drawHighlight(
         window,
         {
-          x: rect.x - Math.round(finiteOr(display.bounds?.x, 0)),
-          y: rect.y - Math.round(finiteOr(display.bounds?.y, 0)),
+          x: rect.x - Math.round(finiteOr(origin.x, 0)),
+          y: rect.y - Math.round(finiteOr(origin.y, 0)),
           width: rect.width,
           height: rect.height,
         },
@@ -524,6 +536,39 @@ export interface OverlayHighlightRect {
   height: number;
 }
 
+/** Padding around the highlight box for the compact overlay window (DIP). */
+export const OVERLAY_PAD_X = 16;
+/** Extra room above the highlight so the label fits inside the window. */
+export const OVERLAY_PAD_TOP = 36;
+export const OVERLAY_PAD_BOTTOM = 16;
+
+/**
+ * The compact window box around a highlight, clamped into its display.
+ *
+ * Batch 20: the overlay window used to cover the whole display, which forced the
+ * DWM to composite a fullscreen transparent surface over the transparent Live2D
+ * pet window. Wrapping just the highlight (plus label padding) keeps the overlay
+ * surface tiny and leaves the pet's own compositing alone.
+ */
+export function overlaySurfaceBounds(rect: OverlayRect, display: OverlayRect): OverlayRect {
+  const dx = Math.round(finiteOr(display?.x, 0));
+  const dy = Math.round(finiteOr(display?.y, 0));
+  const dw = Math.max(1, Math.round(finiteOr(display?.width, 1)));
+  const dh = Math.max(1, Math.round(finiteOr(display?.height, 1)));
+
+  const rx = Math.round(finiteOr(rect?.x, dx));
+  const ry = Math.round(finiteOr(rect?.y, dy));
+  const rw = Math.max(1, Math.round(finiteOr(rect?.width, 1)));
+  const rh = Math.max(1, Math.round(finiteOr(rect?.height, 1)));
+
+  const left = Math.min(Math.max(rx - OVERLAY_PAD_X, dx), dx + dw);
+  const top = Math.min(Math.max(ry - OVERLAY_PAD_TOP, dy), dy + dh);
+  const right = Math.max(Math.min(rx + rw + OVERLAY_PAD_X, dx + dw), left);
+  const bottom = Math.max(Math.min(ry + rh + OVERLAY_PAD_BOTTOM, dy + dh), top);
+
+  return { x: left, y: top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
+}
+
 /**
  * Builds the one-shot script that moves the highlight box inside the overlay
  * document. Every value is numeric-normalized and the label is JSON-encoded, so
@@ -671,9 +716,15 @@ export function createElectronOverlayAdapter(
       const electron = require("electron") as typeof import("electron");
       const created: BrowserWindow = new electron.BrowserWindow(electronOverlayWindowOptions());
       created.setIgnoreMouseEvents(true, { forward: true });
-      created.setAlwaysOnTop(true, "screen-saver");
+      // Batch 20: `floating` instead of `screen-saver`. The `screen-saver` level
+      // forces the DWM to re-composite every transparent window above it, which
+      // makes the transparent Live2D WebGL pet window flicker / go opaque.
+      created.setAlwaysOnTop(true, "floating");
       created.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
       loadDocument(created);
+      /** Screen DIP origin of the overlay document (set by the last `setBounds`). */
+      let documentOriginX = 0;
+      let documentOriginY = 0;
       window = {
         showInactive: () => created.showInactive(),
         hide: () => {
@@ -691,10 +742,13 @@ export function createElectronOverlayAdapter(
         isDestroyed: () => created.isDestroyed(),
         isVisible: () => created.isVisible(),
         setIgnoreMouseEvents: (ignore, opts) => created.setIgnoreMouseEvents(ignore, opts),
-        setAlwaysOnTop: (flag) => created.setAlwaysOnTop(flag, "screen-saver"),
-        // Fullscreen per-display surface: the window covers the whole display so
-        // the document can place the accent box with CSS instead of resizing the
-        // composition surface for every highlight.
+        setAlwaysOnTop: (flag) => created.setAlwaysOnTop(flag, "floating"),
+        documentOrigin: () => ({ x: documentOriginX, y: documentOriginY }),
+        // Batch 20: a compact padded box around the highlight instead of a
+        // fullscreen surface. A display-sized transparent surface sits on top of
+        // the desktop and disrupts the Live2D pet window's compositing; a small
+        // box only covers what it paints, and its extra padding leaves room for
+        // the label above the highlight.
         setBounds: (bounds) => {
           const matches = electron.screen.getAllDisplays().filter((candidate) => {
             const box = candidate.bounds;
@@ -711,7 +765,10 @@ export function createElectronOverlayAdapter(
             matches.sort(
               (a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height,
             )[0] ?? electron.screen.getPrimaryDisplay();
-          created.setBounds(display.bounds);
+          const surface = overlaySurfaceBounds(bounds, display.bounds);
+          documentOriginX = surface.x;
+          documentOriginY = surface.y;
+          created.setBounds(surface);
         },
         executeJavaScript: (code) =>
           created.isDestroyed()
