@@ -640,6 +640,78 @@ describe("LauncherWindow settings + attachments", () => {
     }
   });
 
+  it("keeps a manually dragged 1120 x 620 window instead of bouncing back", () => {
+    const resizeLauncher = vi.fn().mockResolvedValue(true);
+    const previousLunac = (window as { lunac?: unknown }).lunac;
+    (window as { lunac?: unknown }).lunac = { resizeLauncher };
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    const originalResizeObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+    const originalRect = Element.prototype.getBoundingClientRect;
+    const restoreWidth = window.localStorage.getItem("lunac.appearance.launcherWidth");
+    const restoreHeight = window.localStorage.getItem("lunac.appearance.launcherHeight");
+    themeStore.setLauncherSize({ width: 680, height: 400 });
+    class FakeResizeObserver {
+      constructor(private readonly callback: () => void) {}
+      observe(): void {
+        this.callback();
+      }
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver;
+    Element.prototype.getBoundingClientRect = function fakeRect() {
+      return { height: 396, width: 680, top: 0, left: 0, right: 680, bottom: 396 } as DOMRect;
+    };
+    Object.defineProperty(window, "innerWidth", { value: 680, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 400, configurable: true });
+    vi.useFakeTimers();
+    try {
+      render(<LauncherWindow results={results} />);
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+
+      // 用户把窗口拖到 1120 × 620。
+      Object.defineProperty(window, "innerWidth", { value: 1120, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: 620, configurable: true });
+      resizeLauncher.mockClear();
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(window.localStorage.getItem("lunac.appearance.launcherWidth")).toBe("1120");
+      expect(window.localStorage.getItem("lunac.appearance.launcherHeight")).toBe("620");
+
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      // 保存拖拽尺寸后，绝不能再反向推一次：既不能是被 960 夹过的旧宽度，
+      // 也不能是按内容测出来的 400 高度。
+      const bounced = resizeLauncher.mock.calls.some(
+        ([height, width]) => width === 960 || height === 400 || height < 600,
+      );
+      expect(bounced).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      Element.prototype.getBoundingClientRect = originalRect;
+      (globalThis as { ResizeObserver?: unknown }).ResizeObserver = originalResizeObserver;
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });
+      (window as { lunac?: unknown }).lunac = previousLunac;
+      themeStore.setLauncherSize({
+        width: restoreWidth === null ? 680 : Number(restoreWidth),
+        height: restoreHeight === null ? 400 : Number(restoreHeight),
+      });
+      if (restoreWidth === null) {
+        window.localStorage.removeItem("lunac.appearance.launcherWidth");
+      }
+      if (restoreHeight === null) {
+        window.localStorage.removeItem("lunac.appearance.launcherHeight");
+      }
+    }
+  });
+
   it("remembers a manually resized settings window and reopens it at that size", () => {
     const resizeLauncher = vi.fn().mockResolvedValue(true);
     const previousLunac = (window as { lunac?: unknown }).lunac;

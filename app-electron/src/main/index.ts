@@ -1297,10 +1297,74 @@ function getPetController(): PetWindowController {
       }
     },
   });
+  // Batch A：桌宠控制器建好就把主动搭话的投递轮询挂上（smoke 模式不计时）。
+  startPetProactiveDrain();
   return petController;
 }
 
-/** POSTs a pet console payload through the daemon (Bearer header). */
+/**
+ * Batch A：桌宠主动搭话的兜底投递。daemon 把攒下的主动消息排在
+ * `/api/pet/proactive/drain` 上，主进程每 15s 取一次，把最后一条有正文的
+ * 事件交给渲染进程气泡。任何异常都静默吞掉，绝不能拖垮主进程。
+ */
+async function drainPetProactiveEvents(): Promise<void> {
+  if (isSmoke || !petController?.isOpen) {
+    return;
+  }
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
+    return;
+  }
+  try {
+    const response = await fetch(`http://127.0.0.1:${handshake.port}/api/pet/proactive/drain`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-lunac-token": handshake.token,
+      },
+      body: JSON.stringify({}),
+    });
+    if (!response.ok) {
+      return;
+    }
+    const payload = (await response.json()) as { events?: Array<{ message?: unknown }> } | null;
+    const events = Array.isArray(payload?.events) ? payload.events : [];
+    if (events.length === 0 || !petController?.isOpen) {
+      return;
+    }
+    let spoken: string | null = null;
+    for (const event of events) {
+      const message = typeof event?.message === "string" ? event.message.trim() : "";
+      if (message) {
+        spoken = message;
+      }
+    }
+    if (spoken) {
+      petController.dispatch({ type: "say", text: spoken });
+    }
+  } catch {
+    // daemon 重启 / 未就绪：下一轮再试，绝不影响主进程。
+  }
+}
+
+let petProactiveDrainTimer: ReturnType<typeof setInterval> | null = null;
+
+function startPetProactiveDrain(): void {
+  if (petProactiveDrainTimer !== null || isSmoke) {
+    return;
+  }
+  petProactiveDrainTimer = setInterval(() => {
+    void drainPetProactiveEvents();
+  }, 15000);
+}
+
+function stopPetProactiveDrain(): void {
+  if (petProactiveDrainTimer !== null) {
+    clearInterval(petProactiveDrainTimer);
+    petProactiveDrainTimer = null;
+  }
+}
+
 async function postPetRoute(route: string, payload: Record<string, unknown>): Promise<void> {
   const handshake = daemon?.handshake ?? null;
   if (!handshake) {
@@ -1929,9 +1993,10 @@ async function bootstrap(): Promise<void> {
       }
       const maxLauncherH = Math.min(860, Math.max(680, screen.getPrimaryDisplay().workArea.height - 40));
       const clampedH = Math.max(68, Math.min(maxLauncherH, Math.round(Number(rawHeight) || 68)));
-      // Batch 6（Launcher-1）：「设置 → 风格 → 界面大小」允许 560..960，
-      // 主进程的下限跟着放到 560，否则用户选的窄宽度会被这里悄悄夹回 680。
-      const clampedW = Math.max(560, Math.min(960, Math.round(Number(rawWidth) || 680)));
+      // Batch 6（Launcher-1）：「设置 → 风格 → 界面大小」允许 560..1400，
+      // 主进程的下限跟着放到 560、上限与 SETTINGS_WIDTH_MAX 对齐到 1400，
+      // 否则用户选/拖出来的宽度会被这里悄悄夹回 960。
+      const clampedW = Math.max(560, Math.min(1400, Math.round(Number(rawWidth) || 680)));
       const [curW, curH] = win.getContentSize();
       if (curW !== clampedW || curH !== clampedH) {
         if (curW !== clampedW) {
@@ -2412,6 +2477,8 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on("before-quit", () => {
   quitting = true;
+  // Batch A：停掉主动搭话的投递轮询，别让退出过程还在发请求。
+  stopPetProactiveDrain();
   // 修复 2.7-A：退出前把进行中的会话安全落盘成 `interrupted`（短超时，不阻塞
   // 退出）。`will-quit` 里 daemon 才真正 stop，所以这一步还在 daemon 活着时。
   interruptActiveSessionsNow();

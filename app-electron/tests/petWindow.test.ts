@@ -390,6 +390,8 @@ describe("PetWindowController loadURL mode", () => {
   });
 
   it("grows upward for a bubble and shrinks back to the base height when it clears", () => {
+    vi.useFakeTimers();
+    try {
     const windows: FakeWindow[] = [];
     const controller = new PetWindowController({
       createWindow: (options) => {
@@ -407,6 +409,8 @@ describe("PetWindowController loadURL mode", () => {
     const baseBottom = base.y + base.height;
 
     controller.handleHostEvent({ type: "pet-bubble-resize", bubbleHeight: 100 });
+    // Batch A：气泡高度现在防抖 80ms 才变动窗口，同步断言前先把定时器走完。
+    vi.advanceTimersByTime(120);
     const expanded = window.getBounds();
     expect(expanded.height).toBe(510 + 100 + 8);
     expect(expanded.y + expanded.height).toBe(baseBottom);
@@ -415,10 +419,14 @@ describe("PetWindowController loadURL mode", () => {
     expect(controller.currentConfig.winY).toBeUndefined();
 
     controller.handleHostEvent({ type: "pet-bubble-resize", bubbleHeight: 0 });
+    vi.advanceTimersByTime(120);
     const collapsed = window.getBounds();
     expect(collapsed.height).toBe(510);
     expect(collapsed.y).toBe(base.y);
     expect(collapsed.y + collapsed.height).toBe(baseBottom);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

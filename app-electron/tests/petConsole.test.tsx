@@ -352,6 +352,26 @@ describe("PetConsole", () => {
     expect(window.localStorage.getItem("lunac.pet.proactiveOverlay")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "测试覆层圈选" }));
     expect(showCollabHighlight).toHaveBeenCalledTimes(1);
+
+  });
+
+  it("saves the proactive talk frequency from the pill group", async () => {
+    const postJson = vi.fn().mockResolvedValue({ ok: true, valid: true });
+    (window as unknown as { lunac?: unknown }).lunac = { postJson };
+    render(<PetConsole />);
+    fireEvent.click(screen.getByRole("tab", { name: "主动" }));
+
+    const group = screen.getByRole("group", { name: "主动搭话频次" });
+    expect(Array.from(group.querySelectorAll("button")).length).toBe(4);
+    expect(group.querySelector("select")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "频繁 (2分钟)" }));
+    await vi.waitFor(() => {
+      expect(postJson).toHaveBeenCalledWith("/api/pet/config", { proactiveCooldownSecs: 120 });
+    });
+    expect(screen.getByRole("button", { name: "频繁 (2分钟)" }).getAttribute("data-active")).toBe(
+      "true",
+    );
   });
 
   it("reports a privacy-blocked highlight and surfaces the emergency stop", async () => {

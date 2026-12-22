@@ -721,12 +721,52 @@ export function createElectronOverlayAdapter(
       // makes the transparent Live2D WebGL pet window flicker / go opaque.
       created.setAlwaysOnTop(true, "floating");
       created.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      // Batch A：文档还没加载完就 `showInactive()` / `setBounds()` 会抢在首帧
+      // 前面，同步抢占透明 WebGL 桌宠窗的 DWM 合成，表现为桌宠闪退。
+      // 就绪前的调用先排队，等 `did-finish-load` 之后再用 `setImmediate` 跑。
+      let docReady = false;
+      let pendingShow = false;
+      let pendingBounds: OverlayRect | null = null;
+      const flushPending = (): void => {
+        if (created.isDestroyed()) {
+          return;
+        }
+        if (pendingBounds) {
+          const queued = pendingBounds;
+          pendingBounds = null;
+          created.setBounds(queued);
+        }
+        if (pendingShow) {
+          pendingShow = false;
+          created.showInactive();
+        }
+      };
+      if (typeof created.webContents?.once === "function") {
+        created.webContents.once("did-finish-load", () => {
+          docReady = true;
+          if (pendingShow || pendingBounds) {
+            setImmediate(flushPending);
+          }
+        });
+      } else {
+        docReady = true;
+      }
       loadDocument(created);
       /** Screen DIP origin of the overlay document (set by the last `setBounds`). */
       let documentOriginX = 0;
       let documentOriginY = 0;
       window = {
-        showInactive: () => created.showInactive(),
+        showInactive: () => {
+          if (!docReady) {
+            pendingShow = true;
+            return;
+          }
+          setImmediate(() => {
+            if (!created.isDestroyed()) {
+              created.showInactive();
+            }
+          });
+        },
         hide: () => {
           // Blank the frame before hiding so a stale box never flashes back.
           if (!created.isDestroyed()) {
@@ -768,12 +808,48 @@ export function createElectronOverlayAdapter(
           const surface = overlaySurfaceBounds(bounds, display.bounds);
           documentOriginX = surface.x;
           documentOriginY = surface.y;
-          created.setBounds(surface);
+          if (!docReady) {
+            pendingBounds = surface;
+            return;
+          }
+          setImmediate(() => {
+            if (!created.isDestroyed()) {
+              created.setBounds(surface);
+            }
+          });
         },
-        executeJavaScript: (code) =>
-          created.isDestroyed()
-            ? Promise.resolve(undefined)
-            : created.webContents.executeJavaScript(code),
+        executeJavaScript: (code) => {
+          if (created.isDestroyed()) {
+            return Promise.resolve(undefined);
+          }
+          // Batch A：文档未就绪时跑脚本必定拿不到 `__lunacOverlay`，等就绪后再跑。
+          if (!docReady) {
+            return new Promise((resolve) => {
+              const run = (): void => {
+                if (created.isDestroyed()) {
+                  resolve(undefined);
+                  return;
+                }
+                setImmediate(() => {
+                  if (created.isDestroyed()) {
+                    resolve(undefined);
+                    return;
+                  }
+                  Promise.resolve(created.webContents.executeJavaScript(code)).then(
+                    (value) => resolve(value),
+                    () => resolve(undefined),
+                  );
+                });
+              };
+              if (typeof created.webContents?.once === "function") {
+                created.webContents.once("did-finish-load", run);
+              } else {
+                run();
+              }
+            });
+          }
+          return created.webContents.executeJavaScript(code);
+        },
       };
       return window;
     },

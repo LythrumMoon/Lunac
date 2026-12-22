@@ -1040,6 +1040,16 @@ async function mountModelNow(c, token) {
   }
   handle = h;
   mountedKey = c.model;
+  // Batch A：覆层 / 圈选窗口切换会让 GPU 上下文短暂丢失，不 preventDefault 的话
+  // 浏览器不会再发 restored，模型就直接消失。这里直接钉在 canvas 自身上。
+  try {
+    var mountedCanvas = l2d.querySelector && l2d.querySelector('canvas');
+    if (mountedCanvas && typeof mountedCanvas.addEventListener === 'function') {
+      mountedCanvas.addEventListener('webglcontextlost', function (e) {
+        try { if (e && e.preventDefault) e.preventDefault(); } catch (err) {}
+      }, false);
+    }
+  } catch (e) {}
   // CMD-055 Item 4：配置更新时把「循环常驻」清单同步给引擎（幂等，重复调用无害）。
   try { if (h.setIdleMotions) h.setIdleMotions(c.idleMotions || []); } catch (e) {}
   // 点击互动：优先用模型自己声明的第一个动作组（v1 靠热键播动作；这里给一个无控制台入口）。
@@ -1680,20 +1690,29 @@ function bubbleOn(m) {
     if (!text) { bubblePaint('', split.media); bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000); return; }
     var at = 0;
     bubbleShow('', '');
+    // Batch A：逐字吐字时每字一次 `bubbleLayout()` 会给主进程刷一堆
+    // console-message 气泡高度，改成时间戳节流（120ms 一次），开头与结尾各一次。
+    var lastLayoutAt = 0;
+    bubbleLayout();
+    lastLayoutAt = Date.now();
     (function tick() {
       if (at >= text.length) {
         // 正文吐完了才上贴纸：打字机期间只走纯文字，不提前拉图。
         if (split.media.length) {
           var box = $('bubbleMedia');
           if (box && !box.firstChild) bubbleAppendImage(box, split.media[0].url, split.media[0].alt);
-          bubbleLayout();
         }
+        bubbleLayout();
         bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000);
         return;
       }
       at += 1;
       $('bubbleText').textContent = text.slice(0, at);
-      bubbleLayout();
+      var now = Date.now();
+      if (now - lastLayoutAt >= 120) {
+        lastLayoutAt = now;
+        bubbleLayout();
+      }
       bubbleTickTimer = setTimeout(tick, typeDelay());
     })();
     return;

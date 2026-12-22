@@ -65,6 +65,8 @@ export interface PetConfigState {
   winH?: number;
   /** Batch 21: 桌宠对话的思考力度上限（不影响主聊天的模型配置）。 */
   petThinkingEffort?: PetThinkingEffort;
+  /** Batch A: 主动搭话冷却秒数（「主动」页签的频次胶囊）。 */
+  proactiveCooldownSecs?: number;
 }
 
 export interface ProactiveSettings {
@@ -340,6 +342,20 @@ const DEFAULT_PROACTIVE: ProactiveSettings = {
   gapSec: 90,
   diffThreshold: 0.15,
 };
+
+/**
+ * Batch A：主动搭话的冷却频次档位。用胶囊按钮（不是原生 select），
+ * 点击即写入 `proactiveCooldownSecs`，直接决定多久才主动说一句话。
+ */
+export const PET_PROACTIVE_FREQUENCIES: ReadonlyArray<{ secs: number; label: string }> = [
+  { secs: 120, label: "频繁 (2分钟)" },
+  { secs: 300, label: "适中 (5分钟)" },
+  { secs: 900, label: "安静 (15分钟)" },
+  { secs: 1800, label: "极少 (30分钟)" },
+];
+
+/** 默认冷却：5 分钟，对应上面「适中」档。 */
+const PET_PROACTIVE_COOLDOWN_DEFAULT = 300;
 
 const DEFAULT_VOICE: VoiceSettings = {
   enabled: false,
@@ -870,6 +886,10 @@ export function PetConsole({
   const [proactiveDraft, setProactiveDraft] = useState<ProactiveSettings>(
     externalProactive ?? DEFAULT_PROACTIVE,
   );
+  /** Batch A：主动搭话冷却秒数（控制台「主动」页签的频次胶囊）。 */
+  const [proactiveCooldownSecs, setProactiveCooldownSecs] = useState<number>(
+    PET_PROACTIVE_COOLDOWN_DEFAULT,
+  );
   const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(externalVoice ?? DEFAULT_VOICE);
   const [voiceExtra, setVoiceExtra] = useState(VOICE_DEFAULTS);
   const [voiceState, setVoiceState] = useState<VoiceStatus>({});
@@ -1228,6 +1248,15 @@ export function PetConsole({
         }
         if (payload.proactive) {
           setProactiveDraft({ ...DEFAULT_PROACTIVE, ...payload.proactive });
+        }
+        // Batch A：冷却秒数可能挂在顶层（`config.proactiveCooldownSecs`），
+        // 也可能写在 `proactive.cooldownSecs` 里，两处都认。
+        const loadedCooldown = Number(
+          payload.config?.proactiveCooldownSecs ??
+            (payload.proactive as { cooldownSecs?: number } | undefined)?.cooldownSecs,
+        );
+        if (Number.isFinite(loadedCooldown) && loadedCooldown > 0) {
+          setProactiveCooldownSecs(Math.round(loadedCooldown));
         }
         if (payload.voice) {
           setVoiceDraft({ ...DEFAULT_VOICE, ...payload.voice });
@@ -2373,6 +2402,26 @@ export function PetConsole({
                 label="开启主动搭话（改完立刻生效，不用保存）"
                 onChange={commitProactive}
               />
+            </div>
+            <div className="lunac-pet-field">
+              <span className="lunac-pet-field__label">搭话频次</span>
+              <div className="lunac-pet-pills" role="group" aria-label="主动搭话频次">
+                {PET_PROACTIVE_FREQUENCIES.map((item) => (
+                  <button
+                    key={item.secs}
+                    type="button"
+                    className="lunac-pet-btn"
+                    data-active={proactiveCooldownSecs === item.secs ? "true" : "false"}
+                    aria-pressed={proactiveCooldownSecs === item.secs}
+                    onClick={() => {
+                      setProactiveCooldownSecs(item.secs);
+                      saveConfig({ proactiveCooldownSecs: item.secs }, item.label);
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="lunac-pet-row">
               <ToggleSwitch

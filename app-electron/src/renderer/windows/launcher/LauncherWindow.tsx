@@ -598,6 +598,11 @@ export function LauncherWindow({
   const attachedRef = useRef(attachedFiles);
   // Item 2: the focus helper is stable so every listener can reuse it.
   const focusInput = useRef(() => {});
+  // Batch A：用户手动拖动过窗口边框之后，`pushSize()` 里的内容高度测量就再也
+  // 不能反过来覆盖窗口高度；`skipNextPushRef` 用来吞掉「保存拖拽尺寸」自己
+  // 触发的那一次 push（那次推理应回到 960，另一次是 680/400 默认值）。
+  const skipNextPushRef = useRef(false);
+  const userDraggedRef = useRef(false);
   focusInput.current = () => {
     const node = inputRef.current;
     if (!node || typeof node.focus !== "function") {
@@ -727,6 +732,10 @@ export function LauncherWindow({
         const height = window.innerHeight;
         // 先登记：刚保存的尺寸就是用户拖出来的尺寸，后续 pushSize 不能把它弹回去。
         lastPushedLauncherSize = { width, height };
+        // Batch A：保存之前先立两道护栏——跳过这一次由保存动作带出来的 push，
+        // 并永久记住「用户手动拖过」，之后绝不按内容高度反过来改窗口尺寸。
+        skipNextPushRef.current = true;
+        userDraggedRef.current = true;
         if (settingsOpen) {
           themeStore.setSettingsSize({ width, height });
           return;
@@ -850,6 +859,12 @@ export function LauncherWindow({
     if (!resize) {
       return;
     }
+    // Batch A：这一次 effect 是被「保存拖拽尺寸」带出来的，吞掉它——
+    // 否则刚拖到 1120 × 620 的窗口会被立刻反向推回旧尺寸。
+    if (skipNextPushRef.current) {
+      skipNextPushRef.current = false;
+      return;
+    }
     // 设置窗口沿用「调整大小自动记忆」里的尺寸（默认 920 × 680）。
     if (settingsOpen) {
       const targetW = Math.max(launcherWidth, settingsWidth);
@@ -863,6 +878,10 @@ export function LauncherWindow({
       return;
     }
     const pushSize = () => {
+      // Batch A：用户手动拖过窗口之后，内容高度说的一切都不算数。
+      if (userDraggedRef.current) {
+        return;
+      }
       const h = Math.ceil(node.getBoundingClientRect().height);
       if (h <= 0) {
         return;

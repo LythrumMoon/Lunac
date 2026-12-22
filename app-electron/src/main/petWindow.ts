@@ -88,6 +88,15 @@ export interface PetWindowLike {
   once?(event: "ready-to-show" | "did-finish-load", listener: () => void): void;
   /** Brings the transparent window to the foreground (chatbar focus). */
   focus?(): void;
+  /**
+   * Batch A：渲染进程崩溃监护需要 `webContents` 的事件通道。两者都是可选的，
+   * 单测里的最小 fake window 不提供时监护直接跳过。
+   */
+  webContents?: {
+    on(event: "render-process-gone", listener: (event: unknown, details?: { reason?: string }) => void): void;
+    reload?(): void;
+  };
+  reload?(): void;
 }
 
 /** Console → live display message (`play-motion` / `play-chain` / `chat-open` / `say`). */
@@ -139,6 +148,23 @@ export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
     focus: () => {
       window.focus();
     },
+    webContents: {
+      on: (event, listener) => {
+        if (event === "render-process-gone") {
+          window.webContents.on("render-process-gone", listener as never);
+        }
+      },
+      reload: () => {
+        if (!window.isDestroyed()) {
+          window.webContents.reload();
+        }
+      },
+    },
+    reload: () => {
+      if (!window.isDestroyed()) {
+        window.webContents.reload();
+      }
+    },
   };
 }
 
@@ -150,6 +176,14 @@ export const BUBBLE_MAX_HEIGHT = 260;
 const BUBBLE_GAP = 8;
 /** 小于这个高度差就不重设窗口 bounds，避免逐字打字时反复 reflow。 */
 const BUBBLE_RESIZE_MIN_DELTA = 4;
+/**
+ * Batch A：气泡高度回调来自 `console-message`，同步调 `setBounds()` 会在包围盒
+ * 还没算完时打断渲染进程；改成防抖 80ms 再动窗口，阈值同时抬到 12px。
+ */
+const BUBBLE_RESIZE_DEBOUNCE_MS = 80;
+const BUBBLE_RESIZE_MIN_DELTA_STABLE = Math.max(BUBBLE_RESIZE_MIN_DELTA, 12);
+/** 渲染进程崩溃后最多自动重载几次，避免崩溃循环打死主进程。 */
+const MAX_RENDER_GONE_RELOADS = 2;
 
 export function positionPetWindow(
   config: PetWindowConfig,
@@ -270,6 +304,14 @@ export class PetWindowController {
   private altBypass = false;
   /** Batch 11: debounce timer for the post-show canvas rebind. */
   private rebindTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Batch A: debounce timer for the bubble-height driven `setBounds`. */
+  private bubbleResizeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Batch A: pending bubble height while the debounce timer runs. */
+  private pendingBubbleHeight: number | null = null;
+  /** Batch A: how many times we already reloaded after `render-process-gone`. */
+  private renderGoneReloads = 0;
+  /** Batch A: set while `close()` is tearing the window down (no auto reload). */
+  private closing = false;
   /** Last visibility this controller pushed; hidden → shown triggers a rebind. */
   private shown = false;
   /** Debounce window for the re-show rebind; one value, never repeated. */
@@ -379,6 +421,10 @@ export class PetWindowController {
     }
     const bounds = positionPetWindow(this.config, this.workArea);
     const window = this.createWindow(petWindowOptions(this.config, this.preload, bounds));
+    // Batch A：`close()` 会把 `closing` 置 true 防止崩溃监护去重载正在销毁的窗；
+    // 重新 `open()` 时必须把这两个一次性状态复位，否则新窗口崩溃后永远不会重载。
+    this.closing = false;
+    this.renderGoneReloads = 0;
     this.configureWindow?.(window);
     if (loadUrl && typeof window.loadURL === "function") {
       this.loadInto(window, loadUrl);
@@ -390,6 +436,7 @@ export class PetWindowController {
       this.window = null;
       this.onClosed?.();
     });
+    this.watchRenderProcessGone(window);
     this.applyInteraction(window);
     this.window = window;
     if (this.config.visible !== false) {
@@ -411,6 +458,8 @@ export class PetWindowController {
 
   close(): void {
     this.cancelRebind();
+    this.closing = true;
+    this.clearBubbleResizeTimer();
     this.shown = false;
     const window = this.window;
     this.window = null;
@@ -778,6 +827,32 @@ export class PetWindowController {
       0,
       Math.min(Math.round(Number.isFinite(rawBubbleHeight) ? rawBubbleHeight : 0), BUBBLE_MAX_HEIGHT),
     );
+    // Batch A：`console-message` 回调里同步 `setBounds()` 会和还没算完的包围盒抢
+    // 渲染进程（覆层圈选 / 主动对话时尤其容易闪退），改成防抖 80ms 再动窗口。
+    this.pendingBubbleHeight = bubble;
+    this.clearBubbleResizeTimer();
+    this.bubbleResizeTimer = setTimeout(() => {
+      this.bubbleResizeTimer = null;
+      const pending = this.pendingBubbleHeight;
+      this.pendingBubbleHeight = null;
+      if (pending !== null) {
+        this.commitBubbleHeight(pending);
+      }
+    }, BUBBLE_RESIZE_DEBOUNCE_MS);
+  }
+
+  private clearBubbleResizeTimer(): void {
+    if (this.bubbleResizeTimer !== null) {
+      clearTimeout(this.bubbleResizeTimer);
+      this.bubbleResizeTimer = null;
+    }
+  }
+
+  private commitBubbleHeight(bubble: number): void {
+    const window = this.window;
+    if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+      return;
+    }
     // 基准高只从配置里读，**绝不回写** `this.config`：否则气泡一长高，基准高就被
     // 撑大，气泡清空后窗口再也缩不回去。
     const configured = Number(this.config.winH);
@@ -787,7 +862,7 @@ export class PetWindowController {
     const bottom = bounds.y + bounds.height;
     const maxHeight = Math.max(baseHeight, bottom - this.workArea.y);
     const height = Math.max(baseHeight, Math.min(desired, maxHeight));
-    if (Math.abs(height - bounds.height) < BUBBLE_RESIZE_MIN_DELTA) {
+    if (Math.abs(height - bounds.height) < BUBBLE_RESIZE_MIN_DELTA_STABLE) {
       return;
     }
     const next = {
@@ -796,7 +871,50 @@ export class PetWindowController {
       width: bounds.width,
       height,
     };
-    window.setBounds(next);
+    try {
+      if (!window.isDestroyed()) {
+        window.setBounds(next);
+      }
+    } catch (error) {
+      console.warn("[pet] bubble setBounds failed:", error);
+    }
+  }
+
+  /**
+   * Batch A：覆层窗口（圈选 / 主动对话）和 GPU 上下文切换会打崩桌宠渲染进程，
+   * 崩完窗口还挂在屏幕上但形象没了——这里记一条日志，500ms 后重载一次，
+   * 并用计数上限挡住崩溃循环。
+   */
+  private watchRenderProcessGone(window: PetWindowLike): void {
+    const contents = window.webContents;
+    if (!contents || typeof contents.on !== "function") {
+      return;
+    }
+    contents.on("render-process-gone", (_event, details?: { reason?: string }) => {
+      console.warn("[pet] render-process-gone:", details?.reason);
+      if (
+        this.closing ||
+        window.isDestroyed() ||
+        this.renderGoneReloads >= MAX_RENDER_GONE_RELOADS
+      ) {
+        return;
+      }
+      this.renderGoneReloads += 1;
+      setTimeout(() => {
+        if (this.closing || window.isDestroyed()) {
+          return;
+        }
+        try {
+          if (typeof window.reload === "function") {
+            window.reload();
+          } else if (typeof contents.reload === "function") {
+            contents.reload();
+          }
+        } catch (error) {
+          console.warn("[pet] reload after crash failed:", error);
+        }
+      }, 500);
+    });
   }
 
   /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */
