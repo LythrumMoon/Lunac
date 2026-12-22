@@ -105,6 +105,8 @@ export interface PetChainEntry {
   id: string;
   name: string;
   steps?: string[];
+  /** Batch 31：默认 OFF（`Boolean(chain.loop)`），只有显式 `loop: true` 才高亮。 */
+  loop?: boolean;
 }
 
 export interface PetPersonaOption {
@@ -867,6 +869,8 @@ export function PetConsole({
   const [progress, setProgress] = useState({ elapsed: 0, step: 0 });
   const [daemonMotions, setDaemonMotions] = useState<PetMotionEntry[]>([]);
   const [daemonChains, setDaemonChains] = useState<PetChainEntry[]>([]);
+  /** Batch 31：动作链「循环」开关的本地覆盖表（默认 OFF，用户点了才 ON）。 */
+  const [chainLoops, setChainLoops] = useState<Record<string, boolean>>({});
   const [engineOpen, setEngineOpen] = useState(false);
   const motionList = daemonMotions.length > 0 ? daemonMotions : motions;
   const chainList = daemonChains.length > 0 ? daemonChains : chains;
@@ -1705,6 +1709,38 @@ export function PetConsole({
     );
   };
 
+  // Batch 31：循环开关 —— 本地状态立刻翻转（UI 立刻响应），再把整张链表的
+  // `loop` 字段落盘到 `/api/pet/chains`（daemon 写回 `lunac.pet.json` 的 `chains`）。
+  const toggleChainLoop = (chain: PetChainEntry) => {
+    const next = !(chainLoops[chain.id] ?? Boolean(chain.loop));
+    setChainLoops((current) => ({ ...current, [chain.id]: next }));
+    const nextChains = chainList.map((item) =>
+      item.id === chain.id ? { ...item, loop: next } : { ...item, loop: Boolean(item.loop) },
+    );
+    setDaemonChains(nextChains);
+    if (!daemon) {
+      flash(`动作链 ${chain.name} 循环已${next ? "开启" : "关闭"}`);
+      return;
+    }
+    petPost<{ ok?: boolean; error?: string }>("/api/pet/chains", { chains: nextChains })
+      .then((answer) => {
+        // daemon 在「模型为空或不存在」时也是 200 + `ok: false`，不能当成功。
+        if (answer?.ok === false) {
+          throw new Error(answer.error ?? "保存动作链失败");
+        }
+        flash(`动作链 ${chain.name} 循环已${next ? "开启" : "关闭"}`);
+      })
+      .catch((error: Error) => {
+        setChainLoops((current) => {
+          const reverted = { ...current };
+          delete reverted[chain.id];
+          return reverted;
+        });
+        setDaemonChains(chainList);
+        reportFailure("切换动作链循环", error);
+      });
+  };
+
   const runChain = (chain: PetChainEntry) => {
     if (playingChain === chain.id) {
       setPlayingChain(null);
@@ -2214,8 +2250,11 @@ export function PetConsole({
                           type="button"
                           className="lunac-pet-icon-btn"
                           aria-label={`循环 ${chain.name}`}
-                          data-active={chain.steps && chain.steps.length > 1 ? "true" : "false"}
-                          onClick={() => flash(`循环动作链 ${chain.name}`)}
+                          aria-pressed={chainLoops[chain.id] ?? Boolean(chain.loop)}
+                          data-active={
+                            (chainLoops[chain.id] ?? Boolean(chain.loop)) ? "true" : "false"
+                          }
+                          onClick={() => toggleChainLoop(chain)}
                         >
                           <LoopIcon />
                         </button>

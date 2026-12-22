@@ -194,6 +194,43 @@ describe("PetConsole", () => {
     expect(onHotkeysChange.mock.calls.at(-1)?.[0][0]).toMatchObject({ combo: "Super+0" });
   });
 
+  it("defaults every chain loop toggle to OFF and toggles on click", async () => {
+    const postJson = vi.fn().mockResolvedValue({ ok: true });
+    (window as unknown as { lunac?: unknown }).lunac = { postJson };
+    render(
+      <PetConsole
+        chains={[
+          { id: "c1", name: "微风待机", steps: ["m1", "m2", "m3"] },
+          { id: "c2", name: "闲适张望", steps: ["m1", "m2"], loop: false },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "动作" }));
+    // Batch 31：进入动作页时循环按钮必须是关的（以前按 steps.length > 1 点亮）。
+    for (const name of ["微风待机", "闲适张望"]) {
+      const loopBtn = screen.getByLabelText(`循环 ${name}`);
+      expect(loopBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(loopBtn.getAttribute("data-active")).toBe("false");
+      expect((loopBtn as HTMLButtonElement).disabled).toBe(false);
+    }
+
+    const loopBtn = screen.getByLabelText("循环 微风待机");
+    fireEvent.click(loopBtn);
+    expect(loopBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(loopBtn.getAttribute("data-active")).toBe("true");
+    await vi.waitFor(() => {
+      expect(postJson).toHaveBeenCalledWith("/api/pet/chains", {
+        chains: [
+          { id: "c1", name: "微风待机", steps: ["m1", "m2", "m3"], loop: true },
+          { id: "c2", name: "闲适张望", steps: ["m1", "m2"], loop: false },
+        ],
+      });
+    });
+    fireEvent.click(loopBtn);
+    expect(loopBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(loopBtn.getAttribute("data-active")).toBe("false");
+  });
+
   it("opens the Live2D display window after the daemon resolves a model", async () => {
     const postJson = vi.fn().mockResolvedValue({
       ok: true,
