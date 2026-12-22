@@ -824,6 +824,8 @@ fn purge_temp_wavs(root: &Path) -> usize {
 }
 
 fn synthesize_wav(config: &PetVoiceConfig, text: &str) -> Result<Vec<u8>, String> {
+    // 这个客户端只打本机 GPT-SoVITS 服务（默认 `http://127.0.0.1:9880`），所以
+    // 保留 `.no_proxy()` —— 回环推理不该被系统代理劫持。
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
         .no_proxy()
