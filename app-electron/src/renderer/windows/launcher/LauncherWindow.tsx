@@ -698,6 +698,19 @@ export function LauncherWindow({
   }, []);
 
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
+  // Batch 29：用户拖动 OS 窗口底边拉高时，结果区必须立刻重新量高，
+  // 否则可见行数停在五行、底部留出空白。窗口 resize 事件之外再挂一层
+  // ResizeObserver，任何来源的高度变化都能立刻刷新可见行数。
+  const [resultsLayoutTick, setResultsLayoutTick] = useState(0);
+  useEffect(() => {
+    const node = resultsScrollRef.current;
+    if (!node || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => setResultsLayoutTick((tick) => tick + 1));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [settingsOpen, detailedSearch]);
   // Batch 27：可见行数 = 结果区实际高度 / 行高，默认高度下仍是紧凑五行。
   const resultsAreaHeight = useMemo(() => {
     const measured = resultsScrollRef.current?.clientHeight ?? 0;
@@ -706,7 +719,14 @@ export function LauncherWindow({
     }
     // jsdom / 首帧拿不到布局：用视口高度减掉搜索栏与 padding 估算。
     return Math.max(0, windowHeight - SEARCH_BAR_HEIGHT - LAUNCHER_STAGE_TOP_PADDING);
-  }, [windowHeight, visibleResults.length, attachedFiles.length, detailedSearch, settingsOpen]);
+  }, [
+    windowHeight,
+    visibleResults.length,
+    attachedFiles.length,
+    detailedSearch,
+    settingsOpen,
+    resultsLayoutTick,
+  ]);
   const visibleCapacity = launcherVisibleRowCapacity(resultsAreaHeight);
   useEffect(() => {
     onVisibleRowsChange?.(visibleCapacity);
@@ -714,6 +734,37 @@ export function LauncherWindow({
   // Item 2: detailed search pages by the 604px split, compact mode by the
   // measured row capacity (never below the compact five-row default).
   const pageRows = detailedSearch ? DETAIL_VISIBLE_ROWS : visibleCapacity;
+
+  // Batch 29：进设置前记住 Launcher 自己的尺寸，退出设置时原样恢复。
+  // 否则 Batch 27 的手动缩放探测会把设置用的 920x680 误判成用户拖动边框，
+  // 回到搜索框后窗口一直卡在设置尺寸。
+  const preSettingsSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const previousSettingsOpenRef = useRef(settingsOpen);
+  useEffect(() => {
+    const previous = previousSettingsOpenRef.current;
+    if (previous === settingsOpen) {
+      return;
+    }
+    previousSettingsOpenRef.current = settingsOpen;
+    if (settingsOpen) {
+      preSettingsSizeRef.current = {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      };
+      return;
+    }
+    const restore = preSettingsSizeRef.current;
+    preSettingsSizeRef.current = null;
+    const resize = (
+      window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined
+    )?.resizeLauncher;
+    if (!restore || !resize) {
+      return;
+    }
+    // 先登记再推：这次推尺寸是我们自己发起的，不能被当成手动拖动。
+    lastPushedLauncherSize = { width: restore.width, height: restore.height };
+    void resize(restore.height, restore.width);
+  }, [settingsOpen]);
 
   useEffect(() => {
     const resize = (
@@ -1205,7 +1256,16 @@ export function LauncherWindow({
             leaveLauncher();
           }}
         />
-        <div className="lunac-launcher-main" style={{ width: hasDrawer ? "calc(100% - 240px)" : "100%", minWidth: 0, flex: 1 }}>
+        <div
+          className="lunac-launcher-main"
+          style={{
+            width: hasDrawer ? "calc(100% - 240px)" : "100%",
+            minWidth: 0,
+            height: "100%",
+            minHeight: 0,
+            flex: 1,
+          }}
+        >
           {!settingsOpen ? (
             <CatMascot
               focused={inputFocused}
@@ -1217,7 +1277,7 @@ export function LauncherWindow({
           <section
             ref={rootRef}
             className={className ? `lunac-launcher ${className}` : "lunac-launcher"}
-            style={{ width: "100%", height: settingsOpen ? "100%" : undefined }}
+            style={{ width: "100%", height: "100%", flex: 1, minHeight: 0 }}
             onDragOver={(event) => event.preventDefault()}
             onDrop={handleDrop}
             draggable={false}

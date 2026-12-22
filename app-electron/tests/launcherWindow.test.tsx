@@ -34,6 +34,7 @@ import {
 } from "../src/renderer/windows/launcher/ResultList";
 import {
   buildLauncherIconUrl,
+  launcherWindowWasManuallyResized,
   launcherVisibleRowCapacity,
   loadLauncherShellIcon,
   resetLauncherIconEndpoint,
@@ -498,6 +499,34 @@ describe("LauncherWindow settings + attachments", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("launcher-settings")).toBeNull();
     expect(screen.getByTestId("paste-drawer")).toBeTruthy();
+  });
+
+  it("restores the pre-settings launcher size when leaving settings", () => {
+    const resizeLauncher = vi.fn().mockResolvedValue(true);
+    const previousLunac = (window as { lunac?: unknown }).lunac;
+    (window as { lunac?: unknown }).lunac = { resizeLauncher };
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 680, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 400, configurable: true });
+    try {
+      render(
+        <LauncherWindow results={results} settingsContent={<div>settings body</div>} />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "设置" }));
+      expect(resizeLauncher).toHaveBeenCalledWith(680, 920);
+
+      resizeLauncher.mockClear();
+      fireEvent.keyDown(window, { key: "Escape" });
+      // Batch 29：退出设置必须把窗口改回进设置之前的 680x400，而不是停在 920x680。
+      expect(resizeLauncher).toHaveBeenCalledWith(400, 680);
+      // 这次是我们自己推的尺寸，不能被 Batch 27 的手动缩放探测误判。
+      expect(launcherWindowWasManuallyResized({ width: 680, height: 400 })).toBe(false);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: originalHeight, configurable: true });
+      (window as { lunac?: unknown }).lunac = previousLunac;
+    }
   });
 
   it("adds pasted and dropped files to the drawer", () => {

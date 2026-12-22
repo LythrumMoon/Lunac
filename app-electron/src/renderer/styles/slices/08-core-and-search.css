@@ -1528,6 +1528,8 @@
   flex: none;
   display: flex;
   flex-direction: column;
+  height: 100%;
+  min-height: 0;
 }
 
 .lunac-launcher-main > .lunac-mascot {
@@ -1752,6 +1754,14 @@
   align-items: stretch;
   gap: 0;
   min-height: 0;
+}
+
+/* Batch 29：紧凑模式下内部 flex 链必须一直撑到窗口底部，
+   否则拖高窗口时结果区停在五行，下面露出空白。 */
+.lunac-launcher__split[data-detailed="false"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
 }
 
 /* Batch 11：右侧结果容器是三层背景的定位上下文。以前它是普通 flex 子项，
