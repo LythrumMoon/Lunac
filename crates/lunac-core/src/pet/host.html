@@ -2172,11 +2172,14 @@ window.chrome.webview.addEventListener('message', function (ev) {
     var chainAt = Number(m.index);
     var picked = isFinite(chainAt) ? CONS.chains[chainAt] : null;
     if (!picked) return;
+    // 先停掉上一轮：否则旧链的定时器 / rAF 会与新链叠播。
+    stopMotionChain();
     playChain(picked, !!m.loop || !!picked.loop, ++chainToken);
     return;
   }
   if (m.type === 'chains-play-steps') {
     // 编辑器「试播」：直接播草稿步骤（不要求先存盘）。
+    stopMotionChain();
     playChain({ name: 'preview', loop: !!m.loop, steps: m.steps || [] }, !!m.loop, ++chainToken);
     return;
   }
@@ -2226,7 +2229,14 @@ function playChain(chain, loop, token) {
           playMotionChain(entry, sub, false, token, function () {
             if (token !== chainToken) return;
             var holdMs = Math.max(0, Number(s.delayMs) || 0);
-            if (holdMs) setTimeout(function () { if (token === chainToken) step(); }, holdMs);
+            if (holdMs) {
+              // 等待定时器存进 `chainWait`，`stopMotionChain()` 才能取消它。
+              var holdWait = { index: -1, ms: holdMs, timer: 0, next: step };
+              holdWait.timer = setTimeout(function () {
+                if (chainWait === holdWait) { chainWait = null; step(); }
+              }, holdMs);
+              chainWait = holdWait;
+            }
             else step();
           });
           return;
@@ -3726,6 +3736,7 @@ function easingAt(kind, t) {
 /// 停下来：取消 rAF、清掉步骤队列、停引擎动作。
 function stopMotionChain() {
   chainToken += 1;
+  if (chainWait && chainWait.timer) { clearTimeout(chainWait.timer); }
   chainWait = null;
   if (motionRaf) { cancelAnimationFrame(motionRaf); motionRaf = 0; }
   // CMD-062 Item 3：引擎**没有** `stopAllMotions`（之前的调用被 try 吃掉，

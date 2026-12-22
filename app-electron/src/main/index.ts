@@ -193,6 +193,15 @@ let tray: Tray | null = null;
 let registeredHotkey = "";
 let quitting = false;
 let petController: PetWindowController | null = null;
+/** Raw Electron window behind `petController`; the `window` owner for its context menu. */
+let petRawWindow: BrowserWindow | null = null;
+/**
+ * Re-entrancy guard for the pet context menu. `popup()` runs a Win32 modal
+ * menu loop, so calling it synchronously from a `console-message` callback while
+ * the transparent WebGL window keeps pumping paints re-enters the loop and
+ * crashes the pet window.
+ */
+let petContextMenuOpen = false;
 
 /**
  * Batch 14: screenshot global hotkeys (`mode -> accelerator`).
@@ -1239,6 +1248,12 @@ function getPetController(): PetWindowController {
   petController = new PetWindowController({
     createWindow: (options) => {
       const window = new BrowserWindow(options);
+      petRawWindow = window;
+      window.on("closed", () => {
+        if (petRawWindow === window) {
+          petRawWindow = null;
+        }
+      });
       // `--lunac-window-kind=pet` travels as a BrowserWindow switch so the
       // preload can report `window.lunac.windowKind === "pet"` before the
       // page loads.
@@ -1325,31 +1340,56 @@ async function postPetConfig(patch: Record<string, unknown>): Promise<void> {
 
 /** Native dark context menu for the transparent pet window. */
 function showPetContextMenu(): void {
-  const controller = petController;
-  if (!controller) {
+  if (petContextMenuOpen || !petController) {
     return;
   }
-  const config = controller.currentConfig;
-  Menu.buildFromTemplate([
-    { label: "打开控制台", click: () => pool?.open("pet-console") },
-    {
-      label: config.clickThrough === true ? "关闭鼠标穿透" : "开启鼠标穿透",
-      click: () => {
-        const next = controller.updateConfig({ clickThrough: config.clickThrough !== true });
-        void postPetConfig({ clickThrough: next.clickThrough === true });
-      },
-    },
-    {
-      label: config.topmost === false ? "置顶显示" : "取消置顶",
-      click: () => {
-        const next = controller.updateConfig({ topmost: config.topmost === false });
-        void postPetConfig({ topmost: next.topmost !== false });
-      },
-    },
-    { label: "打开对话", click: () => openPetChat() },
-    { type: "separator" },
-    { label: "隐藏桌宠", click: () => hidePetByUser() },
-  ]).popup();
+  petContextMenuOpen = true;
+  // Defer past the `console-message` callback so the renderer/IPC stack has
+  // unwound before the modal Win32 menu loop starts (sync `popup()` there
+  // re-entered the loop and crashed the transparent WebGL pet window).
+  setImmediate(() => {
+    const controller = petController;
+    if (!controller) {
+      petContextMenuOpen = false;
+      return;
+    }
+    const owner =
+      petRawWindow && !petRawWindow.isDestroyed() ? petRawWindow : null;
+    try {
+      const config = controller.currentConfig;
+      const menu = Menu.buildFromTemplate([
+        { label: "打开控制台", click: () => pool?.open("pet-console") },
+        {
+          label: config.clickThrough === true ? "关闭鼠标穿透" : "开启鼠标穿透",
+          click: () => {
+            const next = controller.updateConfig({
+              clickThrough: config.clickThrough !== true,
+            });
+            void postPetConfig({ clickThrough: next.clickThrough === true });
+          },
+        },
+        {
+          label: config.topmost === false ? "置顶显示" : "取消置顶",
+          click: () => {
+            const next = controller.updateConfig({ topmost: config.topmost === false });
+            void postPetConfig({ topmost: next.topmost !== false });
+          },
+        },
+        { label: "打开对话", click: () => openPetChat() },
+        { type: "separator" },
+        { label: "隐藏桌宠", click: () => hidePetByUser() },
+      ]);
+      menu.popup({
+        ...(owner ? { window: owner } : {}),
+        callback: () => {
+          petContextMenuOpen = false;
+        },
+      });
+    } catch (error) {
+      console.warn("[pet] context menu popup failed:", error);
+      petContextMenuOpen = false;
+    }
+  });
 }
 
 /**

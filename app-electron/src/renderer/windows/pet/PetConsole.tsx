@@ -104,9 +104,54 @@ export interface PetMotionEntry {
 export interface PetChainEntry {
   id: string;
   name: string;
-  steps?: string[];
+  steps?: Array<string | PetChainStep>;
   /** Batch 31：默认 OFF（`Boolean(chain.loop)`），只有显式 `loop: true` 才高亮。 */
   loop?: boolean;
+}
+
+/**
+ * 动作链的一步。`host.html` 落盘的是 `{ motion, index, delayMs }` 形状，
+ * 旧版 daemon 链里的步骤则是纯动作名/下标；这里两种都收。
+ */
+export interface PetChainStep {
+  motion?: string;
+  motionId?: string;
+  group?: string;
+  index?: number;
+  delayMs?: number;
+  durationMs?: number;
+  ms?: number;
+  hardMs?: number;
+}
+
+/**
+ * 每一步的真实时长（秒）：优先显式 `delayMs` / `durationMs`（毫秒转秒），
+ * 其次匹配到的动作自身 `duration`，都没有就兜底 4 秒。
+ * 之前进度条把总时长硬编码成 4 秒，`36s+28s+20s=84s` 的链只显示 `00:04`。
+ */
+export function chainStepDurations(
+  chain: PetChainEntry | undefined,
+  motions: PetMotionEntry[],
+): number[] {
+  const steps = chain?.steps ?? [];
+  return steps.map((raw) => {
+    const step: PetChainStep = typeof raw === "string" ? { motion: raw } : (raw ?? {});
+    const explicit = Number(step.durationMs ?? step.delayMs ?? step.ms);
+    if (Number.isFinite(explicit) && explicit > 0) {
+      return explicit / 1000;
+    }
+    const named = String(
+      step.motion ?? step.motionId ?? (typeof raw === "string" ? raw : ""),
+    ).trim();
+    const matched = named
+      ? motions.find((item) => item.id === named || item.name === named)
+      : undefined;
+    const fromMotion = Number(matched?.duration);
+    if (Number.isFinite(fromMotion) && fromMotion > 0) {
+      return fromMotion;
+    }
+    return 4;
+  });
 }
 
 export interface PetPersonaOption {
@@ -876,6 +921,14 @@ export function PetConsole({
   const chainList = daemonChains.length > 0 ? daemonChains : chains;
   const activeMotion = motionList.find((item) => item.id === playingMotion) ?? null;
   const activeChain = chainList.find((item) => item.id === playingChain) ?? null;
+  // 真实时长（逐步 + 总计）：之前总时长硬编码 4 秒，长链只显示 00:04。
+  const activeChainDurations = chainStepDurations(
+    activeChain ?? undefined,
+    motionList,
+  );
+  const activeChainTotal =
+    activeChainDurations.reduce((sum, item) => sum + item, 0) || 4;
+  const activeChainDurationKey = activeChainDurations.join(",");
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -1745,6 +1798,8 @@ export function PetConsole({
     if (playingChain === chain.id) {
       setPlayingChain(null);
       setProgress({ elapsed: 0, step: 0 });
+      // 停止也要通知桌宠窗，否则显示窗那侧的链定时器还在跑下一步。
+      petBridge()?.dispatchPetMessage?.({ type: "chains-stop" })?.catch(() => undefined);
       flash(`已停止动作链 ${chain.name}`);
       return;
     }
@@ -1768,27 +1823,60 @@ export function PetConsole({
     if (!playingMotion && !playingChain) {
       return;
     }
-    const total = playingMotion ? (activeMotion?.duration ?? 4) : 4;
-    const steps = activeChain?.steps?.length ?? 0;
+    const total = playingMotion ? (activeMotion?.duration ?? 4) : activeChainTotal;
+    // 动作链：每步按真实时长累加定位步骤（1-based），不再把总时长硬编码 4 秒。
+    const cumulative: number[] = [];
+    let acc = 0;
+    for (const duration of activeChainDurations) {
+      acc += duration;
+      cumulative.push(acc);
+    }
+    const stepCount = activeChainDurations.length;
+    const chainIsLooping = playingChain
+      ? (chainLoops[playingChain] ?? Boolean(activeChain?.loop))
+      : false;
+    let elapsed = 0;
     const timer = window.setInterval(() => {
-      setProgress((current) => {
-        const elapsed = current.elapsed + 0.2;
-        if (playingMotion) {
-          return { elapsed: total > 0 && elapsed >= total ? 0 : elapsed, step: 0 };
+      elapsed += 0.2;
+      if (playingMotion) {
+        if (total > 0 && elapsed >= total) {
+          elapsed = 0;
         }
-        const stepLen = steps > 0 ? total / steps : total;
-        if (stepLen > 0 && elapsed >= total) {
-          return { elapsed: 0, step: 0 };
+        setProgress({ elapsed, step: 0 });
+        return;
+      }
+      if (total > 0 && elapsed >= total) {
+        elapsed = 0;
+        if (!chainIsLooping) {
+          // 播完（未开循环）：停掉并复位，而不是把 elapsed 永远卡在 4 秒外。
+          window.clearInterval(timer);
+          setProgress({ elapsed: 0, step: 0 });
+          setPlayingChain(null);
+          return;
         }
-        return {
-          elapsed,
-          step: stepLen > 0 ? Math.min(steps, Math.floor(elapsed / stepLen) + 1) : 0,
-        };
-      });
+        setProgress({ elapsed: 0, step: 1 });
+        return;
+      }
+      let step = stepCount;
+      for (let i = 0; i < cumulative.length; i += 1) {
+        if (elapsed < cumulative[i]) {
+          step = i + 1;
+          break;
+        }
+      }
+      setProgress({ elapsed, step });
     }, 200);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playingMotion, playingChain, activeMotion?.duration, activeChain?.steps?.length]);
+  }, [
+    playingMotion,
+    playingChain,
+    activeMotion?.duration,
+    activeChainTotal,
+    activeChainDurationKey,
+    chainLoops,
+    activeChain?.loop,
+  ]);
 
   // The engine pack is installing while the daemon reports an active `pet` job;
   // until then the card offers the one-click install button.
@@ -2210,7 +2298,7 @@ export function PetConsole({
                     步骤 {progress.step}/{activeChain?.steps?.length ?? 0}
                   </span>
                   <span className="lunac-pet-progress__time">
-                    {clockOf(progress.elapsed)} / {clockOf(4)}
+                    {clockOf(progress.elapsed)} / {clockOf(activeChainTotal)}
                   </span>
                 </div>
                 <div className="lunac-pet-progress__track">
@@ -2218,7 +2306,7 @@ export function PetConsole({
                     className="lunac-pet-progress__fill"
                     data-animating={playingChain ? "true" : "false"}
                     style={{
-                      width: playingChain ? fillPercent(progress.elapsed, 0, 4) : "0%",
+                      width: playingChain ? fillPercent(progress.elapsed, 0, activeChainTotal) : "0%",
                     }}
                   />
                 </div>

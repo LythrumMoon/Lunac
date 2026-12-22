@@ -2,7 +2,11 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { PET_CONSOLE_TABS, PetConsole } from "../src/renderer/windows/pet/PetConsole";
+import {
+  PET_CONSOLE_TABS,
+  PetConsole,
+  chainStepDurations,
+} from "../src/renderer/windows/pet/PetConsole";
 
 // JSDOM has no layout engine; the Floating UI / matchMedia probes some shared
 // chrome components read must exist before the first render.
@@ -123,6 +127,35 @@ describe("PetConsole", () => {
     fireEvent.click(screen.getByLabelText("播放 问候"));
     expect(screen.getByTestId("chain-progress-bar").getAttribute("data-playing")).toBe("true");
     expect(screen.getByTestId("chain-progress-bar").textContent).toContain("问候");
+  });
+
+  it("shows the real summed chain duration instead of a hardcoded 00:04", () => {
+    render(
+      <PetConsole
+        motions={[
+          { id: "m1", name: "微风A", duration: 36 },
+          { id: "m2", name: "微风B", duration: 28 },
+          { id: "m3", name: "微风C", duration: 20 },
+        ]}
+        chains={[{ id: "c1", name: "微风待机", steps: ["m1", "m2", "m3"] }]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "动作" }));
+    fireEvent.click(screen.getByLabelText("播放 微风待机"));
+    const bar = screen.getByTestId("chain-progress-bar");
+    expect(bar.textContent).toContain("00:00 / 01:24");
+    expect(bar.textContent).not.toContain("00:04");
+
+    // 显式 `delayMs`（毫秒）优先于动作自身时长。
+    expect(
+      chainStepDurations(
+        { id: "c2", name: "显式", steps: [{ motion: "m1", delayMs: 5000 }, "m3"] },
+        [{ id: "m3", name: "微风C", duration: 20 }],
+      ),
+    ).toEqual([5, 20]);
+    // 都取不到就兜底 4 秒。
+    expect(chainStepDurations({ id: "c3", name: "兜底", steps: ["unknown"] }, [])).toEqual([4]);
+    expect(chainStepDurations(undefined, [])).toEqual([]);
   });
 
   it("filters debug parameters and resets a parameter on double-click", () => {
