@@ -40,8 +40,6 @@
   z-index: 1;
   pointer-events: none;
   background: rgba(var(--lunac-music-shadow-rgb), 0.62);
-  backdrop-filter: blur(18px) saturate(120%);
-  -webkit-backdrop-filter: blur(18px) saturate(120%);
 }
 
 .lunac-music > .lunac-window-header,
@@ -294,6 +292,7 @@
 .lunac-music__vinyl {
   position: absolute;
   inset: 0;
+  contain: layout paint;
   border-radius: 50%;
   cursor: pointer;
   outline: none;
@@ -475,7 +474,6 @@
   border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.4);
   border-radius: 12px;
   background: rgba(var(--lunac-music-panel-rgb), 0.86);
-  backdrop-filter: blur(16px);
   box-shadow: 0 18px 44px rgba(var(--lunac-black-rgb), 0.6);
   transform: translateX(-50%);
 }
@@ -535,7 +533,6 @@
   border-left: 3px solid rgba(var(--lunac-music-primary-rgb), 0.75);
   border-radius: 14px;
   background: linear-gradient(135deg, rgba(var(--lunac-music-panel-2-rgb), 0.82), rgba(var(--lunac-music-panel-3-rgb), 0.78));
-  backdrop-filter: blur(20px) saturate(120%);
   box-shadow:
     0 18px 50px rgba(var(--lunac-black-rgb), 0.5),
     inset 0 1px 0 rgba(var(--lunac-white-rgb), 0.04);
@@ -757,6 +754,7 @@
   gap: 2px;
   width: 12px;
   height: 14px;
+  contain: layout paint;
   flex: none;
   opacity: 0.25;
 }
@@ -860,7 +858,6 @@
   background:
     radial-gradient(circle at 18% 0%, rgba(var(--lunac-music-ink-rgb), 0.09), transparent 52%),
     linear-gradient(135deg, rgba(var(--lunac-music-panel-2-rgb), 0.84), rgba(var(--lunac-music-panel-4-rgb), 0.8));
-  backdrop-filter: blur(20px) saturate(120%);
   box-shadow:
     0 18px 50px rgba(var(--lunac-black-rgb), 0.5),
     inset 0 1px 0 rgba(var(--lunac-white-rgb), 0.05);
@@ -1007,7 +1004,6 @@
   border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.22);
   border-radius: 12px;
   background: rgba(var(--lunac-music-panel-5-rgb), 0.6);
-  backdrop-filter: blur(12px);
 }
 
 .lunac-music__lyric-line {
@@ -1050,7 +1046,6 @@
       rgba(var(--lunac-music-panel-6-rgb), 0.88) 100%
     ),
     linear-gradient(180deg, rgba(var(--lunac-music-panel-7-rgb), 0.82), rgba(var(--lunac-music-panel-8-rgb), 0.9));
-  backdrop-filter: blur(18px) saturate(130%);
   box-shadow:
     0 16px 40px rgba(var(--lunac-black-rgb), 0.55),
     inset 0 1px 0 rgba(var(--lunac-white-rgb), 0.16),
@@ -1393,7 +1388,6 @@
   border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
   border-radius: 14px;
   background: rgba(var(--lunac-music-panel-10-rgb), 0.78);
-  backdrop-filter: blur(16px);
   box-shadow:
     0 22px 60px rgba(var(--lunac-black-rgb), 0.55),
     inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.08);
@@ -1551,7 +1545,6 @@
   border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.3);
   border-radius: 10px;
   background: rgba(var(--lunac-music-panel-10-rgb), 0.78);
-  backdrop-filter: blur(16px);
   box-shadow:
     0 18px 48px rgba(var(--lunac-black-rgb), 0.6),
     inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.06);
@@ -1601,7 +1594,6 @@
   border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.3);
   border-radius: 10px;
   background: var(--surface-glass);
-  backdrop-filter: blur(16px);
   box-shadow:
     0 18px 48px rgba(var(--lunac-black-rgb), 0.6),
     inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.06);
@@ -1762,6 +1754,7 @@
   position: relative;
   width: 96px;
   height: 96px;
+  contain: layout paint;
   flex: none;
   border-radius: 50%;
   background: repeating-radial-gradient(circle, var(--lunac-music-disc-5) 0 2px, var(--lunac-music-disc-4) 2px 4px);
@@ -2342,6 +2335,7 @@
   align-items: flex-end;
   gap: 2px;
   height: 12px;
+  contain: layout paint;
 }
 
 .lunac-queue-window__playing i {
@@ -2762,4 +2756,9 @@
   .lunac-music__tonearm {
     transition: none;
   }
+}
+
+/* 窗口隐藏/最小化时暂停全部动画：合成器不必再为旋转黑胶与均衡器出帧。 */
+.lunac-music[data-hidden="true"] * {
+  animation-play-state: paused !important;
 }

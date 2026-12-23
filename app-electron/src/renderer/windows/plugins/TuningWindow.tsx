@@ -2674,6 +2674,11 @@ export function TuningWindow({
     }
     let cancelled = false;
     const tick = () => {
+      // 窗口最小化 / 切到后台时，电平表没人看：跳过本次请求与状态更新，
+      // 省掉每 250ms 一次的 IPC 与整窗重绘。
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       readMeter.call(client)
         .then((next) => {
           if (!cancelled) {

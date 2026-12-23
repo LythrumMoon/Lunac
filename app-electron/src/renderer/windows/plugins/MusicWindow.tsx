@@ -576,6 +576,12 @@ const VOLUME_POST_DELAY_MS = 120;
 
 /** How close the polled position must be to our seek target to trust it again. */
 const SEEK_SETTLE_MS = 1_500;
+/**
+ * 播放中进度落盘的节流间隔。以前 `positionMs` 每 500ms 变一次就整包写一次
+ * `localStorage`，磁盘写入长期跑在 0.1 MB/s；现在只每 10s 补写一次，暂停 /
+ * 关键字段变化 / `beforeunload` 时立即落盘。
+ */
+const POSITION_PERSIST_MS = 10_000;
 
 export const RIPPLE_SUPPRESS_SELECTOR =
   ".lunac-music__track, button, a, input, label, textarea, select, [role='button'], [data-no-ripple='true']";
@@ -918,6 +924,16 @@ export function MusicWindow({
    * right after a release; ignore polls that are still far from the target.
    */
   const seekTargetRef = useRef<number | null>(null);
+  /** 最近一次渲染出的待落盘快照，供节流定时器 / beforeunload 直接取用。 */
+  const persistSnapshotRef = useRef<PersistedMusicState | null>(null);
+  const [documentHidden, setDocumentHidden] = useState(
+    () => typeof document !== "undefined" && document.hidden,
+  );
+  useEffect(() => {
+    const onVisibility = () => setDocumentHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
   /** Folder awaiting the append / new-playlist / replace decision. */
   const [pendingAddFolder, setPendingAddFolder] = useState("");
   const [addFolderModeOpen, setAddFolderModeOpen] = useState(false);
@@ -1052,36 +1068,74 @@ export function MusicWindow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracks === undefined]);
 
+  /**
+   * 每次渲染都把最新快照记到 ref：节流定时器与 `beforeunload` 读它，
+   * 因此播放中的 `positionMs` 不必参与 effect 依赖，也就不会每 500ms 触发写入。
+   */
+  persistSnapshotRef.current = {
+    playback: playbackState,
+    spotify: spotifyState,
+    queues: queueList,
+    activeQueue,
+    covers,
+    playNext: playNext.map((track) => track.path),
+    shuffleOrder,
+  };
+
   useEffect(() => {
     if (!storageKey) {
       return;
     }
-    try {
-      window.localStorage.setItem(
-        storageKey,
-        encodeMusicState({
-          playback: playbackState,
-          spotify: spotifyState,
-          queues: queueList,
-          activeQueue,
-          covers,
-          playNext: playNext.map((track) => track.path),
-          shuffleOrder,
-        }),
-      );
-    } catch {
-      // Storage may be disabled; the in-memory session still works.
-    }
+    const flush = () => {
+      const snapshot = persistSnapshotRef.current;
+      if (!snapshot) {
+        return;
+      }
+      try {
+        window.localStorage.setItem(storageKey, encodeMusicState(snapshot));
+      } catch {
+        // Storage may be disabled; the in-memory session still works.
+      }
+    };
+    flush();
+    window.addEventListener("beforeunload", flush);
+    return () => window.removeEventListener("beforeunload", flush);
   }, [
     activeQueue,
     covers,
     playNext,
-    playbackState,
+    playbackState.mode,
+    playbackState.path,
+    playbackState.playing,
+    playbackState.volume,
     queueList,
     shuffleOrder,
     spotifyState,
     storageKey,
   ]);
+
+  /**
+   * 播放期间 `positionMs` 每 500ms 变一次：以前每次都整包写 localStorage，
+   * 磁盘写入长期 0.1 MB/s。进度只在节流窗口（10s）里落盘，暂停、关键字段
+   * 变化与 beforeunload 时由上面的 effect 立即补齐最新进度。
+   */
+  useEffect(() => {
+    if (!storageKey || !playbackState.playing) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const snapshot = persistSnapshotRef.current;
+      if (!snapshot) {
+        return;
+      }
+      try {
+        window.localStorage.setItem(storageKey, encodeMusicState(snapshot));
+      } catch {
+        // Storage may be disabled; the in-memory session still works.
+      }
+    }, POSITION_PERSIST_MS);
+    return () => window.clearInterval(timer);
+  }, [playbackState.playing, storageKey]);
 
   /**
    * 重新打开音乐插件时对齐 daemon 的真实播放状态。
@@ -2476,6 +2530,7 @@ export function MusicWindow({
       className="lunac-music"
       aria-label="音乐"
       data-mini={miniPlayer ? "true" : "false"}
+      data-hidden={documentHidden ? "true" : "false"}
       onPointerDown={spawnRipple}
     >
       <div
