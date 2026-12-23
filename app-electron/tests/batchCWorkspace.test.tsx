@@ -138,10 +138,13 @@ describe("Batch C P3 side chat isolation", () => {
     );
     const mainStream = container.querySelector(".lunac-chat-stream") as HTMLElement;
     const mainInput = screen.getByRole("textbox", { name: "消息" });
-    const sideInput = screen.getByRole("textbox", { name: "侧对话输入" });
+    const side = within(screen.getByTestId("side-chat-drawer"));
+    const sideInput = side.getByRole("textbox", { name: "侧对话输入" });
 
-    fireEvent.change(sideInput, { target: { value: "side question" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+    // Batch 2B：侧对话编辑区是主对话同款 contentEditable。
+    sideInput.textContent = "side question";
+    fireEvent.input(sideInput);
+    fireEvent.click(side.getByRole("button", { name: "发送" }));
 
     expect(controller.getSnapshot().messages.map((message) => message.text)).toContain(
       "side question",
@@ -154,15 +157,15 @@ describe("Batch C P3 side chat isolation", () => {
   it("keeps side-chat history after the drawer closes", () => {
     const controller = new SideChatController();
     const first = render(<SideChatDrawer controller={controller} onClose={() => undefined} />);
-    fireEvent.change(screen.getByRole("textbox", { name: "侧对话输入" }), {
-      target: { value: "remember me" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+    const editor = screen.getByRole("textbox", { name: "侧对话输入" });
+    editor.textContent = "remember me";
+    fireEvent.input(editor);
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
     first.unmount();
 
     render(<SideChatDrawer controller={controller} onClose={() => undefined} />);
-    // Batch 13：首条消息同时进了会话标题（h2），这里只认消息气泡。
-    expect(screen.getByText("remember me", { selector: ".lunac-side-chat__bubble" })).toBeTruthy();
+    // Batch 2B：消息流走主对话的 ChatStream，这里只认消息正文。
+    expect(document.querySelector(".lunac-chat-stream")?.textContent).toContain("remember me");
     controller.dispose();
   });
 });

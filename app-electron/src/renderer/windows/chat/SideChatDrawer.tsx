@@ -13,7 +13,10 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { ChatMarkdown } from "./ChatMarkdown";
+import { attachmentLabel, attachmentsFromFiles, ChatInputCard } from "./ChatInputCard";
+import type { InputAttachment, QuoteChip } from "./ChatInputCard";
+import { ChatStream } from "./ChatStream";
+import type { ChatTurn, ChatTurnAttachment } from "./ChatStream";
 import { clipSessionTitle, sessionTopicFor, stripAttachmentNoise } from "./SessionSidebar";
 
 export interface SideChatAttachment {
@@ -83,6 +86,7 @@ export type SideChatSender = (text: string, meta?: SideChatSendMeta) => boolean;
 interface SideChatDraft {
   input: string;
   attachments: SideChatAttachment[];
+  quotes: QuoteChip[];
 }
 
 /** Where the single side-chat transcript used to live (pre-Batch 13). */
@@ -353,6 +357,65 @@ export function sideChatQuote(text: string): string {
     .map((line) => (line ? `> ${line}` : ">"))
     .join("\n");
   return `侧对话引用：\n${quoted}`;
+}
+
+/** Side-chat attachments use side-chat ids; the main stream wants disk paths. */
+function sideToTurnAttachments(
+  attachments: readonly SideChatAttachment[] | undefined,
+): ChatTurnAttachment[] | undefined {
+  if (!attachments || attachments.length === 0) {
+    return undefined;
+  }
+  return attachments.map((attachment) => ({
+    id: attachment.id,
+    path: attachment.path ?? attachment.name,
+    name: attachment.name,
+    ...(attachment.src ? { previewUrl: attachment.src } : {}),
+    ...(attachment.mime?.startsWith("image/") || attachment.src ? { isImage: true } : {}),
+  }));
+}
+
+/**
+ * Batch 2B：把侧对话的扁平 transcript 配对成主对话的 `ChatTurn[]`，让侧对话能
+ * 直接用主对话的 `<ChatStream />` 渲染。每条 `mine: true` 开启一个 turn，紧随
+ * 其后的 `mine: false` 填进该 turn 的 `answer`；开头就是 `mine: false` 的孤立
+ * 回复也单独成 turn（不丢消息）。
+ */
+export function sideMessagesToTurns(
+  sessionId: string,
+  messages: readonly SideChatMessage[],
+): ChatTurn[] {
+  const turns: ChatTurn[] = [];
+  let open: ChatTurn | null = null;
+  for (const [index, message] of messages.entries()) {
+    const attachments = sideToTurnAttachments(message.attachments);
+    if (message.mine) {
+      open = {
+        id: `${sessionId}:turn-${index}`,
+        revision: 0,
+        user: message.text,
+        answer: "",
+        completed: true,
+        ...(attachments ? { attachments } : {}),
+      };
+      turns.push(open);
+      continue;
+    }
+    if (open && !open.answer) {
+      open.answer = message.text;
+      open.completed = message.complete;
+      continue;
+    }
+    open = {
+      id: `${sessionId}:turn-${index}`,
+      revision: 0,
+      answer: message.text,
+      completed: message.complete,
+      ...(attachments ? { attachments } : {}),
+    };
+    turns.push(open);
+  }
+  return turns;
 }
 
 export class SideChatController {
@@ -767,7 +830,7 @@ export interface SideChatDrawerProps {
   /** Main session this side chat was opened from. */
   sourceSessionId?: string;
   sourceSessionTitle?: string;
-  onJumpToSource?: (sessionId: string) => void;
+  onJumpToSource?: (sessionId: string, quoteText?: string) => void;
 }
 
 /** Caret of the session dropdown/capsule (linear SVG, no emoji, no icon font). */
@@ -817,107 +880,6 @@ function SyncIcon() {
   );
 }
 
-/** Plus of `添加附件`, same glyph family as the main composer. */
-function PlusIcon() {
-  return (
-    <svg
-      className="lunac-side-chat__glyph"
-      viewBox="0 0 24 24"
-      width="15"
-      height="15"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M12 5v14" />
-      <path d="M5 12h14" />
-    </svg>
-  );
-}
-
-/** Round send button glyph, identical to the main composer's. */
-function SendIcon() {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.3"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M12 19V5M5 12l7-7 7 7" />
-    </svg>
-  );
-}
-
-/** Round stop button glyph, identical to the main composer's. */
-function StopIcon() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <rect x="5" y="5" width="14" height="14" rx="2.5" />
-    </svg>
-  );
-}
-
-function PaperclipIcon() {
-  return (
-    <svg
-      className="lunac-side-chat__icon"
-      viewBox="0 0 12 12"
-      width="12"
-      height="12"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path
-        d="M6 3v6M3 6h6"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.2"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
-function readFileAttachment(file: File, index: number): SideChatAttachment {
-  // A monotonic counter keeps two quick picks of the same file apart: a
-  // timestamp alone can collide inside one millisecond and then "移除" would
-  // delete both chips.
-  attachmentSeq += 1;
-  const id = `att-${Date.now().toString(36)}-${attachmentSeq}-${index}`;
-  const mime = file.type || "";
-  const attachment: SideChatAttachment = { id, name: file.name, size: file.size };
-  if (mime) {
-    attachment.mime = mime;
-  }
-  // Electron exposes the real on-disk path; jsdom / a plain browser leaves it
-  // undefined, in which case only the name is carried.
-  const path = (file as File & { path?: string }).path;
-  if (path) {
-    attachment.path = path;
-  }
-  if (
-    mime.startsWith("image/") &&
-    typeof URL !== "undefined" &&
-    typeof URL.createObjectURL === "function"
-  ) {
-    try {
-      attachment.src = URL.createObjectURL(file);
-    } catch {
-      // Preview is best-effort.
-    }
-  }
-  return attachment;
-}
 
 /** Compact `HH:MM` stamp for a side-chat history row (no timezone machinery). */
 function sessionTime(timestamp: number): string {
@@ -943,24 +905,22 @@ export function SideChatDrawer({
   models,
   defaultModelId,
   sourceSessionId,
-  sourceSessionTitle,
   onJumpToSource,
 }: SideChatDrawerProps) {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<SideChatAttachment[]>([]);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   /**
-   * Inline `@` reference chip sitting above the input. Seeded from the main
-   * chat's quote and removable with its borderless `×`.
+   * Batch 2B：主对话引用 / 选区摘录不再塞进输入框正文，改为进主对话同款蓝色
+   * 引用胶囊（`QuoteChip`），随会话草稿一起保存 / 恢复。
    */
-  const [reference, setReference] = useState<{ title: string; excerpt: string } | null>(null);
-  /** `@` 芯片的完整引用摘要面板：点击 / 悬浮展开（对齐主对话）。 */
-  const [refOpen, setRefOpen] = useState(false);
+  const [quotes, setQuotes] = useState<QuoteChip[]>([]);
   const consumed = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  /** 主对话同款 + 添加附件：走隐藏 file input。 */
   const fileRef = useRef<HTMLInputElement>(null);
+  const quoteSeq = useRef(0);
   // Batch 13：草稿属于会话本身。输入框与附件按 activeSessionId 归档，
   // 新建会话没有存档 → 必然是空的；切回旧会话时取回自己那份草稿。
   const draftsRef = useRef<Record<string, SideChatDraft>>({});
@@ -969,6 +929,8 @@ export function SideChatDrawer({
   inputRef.current = input;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
 
   useEffect(() => {
     const previous = draftSessionRef.current;
@@ -978,15 +940,15 @@ export function SideChatDrawer({
     draftsRef.current[previous] = {
       input: inputRef.current,
       attachments: attachmentsRef.current,
+      quotes: quotesRef.current,
     };
     const next = draftsRef.current[snapshot.activeSessionId];
     draftSessionRef.current = snapshot.activeSessionId;
     setInput(next ? next.input : "");
     setAttachments(next ? next.attachments : []);
+    setQuotes(next ? next.quotes : []);
     // 换会话后旧弹层指向的是另一条会话，必须收起。
-    setModelMenuOpen(false);
     setSessionMenuOpen(false);
-    setRefOpen(false);
   }, [snapshot.activeSessionId]);
 
   useEffect(() => {
@@ -994,9 +956,17 @@ export function SideChatDrawer({
       return;
     }
     consumed.current = pending;
-    setInput((current) => (current.trim() ? `${current}\n${pending}` : pending));
-    const title = snapshot.sourceSessionTitle || sourceSessionTitle || "主对话";
-    setReference({ title, excerpt: pending.replace(/\s+/g, " ").trim() });
+    const excerpt = pending.replace(/\s+/g, " ").trim();
+    if (excerpt) {
+      quoteSeq.current += 1;
+      const chip: QuoteChip = {
+        id: `side-quote-${quoteSeq.current}`,
+        turnIndex: 1,
+        role: "assistant",
+        excerpt,
+      };
+      setQuotes((current) => [...current, chip]);
+    }
     onPendingConsumed?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending, onPendingConsumed]);
@@ -1008,10 +978,9 @@ export function SideChatDrawer({
     }
   }, [snapshot.messages.length, snapshot.busy]);
 
-  /** Batch 15：侧对话底栏的 `用量` / `上下文` 双段条与弹窗已删除，
-   *  Esc 收起模型 / 会话弹层的规则仍保留。 */
+  /** Batch 2B：模型弹窗交给主对话同款 `ChatInputCard`，这里只留会话下拉的 Esc 收起。 */
   useEffect(() => {
-    if (!modelMenuOpen && !sessionMenuOpen) {
+    if (!sessionMenuOpen) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1019,43 +988,59 @@ export function SideChatDrawer({
         return;
       }
       event.stopPropagation();
-      setModelMenuOpen(false);
       setSessionMenuOpen(false);
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [modelMenuOpen, sessionMenuOpen]);
+  }, [sessionMenuOpen]);
 
   const send = () => {
     const text = input.trim();
-    if (!text && attachments.length === 0) {
+    if (!text && attachments.length === 0 && quotes.length === 0) {
       return;
     }
-    if (controller.send(text, onSend, attachments)) {
+    // 引用摘录以 `> excerpt` 前缀拼在用户输入前（同主对话引用语义）。
+    const quoted = quotes
+      .map((quote) => quote.excerpt.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .map((excerpt) => `> ${excerpt}`)
+      .join("\n");
+    const body = quoted ? `${quoted}\n\n${text}`.trim() : text;
+    if (controller.send(body, onSend, attachments)) {
       setInput("");
       setAttachments([]);
-      setReference(null);
-      setRefOpen(false);
+      setQuotes([]);
     }
   };
 
-  const addFiles = (files: FileList | File[] | null) => {
-    if (!files || files.length === 0) {
-      return;
-    }
-    const picked = Array.from(files).map(readFileAttachment);
-    setAttachments((current) => [...current, ...picked]);
+  const toSideAttachment = (attachment: InputAttachment): SideChatAttachment => {
+    attachmentSeq += 1;
+    return {
+      id: attachment.id ?? `att-${Date.now().toString(36)}-${attachmentSeq}`,
+      name: attachment.name ?? attachmentLabel(attachment),
+      ...(attachment.path ? { path: attachment.path } : {}),
+      ...(attachment.mime ? { mime: attachment.mime } : {}),
+      ...(attachment.src ? { src: attachment.src } : {}),
+      ...(typeof attachment.size === "number" ? { size: attachment.size } : {}),
+    };
   };
+
+  const toInputAttachment = (attachment: SideChatAttachment): InputAttachment => ({
+    id: attachment.id,
+    path: attachment.path ?? attachment.name,
+    name: attachment.name,
+    ...(attachment.mime ? { mime: attachment.mime } : {}),
+    ...(attachment.src ? { src: attachment.src } : {}),
+    ...(typeof attachment.size === "number" ? { size: attachment.size } : {}),
+  });
 
   const resolvedSourceId = snapshot.sourceSessionId || sourceSessionId || "";
 
   const effectiveModelId = snapshot.modelId || defaultModelId || "";
-  const effectiveModel = (models ?? []).find((model) => model.id === effectiveModelId);
-  const modelLabel = effectiveModel?.name || effectiveModelId || "默认模型";
-
   const sessions = snapshot.sessions;
+  const turns = sideMessagesToTurns(snapshot.activeSessionId, snapshot.messages);
 
   return (
     <aside
@@ -1074,10 +1059,7 @@ export function SideChatDrawer({
               aria-haspopup="listbox"
               aria-expanded={sessionMenuOpen}
               title={`侧对话：${snapshot.title}`}
-              onClick={() => {
-                setModelMenuOpen(false);
-                setSessionMenuOpen((open) => !open);
-              }}
+              onClick={() => setSessionMenuOpen((open) => !open)}
             >
               <span className="lunac-side-chat__session-title">{snapshot.title}</span>
               <ChevronDownIcon />
@@ -1139,227 +1121,66 @@ export function SideChatDrawer({
         {snapshot.messages.length === 0 ? (
           <div className="lunac-side-chat__empty">有什么想问的？</div>
         ) : (
-          snapshot.messages.map((message, index) => (
-            <div
-              key={`${snapshot.activeSessionId}:${index}:${message.mine ? "me" : "ai"}`}
-              className="lunac-side-chat__message"
-              data-mine={message.mine ? "true" : "false"}
-              data-complete={message.complete ? "true" : "false"}
-            >
-              {message.attachments && message.attachments.length > 0 ? (
-                <div className="lunac-side-chat__message-files">
-                  {message.attachments.map((file) => (
-                    <span key={file.id} className="lunac-side-chat__file-chip">
-                      <PaperclipIcon />
-                      <span>{file.name}</span>
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-              {message.mine ? (
-                <div className="lunac-side-chat__bubble">{message.text}</div>
-              ) : (
-                <div className="lunac-side-chat__bubble lunac-side-chat__bubble--ai">
-                  <ChatMarkdown text={message.text} />
-                </div>
-              )}
-              {!message.mine && message.complete ? (
-                <button
-                  type="button"
-                  className="lunac-side-chat__quote"
-                  onClick={() => onQuoteToMain?.(sideChatQuote(message.text))}
-                >
-                  引用到主对话
-                </button>
-              ) : null}
-            </div>
-          ))
+          <ChatStream
+            sessionId={snapshot.activeSessionId}
+            turns={turns}
+            onQuoteToMain={(turn) => onQuoteToMain?.(sideChatQuote(turn.answer))}
+          />
         )}
       </div>
 
       <footer className="lunac-side-chat__footer">
-        <div className="lunac-side-chat__composer">
-          <input
-            ref={fileRef}
-            type="file"
-            multiple
-            className="lunac-side-chat__file-input"
-            aria-hidden="true"
-            tabIndex={-1}
-            onChange={(event) => {
-              addFiles(event.target.files);
-              event.target.value = "";
-            }}
-          />
-          {/* 引用来源在对话框内渲染：主对话同款代码蓝内联 `@` 芯片。 */}
-          {reference ? (
-            <div className="lunac-side-chat__refs">
-              <span
-                className="lunac-side-chat__ref-chip"
-                data-testid="side-chat-quote-chip"
-                data-open={refOpen ? "true" : "false"}
-                onMouseEnter={() => setRefOpen(true)}
-                onMouseLeave={() => setRefOpen(false)}
-              >
-                <span className="lunac-side-chat__ref-at" aria-hidden="true">
-                  @
-                </span>
-                <button
-                  type="button"
-                  className="lunac-side-chat__ref-body"
-                  data-testid="side-chat-quote-chip-body"
-                  aria-label={`查看引用 ${reference.title}`}
-                  aria-expanded={refOpen}
-                  onClick={() => setRefOpen(true)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape") {
-                      setRefOpen(false);
-                    }
-                  }}
-                >
-                  <span className="lunac-side-chat__ref-title">{reference.title}</span>
-                  <span className="lunac-side-chat__ref-excerpt">{reference.excerpt}</span>
-                </button>
-                {resolvedSourceId && onJumpToSource ? (
-                  <button
-                    type="button"
-                    className="lunac-side-chat__ref-jump"
-                    aria-label="跳回原主会话"
-                    title="跳回原主会话"
-                    onClick={() => onJumpToSource(resolvedSourceId)}
-                  >
-                    跳转
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="lunac-side-chat__ref-remove"
-                  aria-label="移除引用"
-                  title="移除引用"
-                  onClick={() => {
-                    setRefOpen(false);
-                    setReference(null);
-                  }}
-                >
-                  ×
-                </button>
-                {refOpen ? (
-                  <span
-                    className="lunac-side-chat__ref-popover"
-                    data-testid="side-chat-quote-popover"
-                    role="dialog"
-                    aria-label="引用原文"
-                  >
-                    <span className="lunac-side-chat__ref-popover-title">{reference.title}</span>
-                    <span className="lunac-side-chat__ref-popover-body">{reference.excerpt}</span>
-                  </span>
-                ) : null}
-              </span>
-            </div>
-          ) : null}
-          {/* Batch 15：附件复刻主对话方形卡片——图片走缩略图卡片，普通文件走
-              「图标 + 短文件名」竖卡，右上角无背景 `×` 删除。 */}
-          {attachments.length > 0 ? (
-            <div className="lunac-side-chat__attachments" data-testid="side-chat-attachments">
-              {attachments.map((file) => (
-                <span
-                  key={file.id}
-                  className="lunac-side-chat__attachment-card"
-                  title={file.name}
-                >
-                  {file.src ? (
-                    <img className="lunac-side-chat__attachment-thumb" src={file.src} alt="" />
-                  ) : (
-                    <>
-                      <span className="lunac-side-chat__attachment-icon" aria-hidden="true">
-                        <PaperclipIcon />
-                      </span>
-                      <span className="lunac-side-chat__attachment-name">{file.name}</span>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    className="lunac-side-chat__attachment-remove"
-                    aria-label={`移除附件 ${file.name}`}
-                    onClick={() =>
-                      setAttachments((current) => current.filter((item) => item.id !== file.id))
-                    }
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
-          ) : null}
-          {/* Batch 15：附件 / `@` 引用芯片与输入文字之间一条极细分隔线。 */}
-          {attachments.length > 0 || reference ? (
-            <span className="lunac-side-chat__composer-divider" aria-hidden="true" />
-          ) : null}
-          <textarea
-            className="lunac-side-chat__input"
-            aria-label="侧对话输入"
-            rows={2}
-            value={input}
-            placeholder="问点什么，回车发送"
-            onChange={(event) => setInput(event.target.value)}
-            onPaste={(event) => {
-              const files = event.clipboardData?.files;
-              if (files && files.length > 0) {
-                event.preventDefault();
-                addFiles(files);
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          className="lunac-side-chat__file-input"
+          aria-hidden="true"
+          tabIndex={-1}
+          onChange={(event) => {
+            const picked = Array.from(event.target.files ?? []);
+            event.target.value = "";
+            if (picked.length === 0) {
+              return;
+            }
+            // 与主对话 `ChatInputCard.ingestFiles` 完全一致：读取成功才追加附件。
+            void attachmentsFromFiles(picked).then((added) => {
+              if (added.length > 0) {
+                setAttachments((current) => [...current, ...added.map(toSideAttachment)]);
               }
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
-                event.preventDefault();
-                if (!snapshot.busy) {
-                  send();
-                }
-              }
-            }}
-          />
-
-          {/* Batch 15：侧对话底栏不再有 `用量` / `上下文` 双段条与弹窗。 */}
-          <div className="lunac-side-chat__composer-row">
-            <button
-              type="button"
-              className="lunac-side-chat__icon-button"
-              aria-label="添加附件"
-              title="添加附件"
-              onClick={() => fileRef.current?.click()}
-            >
-              <PlusIcon />
-            </button>
-
-            <div className="lunac-side-chat__model">
-              <button
-                type="button"
-                className="lunac-side-chat__model-button"
-                aria-label="选择侧对话模型"
-                aria-haspopup="listbox"
-                aria-expanded={modelMenuOpen}
-                title={effectiveModelId ? `侧对话模型：${modelLabel}` : `跟随主对话：${modelLabel}`}
-                onClick={() => {
-                  setSessionMenuOpen(false);
-                  setModelMenuOpen((open) => !open);
-                }}
-              >
-                <span className="lunac-side-chat__model-name">{modelLabel}</span>
-                <ChevronDownIcon />
-              </button>
-            </div>
-
-            <span className="lunac-side-chat__spacer" />
-
-            {snapshot.busy ? (
-              <span className="lunac-side-chat__breath" aria-hidden="true">
-                <i />
-                <i />
-                <i />
-              </span>
-            ) : null}
-
-            {/* 同步主上下文：紧凑 Icon 开关（开启时主色调高亮）。 */}
+            });
+          }}
+        />
+        <ChatInputCard
+          compactSide
+          minLines={2}
+          value={input}
+          onChange={setInput}
+          onSend={() => send()}
+          running={snapshot.busy}
+          onStop={() => {
+            onStop?.();
+            controller.stop();
+          }}
+          onAddAttachment={() => fileRef.current?.click()}
+          attachments={attachments.map(toInputAttachment)}
+          onRemoveAttachment={(id) =>
+            setAttachments((current) => current.filter((item) => item.id !== id))
+          }
+          onAttachFiles={(added) =>
+            setAttachments((current) => [...current, ...added.map(toSideAttachment)])
+          }
+          quotes={quotes}
+          onRemoveQuote={(id) => setQuotes((current) => current.filter((item) => item.id !== id))}
+          onJumpToQuote={(excerpt) => {
+            if (resolvedSourceId) {
+              onJumpToSource?.(resolvedSourceId, excerpt);
+            }
+          }}
+          models={models}
+          activeModelId={effectiveModelId}
+          onSelectModel={(id) => controller.setModel(id)}
+          trailingSlot={
             <button
               type="button"
               className="lunac-side-chat__icon-button"
@@ -1377,70 +1198,9 @@ export function SideChatDrawer({
             >
               <SyncIcon />
             </button>
-
-            {snapshot.busy ? (
-              <button
-                type="button"
-                className="lunac-side-chat__icon-submit lunac-side-chat__stop"
-                aria-label="停止侧对话"
-                title="停止"
-                onClick={() => {
-                  onStop?.();
-                  controller.stop();
-                }}
-              >
-                <StopIcon />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="lunac-side-chat__icon-submit lunac-side-chat__send"
-                aria-label="发送侧对话"
-                title="发送"
-                disabled={!input.trim() && attachments.length === 0}
-                onClick={send}
-              >
-                <SendIcon />
-              </button>
-            )}
-          </div>
-        </div>
+          }
+        />
       </footer>
-      {/* Batch 15：模型选择弹窗居中弹在预览工作区正中间（`.lunac-side-chat`）。 */}
-      {modelMenuOpen ? (
-        <div
-          className="lunac-side-chat__model-overlay"
-          data-testid="side-chat-model-overlay"
-          onClick={() => setModelMenuOpen(false)}
-        >
-          <div
-            className="lunac-side-chat__model-dialog"
-            role="listbox"
-            aria-label="侧对话模型"
-            onClick={(event) => event.stopPropagation()}
-          >
-            {(models ?? []).map((model) => (
-              <div
-                key={model.id}
-                role="option"
-                aria-selected={model.id === effectiveModelId}
-                className="lunac-side-chat__option"
-                onClick={() => {
-                  controller.setModel(model.id);
-                  setModelMenuOpen(false);
-                }}
-              >
-                <span className="lunac-side-chat__option-name">{model.name}</span>
-              </div>
-            ))}
-            {(models ?? []).length === 0 ? (
-              <div className="lunac-side-chat__option lunac-side-chat__option--empty">
-                尚未配置模型
-              </div>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
     </aside>
   );
 }

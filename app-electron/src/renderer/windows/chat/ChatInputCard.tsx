@@ -733,6 +733,14 @@ export interface ChatInputCardProps {
   /** Batch 3 / Quote-1：内联 `@` 引用面板的「跳转」，交给对话流定位原文。 */
   onJumpToQuote?: (excerpt: string) => void;
   minLines?: number;
+  /**
+   * Batch 2B：侧对话内嵌模式。隐藏主对话专属元素（用量 / 上下文双进度条、
+   * 人格胶囊、审批方式胶囊），并收紧输入区高度；其余（蓝色引用胶囊、附件
+   * 芯片、模型切换器、发送 / 停止）与主对话完全同款。
+   */
+  compactSide?: boolean;
+  /** 侧对话右下角的可选插槽（如「同步主上下文」icon 开关），位于发送按钮左侧。 */
+  trailingSlot?: ReactNode;
 }
 
 export const RUN_MODE_DESCRIPTIONS: Readonly<Record<RunMode, string>> = {
@@ -1751,6 +1759,8 @@ export function ChatInputCard({
   onRemoveCommand,
   onJumpToQuote,
   minLines = 6,
+  compactSide = false,
+  trailingSlot,
 }: ChatInputCardProps) {
   const [personaOpen, setPersonaOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -1895,7 +1905,9 @@ export function ChatInputCard({
     1,
     Math.trunc((contextUsage ?? tokenUsage)?.limit ?? DEFAULT_CONTEXT_LIMIT),
   );
-  const canSend = value.trim().length > 0 || quotes.length > 0 || commands.length > 0;
+  // Batch 2B：仅带引用胶囊或仅带附件也能发送（侧对话与主对话一致）。
+  const canSend =
+    value.trim().length > 0 || quotes.length > 0 || commands.length > 0 || attachments.length > 0;
 
   const send = () => {
     if (!canSend) {
@@ -1951,7 +1963,9 @@ export function ChatInputCard({
 
   return (
     <section
-      className="lunac-input-card"
+      className={
+        compactSide ? "lunac-input-card lunac-input-card--compact-side" : "lunac-input-card"
+      }
       aria-label="对话输入"
       data-dragging={dragging ? "true" : "false"}
       onDragOver={(event) => {
@@ -2031,6 +2045,7 @@ export function ChatInputCard({
           </div>
         ) : null}
         <span className="lunac-input-card__spacer" />
+        {compactSide ? null : (
         <div className="lunac-input-card__menu-wrap">
           <button
             type="button"
@@ -2084,6 +2099,7 @@ export function ChatInputCard({
             </V2ModalCard>
           ) : null}
         </div>
+        )}
       </div>
 
       {quotes.length > 0 || commands.length > 0 ? (
@@ -2095,6 +2111,19 @@ export function ChatInputCard({
               data-testid="composer-quote-chip"
               data-turn-index={quote.turnIndex}
               title={`引用自第 ${quote.turnIndex} 轮：${quote.excerpt}`}
+              role={onJumpToQuote ? "button" : undefined}
+              tabIndex={onJumpToQuote ? 0 : undefined}
+              onClick={onJumpToQuote ? () => onJumpToQuote(quote.excerpt) : undefined}
+              onKeyDown={
+                onJumpToQuote
+                  ? (event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onJumpToQuote(quote.excerpt);
+                      }
+                    }
+                  : undefined
+              }
             >
               <svg
                 className="lunac-composer-chip__icon"
@@ -2120,7 +2149,10 @@ export function ChatInputCard({
                   type="button"
                   className="lunac-composer-chip__remove"
                   aria-label={`移除引用 ${quoteChipLabel(quote.excerpt, 24)}`}
-                  onClick={() => onRemoveQuote(quote.id)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRemoveQuote(quote.id);
+                  }}
                 >
                   {CloseGlyph}
                 </button>
@@ -2188,7 +2220,7 @@ export function ChatInputCard({
         ref={editorRef}
         className="lunac-input-card__editor"
         role="textbox"
-        aria-label="消息"
+        aria-label={compactSide ? "侧对话输入" : "消息"}
         aria-multiline="true"
         tabIndex={0}
         contentEditable
@@ -2292,6 +2324,7 @@ export function ChatInputCard({
         )}
       </div>
 
+      {compactSide ? null : (
       <div
         className="lunac-input-card__dualslot"
         data-testid="composer-usage-bar"
@@ -2476,6 +2509,7 @@ export function ChatInputCard({
           </button>
         </div>
       </div>
+      )}
 
       <div className="lunac-input-card__toolbar">
         <button
@@ -2599,6 +2633,7 @@ export function ChatInputCard({
 
         <span className="lunac-input-card__spacer" />
 
+        {compactSide ? null : (
         <div className="lunac-input-card__menu-wrap lunac-input-card__menu-wrap--end">
           <button
             type="button"
@@ -2667,6 +2702,9 @@ export function ChatInputCard({
             </V2ModalCard>
           ) : null}
         </div>
+        )}
+
+        {trailingSlot}
 
         {running ? (
           <button

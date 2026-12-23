@@ -283,6 +283,11 @@ export interface ChatStreamProps {
   onQuoteSelection?: (selection: ChatSelection) => void;
   /** Sends the same selection to the side chat inside the preview workspace. */
   onSideChatSelection?: (selection: ChatSelection) => void;
+  /**
+   * Batch 2B: 侧对话专用。传了才在已完成且答案非空的 turn 底部渲染
+   * 「引用到主对话」按钮，把该轮答案回灌主对话输入框；主对话不传，零影响。
+   */
+  onQuoteToMain?: (turn: ChatTurn) => void;
 }
 
 /**
@@ -988,6 +993,8 @@ interface TurnViewProps {
   onRetryError?: () => void;
   /** 修复 2.1-A：`Review` 按钮 → 预览区 `Review` 标签页。 */
   onOpenReview?: () => void;
+  /** Batch 2B：侧对话「引用到主对话」回调；不传则不渲染按钮。 */
+  onQuoteToMain?: (turn: ChatTurn) => void;
 }
 
 export interface InStreamThinkingProps {
@@ -2643,6 +2650,7 @@ function TurnView({
   onForkTurn,
   onRetryError,
   onOpenReview,
+  onQuoteToMain,
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
@@ -2924,6 +2932,20 @@ function TurnView({
           ) : null}
         </footer>
       ) : null}
+      {onQuoteToMain && turn.completed !== false && turn.answer.trim() ? (
+        <div className="lunac-chat-turn__quote-row">
+          <button
+            type="button"
+            className="lunac-side-chat__quote"
+            data-testid="turn-quote-to-main"
+            aria-label="引用到主对话"
+            title="引用到主对话"
+            onClick={() => onQuoteToMain(turn)}
+          >
+            引用到主对话
+          </button>
+        </div>
+      ) : null}
     </article>
   );
 }
@@ -2948,7 +2970,8 @@ const MemoizedTurn = memo(
     previous.onFork === next.onFork &&
     previous.onRewindTurn === next.onRewindTurn &&
     previous.onForkTurn === next.onForkTurn &&
-    previous.onRetryError === next.onRetryError,
+    previous.onRetryError === next.onRetryError &&
+    previous.onQuoteToMain === next.onQuoteToMain,
 );
 
 export interface InterruptedRunBarProps {
@@ -3026,6 +3049,7 @@ export function ChatStream({
   onOpenReview,
   onQuoteSelection,
   onSideChatSelection,
+  onQuoteToMain,
   resumableRun = null,
   onResumeRun,
   onDismissResumableRun,
@@ -3245,6 +3269,7 @@ export function ChatStream({
             onForkTurn={forkTurn}
             onRetryError={onRetryError}
             onOpenReview={onOpenReview}
+            onQuoteToMain={onQuoteToMain}
           />
         ))}
         {/* Interrupted-turn resume entry point: docked under the last turn so it

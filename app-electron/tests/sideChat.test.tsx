@@ -200,7 +200,8 @@ describe("SideChatDrawer", () => {
     expect(screen.getByText(SIDE_CHAT_DEFAULT_TITLE)).toBeTruthy();
 
     const input = screen.getByRole("textbox", { name: "侧对话输入" });
-    fireEvent.change(input, { target: { value: "hello" } });
+    input.textContent = "hello";
+    fireEvent.input(input);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith(
       "hello",
@@ -212,39 +213,52 @@ describe("SideChatDrawer", () => {
     // Slice 2：标题在左上角胶囊式下拉按钮里。
     expect(screen.getByText("hello", { selector: ".lunac-side-chat__session-title" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "切换侧对话" })).toBeTruthy();
-    expect(screen.getByText("hello", { selector: ".lunac-side-chat__bubble" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "停止侧对话" })).toBeTruthy();
+    // Batch 2B：消息流是主对话同款 ChatStream；运行中显示主对话同款停止按钮。
+    expect(document.querySelector(".lunac-chat-stream")?.textContent).toContain("hello");
+    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
     act(() => {
       controller.receiveDelta("hi there");
       controller.finish("hi there");
     });
     fireEvent.click(screen.getByRole("button", { name: "引用到主对话" }));
     expect(onQuote).toHaveBeenCalledWith("侧对话引用：\n> hi there");
+    expect(document.querySelector(".lunac-chat-stream")?.textContent).toContain("hi there");
   });
 
-  it("renders the quote as an inline `@` chip inside the composer", () => {
+  it("renders the pending quote as a blue quote chip instead of pasting into the editor", () => {
     const onJump = vi.fn();
+    const onConsumed = vi.fn();
     const controller = new SideChatController({ sender: () => true });
-    // 引用来源由会话携带（主对话引进来时写入）——现在不开在左上角，而在对话框内。
     controller.setSource("main-7", "重构侧对话");
     render(
-      <SideChatDrawer controller={controller} onJumpToSource={onJump} pending="把这段改短" />,
+      <SideChatDrawer
+        controller={controller}
+        onJumpToSource={onJump}
+        pending="  把这段   改短 "
+        onPendingConsumed={onConsumed}
+      />,
     );
     expect(screen.queryByText(/引用自：/)).toBeNull();
-    const chip = screen.getByTestId("side-chat-quote-chip");
-    expect(chip.textContent).toContain("@");
-    expect(chip.textContent).toContain("重构侧对话");
-    expect(chip.textContent).toContain("把这段改短");
+    // Batch 2B：引用变成主对话同款蓝色引用胶囊，不再写进编辑区正文。
+    const chip = screen.getByTestId("composer-quote-chip");
+    expect(chip.textContent).toContain("把这段 改短");
+    const editor = screen.getByRole("textbox", { name: "侧对话输入" });
+    expect(editor.textContent ?? "").not.toContain("把这段");
+    expect(onConsumed).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "跳回原主会话" }));
-    expect(onJump).toHaveBeenCalledWith("main-7");
+    // 点击胶囊正文 → 带着摘录跳回来源会话。
+    fireEvent.click(chip);
+    expect(onJump).toHaveBeenCalledWith("main-7", "把这段 改短");
 
-    fireEvent.click(screen.getByRole("button", { name: "移除引用" }));
-    expect(screen.queryByTestId("side-chat-quote-chip")).toBeNull();
+    // 移除按钮独立不冒泡：胶囊消失但不再触发跳转。
+    onJump.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /移除引用/ }));
+    expect(screen.queryByTestId("composer-quote-chip")).toBeNull();
+    expect(onJump).not.toHaveBeenCalled();
     expect(controller.getSnapshot().sourceSessionTitle).toBe("重构侧对话");
   });
 
-  it("falls back to the source props and skips the jump button without a handler", () => {
+  it("falls back to the source props and skips the jump when there is no handler", () => {
     const controller = new SideChatController({ sender: () => true });
     render(
       <SideChatDrawer
@@ -254,32 +268,24 @@ describe("SideChatDrawer", () => {
         pending="看看这个"
       />,
     );
-    expect(screen.getByTestId("side-chat-quote-chip").textContent).toContain("预览面板重构");
-    expect(screen.queryByRole("button", { name: "跳回原主会话" })).toBeNull();
+    expect(screen.getByTestId("composer-quote-chip").textContent).toContain("看看这个");
   });
 
-  it("reveals the full `@` quote summary on click / hover", () => {
+  it("prefixes the quoted excerpt above the typed text when sending", () => {
+    const onSend = vi.fn((_text: string) => true);
     const controller = new SideChatController({ sender: () => true });
-    render(<SideChatDrawer controller={controller} pending="把这段改短" />);
-    const chip = screen.getByTestId("side-chat-quote-chip");
-    // 默认只显示截断摘要，完整原文面板不存在。
-    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
-    expect(chip.getAttribute("data-open")).toBe("false");
+    render(<SideChatDrawer controller={controller} onSend={onSend} pending="引用的片段" />);
 
-    fireEvent.click(screen.getByTestId("side-chat-quote-chip-body"));
-    const popover = screen.getByRole("dialog", { name: "引用原文" });
-    expect(popover.textContent).toContain("把这段改短");
-    expect(chip.getAttribute("data-open")).toBe("true");
+    const editor = screen.getByRole("textbox", { name: "侧对话输入" });
+    editor.textContent = "帮我改一下";
+    fireEvent.input(editor);
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
-    fireEvent.mouseLeave(chip);
-    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
-    fireEvent.mouseEnter(chip);
-    expect(screen.getByRole("dialog", { name: "引用原文" })).toBeTruthy();
-    fireEvent.mouseLeave(chip);
-    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
+    expect(onSend.mock.calls[0][0]).toBe("> 引用的片段\n\n帮我改一下");
+    expect(screen.queryByTestId("composer-quote-chip")).toBeNull();
   });
 
-  it("wires the icon sync toggle, round send/stop and the close `×`", () => {
+  it("wires the icon sync toggle, send/stop and the close `×`", () => {
     const onStop = vi.fn();
     const onSync = vi.fn();
     const onClose = vi.fn();
@@ -293,35 +299,31 @@ describe("SideChatDrawer", () => {
         onClose={onClose}
       />,
     );
-    // Slice 2：右上角只留轻量 `×`；同步主上下文变成工具栏里的 Icon 开关。
     expect(screen.queryByRole("button", { name: "新建侧对话" })).toBeNull();
     expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
 
-    const sync = screen.getByRole("button", { name: "同步主上下文" });
+    const sync = screen.getByTestId("side-chat-sync-toggle");
+    expect(sync.getAttribute("aria-label")).toBe("同步主上下文");
     expect(sync.getAttribute("aria-pressed")).toBe("true");
-    expect(sync.getAttribute("title")).toBe("同步主上下文");
     fireEvent.click(sync);
     expect(onSync).not.toHaveBeenCalled();
     expect(sync.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(sync);
     expect(onSync).toHaveBeenCalledTimes(1);
 
-    const input = screen.getByRole("textbox", { name: "侧对话输入" });
-    fireEvent.change(input, { target: { value: "question" } });
-    // 发送 / 停止：圆形图标按钮，不再有矩形文字按钮。
-    const sendButton = screen.getByRole("button", { name: "发送侧对话" });
-    expect(sendButton.className).toContain("lunac-side-chat__icon-submit");
-    expect(screen.queryByText("发送")).toBeNull();
-    fireEvent.click(sendButton);
-    fireEvent.click(screen.getByRole("button", { name: "停止侧对话" }));
+    const editor = screen.getByRole("textbox", { name: "侧对话输入" });
+    editor.textContent = "question";
+    fireEvent.input(editor);
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    // 运行中显示主对话同款的停止按钮。
+    fireEvent.click(screen.getByRole("button", { name: "停止" }));
     expect(onStop).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: "关闭侧对话" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("picks a side-chat model from a custom listbox without touching main", () => {
-    const onMainModel = vi.fn();
+  it("picks a side-chat model through the main chat's model modal", () => {
     const controller = new SideChatController({ sender: () => true });
     render(
       <SideChatDrawer
@@ -333,22 +335,23 @@ describe("SideChatDrawer", () => {
         defaultModelId="model-a"
       />,
     );
-    // Falls back to the main chat's model name until the user picks one.
-    const trigger = screen.getByRole("button", { name: "选择侧对话模型" });
+    const trigger = screen.getByRole("button", { name: /模型 模型甲/ });
     expect(trigger.textContent).toContain("模型甲");
 
     fireEvent.click(trigger);
-    const options = screen.getAllByRole("option");
-    expect(options).toHaveLength(2);
-    fireEvent.click(screen.getByRole("option", { name: "模型乙" }));
+    const modal = screen.getByTestId("composer-model-modal");
+    expect(modal.textContent).toContain("模型乙");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "模型 模型乙" }));
 
     expect(controller.getSnapshot().modelId).toBe("model-b");
-    expect(screen.getByRole("button", { name: "选择侧对话模型" }).textContent).toContain("模型乙");
-    expect(onMainModel).not.toHaveBeenCalled();
+    // 主对话同款弹窗：选中行切到 model-b，且没有原生 `<select>`。
+    expect(
+      screen.getByRole("menuitemradio", { name: "模型 模型乙" }).getAttribute("aria-checked"),
+    ).toBe("true");
     expect(document.querySelector("select")).toBeNull();
   });
 
-  it("attaches, removes and sends files", () => {
+  it("attaches, removes and sends files", async () => {
     const onSend = vi.fn(() => true);
     const controller = new SideChatController();
     const { container } = render(<SideChatDrawer controller={controller} onSend={onSend} />);
@@ -357,14 +360,14 @@ describe("SideChatDrawer", () => {
     expect(fileInput).not.toBeNull();
     const file = new File(["x"], "notes.md", { type: "text/markdown" });
     fireEvent.change(fileInput as HTMLInputElement, { target: { files: [file] } });
-    expect(screen.getByText("notes.md")).toBeTruthy();
+    expect(await screen.findByText("notes.md")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "添加附件" }));
     fireEvent.click(screen.getByRole("button", { name: "移除附件 notes.md" }));
     expect(screen.queryByText("notes.md")).toBeNull();
 
     fireEvent.change(fileInput as HTMLInputElement, { target: { files: [file] } });
-    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+    expect(await screen.findByText("notes.md")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(onSend).toHaveBeenCalledWith(
       "",
       expect.objectContaining({
@@ -380,13 +383,11 @@ describe("SideChatDrawer", () => {
     controller.createSession({ title: "第二个侧对话" });
     render(<SideChatDrawer controller={controller} />);
 
-    // 胶囊式标题下拉：当前标题 + 箭头，点开是往期侧对话历史。
     const pill = screen.getByRole("button", { name: "切换侧对话" });
     expect(pill.textContent).toContain("第二个侧对话");
     fireEvent.click(pill);
     const options = screen.getAllByRole("option");
     expect(options).toHaveLength(2);
-    // 每行带标题 + 时间（/ 来源）提示。
     expect(options[0].querySelector(".lunac-side-chat__option-hint")?.textContent).toMatch(/\d/);
     fireEvent.click(screen.getByRole("option", { name: /第一个问题/ }));
     expect(controller.getSnapshot().activeSessionId).toBe(first);
@@ -398,34 +399,28 @@ describe("SideChatDrawer", () => {
     const first = controller.getSnapshot().activeSessionId;
     render(<SideChatDrawer controller={controller} onSend={() => true} />);
 
-    const input = screen.getByRole("textbox", { name: "侧对话输入" }) as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "写了一半的草稿" } });
-    expect(input.value).toBe("写了一半的草稿");
+    const editor = () => screen.getByRole("textbox", { name: "侧对话输入" });
+    editor().textContent = "写了一半的草稿";
+    fireEvent.input(editor());
+    expect(editor().textContent).toBe("写了一半的草稿");
 
-    // Slice 2：新建不在抽屉里，由控制器直接开一条会话模拟外部新开。
     act(() => {
       controller.createSession();
     });
     expect(controller.getSnapshot().activeSessionId).not.toBe(first);
-    // 新建的空会话必须从空白输入框开始。
-    expect(input.value).toBe("");
+    expect(editor().textContent ?? "").toBe("");
 
     fireEvent.click(screen.getByRole("button", { name: "切换侧对话" }));
     fireEvent.click(screen.getByRole("option", { name: /第一个问题/ }));
     expect(controller.getSnapshot().activeSessionId).toBe(first);
-    // 草稿按会话保留，切回原会话时取回自己那份。
-    expect(input.value).toBe("写了一半的草稿");
+    expect(editor().textContent).toBe("写了一半的草稿");
   });
 
   it("BATCH15: renders no usage / context dual bar or popover in the side composer", () => {
     const controller = new SideChatController({ sender: () => true });
-    render(
-      <SideChatDrawer controller={controller} />,
-    );
-    // 旧的纯文字状态行已经移除。
+    render(<SideChatDrawer controller={controller} />);
     expect(document.querySelector(".lunac-side-chat__context-bar")).toBeNull();
     expect(screen.queryByText(/轮 · 约/)).toBeNull();
-    // 底栏不再有 `用量` / `上下文` 双段条与弹窗。
     expect(screen.queryByTestId("side-chat-usage-bar")).toBeNull();
     expect(screen.queryByTestId("side-chat-usage-capsule")).toBeNull();
     expect(screen.queryByTestId("side-chat-context-capsule")).toBeNull();
@@ -434,56 +429,30 @@ describe("SideChatDrawer", () => {
     expect(screen.queryAllByRole("progressbar")).toHaveLength(0);
   });
 
-  it("BATCH15: centres the model picker as an overlay instead of a corner popup", () => {
+  it("BATCH2B: renders the transcript via the main chat's ChatStream", () => {
     const controller = new SideChatController({ sender: () => true });
-    render(
-      <SideChatDrawer
-        controller={controller}
-        models={[
-          { id: "m1", name: "模型甲" },
-          { id: "m2", name: "模型乙" },
-        ]}
-        defaultModelId="m1"
-      />,
-    );
-    expect(screen.queryByTestId("side-chat-model-overlay")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "选择侧对话模型" }));
-    expect(screen.getByTestId("side-chat-model-overlay")).toBeTruthy();
-    fireEvent.click(screen.getByRole("option", { name: "模型乙" }));
-    expect(controller.getSnapshot().modelId).toBe("m2");
-    expect(screen.queryByTestId("side-chat-model-overlay")).toBeNull();
+    controller.send("侧对话里的一问");
+    act(() => controller.finish("侧对话里的一答"));
+    render(<SideChatDrawer controller={controller} />);
+    const stream = document.querySelector(".lunac-chat-stream");
+    expect(stream).not.toBeNull();
+    expect(stream?.textContent).toContain("侧对话里的一问");
+    expect(stream?.textContent).toContain("侧对话里的一答");
+    expect(document.querySelector(".lunac-side-chat__bubble")).toBeNull();
   });
 
-  it("prefills a pending quote into the input exactly once instead of auto-sending", () => {
-    const onSend = vi.fn(() => true);
-    const onConsumed = vi.fn();
-    const controller = new SideChatController();
-    const { rerender } = render(
-      <SideChatDrawer
-        controller={controller}
-        onSend={onSend}
-        pending="summarize this"
-        onPendingConsumed={onConsumed}
-      />,
-    );
-    const input = screen.getByRole("textbox", { name: "侧对话输入" }) as HTMLTextAreaElement;
-    expect(input.value).toBe("summarize this");
-    expect(onConsumed).toHaveBeenCalledTimes(1);
-    // A selection excerpt waits for the user; nothing is sent on mount.
-    expect(onSend).not.toHaveBeenCalled();
+  it("BATCH2B: renders the empty hint and no stream before the first message", () => {
+    const controller = new SideChatController({ sender: () => true });
+    render(<SideChatDrawer controller={controller} />);
+    expect(screen.getByText("有什么想问的？")).toBeTruthy();
+    expect(document.querySelector(".lunac-chat-stream")).toBeNull();
+  });
 
-    rerender(
-      <SideChatDrawer
-        controller={controller}
-        onSend={onSend}
-        pending="summarize this"
-        onPendingConsumed={onConsumed}
-      />,
-    );
-    expect(onConsumed).toHaveBeenCalledTimes(1);
-    expect(input.value).toBe("summarize this");
-
-    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
-    expect(onSend).toHaveBeenCalledWith("summarize this", expect.anything());
+  it("BATCH2B: renders the composer with the main chat's compact ChatInputCard", () => {
+    const controller = new SideChatController({ sender: () => true });
+    render(<SideChatDrawer controller={controller} />);
+    expect(document.querySelector(".lunac-input-card--compact-side")).not.toBeNull();
+    expect(document.querySelector(".lunac-side-chat__input")).toBeNull();
+    expect(screen.getByTestId("composer-editor")).toBeTruthy();
   });
 });

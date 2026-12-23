@@ -145,11 +145,24 @@
   cursor: pointer;
 }
 
+/* Batch 2B：消息区直接挂主对话的 ``<ChatStream />``，滚动条交给它自己，
+   外层只负责占满剩余高度，避免出现双层滚动条。 */
 .lunac-side-chat__messages {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+.lunac-side-chat__messages .lunac-chat-stream {
+  flex: 1;
+  min-height: 0;
+}
+
+.lunac-side-chat__messages .lunac-chat-stream__inner {
+  padding: 12px 14px 24px;
 }
 
 .lunac-side-chat__empty {
@@ -228,13 +241,6 @@
   color: var(--lunac-text-muted);
 }
 
-.lunac-side-chat__quote {
-  border: 0;
-  background: transparent;
-  color: var(--lunac-accent);
-  font-size: 10.5px;
-  cursor: pointer;
-}
 
 .lunac-side-chat__footer {
   padding: 8px 10px 10px;
@@ -763,3 +769,63 @@
   }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Batch 2B：侧对话输入卡复刻主对话（ChatInputCard compactSide）        */
+/* ------------------------------------------------------------------ */
+
+/* 输入卡在侧对话里收紧内边距与圆角，宽度铺满抽屉底栏。 */
+.lunac-input-card--compact-side {
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--lunac-surface);
+}
+
+.lunac-input-card--compact-side .lunac-input-card__editor {
+  min-height: 40px;
+  padding: 4px 2px;
+}
+
+.lunac-input-card--compact-side .lunac-input-card__toolbar {
+  gap: 4px;
+}
+
+/* 主对话同款的模型选择弹窗：在侧对话（预览工作区）内居中，而不是视口居中。 */
+.lunac-side-chat .lunac-composer-modal {
+  position: absolute;
+  inset: 0;
+  padding: 16px;
+}
+
+.lunac-side-chat .lunac-composer-modal__card {
+  width: min(320px, 100%);
+  max-height: min(70%, 420px);
+}
+
+/* 「引用到主对话」按钮：只在侧对话的 <ChatStream /> 里出现。 */
+.lunac-chat-turn__quote-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.lunac-side-chat__quote {
+  padding: 2px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-side-chat__quote:hover {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}

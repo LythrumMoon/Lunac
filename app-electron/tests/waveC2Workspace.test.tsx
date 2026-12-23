@@ -90,7 +90,7 @@ describe("P4 side chat as a workspace tab", () => {
     expect(screen.getByTestId("side-chat-drawer")).toBeTruthy();
   });
 
-  it("prefills the drawer input from a selection-capsule request", () => {
+  it("turns a selection-capsule request into a quote chip, not pasted editor text", () => {
     const { rerender } = render(
       <PreviewPanel projects={projects} storageKey={null} sideChat={sideChatBinding()} />,
     );
@@ -103,12 +103,11 @@ describe("P4 side chat as a workspace tab", () => {
       />,
     );
     const drawer = screen.getByTestId("side-chat-drawer");
-    const input = within(drawer).getByRole("textbox", {
-      name: "侧对话输入",
-    }) as HTMLTextAreaElement;
-    expect(input.value).toContain("const a = 1;");
-    expect(input.value.startsWith("> ")).toBe(false);
-    expect(input.value).toContain("> const a = 1;");
+    // Batch 2B：选区摘录进蓝色引用胶囊，编辑区正文保持干净（不重复原文）。
+    const chip = within(drawer).getByTestId("composer-quote-chip");
+    expect(chip.textContent).toContain("const a = 1;");
+    const editor = within(drawer).getByRole("textbox", { name: "侧对话输入" });
+    expect(editor.textContent ?? "").not.toContain("const a = 1;");
   });
 
   it("builds a quoted, capped excerpt for the capsule hand-off", () => {

@@ -536,7 +536,7 @@ export interface PreviewSideChatBinding {
   /** Main session the side chat was opened from. */
   sourceSessionId?: string;
   sourceSessionTitle?: string;
-  onJumpToSource?: (sessionId: string) => void;
+  onJumpToSource?: (sessionId: string, quoteText?: string) => void;
   /** Token usage of the active side conversation (left usage segment). */
   usageTokens?: number;
   /** Context window limit of the side-chat model (right segment). */
