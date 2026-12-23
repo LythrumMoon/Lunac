@@ -433,11 +433,18 @@ export function WorkspaceTree({
   const [anchor, setAnchor] = useState<string | null>(null);
   const [context, setContext] = useState<TreeContextState | null>(null);
   const [highlightedPath, setHighlightedPath] = useState("");
+  /**
+   * `额外` 挂载项里已被探明不是目录的路径（无后缀文件 `LICENSE` / `Makefile`）。
+   * 它们靠 `loadDirectory` 列举失败来判定，判定后不再显示展开箭头。
+   */
+  const [externalFiles, setExternalFiles] = useState<Set<string>>(() => new Set());
   /** Drill-down root: a temporary visual root, reset by the breadcrumb. */
   const [drillPath, setDrillPath] = useState("");
   const rowsRef = useRef<HTMLDivElement | null>(null);
   const viewRequestRef = useRef(0);
   const focusNonceRef = useRef(0);
+  /** 已自动展开过的外部挂载项（每次挂载只自动展开一次）。 */
+  const autoExpandedExternalRef = useRef<Set<string>>(new Set());
 
   const root = useMemo(() => {
     const candidate = projectRoot || projects.find((project) => project.workspace)?.workspace || "";
@@ -551,6 +558,119 @@ export function WorkspaceTree({
       return next;
     });
   };
+
+  /**
+   * `额外` 挂载项既可能是目录，也可能是无后缀文件（`LICENSE` / `Makefile`），
+   * 路径字符串本身分不出来 —— 唯一可靠信号是 `loadDirectory` 能否列举成功。
+   * 成功 → 展开该目录；失败 → 记为文件并返回 `false`，调用方回退 `onOpenFile`。
+   * `remember=false` 用于自动展开的探测：用户没点过，不留下「这是文件」的结论。
+   */
+  const expandExternalDirectory = async (
+    path: string,
+    options: { remember?: boolean } = {},
+  ): Promise<boolean> => {
+    const remember = options.remember !== false;
+    if (!loadDirectory || !path) {
+      return false;
+    }
+    if (folderChildren[path]) {
+      setExpandedFolders((current) => new Set(current).add(path));
+      return true;
+    }
+    setLoadingFolders((current) => new Set(current).add(path));
+    try {
+      const entries = await loadDirectory(path);
+      setFolderChildren((current) => ({ ...current, [path]: sortDirectoryEntries(entries) }));
+      setExpandedFolders((current) => new Set(current).add(path));
+      return true;
+    } catch (error) {
+      // 列举失败 = 它是文件（或无权限）。
+      void error;
+      if (remember) {
+        setExternalFiles((current) => new Set(current).add(path));
+      }
+      setExpandedFolders((current) => {
+        const next = new Set(current);
+        next.delete(path);
+        return next;
+      });
+      return false;
+    } finally {
+      setLoadingFolders((current) => {
+        const next = new Set(current);
+        next.delete(path);
+        return next;
+      });
+    }
+  };
+
+  /**
+   * 已确认为目录的挂载项：`loadDirectory` 列举成功过（`folderChildren`）或
+   * 正展开着；已被探测成文件的路径永远不算目录。
+   */
+  const isKnownExternalDirectory = (item: string) =>
+    !externalFiles.has(item) && (expandedFolders.has(item) || Boolean(folderChildren[item]));
+
+  /**
+   * 没有列举信息时的兜底判断（唯一判断源，行渲染 / 点击 / 自动展开共用）：
+   * 结尾带分隔符或没有扩展名的按目录处理，带扩展名的按文件处理 —— 两者的
+   * 真伪都由 `loadDirectory` 的结果纠正。旧版 `!/\\./` 的粗糙判断就是这么把
+   * `Makefile` 当目录、把 `app.v2` 当文件的。
+   */
+  const isExternalDirectory = (item: string) => {
+    if (isKnownExternalDirectory(item)) {
+      return true;
+    }
+    if (externalFiles.has(item)) {
+      return false;
+    }
+    if (/[\\/]$/.test(item)) {
+      return true;
+    }
+    return !fileName(item).includes(".");
+  };
+
+  /** 点击 `额外` 顶层挂载项：目录展开，文件打开，无后缀路径先探测再兜底。 */
+  const openExternalItem = async (item: string) => {
+    if (isKnownExternalDirectory(item) && expandedFolders.has(item)) {
+      setExpandedFolders((current) => {
+        const next = new Set(current);
+        next.delete(item);
+        return next;
+      });
+      return;
+    }
+    if (!isExternalDirectory(item)) {
+      onOpenFile?.(item, "external", "external");
+      return;
+    }
+    // 顶层目录在树内展开（走 `loadDirectory`），不再跳转资源管理器。
+    const expanded = await expandExternalDirectory(item);
+    if (!expanded) {
+      onOpenFile?.(item, "external", "external");
+    }
+  };
+
+  /**
+   * 新挂载进 `额外` 分类的路径自动展开一次：用户点进来就能看到目录内容，
+   * 而不是盯着一行什么都不发生。带后缀的挂载项按文件处理，不去探测。
+   */
+  useEffect(() => {
+    if (view !== "external" || !loadDirectory) {
+      return;
+    }
+    for (const item of externalItems) {
+      if (autoExpandedExternalRef.current.has(item) || externalFiles.has(item)) {
+        continue;
+      }
+      if (!isExternalDirectory(item)) {
+        continue;
+      }
+      autoExpandedExternalRef.current.add(item);
+      void expandExternalDirectory(item, { remember: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalItems, view, loadDirectory]);
 
   /**
    * `聚焦`: make a folder the temporary visual root so its subtree starts at
@@ -874,6 +994,58 @@ export function WorkspaceTree({
                 <div className="lunac-workspace-tree__empty">正在读取...</div>
               ) : (
                 renderProjectEntries(chain.path, depth + 1)
+              )}
+            </div>
+          ) : null}
+        </div>
+      );
+    });
+  };
+
+  /**
+   * `额外` 分类里的目录内容：与 `全部文件` 共用 `expandedFolders` /
+   * `folderChildren` / `loadingFolders`，子文件点击直接以 `external` 上下文打开。
+   */
+  const renderExternalEntries = (parent: string, depth: number): ReactNode[] => {
+    const entries = folderChildren[parent] ?? [];
+    return entries.map((entry) => {
+      const open = expandedFolders.has(entry.path);
+      return (
+        <div key={entry.path} className="lunac-workspace-tree__group">
+          <button
+            type="button"
+            className="lunac-workspace-tree__row lunac-workspace-tree__project-entry"
+            data-level={entry.isDir ? "folder" : "file"}
+            data-depth={depth}
+            data-path={entry.path}
+            title={treeRowTitle(entry.path, entry.size)}
+            aria-expanded={entry.isDir ? open : undefined}
+            style={{ "--tree-indent": `${treeIndentForDepth(depth)}px` } as CSSProperties}
+            {...rowProps(entry.path, entry.isDir)}
+            onClick={(event) => {
+              handleRowClick(event, entry.path, () => {
+                if (entry.isDir) {
+                  toggleFolder(entry.path);
+                } else {
+                  onOpenFile?.(entry.path, "external", "external");
+                }
+              });
+            }}
+          >
+            <span className="lunac-workspace-tree__indent-guides" aria-hidden="true" />
+            <span className="lunac-workspace-tree__indicator">
+              {entry.isDir ? <Chevron open={open} /> : null}
+            </span>
+            <FileTypeIcon path={entry.path} directory={entry.isDir} />
+            <span className="lunac-workspace-tree__name">{entry.name}</span>
+            <span className="lunac-workspace-tree__size">{formatFileSize(entry.size)}</span>
+          </button>
+          {entry.isDir && open ? (
+            <div className="lunac-workspace-tree__children" data-depth={depth + 1}>
+              {loadingFolders.has(entry.path) && !folderChildren[entry.path] ? (
+                <div className="lunac-workspace-tree__empty">正在读取...</div>
+              ) : (
+                renderExternalEntries(entry.path, depth + 1)
               )}
             </div>
           ) : null}
@@ -1209,29 +1381,41 @@ export function WorkspaceTree({
               <span className="lunac-workspace-tree__count">{externalItems.length}</span>
             </div>
             {externalItems.map((item) => {
-              const directory = /[\\/]$/.test(item) || !fileName(item).includes(".");
+              const directory = isExternalDirectory(item);
+              const open = directory && expandedFolders.has(item);
               return (
-                <button
-                  key={item}
-                  type="button"
-                  className="lunac-workspace-tree__row lunac-workspace-tree__external-row"
-                  data-level={directory ? "folder" : "file"}
-                  data-path={item}
-                  title={item}
-                  {...rowProps(item, directory)}
-                  onClick={() => {
-                    if (directory) {
-                      onRevealInExplorer?.(item);
-                    } else {
-                      onOpenFile?.(item, "external", "external");
-                    }
-                  }}
-                >
-                  <span className="lunac-workspace-tree__indicator" aria-hidden="true" />
-                  <FileTypeIcon path={item} directory={directory} />
-                  <span className="lunac-workspace-tree__name">{fileName(item)}</span>
-                  <span className="lunac-workspace-tree__external-badge">外部</span>
-                </button>
+                <div key={item} className="lunac-workspace-tree__group">
+                  <button
+                    type="button"
+                    className="lunac-workspace-tree__row lunac-workspace-tree__external-row"
+                    data-level={directory ? "folder" : "file"}
+                    data-path={item}
+                    title={item}
+                    aria-expanded={directory ? open : undefined}
+                    {...rowProps(item, directory)}
+                    onClick={(event) => {
+                      handleRowClick(event, item, () => {
+                        void openExternalItem(item);
+                      });
+                    }}
+                  >
+                    <span className="lunac-workspace-tree__indicator">
+                      {directory ? <Chevron open={open} /> : null}
+                    </span>
+                    <FileTypeIcon path={item} directory={directory} />
+                    <span className="lunac-workspace-tree__name">{fileName(item)}</span>
+                    <span className="lunac-workspace-tree__external-badge">外部</span>
+                  </button>
+                  {directory && open ? (
+                    <div className="lunac-workspace-tree__children" data-depth={2}>
+                      {loadingFolders.has(item) && !folderChildren[item] ? (
+                        <div className="lunac-workspace-tree__empty">正在读取...</div>
+                      ) : (
+                        renderExternalEntries(item, 2)
+                      )}
+                    </div>
+                  ) : null}
+                </div>
               );
             })}
           </div>

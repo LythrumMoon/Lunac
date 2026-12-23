@@ -491,6 +491,11 @@ export interface PreviewPanelProps {
   /** 修复 2.1-B：`Review` 卡片按钮请求聚焦该标签页。 */
   reviewTabRequest?: { nonce?: number };
   /**
+   * 宿主请求把一个外部路径挂进 `额外` 分类并展开（设置 → 源码目录 →
+   * 在工作区预览）。`nonce` 变化即触发，重复路径由 `mountExternalItem` 去重。
+   */
+  externalMountRequest?: { path: string; nonce: number } | null;
+  /**
    * 调用工具时自动拉出预览工作区: the surface a tool call needs, already
    * de-duplicated by the host's nonce. `files` also carries the written path.
    */
@@ -765,6 +770,7 @@ export function PreviewPanel({
   reviewReadFile,
   onOpenReviewFile,
   reviewTabRequest,
+  externalMountRequest = null,
   autoOpen = null,
   worktrees = [],
   worktreeMetrics = null,
@@ -1381,6 +1387,25 @@ export function PreviewPanel({
     treeRequestRef.current += 1;
     setTreeViewRequest({ view: "external", nonce: treeRequestRef.current });
   };
+
+  /**
+   * 宿主把路径挂进 `额外` 分类（`nonce` 去重）：挂载后自动切到 `external`
+   * 视图，树侧再按新挂载项自动展开目录。
+   */
+  const externalMountRef = useRef(0);
+  useEffect(() => {
+    const nonce = externalMountRequest?.nonce ?? 0;
+    if (!externalMountRequest || nonce <= externalMountRef.current) {
+      return;
+    }
+    const target = externalMountRequest.path.trim();
+    if (!target) {
+      return;
+    }
+    externalMountRef.current = nonce;
+    mountExternalItem(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalMountRequest?.nonce, externalMountRequest?.path]);
 
   /** `直接打开`: leave the workspace tree untouched and open the path standalone. */
   const openExternalDirect = () => {
