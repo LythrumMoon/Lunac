@@ -42,9 +42,13 @@ mod imp {
     /// `eRender`
     const E_RENDER: u32 = 0;
     /// `eConsole` / `eMultimedia` / `eCommunications`
-    const ROLE_CONSOLE: i32 = 0;
-    const ROLE_MULTIMEDIA: i32 = 1;
-    const ROLE_COMMUNICATIONS: i32 = 2;
+    pub(crate) const ROLE_CONSOLE: i32 = 0;
+    pub(crate) const ROLE_MULTIMEDIA: i32 = 1;
+    pub(crate) const ROLE_COMMUNICATIONS: i32 = 2;
+    /// A2：一次 `SetDefaultEndpoint` 必须把三个角色全部覆盖（尤其是 `eMultimedia`，
+    /// 媒体播放器走的就是它）。
+    pub(crate) const DEFAULT_ENDPOINT_ROLES: [i32; 3] =
+        [ROLE_CONSOLE, ROLE_MULTIMEDIA, ROLE_COMMUNICATIONS];
     /// `STGM_READ`
     const STGM_READ: u32 = 0;
     /// `VT_LPWSTR`
@@ -307,8 +311,12 @@ mod imp {
             let slot = *vtable(config.0).add(SET_DEFAULT_ENDPOINT_SLOT);
             let set_default: extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
                 std::mem::transmute(slot);
+            // A2：必须同时覆盖 `eConsole`(0) 与 `eMultimedia`(1)。只切 eConsole 时
+            // 媒体播放器（听歌 / 看视频）仍留在旧的物理扬声器上，于是播放器与全局音频
+            // 看门狗互相抢默认设备（默认设备 ↔ CABLE In 16ch 反复横跳 + 断流）。
+            // `eCommunications`(2) 一并覆盖，等价于 Windows 声音面板的「设为默认值」三合一。
             let mut failure: Option<i32> = None;
-            for role in [ROLE_CONSOLE, ROLE_MULTIMEDIA, ROLE_COMMUNICATIONS] {
+            for role in DEFAULT_ENDPOINT_ROLES {
                 let hr = set_default(config.0, wide.as_ptr(), role);
                 if hr < 0 {
                     failure = Some(hr);
@@ -423,6 +431,20 @@ mod tests {
         assert!(resolve_render_endpoint("  ").is_err());
     }
 
+    #[test]
+    fn default_endpoint_roles_cover_console_and_multimedia() {
+        // A2：`set_default_endpoint` 必须同时覆盖 eConsole(0) 与 eMultimedia(1)，
+        // 否则听歌时媒体播放器与全局音频看门狗互抢默认设备（反复横跳 + 断流）。
+        #[cfg(windows)]
+        {
+            assert_eq!(imp::ROLE_CONSOLE, 0);
+            assert_eq!(imp::ROLE_MULTIMEDIA, 1);
+            assert!(imp::DEFAULT_ENDPOINT_ROLES.contains(&imp::ROLE_CONSOLE));
+            assert!(imp::DEFAULT_ENDPOINT_ROLES.contains(&imp::ROLE_MULTIMEDIA));
+            assert_eq!(imp::DEFAULT_ENDPOINT_ROLES.len(), 3);
+        }
+        // 非 Windows 平台没有 IPolicyConfig，测试只覆盖 Windows 分支。
+    }
     #[test]
     fn cable_input_name_matching_is_strict_about_channel_count() {
         assert!(is_cable_input_name("CABLE Input (VB-Audio Virtual Cable)"));

@@ -555,6 +555,24 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             Response::ok(json!({ "ok": true, "slot": slot, "refreshed": true }))
         }
         ("POST", "approval") => send(root, &slot, body, true),
+        // B6：上下文压缩（对应 `/compact <关注点>`）。core-agent 侧的
+        // `StdinKind::Compact` 早已支持 `{"type":"compact","focus":...}`，这里只做
+        // 控制面分发：可选 `{ "focus": "..." }`（空 body / `{}` 合法）。
+        // slot 没在跑或 stdin 写不进去 -> 与 `send` 同口径 409 Conflict。
+        ("POST", "compact") => {
+            let line = match compact_line(body) {
+                Ok(line) => line,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            match agent::send_slot(&slot, &line) {
+                Ok(()) => Response::ok(json!({
+                    "ok": true,
+                    "slot": slot,
+                    "dispatched": true,
+                })),
+                Err(error) => Response::error("409 Conflict", error),
+            }
+        }
         ("POST", "resume") => {
             if !agent::running_slot(&slot) {
                 if let Err(error) = agent::start_slot(root, &slot) {
@@ -1355,6 +1373,24 @@ pub fn serve_ws(
     Ok(())
 }
 
+/// B6：把 `POST /api/agent/{slot}/compact` 的可选 body 折成发给 core-agent 的一行 JSON。
+///
+/// 空 body / `{}` / `{"focus":"  "}` 都合法 ⇒ `{"type":"compact"}`；
+/// `focus` 非空才带上。非法 JSON 返回错误串（上层映射成 400）。
+fn compact_line(body: &[u8]) -> Result<String, String> {
+    let value = body_json(body)?;
+    let focus = value
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|focus| !focus.is_empty());
+    Ok(match focus {
+        Some(focus) => json!({ "type": "compact", "focus": focus }),
+        None => json!({ "type": "compact" }),
+    }
+    .to_string())
+}
+
 fn send(root: &Path, slot: &str, body: &[u8], approval: bool) -> Response {
     let value = match body_json(body) {
         Ok(value) => value,
@@ -1836,6 +1872,56 @@ mod tests {
         // Only GET is the slots surface; other methods stay unknown actions.
         let response = dispatch(&root, "POST", "slots", "/api/agent/slots", b"{}");
         assert_eq!(response.status, "404 Not Found", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_line_accepts_empty_and_focus_bodies() {
+        assert_eq!(
+            compact_line(b"").expect("empty body"),
+            json!({ "type": "compact" }).to_string()
+        );
+        assert_eq!(
+            compact_line(b"{}").expect("empty object"),
+            json!({ "type": "compact" }).to_string()
+        );
+        // 纯空白 focus 等同于没给：不能把空字符串塞给 core-agent。
+        assert_eq!(
+            compact_line(br#"{"focus":"   "}"#).expect("blank focus"),
+            json!({ "type": "compact" }).to_string()
+        );
+        assert_eq!(
+            compact_line(r#"{"focus":"  todo 列表 "}"#.as_bytes()).expect("focus"),
+            json!({ "type": "compact", "focus": "todo 列表" }).to_string()
+        );
+        assert!(compact_line(b"not json").is_err());
+    }
+
+    #[test]
+    fn compact_route_conflicts_when_no_live_slot() {
+        let root = temp_root("compact");
+        // 没有跑起来的 core-agent：与 `send` 同口径 409 Conflict + ok=false。
+        let response = dispatch(
+            &root,
+            "POST",
+            "chat0/compact",
+            "/api/agent/chat0/compact",
+            r#"{"focus":"最近对话"}"#.as_bytes(),
+        );
+        assert_eq!(response.status, "409 Conflict", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("conflict JSON");
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+        // 坏 body 先在解析层挡住，不当作「已经发给 agent」。
+        let response = dispatch(
+            &root,
+            "POST",
+            "chat0/compact",
+            "/api/agent/chat0/compact",
+            b"{oops",
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
         let _ = std::fs::remove_dir_all(&root);
     }
 

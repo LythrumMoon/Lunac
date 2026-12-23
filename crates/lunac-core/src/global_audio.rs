@@ -398,18 +398,123 @@ fn find_output<'a>(probe: &'a DeviceProbe, wanted: Option<&str>) -> Option<&'a D
         .iter()
         .filter(|entry| !is_vbcable_output(&entry.name))
         .collect();
-    if let Some(wanted) = wanted.map(str::trim).filter(|value| !value.is_empty()) {
-        if let Some(found) = candidates
-            .iter()
-            .find(|entry| entry.id == wanted || entry.name == wanted)
-        {
+    find_output_in(&candidates, wanted)
+}
+
+/// 纯函数版：从已过滤的物理输出候选里挑一台。
+///
+/// A1：`wanted` 是持久化下来的 `selectedOutput`。开机自启时按 GUID 可能一时匹配
+/// 不到（枚举顺序 / 换 USB 口），所以分三层回退：
+/// ① 精确命中（ID 或完整友好名）；
+/// ② 友好名模糊匹配（大小写不敏感的子串，处理驱动追加的 `(2- USB Audio)` 后缀）；
+/// ③ 系统默认扬声器 / 第一台物理输出。
+///
+/// 用闭包取 `id` / `name` / `is_default`，好让单测不依赖真实 cpal 设备。
+fn find_output_in<'a>(
+    candidates: &[&'a DeviceEntry],
+    wanted: Option<&str>,
+) -> Option<&'a DeviceEntry> {
+    pick_output(
+        candidates,
+        |entry| entry.id.as_str(),
+        |entry| entry.name.as_str(),
+        |entry| entry.is_default,
+        wanted,
+    )
+}
+
+/// 友好名的主名（括号前的部分）：`"speakers (realtek usb audio)"` → `"speakers"`。
+///
+/// 仅用于模糊匹配时的兜底比较（驱动会在括号里追加 `2- USB Audio` 之类的后缀），
+/// 结果只参与相等比较，绝不单独用来选设备。
+fn output_base_name(name: &str) -> &str {
+    name.split('(').next().unwrap_or(name).trim()
+}
+
+/// A1：把「显式请求 / 持久化 GUID / 持久化友好名」折成有序的匹配层（去重、跳过空值）。
+///
+/// 开机自启时 `set_mode` 拿到的是持久化的 GUID（`main.rs` 传 `saved_selected_output`），
+/// 而 GUID 在驱动 / 枚举就绪前可能查不到 —— 这时必须退到友好名那一层，而不是直接
+/// 落到「第一台碰巧枚举到的设备」。
+fn output_selector_layers(
+    requested: Option<&str>,
+    saved_id: Option<&str>,
+    saved_name: Option<&str>,
+) -> Vec<String> {
+    let mut layers: Vec<String> = Vec::new();
+    for raw in [requested, saved_id, saved_name] {
+        if let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) {
+            if !layers.iter().any(|seen| seen == value) {
+                layers.push(value.to_string());
+            }
+        }
+    }
+    layers
+}
+
+/// 只做「精确 / 模糊」两级匹配，**不做**默认设备兜底。
+fn match_output<'a, T>(
+    candidates: &[&'a T],
+    id_of: impl Fn(&'a T) -> &'a str,
+    name_of: impl Fn(&'a T) -> &'a str,
+    selector: &str,
+) -> Option<&'a T> {
+    let wanted = selector.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(found) = candidates
+        .iter()
+        .copied()
+        .find(|entry| id_of(entry) == wanted || name_of(entry) == wanted)
+    {
+        return Some(found);
+    }
+    let needle = wanted.to_lowercase();
+    let base = output_base_name(&needle);
+    candidates.iter().copied().find(|entry| {
+        let name = name_of(entry).to_lowercase();
+        if name.is_empty() {
+            return false;
+        }
+        // ① 子串命中；② 括号前的主名相同（驱动改过 `(… 2- USB …)` 后缀的情况）。
+        name.contains(&needle)
+            || needle.contains(&name)
+            || (!base.is_empty() && output_base_name(&name) == base)
+    })
+}
+
+/// 按 selector 匹配**物理**输出（排掉 VB-Audio 端点），匹配不到返回 `None`。
+fn find_output_matching<'a>(probe: &'a DeviceProbe, selector: &str) -> Option<&'a DeviceEntry> {
+    let candidates: Vec<&DeviceEntry> = probe
+        .outputs
+        .iter()
+        .filter(|entry| !is_vbcable_output(&entry.name))
+        .collect();
+    match_output(
+        &candidates,
+        |entry| entry.id.as_str(),
+        |entry| entry.name.as_str(),
+        selector,
+    )
+}
+
+fn pick_output<'a, T>(
+    candidates: &[&'a T],
+    id_of: impl Fn(&'a T) -> &'a str,
+    name_of: impl Fn(&'a T) -> &'a str,
+    is_default: impl Fn(&'a T) -> bool,
+    wanted: Option<&str>,
+) -> Option<&'a T> {
+    if let Some(wanted) = wanted {
+        if let Some(found) = match_output(candidates, &id_of, &name_of, wanted) {
             return Some(found);
         }
     }
     candidates
         .iter()
-        .find(|entry| entry.is_default)
         .copied()
+        .find(|entry| is_default(entry))
         .or_else(|| candidates.first().copied())
 }
 
@@ -420,6 +525,17 @@ fn find_output<'a>(probe: &'a DeviceProbe, wanted: Option<&str>) -> Option<&'a D
 struct GlobalAudioConfig {
     audio_mode: String,
     selected_output: Option<String>,
+    /// A1：物理输出的**友好名**（`selectedOutput` 是 endpoint GUID）。
+    ///
+    /// 开机自启时设备枚举/驱动就绪的顺序会变，GUID 可能一时查不到（或设备被
+    /// 换过 USB 口重新枚举）；留着友好名才能在 `set_mode` 里做一次模糊回退，
+    /// 免得默认掉回「第一台碰巧枚举到的设备」。
+    #[serde(
+        rename = "selectedOutputName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    selected_output_name: Option<String>,
     buffer_profile: String,
 }
 
@@ -428,6 +544,7 @@ impl Default for GlobalAudioConfig {
         Self {
             audio_mode: "internal".to_string(),
             selected_output: None,
+            selected_output_name: None,
             buffer_profile: PROFILE_STANDARD.to_string(),
         }
     }
@@ -561,6 +678,40 @@ fn current_default_is_vbcable() -> bool {
     }
 }
 
+// ── 看门狗（A2：连续偏离 + 冷却判定）────────────────────────────────
+
+/// 看门狗探测周期：100ms 一拍，30 拍 ≈ 3 秒探一次（原来 20 拍 = 2 秒）。
+const WATCHDOG_PROBE_TICKS: u32 = 30;
+/// 需要连续这么多次探测都偏离目标 CABLE，才允许真的动手切。
+const WATCHDOG_MISMATCH_STREAK: u32 = 2;
+/// 两次真正切换之间至少间隔这么久（听歌软件切歌瞬间会把默认设备改回去）。
+const WATCHDOG_SWITCH_COOLDOWN: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogDecision {
+    /// 继续观察，先不动手。
+    Wait,
+    /// 连续偏离数达标且冷却已过，执行切换。
+    Switch,
+}
+
+/// 纯函数：看门狗是否该真的把默认设备切回目标 CABLE。
+///
+/// 两把锁必须同时打开：
+/// ① `mismatch_streak >= 2` —— 单次探测失败不算（瞬时抖动、切歌瞬间）；
+/// ② 距上次切换 ≥ 10 秒 —— 防止「刚切完又被改回去」导致的来回横跳。
+fn watchdog_switch_decision(
+    mismatch_streak: u32,
+    since_last_switch: Duration,
+    _prefer_16ch: bool,
+) -> WatchdogDecision {
+    if mismatch_streak >= WATCHDOG_MISMATCH_STREAK && since_last_switch >= WATCHDOG_SWITCH_COOLDOWN {
+        WatchdogDecision::Switch
+    } else {
+        WatchdogDecision::Wait
+    }
+}
+
 /// 当前 Windows 默认播放设备是否**精确等于**配对的那块 VB-Cable 播放端。
 ///
 /// Batch 19：`current_default_is_vbcable` 对普通 `CABLE Input` 与 `CABLE In 16ch`
@@ -579,8 +730,7 @@ fn current_default_is_exact_cable(prefer_16ch: bool) -> bool {
 
 /// 把 Windows 默认播放设备切到 `endpoint_id_or_name`（接受真实 endpoint ID 或友好名）。
 ///
-/// 非 Windows 平台是空实现（`Ok(())`），保证上层调用点跨平台编译。
-#[cfg(windows)]
+/// 非 Windows 平台是空实现（`Ok(())`），保证上层调用点跨平台编译。#[cfg(windows)]
 pub fn set_windows_default_output(endpoint_id_or_name: &str) -> Result<(), String> {
     let selector = endpoint_id_or_name.trim();
     if selector.is_empty() {
@@ -680,10 +830,96 @@ pub fn is_global_mode_configured(root: &Path) -> bool {
 /// 进程退出专用：停止回环桥并还原 Windows 默认播放设备，但**不覆写**磁盘上的
 /// `audio_mode`，这样下次启动若 `DSP 开关` 与 `global` 仍同时开启，可以自动重新接管。
 pub fn shutdown_keep_mode(root: &Path) {
+    if bridge_owner_taken_over(root) {
+        // A2：热替换（hot-swap）时旧进程退出，新 daemon 已经接管桥与默认设备。
+        // 这时候回退默认播放设备 = 把刚接管的托管当场拆掉（用户听到断流）。
+        eprintln!("[global-audio] shutdown: bridge already owned by another process, skip restoring default output");
+        stop_bridge();
+        return;
+    }
     stop_bridge();
     if let Err(error) = restore_default_output(root) {
         eprintln!("[global-audio] shutdown restore default output failed: {error}");
     }
+    clear_bridge_owner(root);
+}
+
+// ── 桥接管标记（热替换不互抢）─────────────────────────────────────────
+
+/// 记录「当前是哪个进程在托管全局音频」的文件（不参与配置读写，只做接管判定）。
+fn bridge_owner_path(root: &Path) -> PathBuf {
+    root.join("config/tuning/.bridge-owner-pid")
+}
+
+/// 桥（连同默认播放设备托管）已由本进程接管：写入自己的 PID。
+fn claim_bridge_owner(root: &Path) {
+    let path = bridge_owner_path(root);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(error) = std::fs::write(&path, std::process::id().to_string()) {
+        eprintln!("[global-audio] claim bridge owner failed: {error}");
+    }
+}
+
+/// 桥不再由本进程托管（用户主动关全局模式 / 已回退默认设备）。
+fn clear_bridge_owner(root: &Path) {
+    let _ = std::fs::remove_file(bridge_owner_path(root));
+}
+
+/// 判定「接管标记里的 PID 是否仍然存活」，以及它是否**不是**当前进程。
+///
+/// 纯逻辑：文件内容解析（去空白 / 非法数字当作没有）+ 存活判定交给调用方给的闭包，
+/// 这样单测可以覆盖「同 PID / 他进程存活 / 他进程已死 / 文件为空」四种情况。
+fn bridge_owner_taken_over_with(root: &Path, alive: impl Fn(u32) -> bool) -> bool {
+    let Ok(text) = std::fs::read_to_string(bridge_owner_path(root)) else {
+        return false;
+    };
+    let Some(pid) = parse_bridge_owner_pid(&text) else {
+        return false;
+    };
+    pid != std::process::id() && alive(pid)
+}
+
+/// 纯函数：解析接管标记文件里的 PID。
+fn parse_bridge_owner_pid(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|pid| *pid != 0)
+}
+
+fn bridge_owner_taken_over(root: &Path) -> bool {
+    bridge_owner_taken_over_with(root, pid_is_alive)
+}
+
+/// PID 存活判定（Windows 用 `OpenProcess` + `PROCESS_QUERY_LIMITED_INFORMATION`；
+/// 其他平台恒为 `false`，热替换跳过恢复只在 Windows 生效）。
+#[cfg(windows)]
+fn pid_is_alive(pid: u32) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return false;
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn pid_is_alive(_pid: u32) -> bool {
+    false
 }
 
 /// daemon 启动时的自愈：上一次进程崩掉（或被强杀）可能把系统默认播放设备留在
@@ -1518,20 +1754,55 @@ fn bridge_loop(
                         crate::pet_proactive::record_event("audio_disconnect", &err);
                     }
                 }
-                // 常驻守护：每隔 2 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
-                // CABLE Input；若被 Windows 或其他软件改回物理扬声器，立即重新接管。
+                // 常驻守护：每隔 3 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
+                // CABLE Input；若被 Windows 或其他软件改回物理扬声器，才重新接管。
+                //
+                // A2：单次探测失败**不许硬切**。听歌软件（Windows 媒体播放器 / 音乐
+                // 播放器）会在切歌、独占释放、采样率变化时把默认设备短暂改回物理扬声器，
+                // 旧实现每 2s 单点失败就切 ⇒ 默认设备 ↔ CABLE In 16ch 反复横跳 + 断流。
+                // 现在要求连续 2 次探测都偏离，且距上次切换 ≥ 10s 冷却，才真的动手。
                 // 退出与关闭全局模式由调用方显式 restore_default_output(&root)，
                 // 这里绝不在 stop 时主动回退，否则重配输出/缓冲档也会误切回物理扬声器。
                 let mut guard_ticks: u32 = 0;
+                let mut mismatch_streak: u32 = 0;
+                let mut last_switch_at = Instant::now();
                 while !stop.load(Ordering::SeqCst) && !restart.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                     guard_ticks = guard_ticks.wrapping_add(1);
-                    if guard_ticks % 20 == 0
-                        && !stop.load(Ordering::SeqCst)
-                        && !current_default_is_exact_cable(prefer_16ch)
-                    {
-                        if let Err(err) = switch_default_output_to_cable(prefer_16ch) {
-                            eprintln!("lunac: 每 2s 守护切回默认播放设备失败：{err}");
+                    if guard_ticks % WATCHDOG_PROBE_TICKS != 0 || stop.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if current_default_is_exact_cable(prefer_16ch) {
+                        mismatch_streak = 0;
+                        continue;
+                    }
+                    mismatch_streak = mismatch_streak.saturating_add(1);
+                    let decision = watchdog_switch_decision(
+                        mismatch_streak,
+                        last_switch_at.elapsed(),
+                        prefer_16ch,
+                    );
+                    if decision == WatchdogDecision::Wait {
+                        continue;
+                    }
+                    let default_id = crate::audio_endpoint::current_default_output_id()
+                        .unwrap_or_else(|error| format!("<unknown: {error}>"));
+                    eprintln!(
+                        "[global-audio] watchdog switching default output: current={default_id} target={} streak={mismatch_streak} elapsed_ms={} in_rate={} out_rate={}",
+                        if prefer_16ch { "CABLE In 16ch" } else { "CABLE Input" },
+                        last_switch_at.elapsed().as_millis(),
+                        telemetry.input_sample_rate.load(Ordering::Relaxed),
+                        telemetry.output_sample_rate.load(Ordering::Relaxed),
+                    );
+                    match switch_default_output_to_cable(prefer_16ch) {
+                        Ok(()) => {
+                            mismatch_streak = 0;
+                            last_switch_at = Instant::now();
+                        }
+                        Err(err) => {
+                            // 失败也刷新时间戳：否则每 3s 重试一次，COM 层会被打爆。
+                            last_switch_at = Instant::now();
+                            eprintln!("lunac: 守护切回默认播放设备失败：{err}");
                             // Batch 21：同上，事件闸 + 冷却会把它压成低频提示。
                             crate::pet_proactive::record_event("audio_disconnect", &err);
                         }
@@ -1667,6 +1938,8 @@ pub fn set_mode(
         if let Err(error) = restore_default_output(root) {
             eprintln!("[global-audio] restore default output failed: {error}");
         }
+        // 用户主动关掉全局模式：桥不再由本进程托管。
+        clear_bridge_owner(root);
         return Ok(status(root));
     }
 
@@ -1680,12 +1953,28 @@ pub fn set_mode(
     };
     let cable_playback_name = cable_playback.name.clone();
     let cable = cable_capture;
-    let Some(target) = find_output(&probe, output_device) else {
+    // A1：输出设备按「显式请求 > 持久化 GUID > 持久化友好名」逐层匹配。
+    //
+    // 注意必须逐层**只做匹配**、最后才兜底：`find_output` 自带「系统默认 / 第一台」兜底，
+    // 而它永远不返回 None，一旦先拿 GUID 调它，GUID 查不到时就直接落到兜底设备了，
+    // 友好名这一层永远轮不到（就是开机自启选错扬声器的成因）。
+    let cfg_before = load_config(root);
+    let selector_layers = output_selector_layers(
+        output_device,
+        cfg_before.selected_output.as_deref(),
+        cfg_before.selected_output_name.as_deref(),
+    );
+    let target = selector_layers
+        .iter()
+        .find_map(|selector| find_output_matching(&probe, selector))
+        .or_else(|| find_output(&probe, None));
+    let Some(target) = target else {
         return Err(GlobalAudioError::new(
             "NO_OUTPUT_DEVICE",
             "没有可用的物理输出设备（CABLE Input 已排除，避免回环啸叫）",
         ));
     };
+    let target_name = target.name.clone();
 
     stop_bridge();
 
@@ -1769,6 +2058,7 @@ pub fn set_mode(
     let previous_mode = cfg.audio_mode.clone();
     cfg.audio_mode = "global".to_string();
     cfg.selected_output = selected_output.clone();
+    cfg.selected_output_name = Some(target_name.clone());
     cfg.buffer_profile = profile;
     save_config(root, &cfg).map_err(|e| {
         stop.store(true, Ordering::SeqCst);
@@ -1784,6 +2074,11 @@ pub fn set_mode(
     // 切完立刻校验是否真的切过去，没切过去等 150ms 自动重试一次；仍失败就如实报错，
     // 绝不静默吞掉装作托管成功。
     let cable_16ch = is_vbcable_16ch(&cable_playback_name);
+    // A1：切换前先记下「默认设备本来就已经是这块 CABLE」这件事。
+    // 开机自启 / 首次开启全局模式时它一般是 false；那种场景下 `switch_default_output_to_cable`
+    // 成功之后必须重建一次桥接流，否则 `CABLE Output → 物理扬声器` 那条 WASAPI 流是在
+    // CABLE 还没成为系统默认设备时打开的，系统之后不会把声音送下来 ⇒ 彻底无声。
+    let was_already_exact_cable = current_default_is_exact_cable(cable_16ch);
     if let Err(message) = switch_default_output_to_cable(cable_16ch) {
         if let Ok(mut guard) = BRIDGE.lock() {
             *guard = None;
@@ -1797,6 +2092,15 @@ pub fn set_mode(
         return Err(GlobalAudioError::new("DEFAULT_OUTPUT_FAILED", message));
     }
 
+    // A1：切换前默认设备不是这块 CABLE（开机自启 / 首次开启全局模式）⇒ 等 150ms 让
+    // 系统把「默认设备」这件事彻底落地，然后重建一次桥接流，让
+    // `CABLE Output → 物理扬声器` 在 CABLE 真正成为默认设备之后重新打开 WASAPI 流。
+    // 不复刻这一步就表现为「开机自启切到 CABLE In 16ch 后彻底无声，手动重选一次扬声器才有声」。
+    if !was_already_exact_cable {
+        std::thread::sleep(Duration::from_millis(150));
+        restart.store(true, Ordering::SeqCst);
+    }
+
     if let Ok(mut guard) = BRIDGE.lock() {
         *guard = Some(Bridge {
             stop,
@@ -1807,6 +2111,8 @@ pub fn set_mode(
             handle: Some(handle),
         });
     }
+    // A2：标记「本进程正在托管全局音频」，供下一次热替换的旧进程退出时判断是否跳过恢复。
+    claim_bridge_owner(root);
     Ok(status(root))
 }
 
@@ -2428,6 +2734,229 @@ mod tests {
 
         // 一台物理输出都没有：不硬切。
         assert_eq!(pick_fallback_output_id(&[], Some("{0.0.2}.render")), None);
+    }
+
+    #[test]
+    fn watch_owner_marker_decides_whether_shutdown_skips_restore() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-owner-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config/tuning")).expect("temp dir");
+
+        // 标记文件不存在：没人接管别的进程 ⇒ 照常恢复默认设备。
+        assert!(!bridge_owner_taken_over_with(&root, |_| true));
+
+        // 标记里还是我自己 ⇒ 不是「被接管」。
+        std::fs::write(bridge_owner_path(&root), std::process::id().to_string()).expect("write pid");
+        assert!(!bridge_owner_taken_over_with(&root, |_| true));
+
+        // 标记里是别的进程且它活着 ⇒ 热替换的新 daemon 已接管 ⇒ 跳过恢复。
+        assert!(!bridge_owner_taken_over_with(&root, |_| false));
+        std::fs::write(bridge_owner_path(&root), "99999999").expect("write other pid");
+        assert!(bridge_owner_taken_over_with(&root, |pid| pid == 99999999));
+
+        // 标记里的进程已经死了（旧进程崩溃残留）⇒ 不跳过，该恢复还是要恢复。
+        assert!(!bridge_owner_taken_over_with(&root, |_| false));
+
+        // 空 / 乱码文件一律当作没有标记。
+        assert_eq!(parse_bridge_owner_pid("   \n"), None);
+        assert_eq!(parse_bridge_owner_pid("not-a-pid"), None);
+        assert_eq!(parse_bridge_owner_pid("0"), None);
+        assert_eq!(parse_bridge_owner_pid(" 4321\n"), Some(4321));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watchdog_requires_two_consecutive_mismatches_and_ten_second_cooldown() {
+        // 单次探测失败：绝不动手（切歌瞬间的抖动）。
+        assert_eq!(
+            watchdog_switch_decision(1, Duration::from_secs(600), true),
+            WatchdogDecision::Wait
+        );
+        assert_eq!(
+            watchdog_switch_decision(0, Duration::from_secs(600), true),
+            WatchdogDecision::Wait
+        );
+
+        // 连续 2 次偏离但冷却没过：仍然等（防止来回横跳）。
+        assert_eq!(
+            watchdog_switch_decision(2, Duration::from_secs(9), true),
+            WatchdogDecision::Wait
+        );
+        assert_eq!(
+            watchdog_switch_decision(5, Duration::from_millis(9_999), false),
+            WatchdogDecision::Wait
+        );
+
+        // 连续 2 次偏离 + 冷却已过：真的切。
+        assert_eq!(
+            watchdog_switch_decision(2, Duration::from_secs(10), true),
+            WatchdogDecision::Switch
+        );
+        assert_eq!(
+            watchdog_switch_decision(3, Duration::from_secs(30), true),
+            WatchdogDecision::Switch
+        );
+
+        // 探针周期是 3 秒（100ms × 30），而不是原来的 2 秒。
+        assert_eq!(WATCHDOG_PROBE_TICKS, 30);
+        assert_eq!(WATCHDOG_MISMATCH_STREAK, 2);
+        assert_eq!(WATCHDOG_SWITCH_COOLDOWN, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn selected_output_name_round_trips_and_stays_backward_compatible() {
+        // 写盘：camelCase，且给了名字才落这个键（旧版本读到也不报错）。
+        let cfg = GlobalAudioConfig {
+            audio_mode: "global".to_string(),
+            selected_output: Some("{0.0.1}.render".to_string()),
+            selected_output_name: Some("Speakers (Realtek USB Audio)".to_string()),
+            buffer_profile: PROFILE_STANDARD.to_string(),
+        };
+        let json = serde_json::to_value(&cfg).expect("serialize");
+        assert_eq!(json["audioMode"], "global");
+        assert_eq!(json["selectedOutput"], "{0.0.1}.render");
+        assert_eq!(json["selectedOutputName"], "Speakers (Realtek USB Audio)");
+        let back: GlobalAudioConfig = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            back.selected_output_name.as_deref(),
+            Some("Speakers (Realtek USB Audio)")
+        );
+
+        // 没给名字：`skip_serializing_if` 生效，不往磁盘写 null。
+        let mut unnamed = cfg.clone();
+        unnamed.selected_output_name = None;
+        let json = serde_json::to_value(&unnamed).expect("serialize");
+        assert!(json.get("selectedOutputName").is_none());
+
+        // 旧版本配置（完全没有这个键）必须仍然解析成功。
+        let legacy: GlobalAudioConfig = serde_json::from_str(
+            r#"{"audioMode":"global","selectedOutput":"{0.0.1}.render","bufferProfile":"standard"}"#,
+        )
+        .expect("legacy config");
+        assert_eq!(legacy.selected_output_name, None);
+        assert_eq!(legacy.selected_output.as_deref(), Some("{0.0.1}.render"));
+    }
+
+    #[test]
+    fn output_selector_layers_try_guid_before_friendly_name() {
+        // 开机自启的真实形态：`set_mode` 拿到保存的 GUID，友好名另存一份。
+        assert_eq!(
+            output_selector_layers(Some("{0.0.1}.render"), Some("{0.0.1}.render"), Some("Speakers")),
+            vec!["{0.0.1}.render".to_string(), "Speakers".to_string()]
+        );
+        // 前端显式选了一台：它排在最前，保存的 GUID 与友好名依次兜底。
+        assert_eq!(
+            output_selector_layers(Some("{b}.render"), Some("{a}.render"), Some("Speakers")),
+            vec![
+                "{b}.render".to_string(),
+                "{a}.render".to_string(),
+                "Speakers".to_string()
+            ]
+        );
+        // 空 / 空白 / 重复层一律剔掉（否则会拿空串去匹配）。
+        assert_eq!(
+            output_selector_layers(Some("  "), None, Some("  Speakers  ")),
+            vec!["Speakers".to_string()]
+        );
+        assert_eq!(output_selector_layers(None, None, None), Vec::<String>::new());
+        assert_eq!(
+            output_selector_layers(Some("Speakers"), None, Some("Speakers")),
+            vec!["Speakers".to_string()]
+        );
+
+        // 逐层匹配必须**只匹配**，不能提前兜底（兜底永远是最后一层）。
+        struct Fake {
+            id: &'static str,
+            name: &'static str,
+            is_default: bool,
+        }
+        let entries = [
+            Fake {
+                id: "{a}.render",
+                name: "Speakers (Realtek USB Audio)",
+                is_default: false,
+            },
+            Fake {
+                id: "{b}.render",
+                name: "DELL U2720Q (NVIDIA High Definition Audio)",
+                is_default: true,
+            },
+        ];
+        let candidates: Vec<&Fake> = entries.iter().collect();
+        let exact = |selector: &str| {
+            match_output(
+                &candidates,
+                |e: &Fake| e.id,
+                |e: &Fake| e.name,
+                selector,
+            )
+            .map(|e| e.id)
+        };
+        // GUID 查不到 ⇒ 该层**没有**结果（由下一层友好名接手），而不是直接落默认设备。
+        assert_eq!(exact("{dead}.render"), None);
+        assert_eq!(exact("{a}.render"), Some("{a}.render"));
+        assert_eq!(exact("realtek usb audio"), Some("{a}.render"));
+        assert_eq!(exact("  "), None);
+    }
+
+    #[test]
+    fn output_fallback_matches_fuzzy_name_then_default_speaker() {
+        struct Fake {
+            id: &'static str,
+            name: &'static str,
+            is_default: bool,
+        }
+        let entries = [
+            Fake {
+                id: "{a}.render",
+                name: "Speakers (Realtek USB Audio)",
+                is_default: false,
+            },
+            Fake {
+                id: "{b}.render",
+                name: "DELL U2720Q (NVIDIA High Definition Audio)",
+                is_default: true,
+            },
+        ];
+        let candidates: Vec<&Fake> = entries.iter().collect();
+        let pick = |wanted: Option<&str>| {
+            pick_output(
+                &candidates,
+                |e| e.id,
+                |e| e.name,
+                |e| e.is_default,
+                wanted,
+            )
+            .map(|e| e.id)
+        };
+
+        // ① GUID 精确命中。
+        assert_eq!(pick(Some("{a}.render")), Some("{a}.render"));
+        // ② GUID 查不到（开机自启 / 换 USB 口）⇒ 友好名模糊匹配。
+        assert_eq!(pick(Some("Speakers (Realtek USB Audio)")), Some("{a}.render"));
+        assert_eq!(pick(Some("realtek usb audio")), Some("{a}.render"));
+        // 名字被驱动改了后缀，前缀仍能模糊匹配上。
+        assert_eq!(
+            pick(Some("Speakers (Realtek USB Audio, 2- USB)")),
+            Some("{a}.render")
+        );
+        // ③ 两条都落空 ⇒ 回退到非 CABLE 的系统默认扬声器。
+        assert_eq!(pick(Some("{dead}.render")), Some("{b}.render"));
+        assert_eq!(pick(None), Some("{b}.render"));
+        // 一个物理输出都没有 ⇒ None（上层报 NO_OUTPUT_DEVICE）。
+        let empty: Vec<&Fake> = Vec::new();
+        assert!(pick_output(
+            &empty,
+            |e: &Fake| e.id,
+            |e: &Fake| e.name,
+            |e: &Fake| e.is_default,
+            Some("{a}.render")
+        )
+        .is_none());
     }
 
     #[test]
