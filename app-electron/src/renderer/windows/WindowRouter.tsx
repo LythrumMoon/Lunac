@@ -681,9 +681,34 @@ function ChatHost() {
       id: turn.id,
       role: turn.user ? "user" : "assistant",
       summary: (turn.user || turn.answer).slice(0, 120),
+      // B4：原文永远不截断，摘要才做 120 字截断。
+      userText: turn.user,
+      assistantText: turn.answer,
       tokens: turn.usage?.totalTokens ?? turn.totalTokens ?? turn.tokens,
       durationMs: turn.durationMs,
     })),
+    // B4：Raw JSON 视图看完整消息；同样不截断。
+    messages: turns.flatMap((turn) => {
+      const rows: { role: "user" | "assistant"; content: string; turnId: string; thinking?: string; timestamp?: number }[] = [];
+      if (turn.user) {
+        rows.push({
+          role: "user",
+          content: turn.user,
+          turnId: turn.id,
+          timestamp: turn.startedAtMs,
+        });
+      }
+      if (turn.answer) {
+        rows.push({
+          role: "assistant",
+          content: turn.answer,
+          turnId: turn.id,
+          thinking: turn.thinking,
+          timestamp: turn.startedAtMs,
+        });
+      }
+      return rows;
+    }),
   };
 
   /**
@@ -2781,6 +2806,46 @@ function ChatHost() {
     };
   }, [touchSession, refreshHistory, persistSessionTurns]);
 
+  /**
+   * B6：`/compact [关注点]` 与上下文 tab 的「触发上下文压缩」共用入口。
+   * 会话还没绑定 slot 时给出可操作提示，绝不静默失败。
+   *
+   * 回执在 `await` 之后才写：先写「已发送」再撞上 409 会让对话流同时出现
+   * 「已发送」和「失败」两条自相矛盾的行。失败时先把原因写进对话流，再抛给
+   * 调用方——上下文 tab 借此把自己的状态区也标成失败。
+   */
+  const handleCompactContext = useCallback(
+    async (targetSessionId?: string, focus?: string): Promise<void> => {
+      const sessionId = targetSessionId || activeSessionId;
+      const push = (note: string) =>
+        setSessionTurns(sessionId, (current) => [...current, localNoteTurn(note)]);
+      const slot = slotForSession(sessionId);
+      if (!slot) {
+        push("当前会话尚未启动后端进程，发送一条消息后可压缩。");
+        return;
+      }
+      if (!client) {
+        push("尚未连接后端进程，无法压缩上下文。");
+        return;
+      }
+      const trimmed = focus?.trim();
+      try {
+        const result = await client.compactAgent(slot, focus);
+        if (result?.error) {
+          throw new Error(result.error);
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error ?? "");
+        push(reason ? `上下文压缩失败：${reason}` : "上下文压缩失败，请重试。");
+        throw error instanceof Error ? error : new Error(reason || "上下文压缩失败");
+      }
+      push(
+        trimmed ? `已发送上下文压缩请求（关注点：${trimmed}）。` : "已发送上下文压缩请求。",
+      );
+    },
+    [activeSessionId, client, setSessionTurns, slotForSession],
+  );
+
   const send = useCallback(
     (text: string) => {
       /**
@@ -2855,7 +2920,11 @@ function ChatHost() {
             ]);
             return;
           case "compact":
-            break;
+            // B6：控制命令，不再当普通提问发给模型。失败原因由
+            // `handleCompactContext` 写进对话流，这里只吞掉它抛出的 rejection。
+            void handleCompactContext(targetSessionId, local.action.focus).catch(() => undefined);
+            setValue("");
+            return;
         }
       }
       setSessionTurns(targetSessionId, (current) => [
@@ -2966,6 +3035,7 @@ function ChatHost() {
       touchSession,
       toolProfiles,
       workspacePath,
+      handleCompactContext,
     ],
   );
 
@@ -3477,6 +3547,7 @@ function ChatHost() {
             sessionId={activeSessionId}
             onOpenFile={(path) => openCardInPreview(path)}
             onResolveWorktreeConflicts={(item) => send(worktreeConflictPrompt(item))}
+            onCompactContext={() => handleCompactContext(activeSessionId)}
           />
         }
         settingsView={

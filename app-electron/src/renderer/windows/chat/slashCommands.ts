@@ -16,7 +16,7 @@ export type LocalSlashAction =
   | { kind: "clear" }
   | { kind: "help"; turnId: string; turn: ChatTurn }
   | { kind: "sessions" }
-  | { kind: "compact" }
+  | { kind: "compact"; focus?: string }
   | { kind: "undo" }
   | { kind: "mode"; mode: RunMode }
   | { kind: "think"; effort: ThinkingEffort };
@@ -52,7 +52,7 @@ export const HELP_COMMAND_LINES: ReadonlyArray<{ command: string; detail: string
   { command: "/clear", detail: "清空输入框和待发送草稿" },
   { command: "/help", detail: "列出全部可用斜杠命令" },
   { command: "/sessions", detail: "展开左侧会话栏，切换历史会话" },
-  { command: "/compact", detail: "把这轮请求改成压缩上下文" },
+  { command: "/compact [关注点]", detail: "请求后端压缩当前会话上下文" },
   { command: "/undo", detail: "删掉最近一轮往返" },
   { command: "/mode <manual|allowlist|auto>", detail: "切换审批方式" },
   { command: "/think <off|low|medium|high>", detail: "切换思考力度" },
@@ -122,8 +122,14 @@ export function resolveLocalSlashCommand(
     }
     case "/sessions":
       return { handled: true, action: { kind: "sessions" }, composer: keep };
-    case "/compact":
-      return { handled: true, action: { kind: "compact" }, composer: keep };
+    case "/compact": {
+      const focus = arg.trim();
+      return {
+        handled: true,
+        action: focus ? { kind: "compact", focus } : { kind: "compact" },
+        composer: keep,
+      };
+    }
     case "/undo":
       return { handled: true, action: { kind: "undo" }, composer: keep };
     case "/mode": {
@@ -157,7 +163,9 @@ export function slashOutcomeNote(action: LocalSlashAction): string {
     case "think":
       return `思考力度已切换为 ${action.effort}。`;
     case "compact":
-      return "已发送压缩上下文请求。";
+      return action.focus
+        ? `已发送上下文压缩请求（关注点：${action.focus}）。`
+        : "已发送上下文压缩请求。";
     case "undo":
       return "已移除最近一轮往返。";
     case "sessions":

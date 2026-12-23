@@ -387,6 +387,18 @@ export class DaemonClient {
     });
   }
 
+  /** B6：请求后端压缩该 slot 的会话上下文；`focus` 是可选的关注点提示。 */
+  compactAgent(
+    slot: string,
+    focus?: string,
+  ): Promise<{ ok?: boolean; dispatched?: boolean; error?: string }> {
+    const trimmed = focus?.trim();
+    return this.request<{ ok?: boolean; dispatched?: boolean; error?: string }>(
+      `/api/agent/${encodeURIComponent(slot)}/compact`,
+      { method: "POST", body: trimmed ? { focus: trimmed } : {} },
+    );
+  }
+
   agentApproval(
     slot: AgentSlot,
     payload: AgentSendRequest,

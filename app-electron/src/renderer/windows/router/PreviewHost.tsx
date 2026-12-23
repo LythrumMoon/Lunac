@@ -82,6 +82,10 @@ interface PreviewHostProps {
   onOpenFile?: (path: string) => void;
   /** Send a structured worktree conflict bundle back to the main conversation. */
   onResolveWorktreeConflicts?: (item: SubagentWorktreeItem) => void;
+  /** B5：上下文 tab 的「触发上下文压缩」。 */
+  onCompactContext?: () => void | Promise<void>;
+  /** B5：上下文 tab 的「裁剪大工具输出」。 */
+  onTrimToolOutputs?: () => void;
 }
 
 export function PreviewHost({
@@ -110,6 +114,8 @@ export function PreviewHost({
   sessionId = "",
   onOpenFile,
   onResolveWorktreeConflicts,
+  onCompactContext,
+  onTrimToolOutputs,
 }: PreviewHostProps) {
   const { handshake, client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
@@ -361,6 +367,8 @@ export function PreviewHost({
         worktreeError={worktreeError}
         onRefreshWorktrees={() => setWorktreeRefresh((count) => count + 1)}
         onResolveWorktreeConflicts={onResolveWorktreeConflicts}
+        onCompactContext={onCompactContext}
+        onTrimToolOutputs={onTrimToolOutputs}
         onOpenWorktreeDiff={onOpenFile}
         renderTerminal={
           handshake

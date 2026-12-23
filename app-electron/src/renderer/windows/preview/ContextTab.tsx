@@ -8,7 +8,7 @@
  * error.
  */
 
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { contextComposition } from "../chat/usageTelemetry";
 
 export interface ContextTurnView {
@@ -17,6 +17,12 @@ export interface ContextTurnView {
   summary?: string;
   tokens?: number;
   durationMs?: number;
+  /** B4: 该轮的完整用户输入原文（不截断）。 */
+  userText?: string;
+  /** B4: 该轮的完整助手回复原文（不截断）。 */
+  assistantText?: string;
+  /** B4: 兜底原文（宿主只有单段文本时使用）。 */
+  rawText?: string;
 }
 
 export interface ContextTabData {
@@ -58,7 +64,8 @@ export interface ContextTabData {
 
 export interface ContextTabProps {
   data?: ContextTabData;
-  onCompact?: () => void;
+  /** B5: 同步或异步都支持；异步完成后按钮才恢复可点。 */
+  onCompact?: () => void | Promise<void>;
   onTrimToolOutputs?: () => void;
   onExport?: () => void;
 }
@@ -156,6 +163,42 @@ function formatToolProfile(profile?: string, toolCount?: number): string {
 export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }: ContextTabProps) {
   const [view, setView] = useState<"structured" | "raw">("structured");
   const [exportNote, setExportNote] = useState("");
+  const [compacting, setCompacting] = useState(false);
+  /** B4: 已展开原文的轮次 key 集合（就地展开，不动其他轮）。 */
+  const [openRaw, setOpenRaw] = useState<Record<string, boolean>>({});
+  const [copyNote, setCopyNote] = useState<Record<string, string>>({});
+
+  const toggleRaw = (key: string) =>
+    setOpenRaw((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const copyRaw = (key: string, text: string) => {
+    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    if (!clipboard?.writeText) {
+      setCopyNote((prev) => ({ ...prev, [key]: "复制失败" }));
+      return;
+    }
+    void clipboard
+      .writeText(text)
+      .then(() => setCopyNote((prev) => ({ ...prev, [key]: "已复制" })))
+      .catch(() => setCopyNote((prev) => ({ ...prev, [key]: "复制失败" })));
+  };
+
+  const triggerCompact = async () => {
+    if (!onCompact || compacting) {
+      return;
+    }
+    setCompacting(true);
+    setExportNote("正在发送上下文压缩请求…");
+    try {
+      await onCompact();
+      setExportNote("已发送上下文压缩请求");
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error ?? "");
+      setExportNote(reason ? `压缩请求失败：${reason}` : "压缩请求失败");
+    } finally {
+      setCompacting(false);
+    }
+  };
 
   // The host reports the four buckets; when it only knows the total (an older
   // session restored without composition), split that total rather than leaving
@@ -332,9 +375,12 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
         <button
           type="button"
           className="lunac-context-tab__action"
-          onClick={() => onCompact?.()}
+          data-testid="context-compact-button"
+          disabled={compacting || !onCompact}
+          aria-busy={compacting}
+          onClick={() => void triggerCompact()}
         >
-          触发上下文压缩
+          {compacting ? "压缩中…" : "触发上下文压缩"}
         </button>
         <button
           type="button"
@@ -366,21 +412,69 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
             </span>
           </div>
           {data.turns && data.turns.length > 0 ? (
-            data.turns.map((turn, index) => (
-              <div
-                className="lunac-context-tab__turn"
-                data-testid="context-turn"
-                key={turn.id ?? `turn-${index}`}
-              >
-                <span className="lunac-context-tab__turn-role">{roleLabel(turn.role)}</span>
-                <span className="lunac-context-tab__turn-text">
-                  {turn.summary || "（无摘要）"}
-                </span>
-                <span className="lunac-context-tab__turn-meta">
-                  {formatNumber(turn.tokens)} · {formatDuration(turn.durationMs)}
-                </span>
-              </div>
-            ))
+            data.turns.map((turn, index) => {
+              const key = turn.id ?? `turn-${index}`;
+              const rawParts = [
+                turn.userText ? { label: "用户", text: turn.userText } : null,
+                turn.assistantText ? { label: "助手", text: turn.assistantText } : null,
+                turn.rawText ? { label: "原文", text: turn.rawText } : null,
+              ].filter(Boolean) as { label: string; text: string }[];
+              const rawCopy = rawParts.map((part) => part.text).join("\n\n");
+              const expanded = Boolean(openRaw[key]);
+              return (
+                <Fragment key={key}>
+                  <div className="lunac-context-tab__turn" data-testid="context-turn">
+                    <span className="lunac-context-tab__turn-role">{roleLabel(turn.role)}</span>
+                    <span className="lunac-context-tab__turn-text">
+                      {turn.summary || "（无摘要）"}
+                    </span>
+                    <span className="lunac-context-tab__turn-meta">
+                      {formatNumber(turn.tokens)} · {formatDuration(turn.durationMs)}
+                    </span>
+                  </div>
+                  {rawParts.length > 0 ? (
+                    <div data-testid="context-turn-raw">
+                      <button
+                        type="button"
+                        className="lunac-context-tab__action"
+                        data-testid="context-turn-toggle-raw"
+                        aria-expanded={expanded}
+                        onClick={() => toggleRaw(key)}
+                      >
+                        {expanded ? "收起原文" : "查看原文"}
+                      </button>
+                      {expanded ? (
+                        <>
+                          <button
+                            type="button"
+                            className="lunac-context-tab__action"
+                            data-testid="context-turn-copy-raw"
+                            onClick={() => copyRaw(key, rawCopy)}
+                          >
+                            复制原文
+                          </button>
+                          {copyNote[key] ? (
+                            <span className="lunac-context-tab__note" role="status">
+                              {copyNote[key]}
+                            </span>
+                          ) : null}
+                          <div className="lunac-context-tab__raw">
+                            {rawParts.map((part) => (
+                              <div key={part.label}>
+                                <span className="lunac-context-tab__turn-role">
+                                  {part.label}
+                                </span>
+                                <pre>{part.text}</pre>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </Fragment>
+              );
+            })
           ) : (
             <div className="lunac-context-tab__empty">暂无轮次数据</div>
           )}

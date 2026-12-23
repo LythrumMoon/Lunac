@@ -82,6 +82,19 @@
   backdrop-filter: none;
 }
 
+/* A3（Launcher-2）：`07-plugins.css:2361` 给结果 / 空态子层铺了 `#1b1b1e` 实底，
+   在壁纸模式下会盖住 `ThemedBackdrop`。这里撤成透明，让背景图完整透出；
+   最底层 Layer 0 的 `.lunac-launcher__results-scroll[data-backdrop="picture"]`
+   仍是不透明的 `var(--lunac-surface)`，所以不会穿底。 */
+.lunac-launcher[data-detailed="false"]
+  .lunac-launcher__results-scroll[data-backdrop="picture"]
+  > .lunac-launcher__results,
+.lunac-launcher[data-detailed="false"]
+  .lunac-launcher__results-scroll[data-backdrop="picture"]
+  > .lunac-launcher__empty {
+  background: transparent;
+}
+
 /* Batch 14：最底层实色（Layer 0）永远不透明；图片层 + 蒙版是唯一受
    `--lunac-bg-opacity` 影响的两层。透明度 0 时图片层完全淡出，只剩
    100% 不透明的 Lunac 深色实底（结果 / 空态子层保持透明，不遮挡壁纸）。 */

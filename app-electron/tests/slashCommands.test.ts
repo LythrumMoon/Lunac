@@ -40,6 +40,27 @@ describe("local slash commands", () => {
     });
   });
 
+  it("keeps the /compact focus argument and trims it", () => {
+    expect(resolveLocalSlashCommand("/compact 保留音频配置")).toMatchObject({
+      handled: true,
+      action: { kind: "compact", focus: "保留音频配置" },
+    });
+    expect(resolveLocalSlashCommand("/compact   保留音频配置  ")).toMatchObject({
+      handled: true,
+      action: { kind: "compact", focus: "保留音频配置" },
+    });
+    const bare = resolveLocalSlashCommand("/compact");
+    expect(bare.handled).toBe(true);
+    if (!bare.handled) {
+      throw new Error("unreachable");
+    }
+    expect(bare.action).toEqual({ kind: "compact" });
+    expect(slashOutcomeNote({ kind: "compact" })).toBe("已发送上下文压缩请求。");
+    expect(slashOutcomeNote({ kind: "compact", focus: "保留音频配置" })).toContain(
+      "保留音频配置",
+    );
+  });
+
   it("builds a local help turn that never leaves the renderer", () => {
     const result = resolveLocalSlashCommand("/help", { turnId: "help-1" });
     expect(result.handled).toBe(true);
