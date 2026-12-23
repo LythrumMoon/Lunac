@@ -2625,6 +2625,57 @@
   white-space: nowrap;
 }
 
+/* Batch 4B：源码目录子行（下载 / 更改目录 / 在工作区预览）。 */
+.lunac-self-update-source-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 8px 2px;
+  border-top: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-self-update-source-row .lunac-settings-row__label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-self-update-source-row .lunac-settings-row__actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* Batch 4B：本地改动与上游更新冲突时的三选一内联条。 */
+.lunac-self-update-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 2px;
+  border-top: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-self-update-conflict__hint {
+  color: var(--lunac-warning, var(--lunac-text-muted));
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.lunac-self-update-conflict__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 /* 低调的文字按钮：与同行的胶囊按钮形成层级差。 */
 .lunac-settings-link-btn {
   padding: 4px 2px;

@@ -1139,6 +1139,30 @@ function ChatHost() {
     path: string;
     nonce: number;
   }>({ path: "", nonce: 0 });
+  /**
+   * Batch 4B：主进程广播（`lunac:open-preview-external`）送来的外部路径。
+   * 预览面板收到后会把路径挂进「额外」分类并自动展开目录。
+   */
+  const [externalMountRequest, setExternalMountRequest] = useState<{
+    path: string;
+    nonce: number;
+  } | null>(null);
+  const externalMountNonce = useRef(0);
+  useEffect(() => {
+    const off = window.lunac?.onOpenPreviewExternal?.((payload) => {
+      const target = (payload?.path ?? "").trim();
+      if (!target) {
+        return;
+      }
+      externalMountNonce.current += 1;
+      setExternalMountRequest({ path: target, nonce: externalMountNonce.current });
+      setPreviewOpen(true);
+      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
   /** Wave 5.3 typed card navigation handed to PreviewPanel. */
   const [previewNavigation, setPreviewNavigation] = useState<
     (CardTarget & { nonce: number }) | null
@@ -3542,6 +3566,7 @@ function ChatHost() {
             autoOpen={previewAutoOpen}
             externalPath={previewAttachment.path}
             externalRequestId={previewAttachment.nonce}
+            externalMountRequest={externalMountRequest}
             projectRoot={workspacePath}
             sessionProjects={sessionProjects}
             loadDirectory={(path) => loadPickerEntries(path).then((listing) => listing.entries)}

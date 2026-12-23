@@ -105,6 +105,7 @@ export function SelfUpdateRow({
   const [running, setRunning] = useState(false);
   const [checking, setChecking] = useState(false);
   const [note, setNote] = useState("");
+  const [downloadingSource, setDownloadingSource] = useState(false);
   const [needsRestart, setNeedsRestart] = useState(false);
 
   useEffect(() => {
@@ -137,16 +138,105 @@ export function SelfUpdateRow({
     setNote("");
     try {
       await Promise.resolve(onCheckUpdate?.());
-      const next = await window.lunac?.getSelfUpdateStatus?.();
+      const next = await window.lunac?.getSelfUpdateStatus?.({ fetchUpstream: true });
       if (next) {
         setSnapshot(next);
         setRunning(Boolean(next.running));
       }
-      setNote(next?.hasUpdate ? "检测到可热更新改动" : "源码与运行态一致");
+      if (next?.hasConflictRisk) {
+        setNote(`本地改动与上游更新可能冲突（落后上游 ${next.upstreamAhead} 个提交），请选择下方处理方式`);
+      } else if (next?.upstreamAhead && next.upstreamAhead > 0) {
+        setNote(`检测到上游新增 ${next.upstreamAhead} 个提交`);
+      } else if (next?.hasUpdate) {
+        setNote("检测到可热更新改动");
+      } else {
+        setNote("源码与运行态一致");
+      }
     } catch {
       setNote("检测失败");
     } finally {
       setChecking(false);
+    }
+  };
+
+  // Batch 4B：本地干净但落后上游时，主热更新按钮先自动合并上游再编译。
+  const runHotUpdateWithUpstreamSync = async () => {
+    if ((snapshot?.upstreamAhead ?? 0) > 0 && !snapshot?.hasConflictRisk) {
+      const merged = await window.lunac?.syncSelfUpdateSource?.("merge");
+      if (merged?.snapshot) {
+        setSnapshot(merged.snapshot);
+      }
+      if (!merged?.ok) {
+        setNote(merged?.error || "同步上游源码失败");
+        return;
+      }
+    }
+    await runHotUpdate();
+  };
+
+  const downloadSource = async () => {
+    setDownloadingSource(true);
+    setNote("");
+    try {
+      const receipt = await window.lunac?.downloadSelfUpdateSource?.();
+      if (receipt?.snapshot) {
+        setSnapshot(receipt.snapshot);
+        setRunning(Boolean(receipt.snapshot.running));
+      }
+      if (!receipt?.ok) {
+        setNote(receipt?.error || "下载源码失败");
+      } else {
+        setNote(`源码已下载到 ${receipt.sourceDir || receipt.snapshot?.sourceDir || "本地"}`);
+      }
+    } catch {
+      setNote("下载源码失败");
+    } finally {
+      setDownloadingSource(false);
+    }
+  };
+
+  const pickSourceDir = async () => {
+    setNote("");
+    try {
+      const next = await window.lunac?.pickSelfUpdateSourceDir?.();
+      if (next) {
+        setSnapshot(next);
+        setRunning(Boolean(next.running));
+        setNote(next.found ? `已绑定源码目录：${next.sourceDir || ""}` : "未检测到本地源码仓库");
+      }
+    } catch {
+      setNote("更改源码目录失败");
+    }
+  };
+
+  const applyStrategy = async (strategy: "merge" | "local-only" | "reset-upstream") => {
+    setNote("");
+    try {
+      const result = await window.lunac?.syncSelfUpdateSource?.(strategy);
+      if (result?.snapshot) {
+        setSnapshot(result.snapshot);
+        setRunning(Boolean(result.snapshot.running));
+      }
+      if (!result?.ok) {
+        setNote(result?.error || "同步上游源码失败");
+        return;
+      }
+      if (strategy === "reset-upstream") {
+        setNote(
+          result.backupBranch
+            ? `已同步上游，本地改动保留在备份分支 ${result.backupBranch}`
+            : "已同步上游，本地改动已备份",
+        );
+      } else if (strategy === "merge") {
+        setNote(
+          result.backupBranch
+            ? `已合并上游，合并前状态备份在 ${result.backupBranch}`
+            : "已合并上游",
+        );
+      }
+      await runHotUpdate();
+    } catch {
+      setNote("同步上游源码失败");
     }
   };
 
@@ -182,6 +272,11 @@ export function SelfUpdateRow({
   const phase = snapshot?.phase ?? "idle";
   const busy = running || hotUpdateRunning;
   const percent = SELF_UPDATE_PHASE_PERCENT[phase] ?? 0;
+  /** Batch 4B：磁盘里的重置标记也要让「立即重启」可点击。 */
+  const showRestart = needsRestart || Boolean(snapshot?.pendingRestart);
+  const upstreamAhead = snapshot?.upstreamAhead ?? 0;
+  const sourceDirLabel = snapshot?.sourceDir || "";
+  const defaultSourceDir = snapshot?.defaultSourceDir ?? "<Lunac目录>\\core";
 
   return (
     <div className="lunac-self-update-row" data-testid="self-update-row">
@@ -197,13 +292,13 @@ export function SelfUpdateRow({
           </span>
         </span>
         <span className="lunac-settings-row__actions">
-          {needsRestart ? (
+          {showRestart ? (
             <button
               type="button"
               className="lunac-settings-pill-btn"
               data-testid="self-update-restart-btn"
               disabled={busy}
-              onClick={() => void onRestart?.()}
+              onClick={() => void (onRestart ? onRestart() : window.lunac?.relaunchApp?.())}
             >
               立即重启
             </button>
@@ -222,8 +317,8 @@ export function SelfUpdateRow({
               type="button"
               className="lunac-settings-pill-btn"
               data-testid="self-update-run-btn"
-              disabled={busy || !snapshot?.found || !snapshot?.hasUpdate}
-              onClick={() => void runHotUpdate()}
+              disabled={busy || !snapshot?.found || (!snapshot?.hasUpdate && upstreamAhead <= 0)}
+              onClick={() => void runHotUpdateWithUpstreamSync()}
             >
               {selfUpdateActionLabel(snapshot?.tiers, running)}
             </button>
@@ -239,6 +334,88 @@ export function SelfUpdateRow({
           </button>
         </span>
       </div>
+
+      {/* Batch 4B：源码目录子行（下载 / 更改 / 在工作区预览）。 */}
+      <div className="lunac-self-update-source-row" data-testid="self-update-source-row">
+        <span className="lunac-settings-row__label">
+          源码目录
+          <span className="lunac-settings-open-row__desc">
+            {snapshot?.found
+              ? sourceDirLabel || "已绑定"
+              : `未下载（默认位置：${defaultSourceDir}）`}
+          </span>
+        </span>
+        <span className="lunac-settings-row__actions">
+          {snapshot?.found ? (
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-preview-source-btn"
+              disabled={busy}
+              onClick={() => void window.lunac?.openSourceInPreview?.(sourceDirLabel)}
+            >
+              在工作区预览
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-download-source-btn"
+              disabled={busy || downloadingSource}
+              onClick={() => void downloadSource()}
+            >
+              {downloadingSource ? "下载中..." : "下载源码"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="lunac-settings-link-btn"
+            data-testid="self-update-pick-source-btn"
+            disabled={busy || downloadingSource}
+            onClick={() => void pickSourceDir()}
+          >
+            更改目录
+          </button>
+        </span>
+      </div>
+
+      {/* Batch 4B：本地改动与上游更新冲突时的三选一内联条。 */}
+      {snapshot?.hasConflictRisk ? (
+        <div className="lunac-self-update-conflict" data-testid="self-update-conflict-bar">
+          <span className="lunac-self-update-conflict__hint">
+            {`本地改动与上游更新（落后 ${upstreamAhead} 个提交）可能冲突，合并或重置前会自动创建备份分支`}
+          </span>
+          <span className="lunac-self-update-conflict__actions">
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-strategy-merge"
+              disabled={busy}
+              onClick={() => void applyStrategy("merge")}
+            >
+              安全合并后更新
+            </button>
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-strategy-local"
+              disabled={busy}
+              onClick={() => void applyStrategy("local-only")}
+            >
+              仅本地热更新
+            </button>
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-strategy-reset"
+              disabled={busy}
+              onClick={() => void applyStrategy("reset-upstream")}
+            >
+              放弃本地并同步上游
+            </button>
+          </span>
+        </div>
+      ) : null}
 
       {busy ? (
         <div className="lunac-self-update-row__progress" data-testid="self-update-progress">

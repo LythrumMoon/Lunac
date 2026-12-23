@@ -47,6 +47,8 @@ interface PreviewHostProps {
   /** Absolute path of a chat attachment opened as its own tab. */
   externalPath?: string;
   externalRequestId?: number;
+  /** Batch 4B：设置页「在工作区预览」广播过来的源码目录挂载请求。 */
+  externalMountRequest?: { path: string; nonce: number } | null;
   projectRoot?: string;
   /**
    * Real sessions and their modified files, owned by `ChatHost`. When present
@@ -96,6 +98,7 @@ export function PreviewHost({
   autoOpen = null,
   externalPath = "",
   externalRequestId,
+  externalMountRequest = null,
   projectRoot = "",
   sessionProjects,
   loadDirectory,
@@ -346,6 +349,7 @@ export function PreviewHost({
         autoOpen={autoOpen}
         externalPath={externalPath}
         externalRequestId={externalRequestId}
+        externalMountRequest={externalMountRequest}
         loadDirectory={loadDirectory}
         searchHunks={hunks}
         onOpenSession={onSelectSession}
