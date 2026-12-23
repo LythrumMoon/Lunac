@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MUSIC_STATE_KEY,
   MusicWindow,
+  REPEAT_ONE_QUEUE_NOTE,
+  buildShuffleOrder,
+  buildUpcomingQueue,
   decodeMusicState,
   encodeMusicState,
   miniPlayerSize,
@@ -1455,16 +1458,20 @@ describe("MusicQueueWindow", () => {
     window.localStorage.setItem(
       MUSIC_STATE_KEY,
       encodeMusicState({
-        playback: { path: "D:/b.flac", title: "Song B" },
-        queues: [{ id: "q1", name: "Saved", paths: ["D:/a.flac", "D:/b.flac"] }],
+        playback: { path: "D:/b.flac", title: "Song B", mode: "off" },
+        queues: [
+          { id: "q1", name: "Saved", paths: ["D:/a.flac", "D:/b.flac", "D:/c.flac"] },
+        ],
         activeQueue: "q1",
       }),
     );
     render(<MusicQueueWindow />);
     expect(screen.getByText("Saved")).toBeTruthy();
     expect(screen.getByLabelText("正在播放")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "从队列移除 a" }));
+    // `a` 已经播过，不再出现在「接下来播放」里；`c` 才是接下来要播的那一首。
     expect(screen.queryByText("a")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "从队列移除 c" }));
+    expect(screen.queryByText("c")).toBeNull();
   });
 
   it("closes its own window from the top-right close button", () => {
@@ -1488,5 +1495,184 @@ describe("MusicQueueWindow", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭播放队列" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(closeWindow).not.toHaveBeenCalled();
+  });
+
+  it("mirrors the main window sections from the persisted snapshot", () => {
+    window.localStorage.setItem(
+      MUSIC_STATE_KEY,
+      encodeMusicState({
+        playback: { path: "D:/b.flac", title: "Song B", mode: "off" },
+        queues: [
+          { id: "q1", name: "Saved", paths: ["D:/a.flac", "D:/b.flac", "D:/c.flac"] },
+        ],
+        activeQueue: "q1",
+        playNext: ["D:/z.flac"],
+      }),
+    );
+    render(<MusicQueueWindow />);
+
+    expect(screen.getByLabelText("接下来播放")).toBeTruthy();
+    expect(screen.getByLabelText("手动插播")).toBeTruthy();
+    expect(screen.getByText("z")).toBeTruthy();
+    expect(screen.getByText("c")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "移出手动插播 z" }));
+    expect(screen.queryByText("z")).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Deterministic shuffle queue + upcoming playback queue              */
+/* ------------------------------------------------------------------ */
+
+const queueTracks: MusicTrack[] = [
+  { path: "D:/a.flac", title: "Song A" },
+  { path: "D:/b.flac", title: "Song B" },
+  { path: "D:/c.flac", title: "Song C" },
+  { path: "D:/d.flac", title: "Song D" },
+];
+
+const pathsOf = (list: readonly MusicTrack[]) => list.map((track) => track.path);
+
+describe("buildShuffleOrder", () => {
+  it("pins the current track at index 0 and keeps every track once", () => {
+    const order = buildShuffleOrder(queueTracks, "D:/c.flac");
+    expect(order[0]).toBe("D:/c.flac");
+    expect(order).toHaveLength(queueTracks.length);
+    expect([...order].sort()).toEqual(pathsOf(queueTracks).sort());
+    expect(new Set(order).size).toBe(queueTracks.length);
+  });
+
+  it("is deterministic for a fixed rng and shuffles the tail", () => {
+    const first = buildShuffleOrder(queueTracks, "D:/c.flac", () => 0.5);
+    const second = buildShuffleOrder(queueTracks, "D:/c.flac", () => 0.5);
+    expect(first).toEqual(second);
+    expect(first[0]).toBe("D:/c.flac");
+    // Without a current track the whole list is shuffled but still complete.
+    const all = buildShuffleOrder(queueTracks, null, () => 0);
+    expect([...all].sort()).toEqual(pathsOf(queueTracks).sort());
+  });
+});
+
+describe("buildUpcomingQueue", () => {
+  it("shuffle: lists the random tail after the current track", () => {
+    const queue = buildUpcomingQueue({
+      tracks: queueTracks,
+      currentPath: "D:/c.flac",
+      mode: "shuffle",
+      playNext: [],
+      shuffleOrder: ["D:/c.flac", "D:/a.flac", "D:/d.flac", "D:/b.flac"],
+    });
+    expect(queue.current?.path).toBe("D:/c.flac");
+    expect(queue.manualNext).toEqual([]);
+    expect(pathsOf(queue.upcoming)).toEqual(["D:/a.flac", "D:/d.flac", "D:/b.flac"]);
+    expect(queue.modeNote).toBeUndefined();
+  });
+
+  it("off: lists only the remaining tracks after the current one", () => {
+    const queue = buildUpcomingQueue({
+      tracks: queueTracks,
+      currentPath: "D:/b.flac",
+      mode: "off",
+      playNext: [],
+      shuffleOrder: [],
+    });
+    expect(pathsOf(queue.upcoming)).toEqual(["D:/c.flac", "D:/d.flac"]);
+  });
+
+  it("repeat_all: wraps around to the head of the playlist", () => {
+    const queue = buildUpcomingQueue({
+      tracks: queueTracks,
+      currentPath: "D:/c.flac",
+      mode: "repeat_all",
+      playNext: [],
+      shuffleOrder: [],
+    });
+    expect(pathsOf(queue.upcoming)).toEqual([
+      "D:/d.flac",
+      "D:/a.flac",
+      "D:/b.flac",
+    ]);
+  });
+
+  it("repeat_one: keeps upcoming empty and explains the mode", () => {
+    const queue = buildUpcomingQueue({
+      tracks: queueTracks,
+      currentPath: "D:/b.flac",
+      mode: "repeat_one",
+      playNext: [],
+      shuffleOrder: [],
+    });
+    expect(queue.upcoming).toEqual([]);
+    expect(queue.modeNote).toBe(REPEAT_ONE_QUEUE_NOTE);
+    expect(queue.modeNote).toBe("单曲循环中：播完后重复当前曲目");
+  });
+
+  it("keeps manual playNext entries first and out of upcoming", () => {
+    const queue = buildUpcomingQueue({
+      tracks: queueTracks,
+      currentPath: "D:/a.flac",
+      mode: "off",
+      playNext: ["D:/d.flac"],
+      shuffleOrder: [],
+    });
+    expect(queue.current?.path).toBe("D:/a.flac");
+    expect(pathsOf(queue.manualNext)).toEqual(["D:/d.flac"]);
+    expect(pathsOf(queue.upcoming)).toEqual(["D:/b.flac", "D:/c.flac"]);
+  });
+});
+
+describe("MusicWindow play-queue popover", () => {
+  it("shows the upcoming shuffled tracks instead of an empty queue", () => {
+    const { container } = render(
+      <MusicWindow
+        tracks={queueTracks}
+        storageKey={null}
+        playback={{
+          path: "D:/b.flac",
+          title: "Song B",
+          positionMs: 0,
+          volume: 0.8,
+          mode: "shuffle",
+          playing: true,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "播放队列" }));
+    const popover = container.querySelector(".lunac-music__queue-popover");
+    expect(popover).toBeTruthy();
+    expect(popover?.textContent).not.toContain("队列为空");
+    expect(screen.getByLabelText("正在播放")).toBeTruthy();
+    expect(screen.getByLabelText("接下来播放")).toBeTruthy();
+    // 另外三首随机曲目都在队列里，当前曲只出现在「正在播放」。
+    const upcoming = Array.from(
+      popover?.querySelectorAll('[aria-label="接下来播放"] .lunac-music__queue-title') ?? [],
+    ).map((node) => node.textContent);
+    expect(upcoming).toHaveLength(queueTracks.length - 1);
+    expect(upcoming).not.toContain("Song B");
+  });
+
+  it("surfaces the repeat-one note and keeps upcoming empty", () => {
+    const { container } = render(
+      <MusicWindow
+        tracks={queueTracks}
+        storageKey={null}
+        playback={{
+          path: "D:/b.flac",
+          title: "Song B",
+          positionMs: 0,
+          volume: 0.8,
+          mode: "repeat_one",
+          playing: true,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "播放队列" }));
+    const popover = container.querySelector(".lunac-music__queue-popover");
+    expect(popover?.textContent).toContain(REPEAT_ONE_QUEUE_NOTE);
+    expect(
+      popover?.querySelectorAll('[aria-label="接下来播放"] .lunac-music__queue-title').length,
+    ).toBe(0);
   });
 });

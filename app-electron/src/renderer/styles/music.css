@@ -1453,6 +1453,37 @@
   list-style: none;
 }
 
+.lunac-music__queue-sections {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-music__queue-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.lunac-music__queue-kicker {
+  margin: 0;
+  padding: 10px 14px 4px;
+  color: var(--lunac-music-text-dim-2);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+}
+
+.lunac-music__queue-row .lunac-music__queue-title {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
 .lunac-music__queue-row {
   display: flex;
   align-items: center;
@@ -2249,6 +2280,25 @@
   padding: 0;
   overflow-y: auto;
   list-style: none;
+}
+
+.lunac-queue-window__sections {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.lunac-queue-window__sections > section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.lunac-queue-window__sections .lunac-queue-window__list {
+  flex: 0 0 auto;
+  overflow-y: visible;
 }
 
 .lunac-queue-window__row {

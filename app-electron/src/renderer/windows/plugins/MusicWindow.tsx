@@ -121,6 +121,10 @@ export interface PersistedMusicState {
   queues?: MusicQueue[];
   activeQueue?: string;
   covers?: Record<string, string>;
+  /** 手动插播的曲目路径（`playNext` 顺序即插播顺序）。 */
+  playNext?: string[];
+  /** 预生成的随机播放顺序，独立队列窗口据此复现「接下来播放」。 */
+  shuffleOrder?: string[];
 }
 
 export const MUSIC_STATE_KEY = "lunac.music.state";
@@ -166,6 +170,98 @@ export function lyricIndexAt(lines: readonly MusicLyricLine[], positionMs: numbe
   return active;
 }
 
+export interface UpcomingQueueOptions {
+  tracks: readonly MusicTrack[];
+  currentPath: string | null;
+  mode: PlayMode;
+  playNext: readonly string[];
+  shuffleOrder: readonly string[];
+}
+
+export interface UpcomingQueue {
+  current: MusicTrack | null;
+  manualNext: MusicTrack[];
+  upcoming: MusicTrack[];
+  modeNote?: string;
+}
+
+export const REPEAT_ONE_QUEUE_NOTE = "单曲循环中：播完后重复当前曲目";
+
+/**
+ * Fisher-Yates 洗牌，产出整张歌单的确定性随机顺序。
+ *
+ * 随机序列在「切到随机 / 歌单变化 / 随机下点播某首」时预生成一次，队列弹窗与
+ * 「下一首」都读同一份顺序，所见即所得。`currentPath` 若在歌单中会被固定到
+ * 下标 0，其余曲目随机排在其后。
+ */
+export function buildShuffleOrder(
+  tracks: readonly MusicTrack[],
+  currentPath?: string | null,
+  rng: () => number = Math.random,
+): string[] {
+  const paths = tracks.map((track) => track.path);
+  const roll = () => {
+    const value = rng();
+    return Number.isFinite(value) ? Math.min(Math.max(value, 0), 0.999999) : 0;
+  };
+  for (let index = paths.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(roll() * (index + 1));
+    const held = paths[index];
+    paths[index] = paths[swap];
+    paths[swap] = held;
+  }
+  const pinned = typeof currentPath === "string" ? currentPath : "";
+  if (pinned && paths.includes(pinned)) {
+    return [pinned, ...paths.filter((path) => path !== pinned)];
+  }
+  return paths;
+}
+
+/**
+ * 按当前播放模式推导真实播放队列：正在播放 / 手动插播 / 接下来播放。
+ *
+ * 纯函数：弹窗与独立队列窗口共用同一份结果，避免两处各算一遍。
+ */
+export function buildUpcomingQueue(options: UpcomingQueueOptions): UpcomingQueue {
+  const { tracks, currentPath, mode, playNext, shuffleOrder } = options;
+  const byPath = new Map(tracks.map((track) => [track.path, track] as const));
+  const pathOf = (path: string): MusicTrack =>
+    byPath.get(path) ?? { path, title: trackTitleFromPath(path) };
+  const current = currentPath ? (byPath.get(currentPath) ?? null) : null;
+  const manualNext = playNext.map(pathOf);
+  const manualPaths = new Set(manualNext.map((track) => track.path));
+  const rest = (paths: readonly string[]) =>
+    paths.filter((path) => !manualPaths.has(path)).map(pathOf);
+
+  if (mode === "repeat_one") {
+    return { current, manualNext, upcoming: [], modeNote: REPEAT_ONE_QUEUE_NOTE };
+  }
+
+  if (mode === "shuffle") {
+    const order = shuffleOrder.length > 0 ? [...shuffleOrder] : tracks.map((track) => track.path);
+    const cursor = currentPath ? order.indexOf(currentPath) : -1;
+    const tail = cursor >= 0 ? order.slice(cursor + 1) : order;
+    return {
+      current,
+      manualNext,
+      upcoming: rest(tail.filter((path) => path !== currentPath)),
+    };
+  }
+
+  const index = currentPath ? tracks.findIndex((track) => track.path === currentPath) : -1;
+  if (index < 0) {
+    // 当前曲目不在歌单里（尚未起播 / 换了歌单）：整张歌单都还在前面等着播。
+    return { current, manualNext, upcoming: rest(tracks.map((track) => track.path)) };
+  }
+  const after = tracks.slice(index + 1).map((track) => track.path);
+  if (mode === "repeat_all") {
+    const head = tracks.slice(0, index).map((track) => track.path);
+    return { current, manualNext, upcoming: rest([...after, ...head]) };
+  }
+  // `off`（顺序播放）：放完当前歌单的剩余曲目即停，不回卷。
+  return { current, manualNext, upcoming: rest(after) };
+}
+
 export function encodeMusicState(state: PersistedMusicState): string {
   return JSON.stringify({
     playback: state.playback ?? {},
@@ -178,6 +274,8 @@ export function encodeMusicState(state: PersistedMusicState): string {
     queues: state.queues ?? [],
     activeQueue: state.activeQueue ?? "",
     covers: state.covers ?? {},
+    playNext: state.playNext ?? [],
+    shuffleOrder: state.shuffleOrder ?? [],
   });
 }
 
@@ -195,12 +293,18 @@ export function decodeMusicState(raw: string | null | undefined): PersistedMusic
       record.covers && typeof record.covers === "object" && !Array.isArray(record.covers)
         ? record.covers
         : {};
+    const pathList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
+        : [];
     return {
       playback: typeof record.playback === "object" ? record.playback ?? {} : {},
       spotify: typeof record.spotify === "object" ? record.spotify ?? {} : {},
       queues: Array.isArray(record.queues) ? record.queues : [],
       activeQueue: typeof record.activeQueue === "string" ? record.activeQueue : "",
       covers,
+      playNext: pathList(record.playNext),
+      shuffleOrder: pathList(record.shuffleOrder),
     };
   } catch {
     return null;
@@ -786,7 +890,14 @@ export function MusicWindow({
   const [playlistMenu, setPlaylistMenu] = useState<PlaylistMenuState | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [miniPlayer, setMiniPlayer] = useState(false);
-  const [playNext, setPlayNext] = useState<MusicTrack[]>([]);
+  const [playNext, setPlayNext] = useState<MusicTrack[]>(() =>
+    (stored?.playNext ?? []).map((path) => ({ path, title: trackTitleFromPath(path) })),
+  );
+  /**
+   * 预生成的随机播放顺序（确定性队列）。切到随机、歌单变化、随机下点播某首时
+   * 重建；「下一首」与播放队列弹窗都只读这一份顺序，所见即所得。
+   */
+  const [shuffleOrder, setShuffleOrder] = useState<string[]>(stored?.shuffleOrder ?? []);
   const [hiddenPaths, setHiddenPaths] = useState<string[]>([]);
   const [hoveredPlaylist, setHoveredPlaylist] = useState<string | null>(null);
   const [liveDurationMs, setLiveDurationMs] = useState(0);
@@ -954,12 +1065,23 @@ export function MusicWindow({
           queues: queueList,
           activeQueue,
           covers,
+          playNext: playNext.map((track) => track.path),
+          shuffleOrder,
         }),
       );
     } catch {
       // Storage may be disabled; the in-memory session still works.
     }
-  }, [activeQueue, covers, playbackState, queueList, spotifyState, storageKey]);
+  }, [
+    activeQueue,
+    covers,
+    playNext,
+    playbackState,
+    queueList,
+    shuffleOrder,
+    spotifyState,
+    storageKey,
+  ]);
 
   /**
    * 重新打开音乐插件时对齐 daemon 的真实播放状态。
@@ -1418,16 +1540,29 @@ export function MusicWindow({
   };
 
   /**
-   * One random track of `filtered` that is not the current one. `Math.random`
-   * is clamped so a mocked `1` still lands inside the candidate list.
+   * 随机模式下的下一首：严格按预生成的 `shuffleOrder` 取 `currentPath` 之后的
+   * 第一首仍在歌单里的曲目——不再临时 `Math.random()` 抽盲盒，队列弹窗里
+   * 看到的「接下来播放」就是真正会播的那一首。走完一整副牌后重洗一副新牌
+   * （`order` 回传新顺序，由调用方写回 state）。
    */
-  const randomTrack = (): MusicTrack | undefined => {
-    const candidates = filtered.filter((track) => track.path !== playbackState.path);
-    if (candidates.length === 0) {
-      return filtered[0];
+  const nextShuffledTrack = (): { track: MusicTrack; order: string[] } | undefined => {
+    const order =
+      shuffleOrder.length > 0 ? shuffleOrder : buildShuffleOrder(filtered, playbackState.path);
+    const cursor = order.indexOf(playbackState.path);
+    const tail = cursor >= 0 ? order.slice(cursor + 1) : order;
+    for (const path of tail) {
+      const found = filtered.find((track) => track.path === path);
+      if (found) {
+        return { track: found, order: [...order] };
+      }
     }
-    const roll = Math.min(Math.max(Math.random(), 0), 0.999999);
-    return candidates[Math.floor(roll * candidates.length)];
+    // 牌堆发完了：把当前曲固定到 0 重洗一整副，下一首就是新牌堆的第二张。
+    const rolled = buildShuffleOrder(filtered, playbackState.path);
+    const nextPath = rolled.slice(1)[0];
+    const picked = nextPath
+      ? filtered.find((track) => track.path === nextPath)
+      : filtered[0];
+    return picked ? { track: picked, order: rolled } : undefined;
   };
 
   /**
@@ -1460,9 +1595,10 @@ export function MusicWindow({
             playbackState.path,
           ].slice(-64);
         }
-        const picked = filtered.length === 1 ? filtered[0] : randomTrack();
-        if (picked) {
-          playTrack(picked);
+        const pick = nextShuffledTrack();
+        if (pick) {
+          setShuffleOrder(pick.order);
+          playTrack(pick.track);
         }
         return;
       }
@@ -1478,9 +1614,10 @@ export function MusicWindow({
           return;
         }
       }
-      const picked = filtered.length === 1 ? filtered[0] : randomTrack();
-      if (picked) {
-        playTrack(picked);
+      const pick = nextShuffledTrack();
+      if (pick) {
+        setShuffleOrder(pick.order);
+        playTrack(pick.track);
       }
       return;
     }
@@ -2214,15 +2351,15 @@ export function MusicWindow({
     );
   };
 
-  const clearQueue = () => {
-    setPlayNext([]);
-    if (activeQueue) {
-      setQueueList((current) =>
-        current.map((queue) => (queue.id === activeQueue ? { ...queue, paths: [] } : queue)),
-      );
-    }
+  /** 只把某一首从「手动插播」里摘掉，不碰歌单（与独立队列窗口的 removeManual 同义）。 */
+  const removeManualNext = (track: MusicTrack) => {
+    setPlayNext((current) => current.filter((item) => item.path !== track.path));
   };
 
+  /** 「清空」只清空手动插播队列（`playNext`），歌单本身保持不动。 */
+  const clearQueue = () => {
+    setPlayNext([]);
+  };
   const refreshList = () => {
     refreshLibrary();
   };
@@ -2301,19 +2438,38 @@ export function MusicWindow({
     onSpotifyConfig?.(clientId.trim(), parsedPort);
   };
 
-  const queueTracks = useMemo(() => {
-    const paths = queueList.find((queue) => queue.id === activeQueue)?.paths ?? [];
-    return [
-      ...playNext,
-      ...paths.map(
-        (path) =>
-          library.find((track) => track.path === path) ?? {
-            path,
-            title: trackTitleFromPath(path),
-          },
-      ),
-    ];
-  }, [activeQueue, library, playNext, queueList]);
+  /**
+   * 预生成随机顺序的维护点：进入随机模式、歌单曲目集合变化、队列弹窗打开时
+   * 重建，保证 `shuffleOrder` 始终覆盖当前歌单，不留下陈旧的 path。
+   */
+  const playlistPathsKey = useMemo(() => filtered.map((track) => track.path).join("\u0000"), [
+    filtered,
+  ]);
+  useEffect(() => {
+    if (playbackState.mode !== "shuffle") {
+      return;
+    }
+    setShuffleOrder((current) => {
+      const set = new Set(filtered.map((track) => track.path));
+      const covered =
+        current.length === set.size && current.every((path) => set.has(path));
+      return covered ? current : buildShuffleOrder(filtered, playbackState.path);
+    });
+    // 只在模式 / 歌单集合 / 当前曲目 / 弹窗开合变化时重建，避免播放中反复洗牌。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playbackState.mode, playlistPathsKey, playbackState.path, queueOpen]);
+
+  const upcomingQueue = useMemo(
+    () =>
+      buildUpcomingQueue({
+        tracks: filtered,
+        currentPath: playbackState.path || null,
+        mode: playbackState.mode,
+        playNext: playNext.map((track) => track.path),
+        shuffleOrder,
+      }),
+    [filtered, playbackState.mode, playbackState.path, playNext, shuffleOrder],
+  );
 
   return (
     <section
@@ -3177,7 +3333,12 @@ export function MusicWindow({
         <aside className="lunac-music__queue-popover" aria-label="播放队列">
           <header className="lunac-music__queue-head">
             <span>播放队列</span>
-            <button type="button" className="lunac-music__liner-btn" onClick={clearQueue}>
+            <button
+              type="button"
+              className="lunac-music__liner-btn"
+              title="清空手动插播"
+              onClick={clearQueue}
+            >
               清空
             </button>
             <button
@@ -3189,29 +3350,86 @@ export function MusicWindow({
               <IconClose />
             </button>
           </header>
-          {queueTracks.length === 0 ? (
+          {!upcomingQueue.current &&
+          upcomingQueue.manualNext.length === 0 &&
+          upcomingQueue.upcoming.length === 0 ? (
             <p className="lunac-music__queue-empty">队列为空，右键曲目即可加入。</p>
           ) : (
-            <ul className="lunac-music__queue-list">
-              {queueTracks.map((track, index) => (
-                <li
-                  key={`${index}:${track.path}`}
-                  className="lunac-music__queue-row"
-                  data-active={playbackState.path === track.path ? "true" : "false"}
-                >
-                  <span className="lunac-music__queue-index">{vinylTrackLabel(index)}</span>
-                  <span className="lunac-music__queue-title">{track.title}</span>
-                  <button
-                    type="button"
-                    className="lunac-music__queue-remove"
-                    aria-label={`从队列移除 ${track.title}`}
-                    onClick={() => removeFromQueue(track)}
-                  >
-                    <IconClose />
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <div className="lunac-music__queue-sections">
+              {upcomingQueue.current ? (
+                <section className="lunac-music__queue-section" aria-label="正在播放">
+                  <h4 className="lunac-music__queue-kicker">正在播放</h4>
+                  <ul className="lunac-music__queue-list">
+                    <li
+                      className="lunac-music__queue-row"
+                      data-active="true"
+                      key={`current:${upcomingQueue.current.path}`}
+                    >
+                      <span className="lunac-music__queue-index">●</span>
+                      <span className="lunac-music__queue-title">
+                        {upcomingQueue.current.title}
+                      </span>
+                    </li>
+                  </ul>
+                </section>
+              ) : null}
+
+              {upcomingQueue.manualNext.length > 0 ? (
+                <section className="lunac-music__queue-section" aria-label="手动插播">
+                  <h4 className="lunac-music__queue-kicker">手动插播</h4>
+                  <ul className="lunac-music__queue-list">
+                    {upcomingQueue.manualNext.map((track, index) => (
+                      <li
+                        key={`manual:${index}:${track.path}`}
+                        className="lunac-music__queue-row"
+                        data-active={playbackState.path === track.path ? "true" : "false"}
+                      >
+                        <button
+                          type="button"
+                          className="lunac-music__queue-title"
+                          onClick={() => playTrack(track)}
+                        >
+                          {track.title}
+                        </button>
+                        <button
+                          type="button"
+                          className="lunac-music__queue-remove"
+                          aria-label={`移出手动插播 ${track.title}`}
+                          onClick={() => removeManualNext(track)}
+                        >
+                          <IconClose />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+
+              <section className="lunac-music__queue-section" aria-label="接下来播放">
+                <h4 className="lunac-music__queue-kicker">接下来播放</h4>
+                {upcomingQueue.modeNote ? (
+                  <p className="lunac-music__queue-empty">{upcomingQueue.modeNote}</p>
+                ) : null}
+                <ul className="lunac-music__queue-list">
+                  {upcomingQueue.upcoming.map((track, index) => (
+                    <li
+                      key={`upcoming:${index}:${track.path}`}
+                      className="lunac-music__queue-row"
+                      data-active={playbackState.path === track.path ? "true" : "false"}
+                    >
+                      <span className="lunac-music__queue-index">{vinylTrackLabel(index)}</span>
+                      <button
+                        type="button"
+                        className="lunac-music__queue-title"
+                        onClick={() => playTrack(track)}
+                      >
+                        {track.title}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            </div>
           )}
         </aside>
       ) : null}

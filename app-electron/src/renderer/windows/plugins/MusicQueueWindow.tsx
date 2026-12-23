@@ -9,6 +9,7 @@ import { useEffect, useState } from "react";
 
 import {
   MUSIC_STATE_KEY,
+  buildUpcomingQueue,
   decodeMusicState,
   encodeMusicState,
   trackTitleFromPath,
@@ -42,6 +43,19 @@ export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY, onClose }: Musi
     queues.find((queue) => queue.id === state?.activeQueue) ?? queues[0] ?? null;
   const playbackPath = state?.playback?.path ?? "";
   const paths = active?.paths ?? [];
+  const playNext = state?.playNext ?? [];
+
+  /**
+   * 与主窗口弹窗同一套算法：正在播放 / 手动插播 / 接下来播放。
+   * 歌单里的曲目只有路径，标题回落到 `trackTitleFromPath`。
+   */
+  const queueView = buildUpcomingQueue({
+    tracks: paths.map((path) => ({ path, title: trackTitleFromPath(path) })),
+    currentPath: playbackPath || null,
+    mode: state?.playback?.mode ?? "off",
+    playNext,
+    shuffleOrder: state?.shuffleOrder ?? [],
+  });
 
   const write = (next: PersistedMusicState) => {
     setState(next);
@@ -66,16 +80,19 @@ export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY, onClose }: Musi
     });
   };
 
-  const clear = () => {
-    if (!active || !state) {
+  const removeManual = (path: string) => {
+    if (!state) {
       return;
     }
-    write({
-      ...state,
-      queues: queues.map((queue) =>
-        queue.id === active.id ? { ...queue, paths: [] } : queue,
-      ),
-    });
+    write({ ...state, playNext: playNext.filter((item) => item !== path) });
+  };
+
+  /** 「清空」只清空手动插播（`playNext`），歌单本身保持不动。 */
+  const clear = () => {
+    if (!state) {
+      return;
+    }
+    write({ ...state, playNext: [] });
   };
 
   const close = () => {
@@ -92,7 +109,12 @@ export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY, onClose }: Musi
         <span className="lunac-queue-window__kicker">PLAY QUEUE</span>
         <strong>{active?.name ?? "播放队列"}</strong>
         <span className="lunac-queue-window__spacer" />
-        <button type="button" className="lunac-queue-window__action" onClick={clear} disabled={paths.length === 0}>
+        <button
+          type="button"
+          className="lunac-queue-window__action"
+          onClick={clear}
+          disabled={playNext.length === 0}
+        >
           清空
         </button>
         <button
@@ -108,39 +130,84 @@ export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY, onClose }: Musi
           </svg>
         </button>
       </header>
-      {paths.length === 0 ? (
-        <p className="lunac-queue-window__empty">队列为空。</p>
+      {!queueView.current &&
+      queueView.manualNext.length === 0 &&
+      queueView.upcoming.length === 0 ? (
+        <p className="lunac-queue-window__empty">队列为空，右键曲目即可加入。</p>
       ) : (
-        <ul className="lunac-queue-window__list">
-          {paths.map((path, index) => {
-            const title = trackTitleFromPath(path);
-            return (
-              <li
-                key={`${index}:${path}`}
-                className="lunac-queue-window__row"
-                data-active={playbackPath === path ? "true" : "false"}
-              >
-                <span className="lunac-queue-window__index">{index + 1}</span>
-                <span className="lunac-queue-window__title">{title}</span>
-                {playbackPath === path ? (
+        <div className="lunac-queue-window__sections">
+          {queueView.current ? (
+            <section aria-label="当前曲目">
+              <h4 className="lunac-queue-window__kicker">正在播放</h4>
+              <ul className="lunac-queue-window__list">
+                <li className="lunac-queue-window__row" data-active="true">
+                  <span className="lunac-queue-window__index">●</span>
+                  <span className="lunac-queue-window__title">{queueView.current.title}</span>
                   <span className="lunac-queue-window__playing" aria-label="正在播放">
                     <i />
                     <i />
                     <i />
                   </span>
-                ) : null}
-                <button
-                  type="button"
-                  className="lunac-queue-window__remove"
-                  aria-label={`从队列移除 ${title}`}
-                  onClick={() => remove(path)}
+                </li>
+              </ul>
+            </section>
+          ) : null}
+
+          {queueView.manualNext.length > 0 ? (
+            <section aria-label="手动插播">
+              <h4 className="lunac-queue-window__kicker">手动插播</h4>
+              <ul className="lunac-queue-window__list">
+                {queueView.manualNext.map((track, index) => (
+                  <li
+                    key={`manual:${index}:${track.path}`}
+                    className="lunac-queue-window__row"
+                    data-active={playbackPath === track.path ? "true" : "false"}
+                  >
+                    <span className="lunac-queue-window__index">{index + 1}</span>
+                    <span className="lunac-queue-window__title">{track.title}</span>
+                    <button
+                      type="button"
+                      className="lunac-queue-window__remove"
+                      aria-label={`移出手动插播 ${track.title}`}
+                      onClick={() => removeManual(track.path)}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+
+          <section aria-label="接下来播放">
+            <h4 className="lunac-queue-window__kicker">接下来播放</h4>
+            {queueView.modeNote ? (
+              <p className="lunac-queue-window__empty">{queueView.modeNote}</p>
+            ) : null}
+            <ul className="lunac-queue-window__list">
+              {queueView.upcoming.map((track, index) => (
+                <li
+                  key={`upcoming:${index}:${track.path}`}
+                  className="lunac-queue-window__row"
+                  data-active={playbackPath === track.path ? "true" : "false"}
                 >
-                  ×
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+                  <span className="lunac-queue-window__index">{index + 1}</span>
+                  <span className="lunac-queue-window__title">{track.title}</span>
+                  {paths.includes(track.path) ? (
+                    <button
+                      type="button"
+                      className="lunac-queue-window__remove"
+                      aria-label={`从队列移除 ${track.title}`}
+                      onClick={() => remove(track.path)}
+                    >
+                      ×
+                    </button>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
       )}
     </aside>
   );
