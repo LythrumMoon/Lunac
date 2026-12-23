@@ -995,8 +995,29 @@ fn slots() -> Response {
 /// 7.1-A：如果请求指明了一个与当前绑定不同的会话，而子进程已活着，先重启它
 /// （清空内存 `history`）再报告成功。
 fn start_slot_route(root: &Path, slot: &str, body: &[u8]) -> Response {
-    let requested = body_json(body).ok().and_then(|value| request_session_id(&value));
+    let payload = body_json(body).ok();
+    let requested = payload.as_ref().and_then(|value| request_session_id(value));
     let previous = bound_session_id(slot);
+    // Batch 2C：侧对话在发消息前会带 `cwd` / `model` / `provider`。这些是槽位级
+    // 启动覆盖（只影响该槽位的 spawn，不改 `config/ai.json`），先记下来再启动；
+    // 覆盖变了而进程还活着时，先停掉它 —— 否则新模型永远不会生效。
+    if let Some(value) = payload.as_ref() {
+        let incoming = request_launch_override(value);
+        if !incoming.is_empty() {
+            let before = agent::slot_launch_override(slot).unwrap_or_default();
+            // 与旧覆盖合并：只带 model 的一次请求不该把之前的 cwd 抹掉。
+            let merged = agent::SlotLaunchOverride {
+                model: incoming.model.or_else(|| before.model.clone()),
+                provider: incoming.provider.or_else(|| before.provider.clone()),
+                cwd: incoming.cwd.or_else(|| before.cwd.clone()),
+            };
+            let changed = merged != before;
+            agent::remember_slot_launch_override(slot, merged);
+            if changed && slot == agent::SLOT_SIDE && agent::running_slot(slot) {
+                agent::stop_slot(slot);
+            }
+        }
+    }
     // The helper slots (`side` / `pet`) are long-lived by design: they never
     // write to `chat.db`, so a restart is the only way they would lose their
     // in-memory turn history. Bind the caller's session id and reuse the
@@ -1017,6 +1038,23 @@ fn start_slot_route(root: &Path, slot: &str, body: &[u8]) -> Response {
         Err(error) => Response::error("500 Internal Server Error", error),
     }
 }
+
+/// Batch 2C：请求体里的槽位启动覆盖字段（`model` / `provider` / `cwd`）。
+///
+/// 空值 / 缺省一律视为「没指定」，不会把已有覆盖清掉。
+fn request_launch_override(value: &Value) -> agent::SlotLaunchOverride {
+    let field = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .filter_map(|key| value.get(*key).and_then(Value::as_str))
+            .find_map(non_empty_text)
+    };
+    agent::SlotLaunchOverride {
+        model: field(&["model", "modelId", "model_id"]),
+        provider: field(&["provider", "aiProvider", "ai_provider"]),
+        cwd: field(&["cwd", "workdir", "workingDirectory"]),
+    }
+}
+
 
 /// `{ runId, sessionId, turn, lastStep, interruptedAt, interruptedPrompt }` from an
 /// explicit journal handle (used by `interrupt-active`, where the daemon may point
@@ -1692,6 +1730,68 @@ mod tests {
         let response = history_list(root);
         assert_eq!(response.status, "200 OK");
         serde_json::from_str(&response.body).expect("history JSON")
+    }
+
+    /// Batch 2C：`POST /api/agent/side/start` 带 `cwd` / `model` / `provider` 时，
+    /// 这些值必须被解析并记成该槽位的启动覆盖（前端切模型 + 切工作目录）。
+    #[test]
+    fn side_start_remembers_model_provider_and_cwd_override() {
+        let root = temp_root("side-override");
+        let workdir = root.join("workspace");
+        std::fs::create_dir_all(&workdir).unwrap();
+        agent::remember_slot_launch_override(agent::SLOT_SIDE, agent::SlotLaunchOverride::default());
+
+        let body = json!({
+            "sessionId": "side-override-1",
+            "cwd": workdir.display().to_string(),
+            "model": "gpt-5",
+            "provider": "openai",
+        })
+        .to_string();
+        let response = dispatch(
+            &root,
+            "POST",
+            "side/start",
+            "/api/agent/side/start",
+            body.as_bytes(),
+        );
+        // 测试机上没有 agent.exe，所以这里只关心「覆盖已经被记下来」；
+        // 启动本身报不报错是另一条链路的事。
+        assert!(
+            response.status == "200 OK" || response.status == "500 Internal Server Error",
+            "unexpected status {}: {}",
+            response.status,
+            response.body
+        );
+
+        assert_eq!(
+            agent::slot_launch_override(agent::SLOT_SIDE),
+            Some(agent::SlotLaunchOverride {
+                model: Some("gpt-5".to_string()),
+                provider: Some("openai".to_string()),
+                cwd: Some(workdir.display().to_string()),
+            })
+        );
+
+        // 再发一次只带 model 的请求：合并，不能把 cwd / provider 抹掉。
+        let body = json!({ "sessionId": "side-override-1", "model": "deepseek-v4" }).to_string();
+        let _ = dispatch(
+            &root,
+            "POST",
+            "side/start",
+            "/api/agent/side/start",
+            body.as_bytes(),
+        );
+        let merged = agent::slot_launch_override(agent::SLOT_SIDE).expect("override kept");
+        assert_eq!(merged.model.as_deref(), Some("deepseek-v4"));
+        assert_eq!(merged.provider.as_deref(), Some("openai"));
+        assert_eq!(
+            merged.cwd.as_deref(),
+            Some(workdir.display().to_string().as_str())
+        );
+
+        agent::remember_slot_launch_override(agent::SLOT_SIDE, agent::SlotLaunchOverride::default());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -2033,6 +2033,220 @@ pub fn remember_slot_tool_profile(raw_slot: &str, profile: &str) {
     }
 }
 
+/// 槽位级**启动覆盖**（Batch 2C：侧对话模型 / provider / 工作目录）。
+///
+/// 前端 `POST /api/agent/side/start` 会带 `cwd` / `model` / `provider`；
+/// 这些是「这一次 spawn 该用哪个模型、在哪个目录跑」的显式选择，只对该槽位
+/// 生效，不改 `config/ai.json`（用户全局设置是另一码事）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotLaunchOverride {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub cwd: Option<String>,
+}
+
+impl SlotLaunchOverride {
+    /// 三个字段全空 ⇒ 等于「没有覆盖」，记住它时就该把旧覆盖删掉。
+    pub fn is_empty(&self) -> bool {
+        clean_override_field(self.model.clone()).is_none()
+            && clean_override_field(self.provider.clone()).is_none()
+            && clean_override_field(self.cwd.clone()).is_none()
+    }
+}
+
+/// 裁掉首尾空白；空串视为 `None`。
+fn clean_override_field(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+static SLOT_LAUNCH_OVERRIDES: OnceLock<Mutex<std::collections::HashMap<String, SlotLaunchOverride>>> =
+    OnceLock::new();
+
+fn slot_launch_overrides() -> &'static Mutex<std::collections::HashMap<String, SlotLaunchOverride>> {
+    SLOT_LAUNCH_OVERRIDES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 该槽位当前的启动覆盖（`None` = 没有，按 `config/ai.json` 走）。
+pub fn slot_launch_override(raw_slot: &str) -> Option<SlotLaunchOverride> {
+    let slot = normalize_slot(raw_slot);
+    slot_launch_overrides()
+        .lock()
+        .ok()?
+        .get(slot.as_str())
+        .cloned()
+}
+
+/// 记住一个槽位的启动覆盖；三个字段全空时删除覆盖（回到全局配置）。
+pub fn remember_slot_launch_override(raw_slot: &str, override_cfg: SlotLaunchOverride) {
+    let slot = normalize_slot(raw_slot);
+    let cleaned = SlotLaunchOverride {
+        model: clean_override_field(override_cfg.model),
+        provider: clean_override_field(override_cfg.provider),
+        cwd: clean_override_field(override_cfg.cwd),
+    };
+    let Ok(mut guard) = slot_launch_overrides().lock() else {
+        return;
+    };
+    if cleaned.is_empty() {
+        guard.remove(slot.as_str());
+    } else {
+        guard.insert(slot, cleaned);
+    }
+}
+
+/// 覆盖里的 `model` / `id` / `name` 是否命中这条已保存模型。
+fn profile_matches(profile: &AiModelProfile, wanted: &str) -> bool {
+    profile.id == wanted || profile.model == wanted || profile.name == wanted
+}
+
+/// 在 `saved_models` 里找覆盖指名的模型；同时给了 `provider` 时优先同 provider 那条。
+fn match_launch_override_profile<'a>(
+    config: &'a AiConfig,
+    wanted: &str,
+    provider: Option<&str>,
+) -> Option<&'a AiModelProfile> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(provider) = provider {
+        if let Some(hit) = config
+            .saved_models
+            .iter()
+            .find(|profile| profile_matches(profile, wanted) && profile.provider.eq_ignore_ascii_case(provider))
+        {
+            return Some(hit);
+        }
+    }
+    config
+        .saved_models
+        .iter()
+        .find(|profile| profile_matches(profile, wanted))
+}
+
+/// 把「这次 spawn 用哪个模型」的覆盖写进 `env`（纯函数，方便单测钉住键值）。
+///
+/// 命中 `saved_models` 时，凭据 / 端点 / 模型整组换成该条 profile —— 只改
+/// `LUNAC_AGENT_MODEL` 会让新模型去请求旧供应商的端点，必然 401/404。
+fn apply_launch_override_env(
+    env: &mut Vec<(&'static str, String)>,
+    config: &AiConfig,
+    override_cfg: &SlotLaunchOverride,
+) {
+    let wanted = override_cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let provider = override_cfg
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(wanted) = wanted else {
+        // 只换了 provider：core-agent 用它判定协议（`LUNAC_AGENT_PROVIDER`）。
+        if let Some(provider) = provider {
+            set_env(env, "LUNAC_AGENT_PROVIDER", provider);
+        }
+        return;
+    };
+    let Some(profile) = match_launch_override_profile(config, wanted, provider) else {
+        // 没有任何 profile 命中：至少把模型名换掉，端点沿用全局配置。
+        set_env(env, "LUNAC_AGENT_MODEL", wanted);
+        if let Some(provider) = provider {
+            set_env(env, "LUNAC_AGENT_PROVIDER", provider);
+        }
+        return;
+    };
+    // profile 自带 url ⇒ 以它为准（全局 `agent_url` 只服务于全局那条配置，
+    // 不能把显式选中的另一家供应商端点拉回旧地址）。
+    let endpoint = if profile.url.trim().is_empty() {
+        config.endpoint()
+    } else {
+        agent_endpoint(profile.url.as_str(), "")
+    };
+    if !endpoint.trim().is_empty() {
+        set_env(env, "LUNAC_AGENT_BASE_URL", endpoint);
+    }
+    let token = if profile.key.trim().is_empty() {
+        config.key.clone()
+    } else {
+        profile.key.clone()
+    };
+    if !token.trim().is_empty() {
+        set_env(env, "LUNAC_AGENT_TOKEN", token);
+    }
+    let model = if profile.model.trim().is_empty() {
+        wanted.to_string()
+    } else {
+        profile.model.clone()
+    };
+    set_env(env, "LUNAC_AGENT_MODEL", model);
+    let effective_provider = if !profile.provider.trim().is_empty() {
+        profile.provider.clone()
+    } else {
+        provider.unwrap_or("").to_string()
+    };
+    if !effective_provider.trim().is_empty() {
+        set_env(env, "LUNAC_AGENT_PROVIDER", effective_provider);
+    }
+    if let Some(window) = profile.context_window.filter(|window| *window > 0) {
+        set_env(env, "LUNAC_MAX_CONTEXT_TOKENS", window.to_string());
+    }
+    if !profile.thinking_effort.trim().is_empty() {
+        set_env(env, "LUNAC_THINKING_EFFORT", profile.thinking_effort.clone());
+    }
+}
+
+/// 覆盖里的工作目录：必须是**已存在的目录**才算数（写错路径不静默换目录）。
+fn launch_override_cwd(override_cfg: &SlotLaunchOverride) -> Option<PathBuf> {
+    let raw = override_cfg.cwd.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(raw);
+    dir.is_dir().then_some(dir)
+}
+
+/// 把槽位级启动覆盖实际落到 `spec` 上（模型/凭据走 env，工作目录走 `workdir`）。
+///
+/// 读不到 `config/ai.json` 时不静默失败：仍然覆盖 `LUNAC_AGENT_MODEL`，
+/// 否则用户切了模型却跑回旧模型，比报错更难查。
+fn apply_launch_override(root: &Path, spec: &mut LaunchSpec, override_cfg: &SlotLaunchOverride) {
+    match load_config(root) {
+        Ok((config, _)) => apply_launch_override_env(&mut spec.env, &config, override_cfg),
+        Err(_) => {
+            // 配置读不到：能定的只有模型名与 provider，端点/凭据沿用全局不可知。
+            if let Some(model) = override_cfg
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                set_env(&mut spec.env, "LUNAC_AGENT_MODEL", model);
+            }
+            if let Some(provider) = override_cfg
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                set_env(&mut spec.env, "LUNAC_AGENT_PROVIDER", provider);
+            }
+        }
+    }
+    if let Some(cwd) = launch_override_cwd(override_cfg) {
+        spec.workdir = cwd;
+        // CLI 的最后位置参数是 workdir（`.`）；换目录时让它指向新目录。
+        if let Some(last) = spec.args.last_mut() {
+            if last == "." {
+                *last = spec.workdir.display().to_string();
+            }
+        }
+    }
+}
+
 /// Start a slot with extra CLI args (M7: `--resume-run <run_id>`).
 pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> Result<(), String> {
     let slot = slot(raw_slot);
@@ -2049,6 +2263,10 @@ pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> R
     // 槽位级显式档位覆盖优先于宿主环境：同会话切档后旧环境值不得把它拉回来。
     if let Some(profile) = slot_tool_profile(slot.name.as_str()) {
         set_env(&mut spec.env, TOOL_PROFILE_ENV, profile);
+    }
+    // Batch 2C：槽位级启动覆盖（model / provider / cwd）优先于 config/ai.json。
+    if let Some(override_cfg) = slot_launch_override(slot.name.as_str()) {
+        apply_launch_override(root, &mut spec, &override_cfg);
     }
     let mut args = spec.args.clone();
     // 额外参数必须落在结尾的 `.` 位置参数之前，否则会被当成 workdir。
@@ -3136,6 +3354,143 @@ mod tests {
         env.iter()
             .find(|(name, _)| *name == key)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Batch 2C：槽位启动覆盖的记住 / 读取 / 全空即清除。
+    #[test]
+    fn remember_slot_launch_override_round_trip_and_clear() {
+        let slot_name = "side";
+        remember_slot_launch_override(
+            slot_name,
+            SlotLaunchOverride {
+                model: Some("  gpt-5  ".to_string()),
+                provider: Some("openai".to_string()),
+                cwd: Some("D:/work".to_string()),
+            },
+        );
+        assert_eq!(
+            slot_launch_override(slot_name),
+            Some(SlotLaunchOverride {
+                model: Some("gpt-5".to_string()),
+                provider: Some("openai".to_string()),
+                cwd: Some("D:/work".to_string()),
+            })
+        );
+        // 全空 ⇒ 覆盖被删掉（回到 config/ai.json）。
+        remember_slot_launch_override(slot_name, SlotLaunchOverride::default());
+        assert_eq!(slot_launch_override(slot_name), None);
+        // 纯空白等同空。
+        remember_slot_launch_override(
+            slot_name,
+            SlotLaunchOverride {
+                model: Some("   ".to_string()),
+                provider: None,
+                cwd: Some("".to_string()),
+            },
+        );
+        assert_eq!(slot_launch_override(slot_name), None);
+    }
+
+    /// Batch 2C：覆盖指名模型时，命中 `saved_models` 就把整组凭据/端点换过去；
+    /// 没命中至少换 `LUNAC_AGENT_MODEL`。
+    #[test]
+    fn launch_override_env_prefers_matching_profile_then_falls_back_to_model() {
+        let config = AiConfig {
+            provider: "deepseek".to_string(),
+            url: "https://api.deepseek.com/v1".to_string(),
+            key: "sk-global".to_string(),
+            model: "deepseek-v4".to_string(),
+            saved_models: vec![
+                AiModelProfile {
+                    id: "gpt-5-openai".to_string(),
+                    name: "GPT-5".to_string(),
+                    provider: "openai".to_string(),
+                    url: "https://api.openai.com/v1".to_string(),
+                    key: "sk-openai".to_string(),
+                    model: "gpt-5".to_string(),
+                    ..Default::default()
+                },
+                AiModelProfile {
+                    id: "gpt-5-proxy".to_string(),
+                    name: "GPT-5 (proxy)".to_string(),
+                    provider: "openrouter".to_string(),
+                    url: "https://openrouter.ai/api/v1".to_string(),
+                    key: "sk-router".to_string(),
+                    model: "gpt-5".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 带上 provider ⇒ 命中同 provider 的那条（而不是靠前但不同 provider 的）。
+        let mut env: Vec<(&'static str, String)> = Vec::new();
+        apply_launch_override_env(
+            &mut env,
+            &config,
+            &SlotLaunchOverride {
+                model: Some("gpt-5".to_string()),
+                provider: Some("openrouter".to_string()),
+                cwd: None,
+            },
+        );
+        assert_eq!(env_of(&env, "LUNAC_AGENT_MODEL"), Some("gpt-5"));
+        assert_eq!(
+            env_of(&env, "LUNAC_AGENT_BASE_URL"),
+            Some("https://openrouter.ai/api/anthropic")
+        );
+        assert_eq!(env_of(&env, "LUNAC_AGENT_TOKEN"), Some("sk-router"));
+        assert_eq!(env_of(&env, "LUNAC_AGENT_PROVIDER"), Some("openrouter"));
+
+        // 不带 provider ⇒ 取第一条命中（`id` 也能命中）。
+        let mut by_id: Vec<(&'static str, String)> = Vec::new();
+        apply_launch_override_env(
+            &mut by_id,
+            &config,
+            &SlotLaunchOverride {
+                model: Some("gpt-5-openai".to_string()),
+                provider: None,
+                cwd: None,
+            },
+        );
+        assert_eq!(env_of(&by_id, "LUNAC_AGENT_MODEL"), Some("gpt-5"));
+        assert_eq!(env_of(&by_id, "LUNAC_AGENT_TOKEN"), Some("sk-openai"));
+
+        // 没命中任何 profile ⇒ 只覆盖模型名，不伪造凭据。
+        let mut fallback: Vec<(&'static str, String)> = Vec::new();
+        apply_launch_override_env(
+            &mut fallback,
+            &config,
+            &SlotLaunchOverride {
+                model: Some("mystery-model".to_string()),
+                provider: None,
+                cwd: None,
+            },
+        );
+        assert_eq!(env_of(&fallback, "LUNAC_AGENT_MODEL"), Some("mystery-model"));
+        assert_eq!(env_of(&fallback, "LUNAC_AGENT_TOKEN"), None);
+        assert_eq!(env_of(&fallback, "LUNAC_AGENT_BASE_URL"), None);
+    }
+
+    /// Batch 2C：只有**存在**的目录才算 cwd 覆盖；写错路径不静默换目录。
+    #[test]
+    fn launch_override_cwd_requires_existing_directory() {
+        let dir = temp_dir("launch-override-cwd");
+        let existing = dir.display().to_string();
+        assert!(launch_override_cwd(&SlotLaunchOverride {
+            model: None,
+            provider: None,
+            cwd: Some(existing),
+        })
+        .is_some());
+        assert!(launch_override_cwd(&SlotLaunchOverride {
+            model: None,
+            provider: None,
+            cwd: Some(dir.join("nope").display().to_string()),
+        })
+        .is_none());
+        assert!(launch_override_cwd(&SlotLaunchOverride::default()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 三个槽位的启动策略：`main` 注入 MCP 文件、`pet` 隔离落盘、`side` 严格只读。
