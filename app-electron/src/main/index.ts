@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
@@ -38,16 +39,20 @@ import {
 import { ChatWindowExpansion } from "./windowExpansion";
 import {
   detectSourceRepo,
+  downloadSourceRepo,
   emptySelfUpdateSnapshot,
+  findSourceRoot,
   inspectSourceUpdate,
   LOG_TAIL_LIMIT,
   relaunchAfterSelfUpdate,
   runSelfHotUpdate,
   SELF_UPDATE_RELAUNCH_NOTICE,
+  syncSourceWithStrategy,
   writeSelfUpdateConfig,
   type SelfUpdateRunReceipt,
   type SelfUpdateRunStatus,
   type SelfUpdateSnapshot,
+  type SyncSourceStrategy,
 } from "./selfSourceUpdate";
 import { stageClipboardImage } from "./clipboardStaging";
 import { saveScreenshot, type ScreenshotSaveResult } from "./screenshotStore";
@@ -860,12 +865,16 @@ function broadcastSelfUpdateStatus(snapshot: SelfUpdateSnapshot): void {
 }
 
 /** 探测 + 快照：`workspaceHint` 用于首次自动发现本地源码仓库。 */
-async function selfUpdateSnapshot(workspaceHint?: string | null): Promise<SelfUpdateSnapshot> {
+async function selfUpdateSnapshot(
+  workspaceHint?: string | null,
+  fetchUpstream = false,
+): Promise<SelfUpdateSnapshot> {
   const root = resolveRoot();
   const sourceDir = detectSourceRepo(root, [workspaceHint]);
   return inspectSourceUpdate(root, sourceDir, {
     currentVersion: app.getVersion(),
     runStatus: selfUpdateRun,
+    fetchUpstream,
   });
 }
 
@@ -1693,8 +1702,16 @@ async function bootstrap(): Promise<void> {
   // 自举自更新：本地源码探测 / 手动绑定 / 一键编译热推（全部用户可见、用户触发）。
   ipcMain.handle(
     "lunac:self-update-status",
-    async (_event, workspaceHint?: unknown): Promise<SelfUpdateSnapshot> =>
-      selfUpdateSnapshot(typeof workspaceHint === "string" ? workspaceHint : null),
+    async (_event, raw?: unknown): Promise<SelfUpdateSnapshot> => {
+      // 兼容旧的裸字符串 `workspaceHint` 传参，也支持 `{ workspaceHint, fetchUpstream }`。
+      if (typeof raw === "string") {
+        return selfUpdateSnapshot(raw, false);
+      }
+      const payload =
+        raw && typeof raw === "object" ? (raw as { workspaceHint?: unknown; fetchUpstream?: unknown }) : {};
+      const hint = typeof payload.workspaceHint === "string" ? payload.workspaceHint : null;
+      return selfUpdateSnapshot(hint, payload.fetchUpstream === true);
+    },
   );
   ipcMain.handle(
     "lunac:self-update-source",
@@ -1715,6 +1732,100 @@ async function bootstrap(): Promise<void> {
     },
   );
   ipcMain.handle("lunac:self-update-run", () => runSelfUpdate());
+  // Batch 4A：源码目录选择 / 拉取 / 上游同步 / 预览面板打开。
+  ipcMain.handle(
+    "lunac:self-update-pick-dir",
+    async (): Promise<SelfUpdateSnapshot | null> => {
+      const root = resolveRoot();
+      const result = await dialog.showOpenDialog({
+        properties: ["openDirectory", "createDirectory"],
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return null;
+      }
+      // 用户显式选择的目录优先：不能走 detectSourceRepo（已保存的旧 sourceDir 会抢先命中）。
+      const picked = findSourceRoot(result.filePaths[0] ?? "");
+      if (!picked) {
+        return inspectSourceUpdate(root, null, {
+          currentVersion: app.getVersion(),
+          runStatus: selfUpdateRun,
+        });
+      }
+      writeSelfUpdateConfig(root, { sourceDir: picked });
+      return inspectSourceUpdate(root, picked, {
+        currentVersion: app.getVersion(),
+        runStatus: selfUpdateRun,
+      });
+    },
+  );
+  ipcMain.handle(
+    "lunac:self-update-download",
+    async (
+      _event,
+      targetDir?: unknown,
+    ): Promise<{
+      ok: boolean;
+      sourceDir: string;
+      error?: string;
+      snapshot: SelfUpdateSnapshot;
+    }> => {
+      const root = resolveRoot();
+      const requested = typeof targetDir === "string" ? targetDir : null;
+      const downloaded = await downloadSourceRepo(root, requested);
+      const snapshot = await selfUpdateSnapshot(downloaded.sourceDir, false);
+      return { ...downloaded, snapshot };
+    },
+  );
+  ipcMain.handle(
+    "lunac:self-update-sync",
+    async (
+      _event,
+      strategy?: unknown,
+    ): Promise<{
+      ok: boolean;
+      backupBranch?: string;
+      error?: string;
+      snapshot: SelfUpdateSnapshot;
+    }> => {
+      const root = resolveRoot();
+      const chosen: SyncSourceStrategy =
+        strategy === "local-only" || strategy === "reset-upstream" ? strategy : "merge";
+      const sourceDir = detectSourceRepo(root, []);
+      if (!sourceDir) {
+        return {
+          ok: false,
+          error: "未找到本地源码仓库，请先选择或拉取源码目录。",
+          snapshot: await selfUpdateSnapshot(null, false),
+        };
+      }
+      const synced = await syncSourceWithStrategy(root, sourceDir, chosen);
+      return { ...synced, snapshot: await selfUpdateSnapshot(sourceDir, false) };
+    },
+  );
+  ipcMain.handle(
+    "lunac:self-update-preview-source",
+    async (_event, sourceDir?: unknown): Promise<boolean> => {
+      const dir = typeof sourceDir === "string" ? sourceDir.trim() : "";
+      if (!dir) {
+        return false;
+      }
+      const chat = pool?.get("chat");
+      if (chat && !chat.isDestroyed()) {
+        chat.show();
+        chat.focus();
+        chat.webContents.send("lunac:open-preview-external", { path: dir });
+        return true;
+      }
+      // 冷启动 / chat 窗口尚未创建：建窗并广播给已存在的 renderer。
+      pool?.open("chat");
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send("lunac:open-preview-external", { path: dir });
+        }
+      }
+      return true;
+    },
+  );
   // 统一低频更新：GitHub Releases（6 小时节流）+ 开发者本地源码热更新并行检测。
   ipcMain.handle(
     "lunac:update-check",

@@ -60,6 +60,11 @@ export interface SelfUpdateSnapshot {
   lastDeployedCommit: string | null;
   lastDeployedAt: string | null;
   changedFiles: string[];
+  defaultSourceDir: string | null;
+  pendingRestart: boolean;
+  upstreamAhead: number;
+  localAhead: number;
+  hasConflictRisk: boolean;
 }
 
 /** 统一低频更新：GitHub Releases 检测 / 下载状态（文案留在渲染层）。 */
@@ -188,8 +193,39 @@ contextBridge.exposeInMainWorld("lunac", {
    * 自举自更新：本地源码仓库探测结果 + 三级差异快照。
    * `workspaceHint` 传 AI 助手当前/最近工作区，用于首次自动发现源码目录。
    */
-  getSelfUpdateStatus: (workspaceHint?: string): Promise<SelfUpdateSnapshot | null> =>
+  getSelfUpdateStatus: (
+    workspaceHint?: string | { workspaceHint?: string; fetchUpstream?: boolean },
+  ): Promise<SelfUpdateSnapshot | null> =>
     ipcRenderer.invoke("lunac:self-update-status", workspaceHint),
+  /** 弹系统目录选择框挑选源码目录；取消返回 `null`。 */
+  pickSelfUpdateSourceDir: (): Promise<SelfUpdateSnapshot | null> =>
+    ipcRenderer.invoke("lunac:self-update-pick-dir"),
+  /** 拉取源码仓库到指定目录（默认 `<lunacRoot>/core`）。 */
+  downloadSelfUpdateSource: (
+    targetDir?: string,
+  ): Promise<{
+    ok: boolean;
+    sourceDir: string;
+    error?: string;
+    snapshot?: SelfUpdateSnapshot;
+  } | null> => ipcRenderer.invoke("lunac:self-update-download", targetDir),
+  /** 按策略与上游同步源码仓库（merge / local-only / reset-upstream）。 */
+  syncSelfUpdateSource: (
+    strategy: "merge" | "local-only" | "reset-upstream",
+  ): Promise<{
+    ok: boolean;
+    backupBranch?: string;
+    error?: string;
+    snapshot?: SelfUpdateSnapshot;
+  } | null> => ipcRenderer.invoke("lunac:self-update-sync", strategy),
+  /** 在聊天窗口的预览面板中打开源码目录。 */
+  openSourceInPreview: (sourceDir: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:self-update-preview-source", sourceDir),
+  onOpenPreviewExternal: (handler: (payload: { path: string }) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: { path: string }) => handler(payload);
+    ipcRenderer.on("lunac:open-preview-external", listener);
+    return () => ipcRenderer.removeListener("lunac:open-preview-external", listener);
+  },
   /** 手动绑定 / 清空源码目录（`null` = 解绑，回到自动探测）。 */
   setSelfUpdateSourceDir: (dir: string | null): Promise<SelfUpdateSnapshot | null> =>
     ipcRenderer.invoke("lunac:self-update-source", dir),

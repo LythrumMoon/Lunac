@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
+  DEFAULT_SOURCE_SUBDIR,
   SELF_UPDATE_CONFIG_RELATIVE,
   SOURCE_DIR_ENV,
   SOURCE_MARKERS,
@@ -11,7 +12,10 @@ import {
   computeWorktreeFingerprint,
   defaultRunProcess,
   detectSourceRepo,
+  defaultCoreSourceDir,
+  downloadSourceRepo,
   findSourceRoot,
+  hasPendingRestartStaging,
   inspectSourceUpdate,
   isSourceRepo,
   npmCommand,
@@ -22,6 +26,7 @@ import {
   runSelfHotUpdate,
   selfUpdateConfigPath,
   selfUpdateEnv,
+  syncSourceWithStrategy,
   tierCodes,
   writeSelfUpdateConfig,
   type RunProcess,
@@ -706,5 +711,227 @@ describe("自更新通知 · AI 通知中心推送与去重", () => {
     expect(
       thrown.itemsView.find((entry) => entry.categoryKey === "self_hot_update_progress")?.detail,
     ).toContain("ipc down");
+  });
+});
+
+describe("selfSourceUpdate · 默认源码目录 `<lunacRoot>/core`", () => {
+  it("defaultCoreSourceDir 指向 core 子目录", () => {
+    expect(DEFAULT_SOURCE_SUBDIR).toBe("core");
+    expect(defaultCoreSourceDir("D:/lunac")).toBe(path.join("D:/lunac", "core"));
+  });
+
+  it("detectSourceRepo 自动命中 `<lunacRoot>/core`，且优先级低于环境变量、高于工作区提示", () => {
+    const root = freshDir("core-root");
+    const core = seedSourceRepo(path.join(root, "core"));
+    const envRepo = seedSourceRepo(path.join(base, "core-env-repo"));
+    const hintRepo = seedSourceRepo(path.join(base, "core-hint-repo"));
+
+    // 未保存 sourceDir 时直接命中 `<lunacRoot>/core`。
+    expect(detectSourceRepo(root, [hintRepo], { env: {} })).toBe(core);
+    expect(readSelfUpdateConfig(root).sourceDir).toBe(core);
+
+    // 环境变量优先级高于默认 core。
+    writeSelfUpdateConfig(root, { sourceDir: null });
+    expect(detectSourceRepo(root, [hintRepo], { env: { [SOURCE_DIR_ENV]: envRepo } })).toBe(
+      envRepo,
+    );
+  });
+
+  it("inspectSourceUpdate 暴露 defaultSourceDir / pendingRestart 默认值", async () => {
+    const root = freshDir("core-snapshot");
+    const core = seedSourceRepo(path.join(root, "core"));
+    const { run } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: ["abc1234"] };
+      }
+      if (call.args[0] === "rev-list") {
+        return { code: 0, tail: ["0\t0"] };
+      }
+      return { code: 0, tail: [] };
+    });
+    const snapshot = await inspectSourceUpdate(root, core, { runProcess: run, env: {} });
+    expect(snapshot.defaultSourceDir).toBe(defaultCoreSourceDir(root));
+    expect(snapshot.pendingRestart).toBe(false);
+    expect(snapshot.upstreamAhead).toBe(0);
+    expect(snapshot.localAhead).toBe(0);
+    expect(snapshot.hasConflictRisk).toBe(false);
+  });
+});
+
+describe("selfSourceUpdate · 真实磁盘 pendingRestart", () => {
+  it("app.asar.staging 存在即 true", () => {
+    const root = freshDir("staging-asar");
+    expect(hasPendingRestartStaging(root)).toBe(false);
+    fs.mkdirSync(path.join(root, "resources"), { recursive: true });
+    fs.writeFileSync(path.join(root, "resources", "app.asar.staging"), "x");
+    expect(hasPendingRestartStaging(root)).toBe(true);
+  });
+
+  it("lunac-daemon.exe.staging 存在即 true", () => {
+    const root = freshDir("staging-daemon");
+    fs.mkdirSync(path.join(root, "resources"), { recursive: true });
+    fs.writeFileSync(path.join(root, "resources", "lunac-daemon.exe.staging"), "x");
+    expect(hasPendingRestartStaging(root)).toBe(true);
+  });
+});
+
+describe("selfSourceUpdate · downloadSourceRepo", () => {
+  it("主源失败自动回退 gh-proxy.com 并落盘 sourceDir", async () => {
+    const root = freshDir("download-root");
+    const dest = path.join(root, "core");
+    const { run, calls } = fakeRun((call) => {
+      const url = call.args[2] ?? "";
+      if (url.includes("gh-proxy.com")) {
+        // 镜像成功：真实造出仓库标记文件。
+        seedSourceRepo(dest);
+        return { code: 0, tail: ["cloned"] };
+      }
+      return { code: 128, tail: ["fatal: cannot reach primary"] };
+    });
+    const result = await downloadSourceRepo(root, null, { runProcess: run, env: {} });
+    expect(result).toEqual({ ok: true, sourceDir: defaultCoreSourceDir(root) });
+    expect(calls.length).toBe(2);
+    expect(calls[0].args[2]).toContain("github.com/LythrumMoon/Lunac.git");
+    expect(calls[1].args[2]).toContain("gh-proxy.com");
+    expect(readSelfUpdateConfig(root).sourceDir).toBe(defaultCoreSourceDir(root));
+  });
+
+  it("目标目录已是合法源码仓时直接复用、不再 clone", async () => {
+    const root = freshDir("download-reuse");
+    const dest = seedSourceRepo(path.join(root, "core"));
+    const { run, calls } = fakeRun(() => ({ code: 1, tail: ["should not run"] }));
+    const result = await downloadSourceRepo(root, dest, { runProcess: run, env: {} });
+    expect(result).toEqual({ ok: true, sourceDir: dest });
+    expect(calls.length).toBe(0);
+    expect(readSelfUpdateConfig(root).sourceDir).toBe(dest);
+  });
+});
+
+describe("selfSourceUpdate · syncSourceWithStrategy", () => {
+  function syncRun(state: { dirty?: boolean; pullCode?: number; dirtyAfterStash?: boolean }) {
+    let stashed = false;
+    let dirty = state.dirty === true;
+    return fakeRun((call) => {
+      const sub = call.args[0];
+      if (sub === "status") {
+        return { code: 0, tail: dirty ? [" M app-electron/src/main/index.ts"] : [] };
+      }
+      if (sub === "rev-list") {
+        return { code: 0, tail: ["0\t0"] };
+      }
+      if (sub === "branch") {
+        return { code: 0, tail: [] };
+      }
+      if (sub === "stash") {
+        if (call.args[1] === "push") {
+          stashed = true;
+          dirty = false;
+          return { code: 0, tail: [] };
+        }
+        // stash pop
+        stashed = false;
+        return { code: 0, tail: [] };
+      }
+      if (sub === "pull") {
+        return { code: state.pullCode ?? 0, tail: [] };
+      }
+      if (sub === "rebase") {
+        return { code: 0, tail: [] };
+      }
+      if (sub === "fetch" || sub === "reset") {
+        return { code: 0, tail: [] };
+      }
+      void stashed;
+      return { code: 0, tail: [] };
+    });
+  }
+
+  it("local-only 不拉上游、直接成功", async () => {
+    const root = freshDir("sync-local");
+    const dest = seedSourceRepo(root);
+    const { run, calls } = syncRun({ dirty: true });
+    const result = await syncSourceWithStrategy(root, dest, "local-only", {
+      runProcess: run,
+      env: {},
+    });
+    expect(result).toEqual({ ok: true });
+    expect(calls.length).toBe(0);
+  });
+
+  it("merge 冲突：rebase --abort + stash 弹回 + 保留备份分支并返回错误提示", async () => {
+    const root = freshDir("sync-merge-conflict");
+    const dest = seedSourceRepo(root);
+    const { run, calls } = syncRun({ dirty: true, pullCode: 1 });
+    const result = await syncSourceWithStrategy(root, dest, "merge", {
+      runProcess: run,
+      env: {},
+    });
+    expect(result.ok).toBe(false);
+    expect(result.backupBranch).toMatch(/^backup\/local-\d{8}-\d{6}$/);
+    expect(result.error).toContain("合并冲突");
+    expect(result.error).toContain("已自动中止");
+    const args = calls.map((c) => c.args.join(" "));
+    expect(args).toContain(`branch ${result.backupBranch}`);
+    expect(args).toContain("stash push -u -m lunac-auto-sync");
+    expect(args).toContain("pull --rebase");
+    expect(args).toContain("rebase --abort");
+    expect(args).toContain("stash pop");
+  });
+
+  it("merge 成功：脏工作区先 stash 再 pull --rebase，最后 stash pop", async () => {
+    const root = freshDir("sync-merge-ok");
+    const dest = seedSourceRepo(root);
+    const { run, calls } = syncRun({ dirty: true, pullCode: 0 });
+    const result = await syncSourceWithStrategy(root, dest, "merge", {
+      runProcess: run,
+      env: {},
+    });
+    expect(result.ok).toBe(true);
+    expect(result.backupBranch).toMatch(/^backup\/local-\d{8}-\d{6}$/);
+    const args = calls.map((c) => c.args.join(" "));
+    expect(args).toContain("pull --rebase");
+    expect(args).toContain("stash pop");
+    expect(args).not.toContain("rebase --abort");
+  });
+
+  it("reset-upstream：备份后 fetch + reset --hard @{u}", async () => {
+    const root = freshDir("sync-reset");
+    const dest = seedSourceRepo(root);
+    // 工作区有脏文件 → 应建备份分支。
+    const { run, calls } = syncRun({ dirty: true });
+    const result = await syncSourceWithStrategy(root, dest, "reset-upstream", {
+      runProcess: run,
+      env: {},
+    });
+    expect(result.ok).toBe(true);
+    expect(result.backupBranch).toMatch(/^backup\/local-\d{8}-\d{6}$/);
+    const args = calls.map((c) => c.args.join(" "));
+    expect(args).toContain("fetch --quiet");
+    expect(args).toContain("reset --hard @{u}");
+    expect(args).not.toContain("pull --rebase");
+  });
+
+  it("reset-upstream：@{u} 失败时回退到 origin/main", async () => {
+    const root = freshDir("sync-reset-fallback");
+    const dest = seedSourceRepo(root);
+    const { run, calls } = fakeRun((call) => {
+      if (call.args[0] === "status") {
+        return { code: 0, tail: [] };
+      }
+      if (call.args[0] === "rev-list") {
+        return { code: 0, tail: ["0\t0"] };
+      }
+      if (call.args[0] === "reset" && call.args[2] === "@{u}") {
+        return { code: 128, tail: ["fatal: no upstream"] };
+      }
+      return { code: 0, tail: [] };
+    });
+    const result = await syncSourceWithStrategy(root, dest, "reset-upstream", {
+      runProcess: run,
+      env: {},
+    });
+    expect(result).toEqual({ ok: true, backupBranch: undefined });
+    const args = calls.map((c) => c.args.join(" "));
+    expect(args).toContain("reset --hard origin/main");
   });
 });

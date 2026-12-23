@@ -2200,6 +2200,29 @@
   font-size: 9.5px;
 }
 
+/* `额外` 顶层挂载行：与 `全部文件` 的顶层行同一左对齐，目录行带展开箭头。 */
+.lunac-workspace-tree__external-row {
+  flex: none;
+  padding-left: 6px;
+}
+
+/* `全部文件` 的工作区根行：折叠时是它自己的行，展开后子项靠 `--tree-indent` 缩进。 */
+.lunac-workspace-tree__project-root {
+  flex: none;
+  padding-left: 6px;
+}
+
+/* 展开/收起箭头：未展开朝右，展开后转 90°（与其余折叠面板一致）。 */
+.lunac-workspace-tree__chevron {
+  flex: none;
+  color: var(--lunac-text-muted);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-workspace-tree__chevron[data-open="true"] {
+  transform: rotate(90deg);
+}
+
 .lunac-action-row__command {
   flex: none;
   height: 20px;

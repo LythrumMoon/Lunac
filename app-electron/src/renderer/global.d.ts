@@ -49,6 +49,11 @@ declare global {
     lastDeployedCommit: string | null;
     lastDeployedAt: string | null;
     changedFiles: string[];
+    defaultSourceDir: string | null;
+    pendingRestart: boolean;
+    upstreamAhead: number;
+    localAhead: number;
+    hasConflictRisk: boolean;
   }
 
   interface LunacSelfUpdateReceipt {
@@ -125,9 +130,30 @@ declare global {
        * 自举自更新：本地源码仓库探测 + 三级差异快照。`workspaceHint` 传当前 /
        * 最近工作区，首次用于自动发现源码目录；纯用户环境返回 `found:false`。
        */
-      getSelfUpdateStatus?(workspaceHint?: string): Promise<LunacSelfUpdateSnapshot | null>;
+      getSelfUpdateStatus?(
+        workspaceHint?: string | { workspaceHint?: string; fetchUpstream?: boolean },
+      ): Promise<LunacSelfUpdateSnapshot | null>;
       /** 手动绑定 / 清空源码目录（`null` = 解绑，回到自动探测）。 */
       setSelfUpdateSourceDir?(dir: string | null): Promise<LunacSelfUpdateSnapshot | null>;
+      /** 弹系统目录选择框挑选源码目录；取消返回 `null`。 */
+      pickSelfUpdateSourceDir?(): Promise<LunacSelfUpdateSnapshot | null>;
+      /** 拉取源码仓库到指定目录（默认 `<lunacRoot>/core`）。 */
+      downloadSelfUpdateSource?(targetDir?: string): Promise<{
+        ok: boolean;
+        sourceDir: string;
+        error?: string;
+        snapshot?: LunacSelfUpdateSnapshot;
+      } | null>;
+      /** 按策略与上游同步源码仓库（merge / local-only / reset-upstream）。 */
+      syncSelfUpdateSource?(strategy: "merge" | "local-only" | "reset-upstream"): Promise<{
+        ok: boolean;
+        backupBranch?: string;
+        error?: string;
+        snapshot?: LunacSelfUpdateSnapshot;
+      } | null>;
+      /** 在聊天窗口的预览面板中打开源码目录。 */
+      openSourceInPreview?(sourceDir: string): Promise<boolean>;
+      onOpenPreviewExternal?(handler: (payload: { path: string }) => void): () => void;
       /** 一键编译并热更新：只由用户点击触发，绝不自动换壳 / 杀进程。 */
       triggerSelfHotUpdate?(): Promise<LunacSelfUpdateReceipt | null>;
       onSelfUpdateStatus?(

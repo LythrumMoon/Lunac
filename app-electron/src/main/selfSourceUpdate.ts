@@ -52,6 +52,22 @@ export const DAEMON_MANIFEST_MARKERS = [
 /** 环境变量形式的源码目录提示（优先级低于已保存值）。 */
 export const SOURCE_DIR_ENV = "LUNAC_SOURCE_DIR";
 
+/** 应用下载源码的默认子目录名：`<lunacRoot>/core`。 */
+export const DEFAULT_SOURCE_SUBDIR = "core";
+
+/** 默认源码目录：`<lunacRoot>/core`。 */
+export function defaultCoreSourceDir(lunacRoot: string): string {
+  return path.join(lunacRoot, DEFAULT_SOURCE_SUBDIR);
+}
+
+/** 真实磁盘上的待重启 staging 产物（任一存在即说明有待生效的热更新）。 */
+export function hasPendingRestartStaging(lunacRoot: string): boolean {
+  return (
+    isFileSafe(path.join(lunacRoot, "resources", "app.asar.staging")) ||
+    isFileSafe(path.join(lunacRoot, "resources", "lunac-daemon.exe.staging"))
+  );
+}
+
 /** 子进程 PATH 里的工具链目录（存在才追加，不存在完全忽略）。 */
 export const MINGW_TOOLCHAIN_DIR = "D:\\cc\\toolchains\\mingw64\\bin";
 
@@ -282,6 +298,7 @@ export function detectSourceRepo(
   const candidates: Array<string | null | undefined> = [
     config.sourceDir,
     env[SOURCE_DIR_ENV],
+    defaultCoreSourceDir(lunacRoot),
     ...extraHints,
   ];
   for (const candidate of candidates) {
@@ -544,6 +561,16 @@ export interface SelfUpdateSnapshot {
   lastDeployedCommit: string | null;
   lastDeployedAt: string | null;
   changedFiles: string[];
+  /** 默认源码目录：`<lunacRoot>/core`。 */
+  defaultSourceDir: string | null;
+  /** 磁盘上是否存在待重启生效的 staging 产物。 */
+  pendingRestart: boolean;
+  /** 上游领先本地的提交数。 */
+  upstreamAhead: number;
+  /** 本地领先上游的提交数。 */
+  localAhead: number;
+  /** 是否存在合并冲突风险：`(dirty || localAhead > 0) && upstreamAhead > 0`。 */
+  hasConflictRisk: boolean;
 }
 
 export function emptySelfUpdateSnapshot(
@@ -565,6 +592,11 @@ export function emptySelfUpdateSnapshot(
     lastDeployedCommit: null,
     lastDeployedAt: null,
     changedFiles: [],
+    defaultSourceDir: null,
+    pendingRestart: false,
+    upstreamAhead: 0,
+    localAhead: 0,
+    hasConflictRisk: false,
     ...overrides,
   };
 }
@@ -593,11 +625,50 @@ export interface InspectSelfUpdateOptions {
   /** 正在跑的热推状态（阶段 / 尾部日志 / 上次错误）。 */
   runStatus?: SelfUpdateRunStatus | null;
   env?: NodeJS.ProcessEnv;
+  /** 是否先 `git fetch --quiet` 再统计领先/落后（失败/断网静默降级）。 */
+  fetchUpstream?: boolean;
 }
 
 interface WorktreeState {
   sourceCommit: string | null;
   dirtyFiles: string[];
+}
+
+interface AheadBehind {
+  localAhead: number;
+  upstreamAhead: number;
+}
+
+function parseCount(raw: string): number {
+  const value = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * 读取本地与上游分支的领先/落后提交数。
+ * 没有上游分支或 git 返回非 0 时返回 0/0（不视为错误）。
+ */
+async function readAheadBehind(
+  sourceDir: string,
+  run: RunProcess,
+  env: NodeJS.ProcessEnv,
+  fetchUpstream: boolean,
+): Promise<AheadBehind> {
+  const git = (args: string[]) => run("git", args, { cwd: sourceDir, env });
+  if (fetchUpstream) {
+    // 断网 / 超时都属于常见情况：fetch 失败优雅降级为当前已知状态。
+    // allow-silent: fetch 非 0 时继续用本地已有的 remote 引用统计。
+    await git(["fetch", "--quiet"]);
+  }
+  const counts = await git(["rev-list", "--left-right", "--count", "HEAD...@{u}"]);
+  if (counts.code !== 0) {
+    return { localAhead: 0, upstreamAhead: 0 };
+  }
+  const line = counts.tail.join(" ").trim();
+  // `git rev-list --left-right --count HEAD...@{u}` 输出 `<left>\t<right>`：
+  // 左侧是 HEAD 独有（本地领先），右侧是上游独有（上游领先）。
+  const [left, right] = line.split(/\s+/);
+  return { localAhead: parseCount(left ?? ""), upstreamAhead: parseCount(right ?? "") };
 }
 
 /** 读源码仓库当前的提交与脏文件列表（只跑 `rev-parse` + `status` 两条 git）。 */
@@ -635,6 +706,8 @@ export async function inspectSourceUpdate(
   const run = options.runProcess ?? defaultRunProcess;
   const runStatus = options.runStatus ?? null;
   const config = readSelfUpdateConfig(lunacRoot);
+  const defaultSourceDir = defaultCoreSourceDir(lunacRoot);
+  const pendingRestart = hasPendingRestartStaging(lunacRoot);
   const snapshot = emptySelfUpdateSnapshot({
     found: Boolean(sourceDir),
     sourceDir,
@@ -645,6 +718,8 @@ export async function inspectSourceUpdate(
     lastError: runStatus?.lastError ?? null,
     lastDeployedCommit: config.lastDeployedCommit,
     lastDeployedAt: config.lastDeployedAt,
+    defaultSourceDir,
+    pendingRestart,
   });
   if (!sourceDir) {
     return snapshot;
@@ -674,6 +749,13 @@ export async function inspectSourceUpdate(
   const deployedWorktree = Boolean(config.lastDeployedFingerprint) &&
     fingerprint === config.lastDeployedFingerprint;
   const hasUpdate = !deployedWorktree && !tiersAreEmpty(tiers) && (dirty || commitChanged);
+  const { localAhead, upstreamAhead } = await readAheadBehind(
+    sourceDir,
+    run,
+    env,
+    options.fetchUpstream === true,
+  );
+  const hasConflictRisk = (dirty || localAhead > 0) && upstreamAhead > 0;
   return {
     ...snapshot,
     sourceCommit,
@@ -681,8 +763,179 @@ export async function inspectSourceUpdate(
     hasUpdate,
     tiers,
     changedFiles,
+    pendingRestart: hasPendingRestartStaging(lunacRoot),
+    localAhead,
+    upstreamAhead,
+    hasConflictRisk,
     summary: describeSelfUpdateSnapshot({ sourceCommit, lastDeployedCommit: config.lastDeployedCommit, dirty, tiers, hasUpdate }),
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 源码拉取 / 上游同步与冲突治理                                               */
+/* -------------------------------------------------------------------------- */
+
+/** 上游仓库主源与镜像别名。 */
+export const UPSTREAM_REPO_PRIMARY = "https://github.com/LythrumMoon/Lunac.git";
+export const UPSTREAM_REPO_MIRROR =
+  "https://gh-proxy.com/https://github.com/LythrumMoon/Lunac.git";
+
+export interface DownloadSourceRepoOptions {
+  runProcess?: RunProcess;
+  env?: NodeJS.ProcessEnv;
+  onProgress?: (line: string) => void;
+}
+
+export interface DownloadSourceRepoResult {
+  ok: boolean;
+  sourceDir: string;
+  error?: string;
+}
+
+/** 拉取源码仓库到 `targetDir`（默认 `<lunacRoot>/core`），失败自动回退镜像。 */
+export async function downloadSourceRepo(
+  lunacRoot: string,
+  targetDir?: string | null,
+  options: DownloadSourceRepoOptions = {},
+): Promise<DownloadSourceRepoResult> {
+  const dest = targetDir?.trim() || defaultCoreSourceDir(lunacRoot);
+  if (isSourceRepo(dest)) {
+    writeSelfUpdateConfig(lunacRoot, { sourceDir: dest });
+    return { ok: true, sourceDir: dest };
+  }
+  const run = options.runProcess ?? defaultRunProcess;
+  const env = options.env ?? process.env;
+  const urls = [UPSTREAM_REPO_PRIMARY, UPSTREAM_REPO_MIRROR];
+  const errors: string[] = [];
+  for (const url of urls) {
+    const result = await run("git", ["clone", "--depth=1", url, dest], {
+      cwd: lunacRoot,
+      env,
+      onLine: options.onProgress,
+    });
+    if (result.code === 0 && isSourceRepo(dest)) {
+      writeSelfUpdateConfig(lunacRoot, { sourceDir: dest });
+      return { ok: true, sourceDir: dest };
+    }
+    const tail = result.tail.join(" ").trim();
+    errors.push(`${url} -> code=${result.code}${tail ? ` ${tail}` : ""}`);
+    // 清理半成品目录，便于镜像重试（不存在则忽略）。
+    try {
+      if (fs.existsSync(dest) && !isSourceRepo(dest)) {
+        fs.rmSync(dest, { recursive: true, force: true });
+      }
+    } catch (error) {
+      // allow-silent: 清理失败不阻塞镜像重试，最终错误由 errors 汇总返回。
+      void error;
+    }
+  }
+  return { ok: false, sourceDir: dest, error: `源码拉取失败：${errors.join(" | ")}` };
+}
+
+export type SyncSourceStrategy = "merge" | "local-only" | "reset-upstream";
+
+export interface SyncSourceOptions {
+  runProcess?: RunProcess;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface SyncSourceResult {
+  ok: boolean;
+  backupBranch?: string;
+  error?: string;
+}
+
+function backupBranchName(now: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `backup/local-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
+    now.getHours(),
+  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
+/**
+ * 按策略把本地源码仓库与上游同步：
+ * - `local-only`：不拉上游，直接成功；
+ * - `merge`：脏工作区自动 stash，`pull --rebase`，冲突时 abort 并恢复 stash，保留备份分支；
+ * - `reset-upstream`：备份后硬重置到上游（缺上游时回退 `origin/main`）。
+ */
+export async function syncSourceWithStrategy(
+  _lunacRoot: string,
+  sourceDir: string,
+  strategy: SyncSourceStrategy,
+  options: SyncSourceOptions = {},
+): Promise<SyncSourceResult> {
+  if (strategy === "local-only") {
+    return { ok: true };
+  }
+  const run = options.runProcess ?? defaultRunProcess;
+  const env = options.env ?? process.env;
+  const git = (args: string[]) => run("git", args, { cwd: sourceDir, env });
+
+  const { dirtyFiles } = await readWorktreeState(sourceDir, run, env);
+  const { localAhead } = await readAheadBehind(sourceDir, run, env, false);
+  let backupBranch: string | undefined;
+  if (dirtyFiles.length > 0 || localAhead > 0) {
+    backupBranch = backupBranchName(new Date());
+    const branch = await git(["branch", backupBranch]);
+    if (branch.code !== 0) {
+      return {
+        ok: false,
+        error: `创建备份分支失败：${branch.tail.join(" ").trim() || `code=${branch.code}`}`,
+      };
+    }
+  }
+
+  if (strategy === "reset-upstream") {
+    await git(["fetch", "--quiet"]);
+    const reset = await git(["reset", "--hard", "@{u}"]);
+    if (reset.code !== 0) {
+      const fallback = await git(["reset", "--hard", "origin/main"]);
+      if (fallback.code !== 0) {
+        return {
+          ok: false,
+          backupBranch,
+          error: `重置到上游失败：${fallback.tail.join(" ").trim() || `code=${fallback.code}`}`,
+        };
+      }
+    }
+    return { ok: true, backupBranch };
+  }
+
+  // strategy === "merge"
+  const stashed = dirtyFiles.length > 0;
+  if (stashed) {
+    const stash = await git(["stash", "push", "-u", "-m", "lunac-auto-sync"]);
+    if (stash.code !== 0) {
+      return {
+        ok: false,
+        backupBranch,
+        error: `暂存本地改动失败：${stash.tail.join(" ").trim() || `code=${stash.code}`}`,
+      };
+    }
+  }
+  const pull = await git(["pull", "--rebase"]);
+  if (pull.code !== 0) {
+    await git(["rebase", "--abort"]);
+    if (stashed) {
+      await git(["stash", "pop"]);
+    }
+    return {
+      ok: false,
+      backupBranch,
+      error: `与上游存在合并冲突，已自动中止并保留备份分支 ${backupBranch ?? "(无)"}`,
+    };
+  }
+  if (stashed) {
+    const pop = await git(["stash", "pop"]);
+    if (pop.code !== 0) {
+      return {
+        ok: false,
+        backupBranch,
+        error: `上游已同步，但恢复本地改动（stash pop）发生冲突，备份分支 ${backupBranch ?? "(无)"} 已保留`,
+      };
+    }
+  }
+  return { ok: true, backupBranch };
 }
 
 /* -------------------------------------------------------------------------- */
