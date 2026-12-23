@@ -2044,6 +2044,89 @@ export function jumpToQuotePassage(root: HTMLElement, excerpt: string): boolean 
   return true;
 }
 
+/** 精准段落跳转的短时高亮属性与时长（1.8s）。 */
+export const QUOTE_FLASH_ATTR = "data-quote-flash";
+const QUOTE_FLASH_MS = 1800;
+/** 锚点最多取前 24 个字符：够唯一，又不会被换行/省略号打散。 */
+const QUOTE_ANCHOR_MAX = 24;
+const QUOTE_BLOCK_TAGS = new Set([
+  "P",
+  "LI",
+  "PRE",
+  "BLOCKQUOTE",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "TR",
+  "DIV",
+]);
+
+/**
+ * Batch 2A：把引用原文精确定位到对话流里的那一个段落并滚到视口中央。
+ *
+ * 走 `createTreeWalker` 找文本节点，向上取最近的块级祖先（`p` / `li` / …），
+ * 用最近可滚动容器的 `scrollTop` 定位（**不用 `scrollIntoView`**：它会连带滚
+ * 外层容器，抖掉用户正在读的位置），再给该块挂 1.8s 的 `data-quote-flash`。
+ * 找不到或容器为空返回 `null`。
+ */
+export function scrollToQuoteInContainer(
+  container: HTMLElement | null,
+  quoteText: string,
+): HTMLElement | null {
+  if (!container) {
+    return null;
+  }
+  const anchor = (quoteText ?? "").replace(/\s+/g, " ").trim().slice(0, QUOTE_ANCHOR_MAX);
+  if (!anchor) {
+    return null;
+  }
+  const doc = container.ownerDocument ?? document;
+  const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let hit: HTMLElement | null = null;
+  let node = walker.nextNode();
+  while (node) {
+    const text = (node.textContent ?? "").replace(/\s+/g, " ");
+    if (text.includes(anchor)) {
+      let block: HTMLElement | null =
+        node.parentElement instanceof HTMLElement ? node.parentElement : null;
+      while (block && block !== container && !QUOTE_BLOCK_TAGS.has(block.tagName)) {
+        block = block.parentElement;
+      }
+      hit = block && block !== container ? block : (node.parentElement as HTMLElement | null);
+      break;
+    }
+    node = walker.nextNode();
+  }
+  if (!hit) {
+    return null;
+  }
+  const scroller = scrollHostOf(hit);
+  if (scroller) {
+    const containerRect = scroller.getBoundingClientRect();
+    const targetRect = hit.getBoundingClientRect();
+    const offsetInScroller = targetRect.top - containerRect.top + scroller.scrollTop;
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const desired = Math.max(
+      0,
+      Math.min(offsetInScroller - scroller.clientHeight / 2, maxTop),
+    );
+    if (typeof scroller.scrollTo === "function") {
+      scroller.scrollTo({ top: desired, behavior: "smooth" });
+    } else {
+      scroller.scrollTop = desired;
+    }
+  }
+  const flashTarget = hit;
+  flashTarget.setAttribute(QUOTE_FLASH_ATTR, "true");
+  window.setTimeout(() => {
+    flashTarget.removeAttribute(QUOTE_FLASH_ATTR);
+  }, QUOTE_FLASH_MS);
+  return flashTarget;
+}
+
 export interface SelectionCapsuleProps {
   excerpt: string;
   rect: { top: number; left: number; width: number };

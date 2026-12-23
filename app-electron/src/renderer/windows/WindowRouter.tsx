@@ -40,6 +40,7 @@ import {
   eventHasToolUse,
   legacyTextDelta,
   mergeChatActions,
+  scrollToQuoteInContainer,
   setChatTodoSink,
   TurnHistoryActionsContext,
   type CardTarget,
@@ -61,6 +62,8 @@ import {
   attachmentsFromPaths,
   coreModeFromToolProfile,
   coreSwitchNotice as coreSwitchNoticeText,
+  inlineReferenceToken,
+  insertInlineReferenceAtCaret,
   parseThinkingEffort,
   thinkingEffortForModel,
   contextUsagePercent,
@@ -453,6 +456,11 @@ function ChatHost() {
   const turnsBySessionRef = useRef(turnsBySession);
   turnsBySessionRef.current = turnsBySession;
   const sideControllerRef = useRef<SideChatController | null>(null);
+  /**
+   * Batch 2A：`side` 槽当前绑定的 `${sideSessionId}|${model}`。槽是长驻进程，
+   * 换线程或换模型时不先 `agentStop` 再 `agentStart`，旧上下文与旧模型会留下来。
+   */
+  const sideBoundKeyRef = useRef("");
   if (sideControllerRef.current === null) {
     sideControllerRef.current = new SideChatController({
       contextSnapshot: () => ({
@@ -3291,14 +3299,19 @@ function ChatHost() {
       if (!client) {
         return false;
       }
-      // 侧对话是主对话的旁支：绑定当前会话 id，让 daemon 把 `side` 槽挂到同一个
-      // 会话上（`side` 不写入 chat.db，历史/记忆管线由主会话承载）。勾选「同步主
-      // 上下文」时，把主对话最近的内容作为引用注记随本轮提问带上。
-      const sessionId = activeSessionIdRef.current;
+      // 侧对话是主对话的旁支，但**上下文必须隔离**：绝不复用主会话的
+      // `activeSessionId` 绑定 `side` 槽，每个侧对话线程各自一个
+      // `side-<线程 id>`，否则切线程会把上一条线程的历史串进来。
+      const sideSessionId = meta?.sessionId ? `side-${meta.sessionId}` : "side-default";
       const note = sideController.isSyncEnabled() ? mainNoteRef.current() : "";
-      // Batch 13：侧对话选中的模型与附件以纯文本注记随本轮提问带给 `side` 槽，
-      // payload 形状（`line` / `sessionId`）保持不变。
-      const modelNote = meta?.modelId ? `[侧对话模型] ${meta.modelId}` : "";
+      // 侧对话自己选中的模型走真实协议字段（对齐主对话传参），不再往正文里
+      // 硬塞 `[侧对话模型]` 注记。
+      const sideModel =
+        (meta?.modelId
+          ? models.find(
+              (m) => m.id === meta.modelId || m.model === meta.modelId || m.name === meta.modelId,
+            )
+          : undefined) ?? activeModelProfile;
       const attachmentNote =
         meta?.attachments && meta.attachments.length > 0
           ? `[附件] ${meta.attachments
@@ -3306,7 +3319,7 @@ function ChatHost() {
               .filter(Boolean)
               .join("、")}`
           : "";
-      const notes = [note, modelNote, attachmentNote].filter(Boolean).join("\n");
+      const notes = [note, attachmentNote].filter(Boolean).join("\n");
       const line = JSON.stringify({
         type: "user",
         message: {
@@ -3315,18 +3328,36 @@ function ChatHost() {
         },
       });
       sideController.syncContextNow();
-      client
-        .agentStart("side", sessionId ? { sessionId } : undefined)
-        .catch(() => {})
-        .finally(() => {
-          client
-            .agentSend("side", sessionId ? { line, sessionId } : { line })
-            .catch(() => sideController.finish("（侧对话发送失败）"));
-        });
+      // 换线程或换模型时必须先停掉旧绑定：`side` 槽是长驻进程，不先停它会
+      // 继续用上一条线程的历史与上一个模型作答。
+      const sideKey = `${sideSessionId}|${sideModel?.model ?? ""}`;
+      const boundKey = sideBoundKeyRef.current;
+      const rebind = boundKey !== "" && boundKey !== sideKey;
+      // `cwd` / `model` / `provider` 与主对话 `/start` 同一套参数；共享类型还没
+      // 声明这三个可选字段，这里按 wire 形状透传。
+      const startPayload = {
+        sessionId: sideSessionId,
+        ...(workspacePath ? { cwd: workspacePath } : {}),
+        ...(sideModel ? { model: sideModel.model, provider: sideModel.provider } : {}),
+      } as unknown as AgentSendRequest;
+      const fail = (error: unknown) => {
+        const message =
+          error instanceof Error ? error.message : String(error ?? "未知错误");
+        sideController.finish(`（侧对话发送失败：${message}）`);
+      };
+      void (async () => {
+        if (rebind) {
+          // allow-silent: 旧槽可能本来就没在运行，停止失败不该拦住新的一轮。
+          await client.agentStop("side").catch(() => {});
+        }
+        await client.agentStart("side", startPayload);
+        sideBoundKeyRef.current = sideKey;
+        await client.agentSend("side", { line, sessionId: sideSessionId });
+      })().catch(fail);
       return true;
     });
     return () => sideController.setSender(null);
-  }, [client, sideController]);
+  }, [client, sideController, models, activeModelProfile, workspacePath]);
 
   useEffect(() => {
     if (!sideChatOpen || !handshake || typeof WebSocket === "undefined") {
@@ -3521,15 +3552,43 @@ function ChatHost() {
               controller: sideController,
               onStop: () => client?.agentStop("side").catch(() => {}),
               onSync: () => sideController.syncContextNow(),
-              onQuoteToMain: (text) =>
-                setValue((current) => (current ? `${current}\n${text}` : text)),
+              // Batch 2A：侧对话的引用不再以纯文本塞进主输入框，而是和主对话
+              // 划词引用同款的蓝色内联引用胶囊（`[[ref]]…[[/ref]]`），只清理掉
+              // `侧对话引用：\n> ` 前缀，直接存干净的原文。
+              onQuoteToMain: (text) => {
+                const excerpt = (text ?? "")
+                  .replace(/^\s*侧对话引用：\s*/, "")
+                  .split("\n")
+                  .map((line) => line.replace(/^\s*>\s?/, ""))
+                  .join("\n")
+                  .trim();
+                if (!excerpt) {
+                  return;
+                }
+                const token = inlineReferenceToken(excerpt);
+                setValue((current) =>
+                  current.includes(token)
+                    ? current
+                    : insertInlineReferenceAtCaret(current, token),
+                );
+              },
               // Batch 13：侧对话自己选模型、自己带来源会话；模型列表与主对话同源，
               // 但切换只写进侧对话自己的 `modelId`，绝不动主对话模型。
               models: models.map((model) => ({ id: model.id, name: model.name })),
               defaultModelId: activeModelId,
               sourceSessionId: activeSessionId,
               sourceSessionTitle: activeSessionTitle,
-              onJumpToSource: (id: string) => selectSession(id),
+              onJumpToSource: (id: string, quoteText?: string) => {
+                selectSession(id);
+                if (!quoteText) {
+                  return;
+                }
+                // Batch 2A：切完会话后等一帧，等新对话流渲染出来再定位那一段。
+                requestAnimationFrame(() => {
+                  const streamEl = document.querySelector<HTMLElement>(".lunac-chat-stream");
+                  scrollToQuoteInContainer(streamEl, quoteText);
+                });
+              },
               // 侧对话的「用量」面板走与主对话同一条出口：AI 设置 → 用量与成本。
               onOpenUsageSettings: () => {
                 setAiSettingsTab("cost");

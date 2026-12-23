@@ -37,6 +37,7 @@ import {
   inferCardTarget,
   isPathInsideWorkspace,
   jumpToQuotePassage,
+  scrollToQuoteInContainer,
   mergeChatActions,
   mergeTurnAttachments,
   readLocalImagePreview,
@@ -1639,5 +1640,69 @@ describe("批次 3 / Quote-1 引用跳转定位", () => {
   it("空白原文直接返回 false", () => {
     const { inner } = mountStream();
     expect(jumpToQuotePassage(inner, "   ")).toBe(false);
+  });
+});
+
+describe("批次 2A / 引用精准段落跳转", () => {
+  const mountScroller = () => {
+    const scroller = document.createElement("div");
+    scroller.style.overflowY = "auto";
+    Object.defineProperty(scroller, "clientHeight", { value: 200, configurable: true });
+    Object.defineProperty(scroller, "scrollHeight", { value: 1000, configurable: true });
+    scroller.scrollTo = vi.fn();
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 200, left: 0, right: 400, width: 400, height: 200, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    return scroller;
+  };
+
+  it("命中 <p> 段落：挂 data-quote-flash 并只滚容器不带 scrollIntoView", () => {
+    vi.useFakeTimers();
+    const scroller = mountScroller();
+    const paragraph = document.createElement("p");
+    paragraph.textContent = "同步层的冲突要按来源优先级解，否则后写入的会静默覆盖";
+    paragraph.getBoundingClientRect = () =>
+      ({ top: 300, bottom: 320, left: 0, right: 100, width: 100, height: 20, x: 0, y: 300, toJSON: () => ({}) }) as DOMRect;
+    scroller.appendChild(paragraph);
+
+    const hit = scrollToQuoteInContainer(scroller, "同步层的冲突要按来源优先级解");
+
+    expect(hit).toBe(paragraph);
+    expect(paragraph.getAttribute("data-quote-flash")).toBe("true");
+    expect(scroller.scrollTo).toHaveBeenCalledWith({
+      top: 300 - 200 / 2,
+      behavior: "smooth",
+    });
+    vi.advanceTimersByTime(1800);
+    expect(paragraph.getAttribute("data-quote-flash")).toBeNull();
+  });
+
+  it("命中 <li> 列表项：向上锁到块级祖先而不是文本节点", () => {
+    const scroller = mountScroller();
+    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    item.textContent = "第三条：把侧对话绑定到自己的 side-<id> 槽";
+    item.getBoundingClientRect = () =>
+      ({ top: 500, bottom: 520, left: 0, right: 100, width: 100, height: 20, x: 0, y: 500, toJSON: () => ({}) }) as DOMRect;
+    list.appendChild(item);
+    scroller.appendChild(list);
+
+    const hit = scrollToQuoteInContainer(
+      scroller,
+      "第三条：把侧对话绑定到自己的 side-<id> 槽",
+    );
+
+    expect(hit).toBe(item);
+    expect(item.getAttribute("data-quote-flash")).toBe("true");
+    expect(scroller.scrollTo).toHaveBeenCalledWith({
+      top: 500 - 200 / 2,
+      behavior: "smooth",
+    });
+  });
+
+  it("容器为空或找不到原文时返回 null", () => {
+    const scroller = mountScroller();
+    expect(scrollToQuoteInContainer(null, "任意原文")).toBeNull();
+    expect(scrollToQuoteInContainer(scroller, "对话流里根本不存在的段落")).toBeNull();
+    expect(scroller.scrollTo).not.toHaveBeenCalled();
   });
 });
