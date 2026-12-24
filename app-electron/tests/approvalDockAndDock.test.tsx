@@ -146,6 +146,37 @@ describe("ApprovalDock", () => {
     const { container } = render(<ApprovalDock requests={[]} />);
     expect(container.firstChild).toBeNull();
   });
+
+  it("offers allow once / allow this directory for session / deny on outside-workspace requests", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ApprovalDock
+        onSubmit={onSubmit}
+        requests={[
+          {
+            id: "out-1",
+            kind: "tool",
+            title: "请求执行 Edit",
+            command: "D:\\outside\\file.txt",
+            outsideWorkspace: true,
+          },
+        ]}
+      />,
+    );
+    const card = document.querySelector(".lunac-approval") as HTMLElement;
+    expect(card.getAttribute("data-outside-workspace")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "允许一次" }));
+    expect(onSubmit).toHaveBeenLastCalledWith("out-1", "allow");
+
+    fireEvent.click(screen.getByRole("button", { name: "本次会话允许该目录" }));
+    expect(onSubmit).toHaveBeenLastCalledWith("out-1", "allow", {
+      sessionAllowOutsideWorkspace: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
+    expect(onSubmit).toHaveBeenLastCalledWith("out-1", "deny");
+  });
 });
 
 describe("ApprovalDock multi-page approvals", () => {

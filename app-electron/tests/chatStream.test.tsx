@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   act,
   cleanup,
@@ -20,6 +22,8 @@ import {
   InlineTodoCard,
   QUOTE_JUMP_HIGHLIGHT_CLASS,
   TodoBar,
+  USER_MESSAGE_MAX_LINES,
+  UserMessageText,
   actionsFromAgentEvent,
   agentEventPatch,
   answeredPreview,
@@ -168,6 +172,47 @@ describe("ChatStream", () => {
 
   it("keeps the answer bubble for a turn without an error", () => {
     expect(answerSuppressedByError("getaddrinfo ENOTFOUND", undefined)).toBe(false);
+  });
+
+  it("never suppresses a valid answer for non-fatal tool errors", () => {
+    const toolError = {
+      category: "tool" as const,
+      title: "工具执行/权限/路径异常",
+      explanation: "某个工具没能完成",
+      suggestion: "继续修复",
+      technical: "Bash failed: exit code 1",
+    };
+    expect(answerSuppressedByError("已完成修改并通过测试", toolError)).toBe(false);
+
+    const turn: ChatTurn = {
+      id: "tool-soft",
+      revision: 1,
+      user: "修一下编译错误",
+      answer: "已修复并重新运行测试。",
+      completed: true,
+      error: toolError,
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    const article = document.querySelector(".lunac-chat-turn") as HTMLElement;
+    expect(article.querySelector(".lunac-chat-turn__answer")?.textContent).toContain(
+      "已修复并重新运行测试",
+    );
+    expect(article.querySelector("[data-testid='chat-error-card']")).toBeNull();
+  });
+
+  it("marks a failed result fatal only for system-level errors", () => {
+    const toolFailed = agentEventPatch({
+      type: "result",
+      subtype: "error_during_execution",
+      result: "Bash failed: exit code 1",
+    });
+    expect(toolFailed?.failed).toBe(false);
+    const networkFailed = agentEventPatch({
+      type: "result",
+      subtype: "error_during_execution",
+      result: "getaddrinfo ENOTFOUND api.example.com",
+    });
+    expect(networkFailed?.failed).toBe(true);
   });
 
   it("centers a 1400px reading column and renders the completed footer", () => {
@@ -761,6 +806,22 @@ describe("core-agent stream-json parsing", () => {
     });
     expect(tool).toMatchObject({ id: "req-1", kind: "tool", dangerous: true });
     expect(tool && tool.kind === "tool" ? tool.command : undefined).toBe("rm -rf build");
+
+    const outside = approvalRequestFromControl({
+      type: "control_request",
+      request_id: "req-outside",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Edit",
+        input: { file_path: "D:\\outside\\file.txt" },
+        outside_workspace: true,
+      },
+    });
+    expect(outside).toMatchObject({
+      id: "req-outside",
+      kind: "tool",
+      outsideWorkspace: true,
+    });
 
     const question = approvalRequestFromControl({
       type: "control_request",
@@ -1704,5 +1765,92 @@ describe("批次 2A / 引用精准段落跳转", () => {
     expect(scrollToQuoteInContainer(null, "任意原文")).toBeNull();
     expect(scrollToQuoteInContainer(scroller, "对话流里根本不存在的段落")).toBeNull();
     expect(scroller.scrollTo).not.toHaveBeenCalled();
+  });
+});
+
+describe("用户消息气泡超过 6 行折叠 / 展开", () => {
+  const css = (() => {
+    const stylesDir = resolve(__dirname, "../src/renderer/styles");
+    const entry = readFileSync(resolve(stylesDir, "tokens.css"), "utf8");
+    return entry.replace(/@import\s+"([^"]+)";/g, (_match, rel: string) =>
+      readFileSync(resolve(stylesDir, rel), "utf8"),
+    );
+  })();
+
+  it("CSS 用 6 行截断并省略，切换按钮只走主题变量且无硬编码颜色", () => {
+    expect(USER_MESSAGE_MAX_LINES).toBe(6);
+    const clamped = css.match(/\.lunac-chat-turn__user-text--clamped\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(clamped).toContain("-webkit-line-clamp: 6");
+    expect(clamped).toContain("overflow: hidden");
+    const toggle = css.match(/\.lunac-chat-turn__user-toggle\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(toggle).toContain("var(--lunac-accent)");
+    expect(toggle).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(toggle).not.toContain("::-webkit-scrollbar");
+  });
+
+  it("≤6 行短消息不折叠、不显示切换按钮", () => {
+    const short = Array.from({ length: 6 }, (_, i) => `第 ${i + 1} 行`).join("\n");
+    render(<UserMessageText text={short} />);
+    const body = screen.getByTestId("user-message-text");
+    expect(body.className).not.toContain("lunac-chat-turn__user-text--clamped");
+    expect(screen.queryByTestId("user-message-toggle")).toBeNull();
+    expect(body.textContent).toContain("第 6 行");
+  });
+
+  it("超过 6 行默认 6 行截断省略，点「展开全部」展开全部，点「收起」恢复折叠", () => {
+    const long = Array.from({ length: 9 }, (_, i) => `第 ${i + 1} 行`).join("\n");
+    render(<UserMessageText text={long} />);
+    const content = document.querySelector(".lunac-chat-turn__user-content") as HTMLElement;
+    const body = screen.getByTestId("user-message-text");
+    const toggle = screen.getByTestId("user-message-toggle") as HTMLButtonElement;
+
+    expect(content.getAttribute("data-collapsible")).toBe("true");
+    expect(content.getAttribute("data-expanded")).toBe("false");
+    expect(body.className).toContain("lunac-chat-turn__user-text--clamped");
+    expect(toggle.textContent).toContain("展开全部");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.querySelector("svg path")).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(content.getAttribute("data-expanded")).toBe("true");
+    expect(body.className).not.toContain("lunac-chat-turn__user-text--clamped");
+    expect(toggle.textContent).toContain("收起");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(body.textContent).toContain("第 9 行");
+
+    fireEvent.click(toggle);
+    expect(content.getAttribute("data-collapsible")).toBe("true");
+    expect(content.getAttribute("data-expanded")).toBe("false");
+    expect(body.className).toContain("lunac-chat-turn__user-text--clamped");
+    expect(toggle.textContent).toContain("展开全部");
+  });
+
+  it("单行长文本渲染高度超过 6 行时也会进入折叠态", () => {
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({
+        top: 0,
+        left: 0,
+        right: 400,
+        bottom: 180,
+        width: 400,
+        height: 180,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect);
+    const styleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockReturnValue({ lineHeight: "20px", fontSize: "13px" } as CSSStyleDeclaration);
+    try {
+      render(<UserMessageText text={"很长的单行内容".repeat(200)} />);
+      expect(screen.getByTestId("user-message-text").className).toContain(
+        "lunac-chat-turn__user-text--clamped",
+      );
+      expect(screen.getByTestId("user-message-toggle").textContent).toContain("展开全部");
+    } finally {
+      rectSpy.mockRestore();
+      styleSpy.mockRestore();
+    }
   });
 });

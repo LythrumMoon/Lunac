@@ -1,11 +1,16 @@
 /**
  * Turns raw agent / transport failures into short, user-facing cards.
  *
+ * Only system-level fatal failures (`network` / `model` / `process`, plus an
+ * unknown terminal failure) may render a ChatErrorCard. Tool execution errors
+ * (`tool`) are recoverable model-facing errors: they stay in the timeline and
+ * must never be written to `turn.error` or flip the turn to `执行出错`.
+ *
  * The raw text (stderr, HTTP bodies, command lines) is never thrown away: it is
  * kept in `technical` and only shown inside the expandable "技术详情" fold.
  */
 
-export type ChatErrorCategory = "network" | "model" | "tool" | "unknown";
+export type ChatErrorCategory = "network" | "model" | "process" | "tool" | "unknown";
 
 export interface ClassifiedChatError {
   category: ChatErrorCategory;
@@ -25,6 +30,71 @@ interface Rule {
 }
 
 const RULES: readonly Rule[] = [
+  {
+    category: "model",
+    needles: [
+      "401",
+      "403",
+      "429",
+      "unauthorized",
+      "invalid api key",
+      "invalid_api_key",
+      "authentication",
+      "鉴权",
+      "api key",
+      "quota",
+      "rate limit",
+      "限流",
+      "额度",
+      "余额",
+      "overloaded",
+      "529",
+      "model not found",
+    ],
+  },
+  {
+    category: "process",
+    needles: [
+      "agent process exited",
+      "process exited unexpectedly",
+      "process crashed",
+      "agent crashed",
+      "process panic",
+      "panicked",
+      "panic",
+      "fatal error",
+      "segmentation fault",
+      "stack overflow",
+      "进程崩溃",
+      "进程异常退出",
+      "进程退出",
+    ],
+  },
+  {
+    category: "tool",
+    needles: [
+      "bash",
+      "powershell",
+      "cmd /c",
+      "tool",
+      "工具",
+      "permission denied",
+      "eacces",
+      "access denied",
+      "权限",
+      "enoent",
+      "no such file",
+      "file not found",
+      "path not found",
+      "路径",
+      "文件不存在",
+      "command failed",
+      "command timed out",
+      "exit code",
+      "stderr",
+      "user denied",
+    ],
+  },
   {
     category: "network",
     needles: [
@@ -51,47 +121,6 @@ const RULES: readonly Rule[] = [
       "无法连接",
     ],
   },
-  {
-    category: "model",
-    needles: [
-      "401",
-      "403",
-      "429",
-      "unauthorized",
-      "invalid api key",
-      "invalid_api_key",
-      "authentication",
-      "鉴权",
-      "api key",
-      "quota",
-      "rate limit",
-      "限流",
-      "额度",
-      "余额",
-      "overloaded",
-      "529",
-      "model not found",
-    ],
-  },
-  {
-    category: "tool",
-    needles: [
-      "tool",
-      "工具",
-      "permission denied",
-      "eacces",
-      "access denied",
-      "权限",
-      "enoent",
-      "no such file",
-      "not found",
-      "路径",
-      "文件不存在",
-      "command failed",
-      "exit code",
-      "stderr",
-    ],
-  },
 ];
 
 const COPY: Record<
@@ -108,10 +137,15 @@ const COPY: Record<
     explanation: "模型服务拒绝了这次请求，可能是密钥失效、额度用尽或请求过于频繁。",
     suggestion: "到 AI 设置里确认密钥与模型，稍等片刻再试，或切换到其它已保存的模型。",
   },
+  process: {
+    title: "Agent 进程异常",
+    explanation: "负责执行本次任务的 Agent 进程意外退出或崩溃，当前回合没有正常完成。",
+    suggestion: "直接点击重试重新启动本轮；若反复出现，请展开技术详情并反馈给维护者。",
+  },
   tool: {
     title: "工具执行/权限/路径异常",
-    explanation: "某个工具没能完成，可能是权限不足、路径不存在或命令本身失败。",
-    suggestion: "展开技术详情查看具体命令与输出，确认路径和权限后重试。",
+    explanation: "某个工具没能完成，可能是权限不足、路径不存在或命令本身失败；模型可以自行调整。",
+    suggestion: "这类错误会回到模型继续修复；如持续失败可直接补充指示。",
   },
 };
 
@@ -131,6 +165,21 @@ export function classifyChatError(raw: string): ClassifiedChatError {
     }
   }
   return { category: "unknown", ...UNKNOWN, technical };
+}
+
+/**
+ * Whether a category is a system-fatal failure that deserves the retry card.
+ * Tool failures stay inside the timeline and are never fatal here.
+ */
+export function isFatalChatErrorCategory(category: ChatErrorCategory): boolean {
+  return category === "network" || category === "model" || category === "process" || category === "unknown";
+}
+
+/** Whether a classified error may render ChatErrorCard / mark terminalReason error. */
+export function isFatalChatError(
+  error: Pick<ClassifiedChatError, "category"> | null | undefined,
+): boolean {
+  return Boolean(error && isFatalChatErrorCategory(error.category));
 }
 
 /** One-line label for compact badges / advisories. */

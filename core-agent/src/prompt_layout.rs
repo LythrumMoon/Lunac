@@ -679,7 +679,7 @@ mod tests {
             .copied()
             .fold(f64::INFINITY, f64::min);
         let avg = per_turn_ratios[1..].iter().sum::<f64>() / (per_turn_ratios.len() - 1) as f64;
-        println!(
+        crate::olog!(
             "M8 prefix-gate: drift={} min_cache_hit_ratio={min:.4} avg_cache_hit_ratio={avg:.4}",
             metrics.prefix_drift_detected
         );
@@ -743,7 +743,7 @@ mod tests {
         let metrics = tracker.metrics();
         assert_eq!(metrics.tool_output_spilled_count, 1);
         assert!(metrics.context_bytes_saved_ratio >= 0.70);
-        println!(
+        crate::olog!(
             "M8 spill-gate: lines={} bytes={} summary_bytes={} saved_ratio={:.4}",
             outcome.total_lines,
             outcome.total_bytes,

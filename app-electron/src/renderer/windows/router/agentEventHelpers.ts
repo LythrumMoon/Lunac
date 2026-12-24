@@ -86,13 +86,62 @@ export function terminalReasonFromAgentEvent(
   ) {
     return "exited";
   }
-  if (type === "error" || hasError) {
-    return "error";
-  }
-  if (subtype && subtype !== "success" && subtype !== "paused" && subtype !== "interrupted") {
+  // Only a system-fatal failure (classified by errorClassification) may mark
+  // the turn as `error`; tool errors and soft nudges stay non-fatal.
+  if (hasError) {
     return "error";
   }
   return "completed";
+}
+
+/** System frames that are soft guidance and must render inside the timeline. */
+const SOFT_NUDGE_SUBTYPES: ReadonlySet<string> = new Set([
+  "same_error_loop",
+  "tool_fail_circuit",
+  "tool_fail_handback",
+  "stall_guard_soft_nudge",
+  "stall_guard_soft_reminder",
+  "no_progress_drift",
+  "no_edit_drift",
+  "no_edit_converge",
+  "ext_dep_probe_drift",
+  "ext_dep_probe_handback",
+  "stuck_detected",
+  "intent_converge",
+]);
+
+/**
+ * Human-readable note for a soft agent nudge/system side-note. Returns null
+ * for every other frame. Callers append it as a collapsed timeline step_note,
+ * never as `turn.error` and never as a ChatErrorCard.
+ */
+export function softNudgeNoteFromAgentEvent(event: Record<string, unknown>): string | null {
+  if (event.type !== "system") {
+    return null;
+  }
+  const subtype = typeof event.subtype === "string" ? event.subtype : "";
+  if (!SOFT_NUDGE_SUBTYPES.has(subtype)) {
+    return null;
+  }
+  for (const key of ["hint", "message", "text", "note"]) {
+    const value = event[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  const rounds = typeof event.rounds === "number" ? `（第 ${event.rounds} 轮）` : "";
+  switch (subtype) {
+    case "same_error_loop":
+    case "stall_guard_soft_nudge":
+      return `连续遇到相同报错，已提示模型暂停盲目重试并检查报错上下文${rounds}`;
+    case "tool_fail_circuit":
+    case "tool_fail_handback":
+      return `同一工具连续失败，已提示模型换方法或总结卡点${rounds}`;
+    case "stall_guard_soft_reminder":
+      return `连续只读多轮，已提示模型收束探索${rounds}`;
+    default:
+      return `已注入软提示${rounds}`;
+  }
 }
 
 /** True when the value carries a `stop_reason` of `end_turn`. */

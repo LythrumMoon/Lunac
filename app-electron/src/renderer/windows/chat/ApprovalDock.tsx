@@ -27,6 +27,8 @@ export interface ToolApproval {
   dangerous?: boolean;
   /** R4 AskAlways: even the automatic approval mode must show this card. */
   forceUserConfirmation?: boolean;
+  /** R4 outside-workspace request: show allow-once / session-grant / deny actions. */
+  outsideWorkspace?: boolean;
   /** Slot that produced the request; auto-approval must answer the right slot. */
   slot?: string;
 }
@@ -178,6 +180,7 @@ function ToolCard({
       data-kind="tool"
       data-request-id={request.id}
       data-dangerous={request.dangerous ? "true" : "false"}
+      data-outside-workspace={request.outsideWorkspace ? "true" : "false"}
       data-paginated={page ? "true" : "false"}
     >
       <div className="lunac-approval__bar">
@@ -237,31 +240,63 @@ function ToolCard({
         <p className="lunac-approval__description">{request.description}</p>
       ) : null}
       <div className="lunac-approval__actions">
-        <button
-          type="button"
-          className="lunac-approval__deny"
-          onClick={() => onSubmit?.(request.id, "deny")}
-        >
-          {page ? "单个拒绝" : "拒绝"}
-        </button>
-        <button
-          type="button"
-          className="lunac-approval__allow"
-          onClick={() => onSubmit?.(request.id, "allow")}
-        >
-          {page ? "单个允许" : "允许"}
-        </button>
-        <button
-          type="button"
-          className="lunac-approval__always"
-          onClick={() =>
-            onAllowAlways
-              ? onAllowAlways(request.id)
-              : onSubmit?.(request.id, "allow", { alwaysAllow: true })
-          }
-        >
-          单个不再提醒
-        </button>
+        {request.outsideWorkspace ? (
+          <>
+            <button
+              type="button"
+              className="lunac-approval__allow"
+              onClick={() => onSubmit?.(request.id, "allow")}
+            >
+              允许一次
+            </button>
+            <button
+              type="button"
+              className="lunac-approval__always"
+              onClick={() =>
+                onSubmit?.(request.id, "allow", {
+                  sessionAllowOutsideWorkspace: true,
+                })
+              }
+            >
+              本次会话允许该目录
+            </button>
+            <button
+              type="button"
+              className="lunac-approval__deny"
+              onClick={() => onSubmit?.(request.id, "deny")}
+            >
+              拒绝
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="lunac-approval__deny"
+              onClick={() => onSubmit?.(request.id, "deny")}
+            >
+              {page ? "单个拒绝" : "拒绝"}
+            </button>
+            <button
+              type="button"
+              className="lunac-approval__allow"
+              onClick={() => onSubmit?.(request.id, "allow")}
+            >
+              {page ? "单个允许" : "允许"}
+            </button>
+            <button
+              type="button"
+              className="lunac-approval__always"
+              onClick={() =>
+                onAllowAlways
+                  ? onAllowAlways(request.id)
+                  : onSubmit?.(request.id, "allow", { alwaysAllow: true })
+              }
+            >
+              单个不再提醒
+            </button>
+          </>
+        )}
         <StopButton onStop={onStop} running={running} />
       </div>
     </section>

@@ -13,6 +13,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,7 +31,7 @@ import {
   restoreInlineReferences,
   type CoreModeEffective,
 } from "./ChatInputCard";
-import type { ClassifiedChatError } from "./errorClassification";
+import { isFatalChatError, type ClassifiedChatError } from "./errorClassification";
 import { type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
 import type { TurnUsage } from "./usageTelemetry";
@@ -599,6 +600,9 @@ export interface ChatErrorCardProps {
  */
 export function ChatErrorCard({ error, onRetry }: ChatErrorCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  if (!isFatalChatError(error)) {
+    return null;
+  }
   return (
     <div className="lunac-chat-error" data-testid="chat-error-card" data-category={error.category}>
       <div className="lunac-chat-error__head">
@@ -1924,12 +1928,68 @@ export function ChatTimeline({
  * 批次 1：用户消息气泡里的行内引用胶囊。引用段落按位置内嵌，左侧带引用
  * 类型 icon，悬浮在上方弹出暗色圆角气泡显示完整原文。
  */
+/** 用户消息气泡默认最多展示的行数；超过后折叠并显示「展开全部 / 收起」。 */
+export const USER_MESSAGE_MAX_LINES = 6;
+
+const USER_MESSAGE_TOGGLE_CHEVRON = (
+  <svg
+    className="lunac-chat-turn__user-toggle-chevron"
+    width="12"
+    height="12"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M6 9l6 6 6-6" />
+  </svg>
+);
+
+/** 显式换行是否已超过 6 行（渲染前即可判定的快速路径）。 */
+function explicitLineCount(text: string): number {
+  return text.split(/\r\n|\r|\n/).length;
+}
+
 export function UserMessageText({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  // 记录「按当前文本量过的高度是否超 6 行」；text 变化时旧测量自动失效，
+  // 先以未截断态渲染再在 layout effect 里测量真实行高。
+  const [measured, setMeasured] = useState<{ text: string; overflow: boolean }>({
+    text: "",
+    overflow: false,
+  });
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const explicitOverflow = explicitLineCount(text) > USER_MESSAGE_MAX_LINES;
+  const measuredOverflow = measured.text === text && measured.overflow;
+  const collapsible = explicitOverflow || measuredOverflow;
+
+  useLayoutEffect(() => {
+    if (explicitOverflow) {
+      return;
+    }
+    const node = bodyRef.current;
+    if (!node) {
+      return;
+    }
+    const height = node.getBoundingClientRect?.().height ?? 0;
+    if (!(height > 0)) {
+      return;
+    }
+    const style = window.getComputedStyle(node);
+    const lineHeight =
+      Number.parseFloat(style.lineHeight) ||
+      (Number.parseFloat(style.fontSize) || 13) * 1.45;
+    if (lineHeight > 0 && height > lineHeight * USER_MESSAGE_MAX_LINES + 1) {
+      setMeasured({ text, overflow: true });
+    }
+  }, [text, explicitOverflow]);
+
   const segments = splitInlineReferences(text);
-  if (!segments.some((segment) => segment.kind === "ref")) {
-    return <>{text}</>;
-  }
-  return (
+  const hasRefs = segments.some((segment) => segment.kind === "ref");
+  const body = hasRefs ? (
     <>
       {segments.map((segment, index) =>
         segment.kind === "text" ? (
@@ -1956,6 +2016,40 @@ export function UserMessageText({ text }: { text: string }) {
         ),
       )}
     </>
+  ) : (
+    <>{text}</>
+  );
+
+  return (
+    <div
+      className="lunac-chat-turn__user-content"
+      data-collapsible={collapsible ? "true" : "false"}
+      data-expanded={expanded ? "true" : "false"}
+    >
+      <div
+        ref={bodyRef}
+        className={
+          collapsible && !expanded
+            ? "lunac-chat-turn__user-text lunac-chat-turn__user-text--clamped"
+            : "lunac-chat-turn__user-text"
+        }
+        data-testid="user-message-text"
+      >
+        {body}
+      </div>
+      {collapsible ? (
+        <button
+          type="button"
+          className="lunac-chat-turn__user-toggle"
+          aria-expanded={expanded}
+          data-testid="user-message-toggle"
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <span>{expanded ? "收起" : "展开全部"}</span>
+          {USER_MESSAGE_TOGGLE_CHEVRON}
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -2714,9 +2808,11 @@ function TurnView({
     !turn.answer.trim() &&
     !(turn.actions?.length) &&
     !(turn.thinking ?? "").trim();
-  // The answer bubble is suppressed when it would only repeat the failure card:
-  // an empty body, or a body that IS the technical / explanation text.
-  const showAnswer = !answerSuppressedByError(answer, turn.error);
+  // Only system-fatal errors render a retry card; recoverable tool errors stay
+  // in the timeline and never suppress a valid assistant reply.
+  const fatalError =
+    turn.error && isFatalChatError(turn.error) ? turn.error : undefined;
+  const showAnswer = !answerSuppressedByError(answer, fatalError);
 
   return (
     <article
@@ -2757,7 +2853,7 @@ function TurnView({
         <ChatTimeline
           steps={timelineSteps}
           running={!turn.completed}
-          terminalReason={turn.terminalReason ?? (turn.error ? "error" : undefined)}
+          terminalReason={turn.terminalReason ?? (fatalError ? "error" : undefined)}
           durationMs={turn.durationMs ?? turn.elapsedMs}
           collapsible
           onOpenFile={openFileCard}
@@ -2766,7 +2862,7 @@ function TurnView({
           toolProfile={turn.toolProfile}
         />
       ) : null}
-      {turn.error ? <ChatErrorCard error={turn.error} onRetry={onRetryError} /> : null}
+      {fatalError ? <ChatErrorCard error={fatalError} onRetry={onRetryError} /> : null}
       {turn.processCount && turn.processCount > 0 ? (
         <TurnProcessCollapse
           count={turn.processCount}

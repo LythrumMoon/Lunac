@@ -3232,7 +3232,7 @@ mod win_tests {
     fn toolchain_dirs_get_read_only_grant_never_write() {
         let _acl = acl_test_lock();
         if !app_container_available() {
-            eprintln!(
+            crate::elog!(
                 "skip toolchain_dirs_get_read_only_grant_never_write: \
                  AppContainer 不可用，ACL 授权无从验证"
             );
@@ -3296,7 +3296,7 @@ mod win_tests {
     fn workspace_write_still_blocks_writes_outside_the_workspace() {
         let _acl = acl_test_lock();
         if !app_container_available() {
-            eprintln!(
+            crate::elog!(
                 "skip workspace_write_still_blocks_writes_outside_the_workspace: \
                  AppContainer 不可用，工作区外写拦截无从验证"
             );
@@ -3368,7 +3368,7 @@ mod win_tests {
         // 先把别的用例可能留下的会话缓存清干净（本用例独占全局缓存）。
         let _ = cleanup_session_acls_report();
         if !app_container_available() {
-            eprintln!(
+            crate::elog!(
                 "skip session_acl_cache_grants_workspace_once_and_cleanup_restores: \
                  AppContainer 不可用，会话 ACL 缓存无从验证"
             );

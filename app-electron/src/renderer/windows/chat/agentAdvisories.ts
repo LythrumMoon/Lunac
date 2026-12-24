@@ -7,7 +7,7 @@
  */
 
 import type { AdvisoryItem, AdvisorySeverity } from "../../stores/advisoryStore";
-import { classifyChatError } from "./errorClassification";
+import { classifyChatError, isFatalChatError } from "./errorClassification";
 
 export type AdvisoryInput = Omit<AdvisoryItem, "count" | "createdAt">;
 
@@ -308,6 +308,9 @@ export function advisoryFromAgentEvent(event: Record<string, unknown>): Advisory
     }
     const raw = text(event.result) || text(event.error) || `结果类型 ${subtype || "未知"}`;
     const classified = classifyChatError(raw);
+    if (!isFatalChatError(classified)) {
+      return null;
+    }
     return notice({
       categoryKey: "agent:turn-error",
       severity: "critical",
@@ -321,6 +324,9 @@ export function advisoryFromAgentEvent(event: Record<string, unknown>): Advisory
   if (type === "error") {
     const raw = text(event.message) || text(event.error) || "未知错误";
     const classified = classifyChatError(raw);
+    if (!isFatalChatError(classified)) {
+      return null;
+    }
     return notice({
       categoryKey: "agent:error",
       severity: "critical",

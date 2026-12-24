@@ -1275,6 +1275,7 @@ mod tests {
             read_cache: Default::default(),
         read_seq: Default::default(),
             read_ledger: Default::default(),
+            session_allowed_roots: Default::default(),
         }
     }
 }

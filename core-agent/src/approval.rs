@@ -96,6 +96,8 @@ pub(crate) fn route_control_response(msg: &Value) -> bool {
 pub(crate) enum Decision {
     /// allow；值为最终输入（前端回 `updatedInput: {}` 表示「用原参数」）
     Allow(Value),
+    /// allow + 用户在界外审批卡片上点「本次会话允许该目录」
+    AllowWithSessionGrant(Value),
     /// deny：拒绝原因 + 是否中断整轮
     Deny(String, bool),
 }
@@ -224,15 +226,30 @@ pub(crate) fn await_approval(pending: Pending, original: &Value) -> Decision {
     let inner = &msg["response"]["response"];
     match inner.get("behavior").and_then(Value::as_str).unwrap_or("deny") {
         "allow" => {
-            match inner.get("updatedInput") {
+            let (mut updated, grant_session) = match inner.get("updatedInput") {
                 // 非空对象 = 用户/前端改过参数；空对象 = 按原参数执行
                 Some(v)
                     if v.is_object()
                         && v.as_object().map(|o| !o.is_empty()).unwrap_or(false) =>
                 {
-                    Decision::Allow(v.clone())
+                    let mut value = v.clone();
+                    let grant = crate::tools::consume_session_outside_grant(&mut value);
+                    (value, grant)
                 }
-                _ => Decision::Allow(original.clone()),
+                _ => (original.clone(), false),
+            };
+            // 回包只带控制标记时，实际执行仍用原参数。
+            if updated
+                .as_object()
+                .map(|o| o.is_empty())
+                .unwrap_or(false)
+            {
+                updated = original.clone();
+            }
+            if grant_session {
+                Decision::AllowWithSessionGrant(updated)
+            } else {
+                Decision::Allow(updated)
             }
         }
         _ => {
@@ -241,7 +258,7 @@ pub(crate) fn await_approval(pending: Pending, original: &Value) -> Decision {
                 inner
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("User denied this action in Lunac")
+                    .unwrap_or("User denied this operation")
                     .to_string(),
                 inner.get("interrupt").and_then(Value::as_bool).unwrap_or(false),
             )
@@ -302,6 +319,7 @@ mod tests {
         let t0 = Instant::now();
         match await_approval(pending, &input) {
             Decision::Allow(v) => assert_eq!(v, input, "allow + 空 updatedInput ⇒ 按原参数执行"),
+            Decision::AllowWithSessionGrant(_) => panic!("无 session grant 标记时不应产生会话授权"),
             Decision::Deny(msg, _) => panic!("必须一直等到 allow，不能超时/取消：{msg}"),
         }
         ticker.join().unwrap();
@@ -337,7 +355,9 @@ mod tests {
                 assert!(interrupt, "停止等待审批必须连带中断本轮");
                 assert!(msg.contains("用户已停止等待审批"), "原因不匹配：{msg}");
             }
-            Decision::Allow(_) => panic!("用户按了停止就不许放行"),
+            Decision::Allow(_) | Decision::AllowWithSessionGrant(_) => {
+                panic!("用户按了停止就不许放行")
+            }
         }
         ticker.join().unwrap();
         assert!(
@@ -367,7 +387,9 @@ mod tests {
         let t0 = Instant::now();
         match await_approval(pending, &json!({})) {
             Decision::Deny(msg, _) => assert!(msg.contains("审批通道已断开"), "{msg}"),
-            Decision::Allow(_) => panic!("通道断开不许当放行"),
+            Decision::Allow(_) | Decision::AllowWithSessionGrant(_) => {
+                panic!("通道断开不许当放行")
+            }
         }
         assert!(t0.elapsed() < Duration::from_secs(1), "断开必须立刻返回");
     }

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { classifyChatError } from "../src/renderer/windows/chat/errorClassification";
+import {
+  classifyChatError,
+  isFatalChatError,
+  isFatalChatErrorCategory,
+} from "../src/renderer/windows/chat/errorClassification";
 
 describe("classifyChatError", () => {
   it("classifies network / DNS failures first", () => {
@@ -28,6 +32,21 @@ describe("classifyChatError", () => {
     expect(error.category).toBe("tool");
     expect(error.title).toBe("工具执行/权限/路径异常");
     expect(error.technical).toContain("EACCES");
+    expect(isFatalChatError(error)).toBe(false);
+  });
+
+  it("only treats system-level failures as fatal retry-card errors", () => {
+    for (const raw of [
+      "getaddrinfo ENOTFOUND api.example.com",
+      "HTTP 429 rate limit exceeded",
+      "agent process exited unexpectedly (crash)",
+    ]) {
+      const error = classifyChatError(raw);
+      expect(isFatalChatError(error)).toBe(true);
+      expect(isFatalChatErrorCategory(error.category)).toBe(true);
+    }
+    expect(classifyChatError("agent process crashed: panic").category).toBe("process");
+    expect(isFatalChatError(classifyChatError("Bash failed: exit code 1"))).toBe(false);
   });
 
   it("falls back to a neutral card without losing the raw text", () => {

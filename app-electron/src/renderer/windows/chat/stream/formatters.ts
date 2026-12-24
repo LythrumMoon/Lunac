@@ -8,7 +8,7 @@
  * ChatSelection) so this module never imports ChatStream.tsx.
  */
 
-import type { ClassifiedChatError } from "../errorClassification";
+import { isFatalChatError, type ClassifiedChatError } from "../errorClassification";
 
 /** Longest excerpt kept in a quote chip; the rest is dropped, not truncated mid-glyph. */
 export const SELECTION_EXCERPT_MAX = 400;
@@ -64,6 +64,11 @@ export function answerSuppressedByError(
 ): boolean {
   const body = (answer ?? "").trim();
   if (!error) {
+    return false;
+  }
+  // Tool / recoverable errors are rendered in the timeline, not as a fatal
+  // ChatErrorCard — never swallow a valid assistant answer for them.
+  if (!isFatalChatError(error)) {
     return false;
   }
   if (!body) {

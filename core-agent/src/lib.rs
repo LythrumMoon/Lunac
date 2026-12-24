@@ -368,7 +368,9 @@ const INTENT_CONVERGE_ROUNDS: usize = 3;
 /// 连续「没有任何新证据」的轮数：同一组 Read/Glob/Grep 参数反复出现才计数。
 /// 3 轮提示，8 轮收口；读**新文件/新行区间**会清零，所以大型项目不会被轮数误杀。
 const NO_PROGRESS_HINT_ROUNDS: usize = 3;
-const NO_PROGRESS_STOP_ROUNDS: usize = 8;
+/// 进展闸门的保底硬收口阈值：只对「完全相同的读/搜参数反复出现」累计；
+/// 参数变化 / 读到新证据立即清零，避免分页读大文件或排查多文件时误杀。
+const NO_PROGRESS_STOP_ROUNDS: usize = 14;
 const FILE_EDIT_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit", "ApplyPatch"];
 
 const NO_EDIT_HINT: &str = "You have spent {rounds} tool rounds reading/searching without \
@@ -666,20 +668,22 @@ fn ext_dep_probe_progress(
     (next, ExtDepAction::None)
 }
 
-// ── 工具连续失败熔断（2026-11-15）────────────────────────────────
+// ── 工具连续失败熔断（2026-11-15；2026-12-24 两级软熔断）────────────────
 //
-// 为什么需要它：`STUCK_ROUNDS` 的判据要求「结果文本头部相同」，可错误文本里常带路径 /
-// 时间戳 / 随机 id —— 同一条命令连错 5 轮也判不出来；模型在两个工具间来回切换时更是
-// 永远不触发。实测（temp/logs）里出现过「Cmd 连续失败 7 轮、每轮错误文本不同」的空转。
-// 这里只看 `is_error`，与文本内容无关，两条护栏互补：
-//   · 连续 `TOOL_FAIL_HINT_ROUNDS` 轮「只调一个工具且失败」⇒ 提示一次（换方向 / 如实说）；
-//   · 连续 `TOOL_FAIL_STOP_ROUNDS` 轮仍失败 ⇒ 硬收口（已完成改动都保留，不让空转烧钱）。
 // 只统计**单工具轮**：并行调多个工具说明模型仍在推进，不算「卡在一个工具上」。
+//   · 连续 2 轮失败 ⇒ 提示一次换方向（不中止）；
+//   · 连续 4 轮失败 ⇒ 强制交还控制权提示（要求停止调用工具、总结卡点）；
+//   · 连续 8 轮仍失败 ⇒ 保底收口（简短中性说明，不把原始报错灌进 final_text）。
 const TOOL_FAIL_HINT_ROUNDS: usize = 2;
-const TOOL_FAIL_STOP_ROUNDS: usize = 4;
+const TOOL_FAIL_FORCE_HANDBACK_ROUNDS: usize = 4;
+const TOOL_FAIL_STOP_ROUNDS: usize = 8;
 const TOOL_FAIL_HINT: &str = "This tool has now failed several rounds in a row. Do not retry it \
 with the same idea again: switch to another tool, change the arguments materially, or stop and \
 tell the user plainly what is blocking you and what you have already verified.";
+const FORCE_HANDBACK_HINT: &str = "You have failed with the same tool for several rounds. STOP \
+calling tools now: do not retry it again. In your next visible reply, summarize what you tried, \
+what failed, the evidence you already have, and what information or decision you need from the \
+user so they can decide the next step.";
 
 // ── 单次提问的成本预算（2026-10-01；2026-11-02 改为「加权计点」）──────
 //
@@ -1739,7 +1743,9 @@ Every user-facing sentence -- mid-turn progress updates, phase summaries and the
 must strictly match the language of the user's latest message (a Chinese question means Chinese \
 prose throughout). Never emit raw internal reasoning monologue or a \"[reasoning digest ...]\" \
 marker in visible text. \
-Relative paths resolve against your working directory.";
+Relative paths resolve against your working directory. \
+When the user sends a meta-instruction such as \"重新尝试\" / \"再试一次\" / \"继续\" / \"retry\" / \"try again\" / \"continue\" (especially after the previous round was interrupted or stopped early), first look back through this session for the most recent concrete business request and resume that task; NEVER grep or search for the meta-instruction words themselves as code keywords. \
+严格规则：当用户发送“重新尝试 / 再试一次 / 继续”等元指令（尤其是上一轮被中断或提前停止后），必须回溯本会话中最近一条具体的业务需求并继续执行，严禁把“重新尝试”本身当作代码关键词去 grep 或搜索。";
 
 /// M2（2026-12-08）：代码符号工具的提示词引导。
 ///
@@ -1780,8 +1786,7 @@ syntax. NEVER pipe commands into an interactive pager (`| more`, `less`) -- outp
 non-interactively.\n\
 \n\
 Search code with Grep / Glob first instead of paging through files with PowerShell.\n\
-When several reads are independent, issue them as parallel Read calls in the same round.\n\
-When inspecting multiple independent files or searches, batch all Read/Grep/Glob calls in parallel in a single turn instead of one per turn.\n\
+Batch independent Read/Grep/Glob calls in parallel in the same round.\n\
 Large/multi-project workspace: pick the target subdirectory first and pass it as Grep/Glob `path`; never \
 scan `backups`/`_attic`/`toolchains`. Vague request: 1-2 rounds to locate core candidates; never >15 \
 rounds without an edit -- if unsure, list verified candidates and ask.\n\
@@ -1792,7 +1797,8 @@ top-level list, first call ToolGateway(op=\"help\", tool=\"<Name>\") to read its
 ToolGateway(op=\"call\", tool=\"<Name>\", args={...}) to run it. Every gateway call goes through the same \
 R4 policy and OS sandbox kernel as a direct call. External MCP tools are behind the \"mcp:\" namespace: \
 ToolGateway(op=\"help\", tool=\"mcp\") lists the compact catalog and ToolGateway(op=\"help\", \
-tool=\"mcp:<name>\") returns that tool's full schema. Never call ToolGateway inside ToolGateway.";
+tool=\"mcp:<name>\") returns that tool's full schema. Never call ToolGateway inside ToolGateway. \
+Meta-instructions 重新尝试/再试一次/继续/retry/continue: resume this session's most recent concrete request; NEVER grep those meta words.";
 
 /// `ToolProfile::GuidedCore` 的专用系统提示词（Wave 2 P-CLEAN-1）。
 ///
@@ -1872,7 +1878,9 @@ Never leave it only in thinking.\n\
 If you only reasoned it out, say it is an inference.\n\
 - Report numbers with how they were obtained (rerun, full coverage, stated sample). Do not hide a magic \
 cap.\n\
-- After writing a file, verify the file itself (re-read or diff), not the object that produced it.\n";
+- After writing a file, verify the file itself (re-read or diff), not the object that produced it.\n\
+When the user sends a meta-instruction such as \"重新尝试\" / \"再试一次\" / \"继续\" / \"retry\" / \"try again\" / \"continue\" (especially after the previous round was interrupted or stopped early), first look back through this session for the most recent concrete business request and resume that task; NEVER grep or search for the meta-instruction words themselves as code keywords. \
+严格规则：当用户发送“重新尝试 / 再试一次 / 继续”等元指令（尤其是上一轮被中断或提前停止后），必须回溯本会话中最近一条具体的业务需求并继续执行，严禁把“重新尝试”本身当作代码关键词去 grep 或搜索。";
 
 /// 固定的「人格 + 文风」块 —— 系统提示词的第二段（2026-09-17，方案 B）。
 ///
@@ -5439,7 +5447,7 @@ fn open_sampling_approval(server: &str, params: &Value, via_http: bool) -> bool 
     }));
     let allowed = matches!(
         await_approval(Pending { request_id, rx }, &json!({})),
-        Decision::Allow(_)
+        Decision::Allow(_) | Decision::AllowWithSessionGrant(_)
     );
     if allowed {
         if let Ok(mut s) = MCP_SAMPLING_APPROVED.lock() {
@@ -5667,7 +5675,9 @@ fn open_elicitation(params: &Value) -> Value {
     }));
     // 复用审批的等待/超时/取消逻辑：original 传空对象，`updatedInput` 非空即用户填的值。
     match await_approval(Pending { request_id, rx }, &json!({})) {
-        Decision::Allow(content) => json!({ "action": "accept", "content": content }),
+        Decision::Allow(content) | Decision::AllowWithSessionGrant(content) => {
+            json!({ "action": "accept", "content": content })
+        }
         Decision::Deny(..) => json!({ "action": "decline" }),
     }
 }
@@ -5713,7 +5723,7 @@ fn ask_mcp_trust(project: &str, servers: &[mcp::ProjectServerInfo]) -> (bool, bo
         }
     }));
     match await_approval(Pending { request_id, rx }, &json!({})) {
-        Decision::Allow(v) => {
+        Decision::Allow(v) | Decision::AllowWithSessionGrant(v) => {
             let remember = v.get("remember").and_then(Value::as_bool).unwrap_or(false);
             (true, remember)
         }
@@ -6655,6 +6665,7 @@ where
         read_seq: Default::default(),
         // M9：会话级文件乐观锁账本（Read / ReadSymbol 记录，写前校验 sha256）。
         read_ledger: Default::default(),
+        session_allowed_roots: Default::default(),
     };
 
     // P3 MCP 工具桥：把 <exe 根>\tools\*.json 的用户工具接进工具池。
@@ -9195,9 +9206,11 @@ fn run_subagent(
                             && !force_user_confirmation;
                         let mode_allows_write =
                             !tctx.read_only || tools::gated_in_read_only(name);
-                        let needs_card = (tools::needs_approval(name)
-                            && mode_allows_write)
-                            || (force_user_confirmation && mode_allows_write);
+                        let session_granted =
+                            tools::session_grant_covers_call(&tctx, name, input);
+                        let needs_card = !session_granted
+                            && ((tools::needs_approval(name) && mode_allows_write)
+                                || (force_user_confirmation && mode_allows_write));
                         if !allowed && needs_card {
                             match approval_policy() {
                                 // 单发 + 用户显式点名的写类工具（阶段 2B）：放行；但凭据扫描
@@ -9257,6 +9270,22 @@ fn run_subagent(
                                                         "子代理审批：用户修改了 {name} 的入参，按修改后的参数执行"
                                                     ));
                                                     effective_input = Some(v);
+                                                    None
+                                                }
+                                                Decision::AllowWithSessionGrant(v) => {
+                                                    tools::grant_session_outside_for_call(
+                                                        tctx, name, input,
+                                                    );
+                                                    log::info(format!(
+                                                        "子代理审批：本次会话允许 {name} 访问工作区外目标目录"
+                                                    ));
+                                                    if v.is_object()
+                                                        && v.as_object()
+                                                            .map(|o| !o.is_empty())
+                                                            .unwrap_or(false)
+                                                    {
+                                                        effective_input = Some(v);
+                                                    }
                                                     None
                                                 }
                                                 Decision::Allow(_) => None,
@@ -12292,8 +12321,9 @@ fn run_query(
     // 2026-12-06：同类报错循环熔断状态（防连续 14 轮死磕同一个环境报错）。
     let mut same_error_fp: Option<String> = None;
     let mut same_error_streak: usize = 0;
-    // ── G4-1（P2）：长任务卡死早停状态机（同类报错连续重复 / 连续只读空转）──────
+    // ── G4-1（P2）：长任务卡死观测 / 软引导状态机（同类报错连续 5 轮软提醒）────
     // 默认开启；`LUNAC_STALL_GUARD=0` 可关闸。纯内存状态机，见 `stall_guard.rs`。
+    // 只读探索只做观测，不再硬停；重复读取的收敛交给 evidence_seen / no_progress_rounds。
     let stall_guard_on = stall_guard_enabled();
     let mut stall_guard = StallGuard::new();
     // 进展判据：同一组 Read/Glob/Grep 参数反复出现才计「无新证据」。
@@ -12305,6 +12335,7 @@ fn run_query(
     // `TOOL_FAIL_HINT_ROUNDS` 那一段。`fail_hint_sent` 同样保证提示只发一次。
     let mut fail_streak: Option<(String, usize)> = None;
     let mut fail_hint_sent = false;
+    let mut fail_force_handback_sent = false;
     // ── 提示缓存断点。026-11-15）──────────────────────────────────
     // 端点若明确拒。`cache_control`。00），这里会被。false 并在本次提问内保。—。
     // 避免每轮都拿同一。400 再试一次。新提问重新按开关取值。
@@ -14220,7 +14251,7 @@ fn run_query(
                 self_review_enabled(),
             ) {
                 self_review_fired = true;
-                eprintln!(
+                crate::elog!(
                     "[self-review] triggered once for {} modified file(s)",
                     review_files.len()
                 );
@@ -14293,9 +14324,12 @@ fn run_query(
                             && !force_user_confirmation;
                         let mode_allows_write =
                             !tctx.read_only || tools::gated_in_read_only(name);
-                        let needs_card = (needs_approval_with(name, input, skill_list)
-                            && mode_allows_write)
-                            || (force_user_confirmation && mode_allows_write);
+                        let session_granted =
+                            tools::session_grant_covers_call(&tctx, name, input);
+                        let needs_card = !session_granted
+                            && ((needs_approval_with(name, input, skill_list)
+                                && mode_allows_write)
+                                || (force_user_confirmation && mode_allows_write));
                         if !allowed && needs_card {
                             match approval_policy() {
                                 // 单发：没有回包通道 ⇒ 需审批的工具直接拒（绝不静默挂起）。
@@ -14363,13 +14397,20 @@ fn run_query(
         let mut interrupted = false;
         let mut run_inputs: Vec<Value> = Vec::with_capacity(calls.len());
         let mut denieds: Vec<Option<String>> = Vec::with_capacity(calls.len());
-        for (i, ((_id, _name, input), pending)) in calls.iter().zip(pendings).enumerate() {
+        for (i, ((_id, name, input), pending)) in calls.iter().zip(pendings).enumerate() {
             let mut run_input = input.clone();
             // hook 的拒绝先落座；审批卡只可能再补一个拒绝，不可能把它翻回来
             let mut denied: Option<String> = hook_denied[i].clone();
             if let Some(p) = pending {
                 match await_approval(p, input) {
                     Decision::Allow(approved) => run_input = approved,
+                    Decision::AllowWithSessionGrant(approved) => {
+                        tools::grant_session_outside_for_call(tctx, name, input);
+                        log::info(format!(
+                            "审批：本次会话允许 {name} 访问工作区外目标目录"
+                        ));
+                        run_input = approved;
+                    }
                     Decision::Deny(msg, stop) => {
                         interrupted |= stop;
                         denied = Some(msg);
@@ -14947,6 +14988,10 @@ fn run_query(
             } else if repeated > 0 {
                 no_progress_rounds += 1;
             }
+        } else {
+            // 本轮没有读/搜证据调用（或参数形态变化）：不能沿用上一轮的「无进展」计数。
+            no_progress_rounds = 0;
+            no_progress_hint_sent = false;
         }
         // 不以 `!stuck_now` 为前提：`is_stuck` 恰好也在第 4 轮命中「同工具 + 同结果」，
         // 若在这里让路，重复同一组读取的**目标场景**永远发不出 `no_progress_drift`。
@@ -15169,15 +15214,15 @@ fn run_query(
             SameErrorAction::PivotHint | SameErrorAction::Handback | SameErrorAction::None => {}
         }
 
-        // ── G4-1（P2）：长任务卡死早停（同类报错连续 2 次 / 连续只读 6 轮）──────
+        // ── G4-1（P2）：同类报错软引导（不再硬 break）──────────────────────
         // 纯状态机（`stall_guard.rs`）。默认开启，`LUNAC_STALL_GUARD=0` 关闸。
-        // 不用等 15–20 分钟的空转：触发即硬收口，把阻塞摘要交回外层。
+        // StallGuard 只返回 SoftNudge；提示拼进最后一条 tool_result，让模型自然收口。
         if !interrupted {
             let round_tool_names: Vec<String> =
                 calls.iter().map(|(_, name, _)| name.clone()).collect();
             // 阶段判据与 `stall_guard.rs` / `FILE_EDIT_TOOLS` 同源，避免两处硬编码漂移。
             let stall_action = if stall_guard_on {
-                stall_guard.observe_round(&round_tool_names, cur_err_fp.as_deref())
+                stall_guard.observe_round_calls(&calls, &results, cur_err_fp.as_deref())
             } else {
                 StallAction::None
             };
@@ -15206,27 +15251,19 @@ fn run_query(
                     )
                 );
             }
-            if let StallAction::EarlyStop { reason, summary } = stall_action {
-                append_hard_stop(&mut final_text, &format!("本轮已提前停止：{summary}"));
-                emit(json!({
-                    "type": "system",
-                    "subtype": "stall_guard_early_stop",
-                    "reason": reason,
-                    "summary": summary,
-                    "rounds": rounds,
-                }));
-                append_hint_to_last_tool_result(history, CUT_OFF_NOTE);
-                log::warn(format!("卡死早停（{reason}）：{summary}"));
-                elog!("{}", format_stage_progress("test", &format!("stall_guard={reason}")));
-                save_checkpoint(
-                    checkpointing,
-                    question_seq,
-                    task_budget.used,
-                    approval,
-                    history.as_slice(),
-                );
-                set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
-                break;
+            if let StallAction::SoftNudge { reason, hint } = stall_action {
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "stall_guard_soft_nudge",
+                        "reason": reason,
+                        "hint": hint,
+                    }));
+                }
+                log::warn(format!(
+                    "StallGuard 软引导（{reason}）：连续 {} 轮相同报错，提示模型暂停盲目重试",
+                    stall_guard.same_error_streak()
+                ));
             }
         }
 
@@ -15246,6 +15283,10 @@ fn run_query(
             fail_streak = next_fail_streak(fail_streak, None);
         }
         let fail_rounds = fail_streak.as_ref().map(|(_, count)| *count).unwrap_or(0);
+        if fail_streak.is_none() {
+            fail_hint_sent = false;
+            fail_force_handback_sent = false;
+        }
         if fail_rounds >= TOOL_FAIL_HINT_ROUNDS && !fail_hint_sent {
             fail_hint_sent = true;
             if append_hint_to_last_tool_result(history, TOOL_FAIL_HINT) {
@@ -15261,14 +15302,29 @@ fn run_query(
                 ));
             }
         }
+        if fail_rounds >= TOOL_FAIL_FORCE_HANDBACK_ROUNDS
+            && !fail_force_handback_sent
+            && fail_rounds < TOOL_FAIL_STOP_ROUNDS
+        {
+            fail_force_handback_sent = true;
+            if append_hint_to_last_tool_result(history, FORCE_HANDBACK_HINT) {
+                emit(json!({
+                    "type": "system",
+                    "subtype": "tool_fail_handback",
+                    "tool": calls[0].1,
+                    "rounds": fail_rounds,
+                }));
+                log::warn(format!(
+                    "工具失败熔断：`{}` 已连续 {fail_rounds} 轮失败，已要求停止调用工具并总结卡点",
+                    calls[0].1
+                ));
+            }
+        }
         if fail_rounds >= TOOL_FAIL_STOP_ROUNDS {
             let name = calls[0].1.clone();
             append_hard_stop(
                 &mut final_text,
-                &format!(
-                    "本轮已停止：工具 `{name}` 连续 {fail_rounds} 轮失败。已完成的改动都保留；\
-                     把上面的错误原文告诉用户，或让用户补齐前置条件后再试。",
-                ),
+                "工具连续多次未成功，已暂停自动重试，你可以直接补充指示继续对话。",
             );
             emit(json!({
                 "type": "system",
@@ -15277,8 +15333,8 @@ fn run_query(
                 "rounds": fail_rounds,
             }));
             append_hint_to_last_tool_result(history, CUT_OFF_NOTE);
-            log::info(format!(
-                "工具失败熔断：`{name}` 连续 {fail_rounds} 轮失败，硬收口",
+            log::warn(format!(
+                "工具失败熔断：`{name}` 连续 {fail_rounds} 轮失败，保底收口",
             ));
         // 也不在上一份检查点里，模型会重新发起）。
             save_checkpoint(
@@ -16600,6 +16656,7 @@ mod tests {
             read_cache: Default::default(),
         read_seq: Default::default(),
             read_ledger: Default::default(),
+            session_allowed_roots: Default::default(),
         }
     }
 
@@ -16968,6 +17025,38 @@ mod tests {
         );
         assert!(!a.contains('{'), "残留了未被 format! 替换的占位符");
         assert!(!a.contains(USER_PERSONA_HEADER), "没配用户人格时不该多出这一段");
+    }
+
+    /// 重试元指令（“重新尝试 / 再试一次 / 继续”）必须回溯本会话最近一条具体业务需求，
+    /// 严禁把元指令本身当代码关键词去 grep。三种工具档的固定系统提示词都要带上这条。
+    #[test]
+    fn system_prompts_resume_recent_intent_instead_of_grepping_retry_words() {
+        let env = env_block(std::path::Path::new("C:/work"));
+        for profile in [
+            harness::ToolProfile::DesktopFull,
+            harness::ToolProfile::GuidedCore,
+            harness::ToolProfile::CleanCore,
+        ] {
+            let prompt = build_system_prompt(profile, "", &env, "");
+            assert!(
+                prompt.contains("重新尝试") && prompt.contains("再试一次") && prompt.contains("继续"),
+                "{profile:?} 缺少重试元指令回溯规则"
+            );
+            assert!(
+                prompt.contains("most recent concrete"),
+                "{profile:?} 缺少「回溯最近一条具体业务需求」要求"
+            );
+            assert!(
+                prompt.contains("NEVER grep"),
+                "{profile:?} 缺少「严禁把元指令当关键词 grep」禁令"
+            );
+            if profile != harness::ToolProfile::CleanCore {
+                assert!(
+                    prompt.contains("严禁把“重新尝试”本身当作代码关键词去 grep 或搜索"),
+                    "{profile:?} 缺少中文禁令原文"
+                );
+            }
+        }
     }
 
     /// Wave 2 P-CLEAN-1：`CleanCore` 静态前缀 < 600 tokens；`GuidedCore` < 10,000

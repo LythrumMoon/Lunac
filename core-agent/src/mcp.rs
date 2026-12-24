@@ -3097,7 +3097,7 @@ mod tests {
             catalog.reduction_permille(),
             catalog.catalog_tokens()
         );
-        println!(
+        crate::olog!(
             "M11-CATALOG full_tokens={} catalog_tokens={} saved_tokens={} reduction_permille={}",
             catalog.full_schema_tokens(),
             catalog.catalog_tokens(),

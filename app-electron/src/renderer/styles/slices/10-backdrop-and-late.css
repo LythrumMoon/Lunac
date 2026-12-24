@@ -480,8 +480,10 @@
 /* 正文编辑区：contentEditable 里文字与代码蓝 `@` 芯片真正同行混排。 */
 .lunac-input-card__editor {
   position: relative;
+  box-sizing: border-box;
   width: 100%;
   min-height: calc(6 * 1.45em + 16px);
+  max-height: calc(6 * 1.45em + 16px);
   padding: 8px;
   border: 0;
   border-radius: 6px;
@@ -493,6 +495,10 @@
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
   cursor: text;
 }
 

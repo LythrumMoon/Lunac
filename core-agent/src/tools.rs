@@ -389,6 +389,11 @@ pub struct Ctx {
     /// 与 `read_cache` 同一条生命周期：同一进程内跨提问复用，子代理 / fork 克隆共享
     /// 同一份 `Arc`（见 `Ctx` 的 `Clone` 说明）。
     pub read_ledger: Arc<Mutex<FileReadLedger>>,
+    /// **会话级工作区外目录白名单**（2026-12-24）：用户在审批卡上点
+    /// 「本次会话允许该目录」后，把目标路径的根目录（或父目录）记到这里，
+    /// 本会话后续对同目录的 Read/Edit/Cmd 直接放行、不再重复弹 R4 卡。
+    /// 敏感硬红线仍优先于本名单（先判 `sensitive_hard_redline`）。
+    pub session_allowed_roots: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 /// `Read` 未变更短桩的缓存键（BE-1 P1-5）。
@@ -3197,6 +3202,146 @@ fn effective_cwd(ctx: &Ctx) -> PathBuf {
 // 只能**懒加载**（碰到才注、且只进可变层，绝不动固定前缀 —— 见 main.rs）。所以判据收在
 // 「一次工具调用**显式带**的路径 → 它所属的目录」这一处，纯函数、可判定、可单测。
 
+/// 审批回包里指示「本次会话允许该目录」的控制字段。
+pub(crate) const SESSION_OUTSIDE_GRANT_FIELD: &str = "sessionAllowOutsideWorkspace";
+
+/// 从审批回传的 `updatedInput` 里消费「本次会话允许该目录」标记。
+/// 返回 true 时调用方应把原输入（或剩余输入）继续交给工具执行。
+pub(crate) fn consume_session_outside_grant(input: &mut Value) -> bool {
+    let Some(obj) = input.as_object_mut() else {
+        return false;
+    };
+    let mut granted = false;
+    for key in [
+        SESSION_OUTSIDE_GRANT_FIELD,
+        "session_allow_outside_workspace",
+        "allowOutsideWorkspaceForSession",
+    ] {
+        if let Some(v) = obj.remove(key) {
+            if v.as_bool() == Some(true) || v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                granted = true;
+            }
+        }
+    }
+    granted
+}
+
+fn session_allowed_roots_snapshot(ctx: &Ctx) -> Vec<PathBuf> {
+    ctx.session_allowed_roots
+        .lock()
+        .map(|roots| roots.clone())
+        .unwrap_or_default()
+}
+
+/// 路径是否落在会话级外部目录白名单内（复用 `path_is_within`）。
+pub(crate) fn path_in_session_allowed_roots(ctx: &Ctx, path: &Path) -> bool {
+    session_allowed_roots_snapshot(ctx)
+        .iter()
+        .any(|root| path_is_within(path, root))
+}
+
+/// 把一个外部目录根加入本会话白名单（去重；调用方负责不把敏感硬红线传进来）。
+pub(crate) fn grant_session_allowed_root(ctx: &Ctx, root: &Path) {
+    let lexical = normalize(&strip_verbatim(root));
+    let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
+    if let Ok(mut roots) = ctx.session_allowed_roots.lock() {
+        if !roots.iter().any(|existing| path_is_within(&canonical, existing)) {
+            roots.push(canonical);
+        }
+    }
+}
+
+fn grant_root_for_path(path: &Path, kind: Option<PathKind>) -> PathBuf {
+    match kind {
+        Some(PathKind::Dir) => path.to_path_buf(),
+        Some(PathKind::File) => path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.to_path_buf()),
+        None => {
+            if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| path.to_path_buf())
+            }
+        }
+    }
+}
+
+fn session_grant_targets_for_call(ctx: &Ctx, name: &str, input: &Value) -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    match name {
+        "Cmd" | "PowerShell" | "SandboxExec" => {
+            if let Some(command) = input.get("command").and_then(Value::as_str) {
+                for path in r4_context(ctx).command_paths(command) {
+                    targets.push(grant_root_for_path(&path, None));
+                }
+            }
+            if let Some(raw) = input.get("cwd").and_then(Value::as_str) {
+                let raw = raw.trim();
+                if !raw.is_empty() {
+                    let path = resolve(ctx, raw);
+                    targets.push(grant_root_for_path(&path, Some(PathKind::Dir)));
+                }
+            }
+        }
+        _ => {
+            let key = match name {
+                "Read" | "Write" | "Edit" | "SendUserFile" | "LSP" => Some("file_path"),
+                "NotebookEdit" => Some("notebook_path"),
+                "CodeOutline" | "ReadSymbol" | "Glob" | "Grep" | "ListDir" | "RepoMap" => {
+                    Some("path")
+                }
+                "FindSymbol" => Some("scope"),
+                _ => path_arg_key(name),
+            };
+            if let Some(key) = key {
+                if let Some(raw) = input.get(key).and_then(Value::as_str) {
+                    let raw = raw.trim();
+                    if !raw.is_empty() {
+                        let path = resolve(ctx, raw);
+                        let kind = match name {
+                            "Read" | "Write" | "Edit" | "SendUserFile" | "LSP"
+                            | "NotebookEdit" | "CodeOutline" | "ReadSymbol" => Some(PathKind::File),
+                            "Glob" | "Grep" | "FindSymbol" | "ListDir" | "RepoMap" => {
+                                Some(PathKind::Dir)
+                            }
+                            _ => path_arg_kind(name),
+                        };
+                        targets.push(grant_root_for_path(&path, kind));
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// 根据被批准的工具调用，推导并记录「本次会话允许该目录」的目标根目录。
+pub(crate) fn grant_session_outside_for_call(ctx: &Ctx, name: &str, input: &Value) {
+    for target in session_grant_targets_for_call(ctx, name, input) {
+        if sensitive_hard_redline(&target).is_none() {
+            grant_session_allowed_root(ctx, &target);
+        }
+    }
+}
+
+/// 该调用是否已被会话级外部目录白名单完全覆盖（用于跳过重复审批卡）。
+pub(crate) fn session_grant_covers_call(ctx: &Ctx, name: &str, input: &Value) -> bool {
+    let roots = session_allowed_roots_snapshot(ctx);
+    if roots.is_empty() {
+        return false;
+    }
+    let targets = session_grant_targets_for_call(ctx, name, input);
+    !targets.is_empty()
+        && targets.iter().all(|target| {
+            sensitive_hard_redline(target).is_none()
+                && roots.iter().any(|grant| path_is_within(target, grant))
+        })
+}
+
 /// 一次「文件类」工具调用的路径参数语义：`File` = 值指向文件（取父目录）；`Dir` = 值本身是目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
@@ -3312,7 +3457,9 @@ fn guard(ctx: &Ctx, path: &Path) -> Result<(), String> {
         .chain(ctx.add_dirs.iter())
         .any(|root| path_is_within(path, root));
     // 技能目录是**用户明确要 AI 能写**的那一个例外（见 `inside_skills_dir`）。
-    if inside || inside_skills_dir(path) {
+    // 会话级外部目录白名单由用户审批卡授权，同样直接放行（敏感红线已在函数开头拦掉）。
+    let session_allowed = path_in_session_allowed_roots(ctx, path);
+    if inside || session_allowed || inside_skills_dir(path) {
         Ok(())
     } else {
         Err(format!(
@@ -3838,6 +3985,15 @@ fn r4_apply_path_permissions(
             target: verdict.target,
         };
     }
+    // 会话级外部目录白名单：用户已在本会话点过「本次会话允许该目录」⇒ 直接放行，
+    // 不再重复弹 R4 确认卡（敏感硬红线在上方已优先 Deny）。
+    if path_in_session_allowed_roots(ctx, &verdict.target) {
+        return r4_zones::Verdict {
+            access: r4_zones::Access::Allow,
+            rule: "r4:session:outside-grant",
+            target: verdict.target,
+        };
+    }
     let Some(permissions) = permissions else {
         return verdict;
     };
@@ -4122,6 +4278,24 @@ fn r4_preflight_with_tier(
                     .map(|v| apply(r4_zones::Kind::Read, v));
             }
         }
+        "CodeOutline" | "ReadSymbol" | "RepoMap" => {
+            if let Some(raw) = input.get("path").and_then(Value::as_str) {
+                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
+                    .map(|v| apply(r4_zones::Kind::Read, v));
+            }
+        }
+        "FindSymbol" => {
+            if let Some(raw) = input.get("scope").and_then(Value::as_str) {
+                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
+                    .map(|v| apply(r4_zones::Kind::Read, v));
+            }
+        }
+        "LSP" => {
+            if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
+                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
+                    .map(|v| apply(r4_zones::Kind::Read, v));
+            }
+        }
         "NotebookEdit" => {
             if let Some(raw) = input.get("notebook_path").and_then(Value::as_str) {
                 worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
@@ -4269,19 +4443,15 @@ fn r4_preflight_with_tier(
                     r4_zones::Kind::Read
                 };
                 let verdict = r4_context(ctx).classify_command(command);
-                let verdict = apply(kind, verdict);
-                // Out-of-workspace execution is only allowed through the explicit
-                // `bypass_sandbox: true` path (which itself always forces a card);
-                // a plain sandboxed shell must stay inside the workspace.
-                // E8.5：完全放行档（`bypassPermissions`）例外 —— 常规界外命令直接放行，
-                // 但敏感硬红线与危险命令仍在上面被 Deny。
-                if verdict.access == r4_zones::Access::Ask && !bypass && !bypass_tier {
-                    return R4Preflight::Deny(format!(
-                        "R4 policy denied {name} on {} ({}). Out-of-workspace execution needs \
-                         `bypass_sandbox: true`, which always shows an explicit approval card.",
-                        verdict.target.display(),
-                        verdict.rule
-                    ));
+                let mut verdict = apply(kind, verdict);
+                // 2026-12-24：工作区外命令不再直接 Deny —— 一律交给审批卡（Ask）。
+                // 敏感红线 / 危险命令 / 黑名单已在上面硬拒；只读命令与写入类命令都走
+                // 同一条人工确认，避免 `cargo check --manifest-path ...` / `git -C ...` 被误杀。
+                if verdict.access == r4_zones::Access::Ask
+                    && path_in_session_allowed_roots(ctx, &verdict.target)
+                {
+                    verdict.access = r4_zones::Access::Allow;
+                    verdict.rule = "r4:session:outside-grant";
                 }
                 if verdict.access != r4_zones::Access::Allow {
                     worst = r4_worst(worst, verdict);
@@ -4306,13 +4476,10 @@ fn r4_preflight_with_tier(
                             if let Some(cwd_verdict) =
                                 r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
                             {
-                                if cwd_verdict.access == r4_zones::Access::Ask && !bypass_tier {
-                                    return R4Preflight::Deny(format!(
-                                        "R4 policy denied {name}: cwd {} is outside the \
-                                         workspace; out-of-workspace execution needs \
-                                         `bypass_sandbox: true`.",
-                                        cwd_verdict.target.display()
-                                    ));
+                                // cwd 在工作区外：落入 worst，由 r4_finish_preflight 返回 Ask
+                                //（带 outside_workspace 标注），不再无条件硬拒。
+                                if cwd_verdict.access != r4_zones::Access::Allow {
+                                    worst = r4_worst(worst, cwd_verdict);
                                 }
                             }
                         }
@@ -4343,7 +4510,18 @@ fn r4_finish_preflight(
     // （用户报障）。硬红线不放宽：敏感目录 / `state\` / 系统 hosts 走的是 `Deny`（上面的
     // match 臂）—— 预检直接硬拒，走不到这里；`permissions.json` 的 `outsideRead: deny`
     // 与 `protectedPaths` 也已在进本文时就已把 `Ask` 收紧成 `Deny`。
-    let read_like = matches!(name, "Read" | "Glob" | "Grep");
+    let read_like = matches!(
+        name,
+        "Read"
+            | "Glob"
+            | "Grep"
+            | "ListDir"
+            | "CodeOutline"
+            | "FindSymbol"
+            | "ReadSymbol"
+            | "LSP"
+            | "RepoMap"
+    );
     match worst {
         Some(verdict) if verdict.access == r4_zones::Access::Deny => {
             R4Preflight::Deny(format!(
@@ -4570,34 +4748,17 @@ pub(crate) fn guard_read(ctx: &Ctx, path: &Path) -> Result<(), String> {
     if is_clipboard_attachment_path(path) {
         return Ok(());
     }
-    guard(ctx, path)
-}
-
-/// **审批感知**的读类闸：`Read` / `Glob` / `Grep` 用这一条（E8.5）。
-///
-/// 与 [`guard_read`] 的分工：
-///   · 敏感硬红线（`config\` / `Modules\` / `.ssh` / `.aws` / `.gnupg`）→ 硬拒，任何档位；
-///   · 工作区外的**常规**路径 → 执行阶段不再一刀切硬拒，交给审批闸
-///     （`r4_preflight` 发 `Ask` 卡并标注 `outside_workspace`；完全放行档直接 `Allow`）。
-///
-/// [`guard_read`] 保持原有的严格工作区锁语义，继续服务 LSP / `SendUserFile` 等调用点 ——
-/// 「默认安全模式拒绝逃逸目录」的既有单测因此逐条不变。
-fn guard_read_for_tool(ctx: &Ctx, path: &Path) -> Result<(), String> {
-    if let Some(root) = in_deny_read_dirs(&ctx.deny_read_dirs, path) {
-        return Err(format!(
-            "Access denied: {} is inside a read-blocked directory ({})",
-            path.display(),
-            root.display()
-        ));
-    }
-    if is_clipboard_attachment_path(path) {
-        return Ok(());
-    }
     if let Some(rule) = sensitive_hard_redline(path) {
         return Err(redline_error(path, rule));
     }
-    // 常规工作区外路径：审批闸是唯一决策点（见 `r4_preflight`）。
+    // 2026-12-24：常规工作区外只读路径不再因 `ctx.locked` 二次硬拒 —— 审批闸是唯一决策点
+    //（`r4_preflight` 对只读类直接放行；敏感红线与 deny_read_dirs 仍在本函数硬拒）。
     Ok(())
+}
+
+/// **审批感知**的读类闸：与 `guard_read` 同源；保留独立函数名供既有调用点使用。
+fn guard_read_for_tool(ctx: &Ctx, path: &Path) -> Result<(), String> {
+    guard_read(ctx, path)
 }
 
 /// Lunac **剪贴板附件缓存**的路径后缀（多段拼接，逐段比较）：宿主是
@@ -11816,6 +11977,7 @@ mod tests {
             read_cache: Default::default(),
         read_seq: Default::default(),
             read_ledger: Default::default(),
+            session_allowed_roots: Default::default(),
         }
     }
 
@@ -12087,8 +12249,20 @@ mod tests {
 
         let outside_cmd = r4_preflight(&ctx, "Cmd", &json!({ "command": "dir D:\\" }));
         assert!(
-            matches!(outside_cmd, R4Preflight::Deny(_)),
-            "out-of-workspace execution without bypass_sandbox must be refused: {outside_cmd:?}"
+            matches!(outside_cmd, R4Preflight::Ask(_)),
+            "out-of-workspace read-only command must go to approval card: {outside_cmd:?}"
+        );
+        assert!(
+            matches!(
+                &outside_cmd,
+                R4Preflight::Ask(reason) if r4_ask_is_outside_workspace(reason)
+            ),
+            "outside_workspace marker missing: {outside_cmd:?}"
+        );
+        let outside_ps = r4_preflight(&ctx, "PowerShell", &json!({ "command": "Get-ChildItem D:\\" }));
+        assert!(
+            matches!(outside_ps, R4Preflight::Ask(_)),
+            "out-of-workspace PowerShell must go to approval card: {outside_ps:?}"
         );
         let outside_cmd_bypass = r4_preflight(
             &ctx,
@@ -15948,6 +16122,10 @@ mod tests {
     /// 但**只有**这个缓存目录（其兄弟目录照旧按工作区边界拒）。
     #[test]
     fn resolve_read_path_allows_clipboard_attachment_cache() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env_root = r4_test_root("clip-redline");
+        fs::create_dir_all(env_root.join("config").join("ai")).unwrap();
+        let _env = RootEnv::set(&env_root);
         let root = std::env::temp_dir().join(format!("lunac-cmd119b-clip-{}", std::process::id()));
         let mut ctx = test_ctx();
         ctx.cwd = root.join("ws");
@@ -15977,14 +16155,20 @@ mod tests {
             "同前缀兄弟目录不许被误放行"
         );
 
-        // 口子只开给这个缓存：缓存之外的越界读照旧拒。
+        // 2026-12-24：常规工作区外只读路径不再因 locked 二次硬拒（敏感红线仍拒）。
         let outside = root.join("cache").join("media").join("assets").join("logo.png");
         assert!(
-            resolve_read_path(&ctx, &outside.display().to_string()).is_err(),
-            "缓存之外的路径必须仍按工作区锁拒"
+            resolve_read_path(&ctx, &outside.display().to_string()).is_ok(),
+            "非敏感界外只读路径必须可解析"
+        );
+        let sensitive = env_root.join("config").join("ai").join("ai.json");
+        assert!(
+            resolve_read_path(&ctx, &sensitive.display().to_string()).is_err(),
+            "敏感硬红线读仍然必须拒绝"
         );
 
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&env_root);
     }
 
     /// BE-1 P1-5：同一 `(path, offset, limit)` 第二次读只回未变更短桩；
@@ -16238,5 +16422,171 @@ mod tests {
         assert!(found.contains("lib.rs:5-5"), "{found}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 2 回归：Cmd/PowerShell 引用工作区外非敏感路径 ⇒ Ask（不是 Deny）；
+    /// 命中 `.ssh` / `config/` 等敏感硬红线时仍严格 Deny。
+    #[test]
+    fn phase2_outside_command_asks_but_sensitive_redline_denies() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = r4_test_root("phase2-cmd-outside");
+        let base = std::env::temp_dir().join(format!("lunac-phase2-cmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("elsewhere");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("config").join("ai")).unwrap();
+        fs::write(outside.join("notes.txt"), "hello").unwrap();
+        let _env = RootEnv::set(&root);
+
+        let mut ctx = test_ctx();
+        ctx.cwd = ws.clone();
+        ctx.locked = true;
+        ctx.workspace = Arc::new(Mutex::new(Some(ws.clone())));
+
+        let outside_file = outside.join("notes.txt");
+        for (tool, command) in [
+            ("Cmd", format!("type \"{}\"", outside_file.display())),
+            ("PowerShell", format!("Get-Content -LiteralPath '{}'", outside_file.display())),
+        ] {
+            let verdict = r4_preflight_with_tier(
+                &ctx,
+                tool,
+                &json!({ "command": command }),
+                false,
+            );
+            assert!(
+                matches!(&verdict, R4Preflight::Ask(reason) if r4_ask_is_outside_workspace(reason)),
+                "{tool} 界外非敏感命令必须 Ask 并带 outside_workspace: {verdict:?}"
+            );
+        }
+
+        let sensitive_config = root.join("config").join("ai").join("ai.json");
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let ssh = PathBuf::from(profile).join(".ssh").join("id_rsa");
+            for (tool, command) in [
+                ("Cmd", format!("type \"{}\"", ssh.display())),
+                ("PowerShell", format!("Get-Content '{}'", ssh.display())),
+            ] {
+                let verdict = r4_preflight_with_tier(
+                    &ctx,
+                    tool,
+                    &json!({ "command": command }),
+                    true,
+                );
+                assert!(
+                    matches!(verdict, R4Preflight::Deny(_)),
+                    "{tool} .ssh 红线必须 Deny（含 bypass 档）: {verdict:?}"
+                );
+            }
+        }
+        let config_cmd = r4_preflight_with_tier(
+            &ctx,
+            "Cmd",
+            &json!({ "command": format!("type \"{}\"", sensitive_config.display()) }),
+            true,
+        );
+        assert!(
+            matches!(config_cmd, R4Preflight::Deny(_)),
+            "config/ 红线必须 Deny: {config_cmd:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Phase 2 回归：加入 session_allowed_roots 后，后续 Read/Edit/Cmd 不再弹卡，
+    /// 且 `guard()` 放行；敏感硬红线不受会话授权放宽。
+    #[test]
+    fn phase2_session_allowed_roots_grants_read_edit_cmd_and_guard() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = r4_test_root("phase2-session-grant");
+        let base = std::env::temp_dir().join(format!("lunac-phase2-grant-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("approved-outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("config").join("ai")).unwrap();
+        let outside_file = outside.join("file.txt");
+        fs::write(&outside_file, "hello").unwrap();
+        let _env = RootEnv::set(&root);
+
+        let mut ctx = test_ctx();
+        ctx.cwd = ws.clone();
+        ctx.locked = true;
+        ctx.workspace = Arc::new(Mutex::new(Some(ws.clone())));
+
+        // 授权前：界外 Edit/Cmd 都是 Ask，guard 拒绝。
+        assert!(matches!(
+            r4_preflight_with_tier(
+                &ctx,
+                "Edit",
+                &json!({ "file_path": outside_file.to_string_lossy() }),
+                false,
+            ),
+            R4Preflight::Ask(_)
+        ));
+        assert!(guard(&ctx, &outside_file).is_err());
+
+        // 模拟审批卡「本次会话允许该目录」：按调用推导父目录并写入白名单。
+        grant_session_outside_for_call(
+            &ctx,
+            "Read",
+            &json!({ "file_path": outside_file.to_string_lossy() }),
+        );
+        assert!(path_in_session_allowed_roots(&ctx, &outside_file));
+
+        // 后续 Read / Edit / Cmd 都直接 Allow，不重复弹卡；guard 也放行。
+        for (tool, input) in [
+            ("Read", json!({ "file_path": outside_file.to_string_lossy() })),
+            ("Edit", json!({ "file_path": outside_file.to_string_lossy() })),
+            ("Cmd", json!({ "command": format!("type \"{}\"", outside_file.display()) })),
+            ("PowerShell", json!({ "command": format!("Get-Content '{}'", outside_file.display()) })),
+        ] {
+            let verdict = r4_preflight_with_tier(&ctx, tool, &input, false);
+            assert_eq!(
+                verdict,
+                R4Preflight::Allow,
+                "{tool} 命中会话白名单后应直接 Allow，实际 {verdict:?}"
+            );
+        }
+        assert!(guard(&ctx, &outside_file).is_ok());
+        assert!(guard(&ctx, &outside.join("new.txt")).is_ok());
+        assert!(
+            session_grant_covers_call(
+                &ctx,
+                "Edit",
+                &json!({ "file_path": outside_file.to_string_lossy() })
+            ),
+            "会话白名单应覆盖后续同类 Edit（跳过重复审批卡）"
+        );
+        assert!(
+            session_grant_covers_call(
+                &ctx,
+                "Cmd",
+                &json!({ "command": format!("type \"{}\"", outside_file.display()) })
+            ),
+            "会话白名单应覆盖后续同类 Cmd"
+        );
+
+        // 敏感硬红线仍优先 Deny，不受会话白名单影响。
+        let secret = root.join("config").join("ai").join("ai.json");
+        grant_session_allowed_root(&ctx, &root.join("config"));
+        let denied = r4_preflight_with_tier(
+            &ctx,
+            "Read",
+            &json!({ "file_path": secret.to_string_lossy() }),
+            false,
+        );
+        assert!(
+            matches!(denied, R4Preflight::Deny(_)),
+            "敏感硬红线必须优先于 session_allowed_roots: {denied:?}"
+        );
+        assert!(guard(&ctx, &secret).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&base);
     }
 }

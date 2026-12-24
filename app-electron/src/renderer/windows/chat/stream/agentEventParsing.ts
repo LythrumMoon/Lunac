@@ -7,6 +7,7 @@
  * RUN_TOOLS / EDIT_TOOLS gained an export so the stream shares one copy.
  */
 
+import { classifyChatError, isFatalChatError } from "../errorClassification";
 import type { ApprovalRequest, QuestionApproval, ToolApproval } from "../ApprovalDock";
 import { answeredPreview, answeredQuestions } from "./AnsweredQuestionCard";
 import { todosFromToolInput, type TodoItem } from "./TodoWidgets";
@@ -300,6 +301,9 @@ export function approvalRequestFromControl(
     forceUserConfirmation:
       request.force_user_confirmation === true ||
       request.forceUserConfirmation === true,
+    outsideWorkspace:
+      request.outside_workspace === true ||
+      request.outsideWorkspace === true,
   };
   return approval;
 }
@@ -434,7 +438,14 @@ export function agentEventPatch(event: Record<string, unknown>): AgentEventPatch
     const result =
       typeof event.result === "string" && event.result.trim() ? event.result : undefined;
     const failed = typeof event.subtype === "string" && event.subtype !== "success";
-    return { kind: "result", result, completed: true, done: true, failed };
+    // Only system-fatal failures (network/model/process/unknown) may flag the
+    // turn as failed. Tool/compile recoverable errors stay inside the timeline.
+    const rawFailure =
+      (typeof event.result === "string" && event.result.trim()) ||
+      (typeof event.error === "string" && event.error.trim()) ||
+      "请求未完成";
+    const fatalFailed = failed && isFatalChatError(classifyChatError(rawFailure));
+    return { kind: "result", result, completed: true, done: true, failed: fatalFailed };
   }
 
   if (type === "turn_end" || event.subtype === "success") {

@@ -773,6 +773,46 @@ describe("ChatInputCard 占位提示（Batch 5 / UI-1）", () => {
   });
 });
 
+describe("ChatInputCard 六行封顶与内部滚动", () => {
+  const loadCss = () => {
+    const stylesDir = resolve(__dirname, "../src/renderer/styles");
+    const entry = readFileSync(resolve(stylesDir, "tokens.css"), "utf8");
+    return entry.replace(/@import\s+"([^"]+)";/g, (_match, rel: string) =>
+      readFileSync(resolve(stylesDir, rel), "utf8"),
+    );
+  };
+
+  it("编辑区最大高度锁在 6 行（line-height × 6 + padding），超出后内部平滑纵向滚动", () => {
+    const css = loadCss();
+    const editorRules = Array.from(css.matchAll(/\.lunac-input-card__editor\s*\{([^}]*)\}/g)).map(
+      (match) => match[1],
+    );
+    const base = editorRules.find((body) => body.includes("max-height"));
+    expect(base, "缺少 .lunac-input-card__editor 的 max-height 封顶规则").toBeTruthy();
+    expect(base).toContain("max-height: calc(6 * 1.45em + 16px)");
+    expect(base).toContain("overflow-y: auto");
+    expect(base).toContain("scroll-behavior: smooth");
+    expect(base).toContain("box-sizing: border-box");
+    // 禁止局部滚轮样式（统一滚动条只在 tokens.css 全局规则里）。
+    expect(base).not.toContain("::-webkit-scrollbar");
+  });
+
+  it("粘贴大段多行文本后编辑区仍在 6 行滚动容器内，不靠内联高度撑开输入卡", () => {
+    const longText = Array.from({ length: 40 }, (_, index) => `第 ${index + 1} 行`).join("\n");
+    render(<ChatInputCard value={longText} onChange={() => undefined} />);
+    const editor = screen.getByTestId("composer-editor");
+    expect(editor.textContent).toContain("第 40 行");
+    expect(editor.getAttribute("style")).toBeNull();
+    fireEvent.paste(editor, {
+      clipboardData: {
+        getData: (type: string) => (type === "text/plain" ? longText : ""),
+      },
+    });
+    expect(editor.getAttribute("style")).toBeNull();
+    expect(editor.className).toContain("lunac-input-card__editor");
+  });
+});
+
 describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
   const refValue = "把这段改成内联芯片 [[ref]]同步层的冲突要按来源优先级解[[/ref]] 然后补测试";
 

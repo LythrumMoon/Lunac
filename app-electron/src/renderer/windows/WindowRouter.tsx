@@ -19,6 +19,7 @@ import {
 } from "../stores/advisoryStore";
 import {
   appendTimelineFileChange,
+  appendTimelineStepNote,
   appendTimelineThinking,
   demoteFinalAnswerToStepNote,
   upsertTimelineAction,
@@ -85,7 +86,7 @@ import {
   sessionTelemetry,
   usageBreakdownFromAgentEvent,
 } from "./chat/usageTelemetry";
-import { classifyChatError } from "./chat/errorClassification";
+import { classifyChatError, isFatalChatError } from "./chat/errorClassification";
 import {
   FilePickerModal,
   type FilePickerListing,
@@ -117,6 +118,7 @@ import {
   mergeChangedFiles,
   MID_TURN_SAVE_MS,
   previewSurfaceForTool,
+  softNudgeNoteFromAgentEvent,
   terminalReasonFromAgentEvent,
   tokenTotalsFromAgentEvent,
   toolNamesForTurn,
@@ -2306,6 +2308,24 @@ function ChatHost() {
     (sessionId: string, queue: Record<string, unknown>[]) => {
       while (queue.length > 0) {
         const ev = queue.shift()!;
+        const softNote = softNudgeNoteFromAgentEvent(ev);
+        if (softNote) {
+          // Soft nudge / circuit messages stay inside the collapsed timeline.
+          setSessionTurns(sessionId, (current) => {
+            const last = current[current.length - 1];
+            if (!last) {
+              return current;
+            }
+            return [
+              ...current.slice(0, -1),
+              {
+                ...last,
+                revision: last.revision + 1,
+                timelineSteps: appendTimelineStepNote(last.timelineSteps, softNote),
+              },
+            ];
+          });
+        }
         const patch = agentEventPatch(ev);
         if (!patch) {
           continue;
@@ -2321,15 +2341,14 @@ function ChatHost() {
                 ev.subtype !== "success" &&
                 ev.subtype !== "paused" &&
                 ev.subtype !== "interrupted");
-            const classified = failed
-              ? classifyChatError(
-                  typeof ev.result === "string" && ev.result.trim()
-                    ? ev.result
-                    : typeof ev.error === "string" && ev.error.trim()
-                      ? ev.error
-                      : "请求未完成",
-                )
-              : undefined;
+            const rawFailure =
+              typeof ev.result === "string" && ev.result.trim()
+                ? ev.result
+                : typeof ev.error === "string" && ev.error.trim()
+                  ? ev.error
+                  : "请求未完成";
+            const candidate = failed ? classifyChatError(rawFailure) : undefined;
+            const classified = candidate && isFatalChatError(candidate) ? candidate : undefined;
             const terminalReason = terminalReasonFromAgentEvent(ev, Boolean(classified));
             if (!last) {
               return current;
@@ -2627,11 +2646,20 @@ function ChatHost() {
     const latestTurnJustCompleted = Boolean(terminalPatch?.done);
     if (isTerminalAgentEvent(ev) || latestTurnJustCompleted) {
       // Pause / exit / error frames have no transcript patch of their own, so
-      // close the open turn here with its explicit terminal reason. The normal
-      // `result` path already completed it; `finalizeTurn` then does nothing.
+      // close the open turn here with its explicit terminal reason. Only a
+      // system-fatal error may mark the turn as `error`.
+      const terminalRaw =
+        (typeof ev.result === "string" && ev.result.trim()) ||
+        (typeof ev.error === "string" && ev.error.trim()) ||
+        (typeof ev.message === "string" && ev.message.trim()) ||
+        "请求未完成";
+      const terminalFatal =
+        ev.type === "error"
+          ? isFatalChatError(classifyChatError(terminalRaw))
+          : Boolean(terminalPatch?.failed);
       finalizeTurn(
         sessionId,
-        terminalReasonFromAgentEvent(ev, Boolean(terminalPatch?.failed)),
+        terminalReasonFromAgentEvent(ev, terminalFatal),
       );
       // Turn telemetry is stamped exactly once, on the first terminal frame.
       stampTurnTelemetry(sessionId, ev);
