@@ -44,7 +44,11 @@ describe("TextFilePreview", () => {
     const body = screen.getByTestId("monaco-fallback") as HTMLTextAreaElement;
     expect(body.value).toBe("const answer = 42;");
     expect(screen.getByTestId("text-file-preview-size").textContent).toBe("18 B");
-    expect(screen.getByText("app.ts")).toBeTruthy();
+    // The single path bar carries the path instead of a duplicated title row.
+    expect((screen.getByTestId("preview-path-input") as HTMLInputElement).value).toBe(
+      "D:/cc/app.ts",
+    );
+    expect(document.querySelector(".lunac-text-preview__bar")).toBeNull();
   });
 
   it("flags a truncated read", async () => {
@@ -159,7 +163,7 @@ describe("reveal in folder", () => {
         />,
       );
       await waitFor(() => expect(screen.getByTestId("monaco-fallback")).toBeTruthy());
-      fireEvent.click(screen.getByText("在文件夹中显示"));
+      fireEvent.click(screen.getByRole("button", { name: "在文件夹中显示" }));
       await waitFor(() => expect(revealInFolder).toHaveBeenCalledTimes(1));
       expect(revealInFolder).toHaveBeenCalledWith(
         "E:/Live2dbase/单独模型+UI/狐仙 完整版/a.json",

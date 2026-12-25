@@ -10,6 +10,12 @@ import { useEffect, useRef, useState } from "react";
 
 import type * as Monaco from "monaco-editor";
 
+import {
+  LUNAC_MONACO_THEME,
+  applyLunacMonacoTheme,
+  subscribeLunacMonacoTheme,
+} from "./monacoTheme";
+
 export type MonacoModule = typeof Monaco;
 export type MonacoLoader = () => Promise<MonacoModule | null>;
 
@@ -120,6 +126,7 @@ export function MonacoFileView({
     let disposed = false;
     let editor: Monaco.editor.IStandaloneCodeEditor | null = null;
     let model: Monaco.editor.ITextModel | null = null;
+    let unsubscribeTheme: (() => void) | null = null;
     monacoLoader()
       .then((monaco) => {
         if (disposed || !monaco || !hostRef.current) {
@@ -128,11 +135,13 @@ export function MonacoFileView({
           }
           return;
         }
+        applyLunacMonacoTheme(monaco);
+        unsubscribeTheme = subscribeLunacMonacoTheme(monaco);
         model = monaco.editor.createModel(valueRef.current, languageForPath(path));
         editor = monaco.editor.create(hostRef.current, {
           model,
           readOnly,
-          theme: "vs-dark",
+          theme: LUNAC_MONACO_THEME,
           automaticLayout: true,
           smoothScrolling: true,
           scrollBeyondLastLine: false,
@@ -145,6 +154,12 @@ export function MonacoFileView({
           fontSize: 13,
           lineHeight: 20,
           tabSize: 2,
+          padding: { top: 12, bottom: 12 },
+          lineNumbersMinChars: 4,
+          renderLineHighlight: "line",
+          guides: { indentation: true, bracketPairs: true },
+          bracketPairColorization: { enabled: true },
+          overviewRulerBorder: false,
           wordWrap: forceWrapRef.current ? "on" : "off",
         });
         editor.onDidChangeModelContent(() => {
@@ -161,6 +176,7 @@ export function MonacoFileView({
       });
     return () => {
       disposed = true;
+      unsubscribeTheme?.();
       editor?.dispose();
       model?.dispose();
       editorRef.current = null;

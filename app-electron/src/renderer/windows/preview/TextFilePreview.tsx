@@ -135,11 +135,6 @@ export function formatFileSize(size: number): string {
   return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
 }
 
-function fileNameOf(path: string): string {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : path;
-}
-
 /**
  * 自动美化的触发门槛：文件里**最长的一行**超过它就值得 JSON 美化。
  * 156 KB 的压缩 `.motion3.json` 只有一条几万字符的长行，正是这种情况。
@@ -384,39 +379,16 @@ export function TextFilePreview({
       data-path={effectivePath}
       data-status={state.status}
     >
-      {onOpenPath && onSearchWorkspaceFiles ? (
-        <WorkspacePathBar
-          path={effectivePath}
-          workspaceRoot={workspaceRoot ?? workspace}
-          onOpenPath={onOpenPath}
-          onSearchWorkspaceFiles={onSearchWorkspaceFiles}
-        />
-      ) : null}
-      <header className="lunac-text-preview__bar">
-        <span className="lunac-text-preview__name" title={effectivePath}>
-          {fileNameOf(effectivePath)}
-        </span>
-        <span className="lunac-text-preview__size" data-testid="text-file-preview-size">
-          {ready ? formatFileSize(state.size) : ""}
-        </span>
-        <span className="lunac-text-preview__spacer" />
-        <button
-          type="button"
-          className="lunac-text-preview__button"
-          onClick={reload}
-          disabled={!effectivePath}
-        >
-          重新载入
-        </button>
-        <button
-          type="button"
-          className="lunac-text-preview__button"
-          onClick={reveal}
-          disabled={!effectivePath}
-        >
-          在文件夹中显示
-        </button>
-      </header>
+      <WorkspacePathBar
+        path={effectivePath}
+        workspaceRoot={workspaceRoot ?? workspace}
+        fileSize={ready ? formatFileSize(state.size) : ""}
+        onReload={reload}
+        onRevealInFolder={reveal}
+        actionDisabled={!effectivePath}
+        onOpenPath={onOpenPath}
+        onSearchWorkspaceFiles={onSearchWorkspaceFiles}
+      />
 
       {ready && state.truncated ? (
         <div className="lunac-preview-banner" role="status">

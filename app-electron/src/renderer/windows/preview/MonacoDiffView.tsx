@@ -16,6 +16,11 @@ import {
   type MonacoLoader,
   type MonacoModule,
 } from "./MonacoFileView";
+import {
+  LUNAC_MONACO_THEME,
+  applyLunacMonacoTheme,
+  subscribeLunacMonacoTheme,
+} from "./monacoTheme";
 
 export type DiffLineKind = "same" | "add" | "del";
 
@@ -252,11 +257,14 @@ export function MonacoDiffView({
     let editor: Monaco.editor.IStandaloneDiffEditor | null = null;
     let originalModel: Monaco.editor.ITextModel | null = null;
     let modifiedModel: Monaco.editor.ITextModel | null = null;
+    let unsubscribeTheme: (() => void) | null = null;
     monacoLoader()
       .then((monaco: MonacoModule | null) => {
         if (disposed || !monaco || !hostRef.current) {
           return;
         }
+        applyLunacMonacoTheme(monaco);
+        unsubscribeTheme = subscribeLunacMonacoTheme(monaco);
         originalModel = monaco.editor.createModel(original, "plaintext");
         modifiedModel = monaco.editor.createModel(modified, "plaintext");
         editor = monaco.editor.createDiffEditor(hostRef.current, {
@@ -268,6 +276,13 @@ export function MonacoDiffView({
           fontSize: 13,
           lineHeight: 20,
           scrollBeyondLastLine: false,
+          theme: LUNAC_MONACO_THEME,
+          padding: { top: 12, bottom: 12 },
+          lineNumbersMinChars: 4,
+          renderLineHighlight: "line",
+          guides: { indentation: true, bracketPairs: true },
+          bracketPairColorization: { enabled: true },
+          overviewRulerBorder: false,
         });
         editor.setModel({ original: originalModel, modified: modifiedModel });
         setMonacoReady(true);
@@ -275,6 +290,7 @@ export function MonacoDiffView({
       .catch(() => setMonacoReady(false));
     return () => {
       disposed = true;
+      unsubscribeTheme?.();
       editor?.dispose();
       originalModel?.dispose();
       modifiedModel?.dispose();

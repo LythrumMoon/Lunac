@@ -1073,50 +1073,19 @@
 }
 
 /* Workspace path bar (WorkspacePathBar): the editable path field that doubles
-   as the workspace file search box. Sits above the file tab's slim header. */
+   as the workspace file search box. Row layout lives in
+   `preview-unified-editor.css` (single 34px row); only the dropdown parts stay
+   here. */
 .lunac-preview-path-bar {
-  position: relative;
-  flex: 0 0 auto;
-  padding: 6px 10px 0;
-  background: var(--lunac-surface-nav);
-}
-
-.lunac-preview-path-bar__input {
-  width: 100%;
-  height: 28px;
-  padding: 0 10px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: var(--lunac-radius-sm);
-  background: var(--lunac-surface-sunken);
-  color: var(--lunac-text);
-  font-family: var(--lunac-font-ui);
-  font-size: 11.5px;
-  outline: none;
-}
-
-.lunac-preview-path-bar__input::placeholder {
-  color: var(--lunac-text-muted);
-}
-
-.lunac-preview-path-bar__input:focus {
-  border-color: rgba(var(--lunac-accent-rgb), 0.6);
-  background: var(--lunac-surface);
-}
-
-.lunac-preview-path-bar[data-open="true"] .lunac-preview-path-bar__input {
-  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  --lunac-path-row-height: 30px;
 }
 
 /* Eight-row adaptive dropdown: only as tall as its rows, capped at eight rows
    with smooth internal scrolling beyond that. The row height is a variable so
    the cap and the row can never drift apart. */
-.lunac-preview-path-bar {
-  --lunac-path-row-height: 30px;
-}
-
 .lunac-preview-path-dropdown {
   position: absolute;
-  top: 38px;
+  top: 34px;
   right: 10px;
   left: 10px;
   z-index: 12;
@@ -1253,57 +1222,6 @@
   height: 100%;
   min-height: 0;
   background: var(--lunac-surface-nav);
-}
-
-.lunac-text-preview__bar {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 10px;
-  min-height: 30px;
-  padding: 0 10px;
-  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
-  color: var(--lunac-text-dim);
-  font-size: 11.5px;
-}
-
-.lunac-text-preview__name {
-  max-width: 42%;
-  overflow: hidden;
-  color: var(--lunac-text);
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lunac-text-preview__size {
-  color: var(--lunac-text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.lunac-text-preview__spacer {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.lunac-text-preview__button {
-  padding: 3px 8px;
-  border: var(--lunac-border-width) solid var(--lunac-divider);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--lunac-text-muted);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.lunac-text-preview__button:hover:not(:disabled) {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
-  color: var(--lunac-text);
-}
-
-.lunac-text-preview__button:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 
 .lunac-text-preview__body {

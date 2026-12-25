@@ -24,10 +24,64 @@ export interface WorkspacePathBarProps {
   /** Workspace root used to resolve relative inputs and shorten result paths. */
   workspaceRoot?: string;
   /** Enter pressed on the field: open this raw value (absolute or relative). */
-  onOpenPath: (path: string) => void;
+  onOpenPath?: (path: string) => void;
   /** Debounced query; resolves with files only, already ranked. */
-  onSearchWorkspaceFiles: (query: string) => Promise<WorkspaceFileEntry[]>;
+  onSearchWorkspaceFiles?: (query: string) => Promise<WorkspaceFileEntry[]>;
+  /** Subtle size chip pinned inside the input (`94 KB`). Display only. */
+  fileSize?: string;
+  /** Single-row action: reload the preview. Hidden when omitted. */
+  onReload?: () => void;
+  /** Single-row action: reveal in the OS folder. Hidden when omitted. */
+  onRevealInFolder?: () => void;
+  /** Disables both icon actions (e.g. no file resolved yet). */
+  actionDisabled?: boolean;
   className?: string;
+}
+
+/** Inline refresh glyph for the single-row 重新载入 action. */
+function ReloadGlyph() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+      <path
+        d="M13 8a5 5 0 1 1-1.5-3.54"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+      <path
+        d="M13 2.6V5.4h-2.8"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+/** Inline folder glyph for the single-row 在文件夹中显示 action. */
+function RevealGlyph() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+      <path
+        d="M2 4.4A1.4 1.4 0 0 1 3.4 3h2.3l1.3 1.4h4.6A1.4 1.4 0 0 1 13 5.8v5.8A1.4 1.4 0 0 1 11.6 13h-8A1.4 1.4 0 0 1 2 11.6V4.4Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8 10.6V7.2m0 0L6.6 8.6M8 7.2l1.4 1.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
 }
 
 /** How many rows the dropdown shows before it starts scrolling. */
@@ -169,6 +223,10 @@ export function WorkspacePathBar({
   workspaceRoot,
   onOpenPath,
   onSearchWorkspaceFiles,
+  fileSize,
+  onReload,
+  onRevealInFolder,
+  actionDisabled,
   className,
 }: WorkspacePathBarProps) {
   const [value, setValue] = useState(path);
@@ -207,10 +265,11 @@ export function WorkspacePathBar({
     () => toPosix(workspaceRoot ?? "").replace(/\/+$/, ""),
     [workspaceRoot],
   );
-  const dropdownOpen = focused && !collapsed;
+  const dropdownOpen = focused && !collapsed && Boolean(onSearchWorkspaceFiles);
 
   useEffect(() => {
-    if (!focused || collapsed) {
+    const search = searchRef.current;
+    if (!focused || collapsed || !search) {
       return;
     }
     const id = requestId.current + 1;
@@ -218,8 +277,7 @@ export function WorkspacePathBar({
     setLoading(true);
     const timer = setTimeout(
       () => {
-        void searchRef
-          .current(query)
+        void search(query)
           .then((found) => {
             if (requestId.current !== id) {
               return;
@@ -250,7 +308,7 @@ export function WorkspacePathBar({
       setValue(entry.path);
       setResults([]);
       setActiveIndex(0);
-      onOpenPath(entry.path);
+      onOpenPath?.(entry.path);
     },
     [onOpenPath],
   );
@@ -270,7 +328,7 @@ export function WorkspacePathBar({
       }
     }
     setCollapsed(true);
-    onOpenPath(raw);
+    onOpenPath?.(raw);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -307,31 +365,71 @@ export function WorkspacePathBar({
       data-testid="preview-path-bar"
       data-open={dropdownOpen ? "true" : "false"}
     >
-      <input
-        className="lunac-preview-path-bar__input"
-        data-testid="preview-path-input"
-        type="text"
-        value={value}
-        spellCheck={false}
-        autoComplete="off"
-        placeholder="输入路径或搜索工作区文件…"
-        aria-label="路径与工作区文件搜索"
-        title={path}
-        onChange={(event) => {
-          setCollapsed(false);
-          setValue(event.target.value);
-          setActiveIndex(0);
-        }}
-        onFocus={() => {
-          setFocused(true);
-          setCollapsed(false);
-        }}
-        onBlur={() => {
-          setFocused(false);
-          setCollapsed(true);
-        }}
-        onKeyDown={onKeyDown}
-      />
+      <div
+        className="lunac-preview-path-bar__field"
+        data-has-size={fileSize ? "true" : "false"}
+      >
+        <input
+          className="lunac-preview-path-bar__input"
+          data-testid="preview-path-input"
+          type="text"
+          value={value}
+          spellCheck={false}
+          autoComplete="off"
+          readOnly={!onOpenPath}
+          placeholder="输入路径或搜索工作区文件…"
+          aria-label="路径与工作区文件搜索"
+          title={path}
+          onChange={(event) => {
+            setCollapsed(false);
+            setValue(event.target.value);
+            setActiveIndex(0);
+          }}
+          onFocus={() => {
+            setFocused(true);
+            setCollapsed(false);
+          }}
+          onBlur={() => {
+            setFocused(false);
+            setCollapsed(true);
+          }}
+          onKeyDown={onKeyDown}
+        />
+        {fileSize ? (
+          <span
+            className="lunac-preview-path-bar__size"
+            data-testid="text-file-preview-size"
+          >
+            {fileSize}
+          </span>
+        ) : null}
+      </div>
+      {onReload ? (
+        <button
+          type="button"
+          className="lunac-preview-path-bar__action"
+          data-testid="preview-path-reload"
+          title="重新载入"
+          aria-label="重新载入"
+          disabled={actionDisabled}
+          onClick={onReload}
+        >
+          <ReloadGlyph />
+        </button>
+      ) : null}
+      {onRevealInFolder ? (
+        <button
+          type="button"
+          className="lunac-preview-path-bar__action"
+          data-testid="preview-path-reveal"
+          title="在文件夹中显示"
+          aria-label="在文件夹中显示"
+          disabled={actionDisabled}
+          onClick={onRevealInFolder}
+        >
+          <RevealGlyph />
+        </button>
+      ) : null}
       {dropdownOpen ? (
         <div
           className="lunac-preview-path-dropdown"
