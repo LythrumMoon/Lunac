@@ -445,19 +445,72 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
 /// ── Batch 25 · 轻量自查闸（单次，可选退出）────────────────────────────
 /// 只对**代码类扩展名**的落盘文件触发；`.md` / `.txt` 之类的纯文档不触发。
 /// 判据走路径字符串，不扫盘、不依赖 git。
+///
+/// Batch B 收紧：
+///   · 临时/缓存/草稿目录（`.scratch/` `.tmp/` `/tmp/` `/cache/` `/temp/` `/downloads/`）
+///     下的文件一律不算源码 —— 一次性验证脚本与轨迹文件不该触发代码自查；
+///   · 普通 `.json` 不算源码（只认 `package.json` / `tsconfig.json`），
+///     否则一份 `harness-trace.jsonl` 旁的数据文件就能把闸门拉起来；
+///   · 一次性 `.ps1` 不算源码（只认项目 `scripts/` 目录下的脚本）。
 fn is_reviewable_code_path(path: &str) -> bool {
     const REVIEWABLE_EXTENSIONS: &[&str] = &[
-        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".ps1", ".py",
-        ".json",
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".py",
     ];
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    // 临时 / 缓存 / 下载目录：直接判死，连扩展名都不看。
+    const TEMP_SEGMENTS: &[&str] = &[
+        "/.scratch/",
+        "/.tmp/",
+        "/tmp/",
+        "/cache/",
+        "/temp/",
+        "/downloads/",
+    ];
+    let prefixed = format!("/{}", lower.trim_start_matches('/'));
+    if TEMP_SEGMENTS.iter().any(|seg| prefixed.contains(seg)) {
+        return false;
+    }
+    // `.json`：只认两个工程配置文件名，其余（数据 / 轨迹 / 快照）不算源码。
+    if lower.ends_with(".json") {
+        return lower.ends_with("/package.json")
+            || lower == "package.json"
+            || lower.ends_with("/tsconfig.json")
+            || lower == "tsconfig.json";
+    }
+    // `.ps1`：只认项目 `scripts/` 下的脚本，一次性验证脚本不算。
+    if lower.ends_with(".ps1") {
+        return prefixed.contains("/scripts/");
+    }
     REVIEWABLE_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
+}
+
+/// Batch B：`is_reviewable_code_path` 的**项目感知**版本。
+///
+/// 额外的闸：当前 `cwd` 根本不是代码项目（没有 `.git` / `package.json` /
+/// `Cargo.toml` / `pyproject.toml` / `go.mod` / `pom.xml` 任意一项）时，
+/// 默认**不**触发代码自查闸 —— 在临时目录里跑一次性脚本，不需要模型回头审计
+/// 「状态基线是否被覆盖」。
+fn is_reviewable_project_source(path: &str, cwd: &std::path::Path) -> bool {
+    if !is_reviewable_code_path(path) {
+        return false;
+    }
+    const PROJECT_MARKERS: &[&str] = &[
+        ".git",
+        "package.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+    ];
+    PROJECT_MARKERS
+        .iter()
+        .any(|marker| cwd.join(marker).exists())
 }
 
 /// 默认开；`LUNAC_SELF_REVIEW=0` 是唯一的关闸方式。
@@ -480,9 +533,14 @@ fn should_trigger_self_review(modified_files_len: usize, already_fired: bool, en
 }
 
 /// 截断到 `MAX` 条并把剩下的只报个数（避免把整份改动清单塞进上下文）。
+///
+/// Batch B 静默化：这是一次**内部**自查 —— 没有真 bug 就**禁止**把这份四项清单
+/// 抄给用户当审计表（旧版每次收尾都吐一张「检查的四点」表格，纯噪声）。
 fn build_self_review_prompt(files: &[String]) -> String {
     const MAX_LISTED: usize = 10;
-    let mut out = String::from("在收尾前做一次快速自查，只查这四点：\n");
+    let mut out = String::from(
+        "这是一次**静默的内部自查**，不要让用户看见这个自查过程。只查这四点：\n",
+    );
     out.push_str("1. 状态/基线被覆盖（例如为了临时验证而改到配置或基线数值）；\n");
     out.push_str("2. 错误处理（吞掉报错，或把更具体的上游错误覆盖掉）；\n");
     out.push_str("3. 成对层一致性（前后端 / CSS 与 JS / Rust 与 TS / 常量两处对齐）；\n");
@@ -498,7 +556,9 @@ fn build_self_review_prompt(files: &[String]) -> String {
             out.push_str(&format!("- …另有 {} 个文件\n", files.len() - MAX_LISTED));
         }
     }
-    out.push_str("If everything is clean, summarize briefly without extra edits. If you spot a real bug, fix it now and re-verify.");
+    out.push_str(
+        "严禁向用户输出这四点组成的审计表格或自查清单。没发现真实阻塞 bug 就直接简短回应用户原始问题；只有发现真实 bug 并修复后，才简述修复点。",
+    );
     out
 }
 
@@ -1745,7 +1805,8 @@ prose throughout). Never emit raw internal reasoning monologue or a \"[reasoning
 marker in visible text. \
 Relative paths resolve against your working directory. \
 When the user sends a meta-instruction such as \"重新尝试\" / \"再试一次\" / \"继续\" / \"retry\" / \"try again\" / \"continue\" (especially after the previous round was interrupted or stopped early), first look back through this session for the most recent concrete business request and resume that task; NEVER grep or search for the meta-instruction words themselves as code keywords. \
-严格规则：当用户发送“重新尝试 / 再试一次 / 继续”等元指令（尤其是上一轮被中断或提前停止后），必须回溯本会话中最近一条具体的业务需求并继续执行，严禁把“重新尝试”本身当作代码关键词去 grep 或搜索。";
+严格规则：当用户发送“重新尝试 / 再试一次 / 继续”等元指令（尤其是上一轮被中断或提前停止后），必须回溯本会话中最近一条具体的业务需求并继续执行，严禁把“重新尝试”本身当作代码关键词去 grep 或搜索。\
+ 后台任务：启动长耗时下载 / 编译 / 后台任务后，禁止用 `Start-Sleep` 循环轮询等待；立即告知用户后台任务的位置与查看方式，等用户询问或确实需要结果时再单次查看。";
 
 /// M2（2026-12-08）：代码符号工具的提示词引导。
 ///
@@ -1782,8 +1843,7 @@ against the working directory.\n\
 \n\
 Top-level tools: Read, Write, Edit, Grep, Glob, Cmd, PowerShell, ToolGateway. Use Read/Write/Edit for files, \
 Grep to search file contents and Glob to find paths, Cmd for cmd.exe, PowerShell for cmdlets and .ps1 \
-syntax. NEVER pipe commands into an interactive pager (`| more`, `less`) -- output is already captured \
-non-interactively.\n\
+syntax. NEVER pipe commands into a pager (`| more`, `less`) -- output is captured non-interactively.\n\
 \n\
 Search code with Grep / Glob first instead of paging through files with PowerShell.\n\
 Batch independent Read/Grep/Glob calls in parallel in the same round.\n\
@@ -1792,13 +1852,14 @@ scan `backups`/`_attic`/`toolchains`. Vague request: 1-2 rounds to locate core c
 rounds without an edit -- if unsure, list verified candidates and ask.\n\
 \n\
 Gateway index: ApplyPatch, CodeOutline, FindSymbol, ReadSymbol, TodoWrite, TaskPhase, WebSearch, \
-WebFetch, LSP, RepoMap, Skill, Agent, DesktopUi, Screenshot, OcrImage, ComputerUse. For any tool not in the \
-top-level list, first call ToolGateway(op=\"help\", tool=\"<Name>\") to read its schema, then \
-ToolGateway(op=\"call\", tool=\"<Name>\", args={...}) to run it. Every gateway call goes through the same \
-R4 policy and OS sandbox kernel as a direct call. External MCP tools are behind the \"mcp:\" namespace: \
-ToolGateway(op=\"help\", tool=\"mcp\") lists the compact catalog and ToolGateway(op=\"help\", \
-tool=\"mcp:<name>\") returns that tool's full schema. Never call ToolGateway inside ToolGateway. \
-Meta-instructions 重新尝试/再试一次/继续/retry/continue: resume this session's most recent concrete request; NEVER grep those meta words.";
+WebFetch, LSP, RepoMap, Skill, Agent, DesktopUi, Screenshot, OcrImage, ComputerUse. For any other tool, first \
+call ToolGateway(op=\"help\", tool=\"<Name>\") to read its schema, then \
+ToolGateway(op=\"call\", tool=\"<Name>\", args={...}) to run it. Gateway calls use the same R4 policy \
+and OS sandbox kernel as direct calls. External MCP tools live behind \"mcp:\": \
+ToolGateway(op=\"help\", tool=\"mcp\") lists the compact catalog; ToolGateway(op=\"help\", \
+tool=\"mcp:<name>\") returns the full schema. Never call ToolGateway inside ToolGateway. \
+Meta-instructions 重新尝试/再试一次/继续/retry/continue: resume the most recent concrete request; NEVER grep those meta words.
+Long jobs: no `Start-Sleep` polling; report where it runs.";
 
 /// `ToolProfile::GuidedCore` 的专用系统提示词（Wave 2 P-CLEAN-1）。
 ///
@@ -1861,6 +1922,7 @@ the user can already see.\n\
 - If the task needs a new dependency or toolchain, stop and ask; do not install or download one on your own.\n\
 - If a command fails, read the real error, fix the cause, and rerun the check. Do not loop on the same \
 failing command with cosmetic changes.\n\
+- For long download/build/background jobs: never poll `Start-Sleep`; report where it runs and how to check it.\n\
 \n\
 ## Output\n\
 - Every user-facing sentence must match the language of the user's latest message. Code, commands, paths \
@@ -1880,7 +1942,8 @@ If you only reasoned it out, say it is an inference.\n\
 cap.\n\
 - After writing a file, verify the file itself (re-read or diff), not the object that produced it.\n\
 When the user sends a meta-instruction such as \"重新尝试\" / \"再试一次\" / \"继续\" / \"retry\" / \"try again\" / \"continue\" (especially after the previous round was interrupted or stopped early), first look back through this session for the most recent concrete business request and resume that task; NEVER grep or search for the meta-instruction words themselves as code keywords. \
-严格规则：当用户发送“重新尝试 / 再试一次 / 继续”等元指令（尤其是上一轮被中断或提前停止后），必须回溯本会话中最近一条具体的业务需求并继续执行，严禁把“重新尝试”本身当作代码关键词去 grep 或搜索。";
+严格规则：当用户发送“重新尝试 / 再试一次 / 继续”等元指令（尤其是上一轮被中断或提前停止后），必须回溯本会话中最近一条具体的业务需求并继续执行，严禁把“重新尝试”本身当作代码关键词去 grep 或搜索。\
+ 后台任务：启动长耗时下载 / 编译 / 后台任务后，禁止用 `Start-Sleep` 循环轮询等待；立即告知用户后台任务的位置与查看方式，等用户询问或确实需要结果时再单次查看。";
 
 /// 固定的「人格 + 文风」块 —— 系统提示词的第二段（2026-09-17，方案 B）。
 ///
@@ -3757,6 +3820,12 @@ fn stream_verdict(
 
 /// 每个回合最多连续自动恢复几次被截断/非法的 `tool_use`；用完才退回 `finish_error`。
 const MAX_TRUNCATED_TOOL_RECOVERIES: usize = 2;
+/// Batch B：本回合最多自动续推几次「只预告、不发工具调用」的空转。
+const MAX_ANNOUNCEMENT_RECOVERIES: usize = 2;
+/// Batch B：本回合最多因 SSE 传输层瞬断重发几次请求（退避 1500ms / 3000ms）。
+const MAX_SSE_RETRIES: usize = 2;
+/// Batch B：SSE 瞬断重试的退避毫秒数（按第 N 次重试取下标，越界取最后一个）。
+const SSE_RETRY_BACKOFF_MS: &[u64] = &[1500, 3000];
 
 /// 这次 JSON 解析失败是否属于「输出被长度上限截断」。
 ///
@@ -3816,6 +3885,77 @@ fn should_recover_pre_tool_max_tokens(
         && !has_tool_use
         && visible_text.trim().chars().count() < 300
         && recoveries < MAX_TRUNCATED_TOOL_RECOVERIES
+}
+
+/// Batch B：「只预告下一步、然后停机」判定（纯函数，便于单测）。
+///
+/// 症状：本轮**没有任何工具调用**，可见正文很短，而且**最后一句话**是未执行的
+/// 预告（「接下来我会读取…」「下一步我将…」「让我先查看…」/ "Next I will…"）。
+/// 模型把动作说出来了却没发出 `tool_use`，旧实现直接按 `Done` 收口 ⇒ 用户看到
+/// 一句「我这就去读」然后回合没了。判据只看文本形态，不猜语义。
+fn looks_like_unfinished_announcement(text: &str) -> bool {
+    const ANNOUNCE_CUES: &[&str] = &[
+        "接下来我会",
+        "接下来我将",
+        "接下来我来",
+        "下面我来",
+        "下面我会",
+        "下面我将",
+        "下一步我将",
+        "下一步我会",
+        "下一步我来",
+        "让我先",
+        "next i will",
+        "next, i will",
+        "i will now",
+        "let me check",
+        "let me read",
+        "let me look",
+        "let me inspect",
+        "let me grep",
+    ];
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 短：长回复通常已经是完整结论，不该被纠偏打断。
+    if trimmed.chars().count() >= 260 {
+        return false;
+    }
+    // 带代码块 = 已经给了可交付内容，不是「只说不做」。
+    if trimmed.contains("```") {
+        return false;
+    }
+    // 只看**结尾那段**：预告必须落在收尾，正文中间的「接下来我会…」不算。
+    // 不能按 `.` 断句 —— 文件名 `harness-trace.jsonl` 里的点会把句子切碎。
+    let body = trimmed.trim_end_matches(['。', '.', '！', '!', '？', '?', '；', ';', '…', ' ']);
+    // 逐字符匹配（小写折叠），不拿 `to_lowercase()` 的字节下标去切 `body`：
+    // 折叠会改变字节长度，混着用会切到字符中间。
+    fn find_cue(hay: &str, cue: &str) -> Option<usize> {
+        let cue_chars = cue.chars().count();
+        hay.char_indices().find_map(|(i, _)| {
+            let cand: String = hay[i..].chars().take(cue_chars).collect();
+            (cand.to_lowercase() == cue).then_some(i)
+        })
+    }
+    let tail_start = match ANNOUNCE_CUES
+        .iter()
+        .filter_map(|cue| find_cue(body, cue))
+        .max()
+    {
+        Some(idx) => idx,
+        None => return false,
+    };
+    let tail = match body.get(tail_start..) {
+        Some(t) => t,
+        None => return false,
+    };
+    if tail.chars().count() > 80 {
+        return false;
+    }
+    // 预告之后若已经接上结论/并列分句（句号/叹号/问号/分号/冒号/换行），
+    // 说明它不是「只说不做」的收尾。
+    !tail.contains(['。', '！', '？', '\n', '!', '?', '；', ';', '：', ':'])
 }
 
 impl Cfg {
@@ -12365,6 +12505,10 @@ fn run_query(
     // 本回合**连续**几次工具参数 JSON 截断/非法。独立计数：与「工具前 max_tokens」
     // 互不挤占；任何一轮成功解析出工具参数就清零（见 `StreamVerdict::Ok` 之后）。
     let mut malformed_tool_recoveries = 0usize;
+    // Batch B：本回合已自动续推过几次「只预告、不发工具调用」的空转（上限 2）。
+    let mut announcement_recoveries = 0usize;
+    // Batch B：本回合已因 SSE 传输层瞬断重发过几次请求（上限 2，见 `MAX_SSE_RETRIES`）。
+    let mut sse_retries = 0usize;
     // 中途三态控制（§待办 3-28.1）：本轮是否被用户暂停 / 插入了多少条。
     let mut paused_now = false;
     let mut steer_count = 0usize;
@@ -14037,6 +14181,51 @@ fn run_query(
                     calls.len()
                 ));
             }
+            // ── Batch B：SSE 传输层瞬断自动退避重试 ────────────────────
+            // 上游半途中掐断（`request or response body error` / `unexpected EOF` /
+            // 流没走到 `message_stop`）时，半截 assistant 输出**整包丢弃**（既不写
+            // history 也不发给前端 —— 否则重发会产生重复文本），退避 1500ms / 3000ms
+            // 后自动重发同一轮请求。只有连续 `MAX_SSE_RETRIES` 次都断才把错误交给用户。
+            // 前置条件严格：
+            //   · 只有**传输层**断流才算（`bad_tool_json` 是模型输出问题，走上面的
+            //     `tool_json_recovery`，不能靠重发掩盖）；
+            //   · 用户未取消；
+            //   · **必须 `!sse_emitted_any`** —— `text_delta` 一到就 `emit_stream_event`
+            //     发给前端了，前端 `appendStreamedText` 是**累加**语义且没有撤回事件，
+            //     已经吐过内容再重发会让用户看到两份重复文本（CMD-100 的同一条约束，
+            //     见上面零载荷重试块）。所以这里只补 CMD-100 接不住的那一类：
+            //     流干净 EOF 但**没走到 `message_stop`**（`stream_broken` 为 None）。
+            if bad_tool_json.is_none()
+                && !sse_emitted_any
+                && !paused_now
+                && !turn_cancelled()
+                && sse_retries < MAX_SSE_RETRIES
+            {
+                sse_retries += 1;
+                let delay_ms = SSE_RETRY_BACKOFF_MS
+                    .get(sse_retries - 1)
+                    .copied()
+                    .unwrap_or(*SSE_RETRY_BACKOFF_MS.last().unwrap_or(&3000));
+                log::warn(format!(
+                    "SSE 传输层瞬断（{why}），丢弃本轮半截输出，第 {}/{} 次退避重发（{delay_ms}ms）",
+                    sse_retries, MAX_SSE_RETRIES
+                ));
+                emit(json!({
+                    "type": "system",
+                    "subtype": "api_retry",
+                    "attempt": sse_retries,
+                    "max_retries": MAX_SSE_RETRIES,
+                    "error_status": Value::Null,
+                    "delay_ms": delay_ms,
+                }));
+                if sleep_or_cancel(Duration::from_millis(delay_ms)) {
+                    log::info("TURN_CANCEL：SSE 瞬断重试退避被用户停止");
+                    paused_now = true;
+                    break;
+                }
+                // history 此刻未被污染（本轮 assistant 还没写回），轮首重发干净。
+                continue;
+            }
             calls.clear();
             // 立刻报错收尾：不把这条半残的 assistant 轮写进 history（写进去等于让模型
             // 下一轮看到「我说过要调工具、但什么都没有」，它会试着再调一次或用文字圆场，
@@ -14058,6 +14247,8 @@ fn run_query(
         // 走到这里说明本轮工具参数全部解析成功（或本轮根本没有工具调用）——
         // 「连续失败」链断了，下一条坏 JSON 重新从 1/2 开始计。
         malformed_tool_recoveries = 0;
+        // Batch B：本轮干净收尾 ⇒ 传输层瞬断重试预算复位（下一轮断流重新从 1/2 开始）。
+        sse_retries = 0;
 
         // assistant 整包：前端在没有任何增量时拿它兜底，同时作为后续轮次的上下文
         emit(json!({
@@ -14143,6 +14334,28 @@ fn run_query(
                 break;
             }
             if injected > 0 {
+                continue;
+            }
+            // ── Batch B：预告停机自愈 ────────────────────────────────
+            // 症状：模型只说了「接下来我会读取 …」却没发出任何工具调用，旧实现直接
+            // 按 `Done` 收口 ⇒ 用户看到一句预告、任务静默丢失。这里追加一条纠偏
+            // user 消息让它立刻补上工具调用；上限 2 次，避免变成新的死循环。
+            // 顺序在 `paused_now` / `injected` 之后（那两条已经 break / continue），
+            // 也在跨层自查与自查闸之前 —— 只说不做时不该先跑审计。
+            if looks_like_unfinished_announcement(&final_text)
+                && announcement_recoveries < MAX_ANNOUNCEMENT_RECOVERIES
+            {
+                announcement_recoveries += 1;
+                log::warn(format!(
+                    "本轮只有预告没有工具调用（正文 {} 字符），自动续推 {}/{} 次",
+                    final_text.trim().chars().count(),
+                    announcement_recoveries,
+                    MAX_ANNOUNCEMENT_RECOVERIES
+                ));
+                history.push(json!({
+                    "role": "user",
+                    "content": "你刚才只预告了下一步操作，但没有发出工具调用。请立即调用对应工具，或直接给出最终结论。",
+                }));
                 continue;
             }
             // ── Batch 5：跨层改动清单自查（每回合最多 1 次，绝不死循环）────────
@@ -14243,7 +14456,7 @@ fn run_query(
             let review_files: Vec<String> = turn_modified_files
                 .iter()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .filter(|p| is_reviewable_code_path(p))
+                .filter(|p| is_reviewable_project_source(p, &tctx.cwd))
                 .collect();
             if should_trigger_self_review(
                 review_files.len(),
@@ -15671,13 +15884,86 @@ mod tests {
             "scripts/setup.ps1",
             "tools/run.py",
             "package.json",
+            "web/package.json",
+            "tsconfig.json",
             r"D:\cc\proj\src\main.rs",
         ] {
             assert!(is_reviewable_code_path(p), "{p} 应视为代码文件");
         }
-        for p in ["README.md", "notes.txt", "", "   ", ".rs", "dir/"] {
+        for p in [
+            "README.md",
+            "notes.txt",
+            "",
+            "   ",
+            ".rs",
+            "dir/",
+            // Batch B：临时 / 缓存 / 下载目录
+            ".scratch/gsv/verify.ps1",
+            ".tmp/x.ts",
+            "/tmp/build/app.tsx",
+            "cache/bundle.js",
+            "temp/out.ts",
+            "downloads/tool/run.py",
+            r"C:\Users\me\.scratch\gsv\verify.ps1",
+            // Batch B：普通 json 与一次性 ps1
+            "harness-trace.json",
+            "data/snapshot.json",
+            "verify.ps1",
+            "tools/verify.ps1",
+        ] {
             assert!(!is_reviewable_code_path(p), "{p} 不应视为代码文件");
         }
+    }
+
+    #[test]
+    fn self_review_project_source_requires_code_project() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lunac-self-review-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let project = tmp.join("proj");
+        let plain = tmp.join("plain");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+
+        // 临时代码文件：扩展名是代码也不算
+        assert!(!is_reviewable_project_source(".scratch/gsv/verify.ps1", &project));
+        // 真源码：项目内触发
+        assert!(is_reviewable_project_source("src/app.tsx", &project));
+        // 非代码项目目录：即便路径是源码也不触发
+        assert!(!is_reviewable_project_source("src/app.tsx", &plain));
+        // 路径合规 + cwd 是代码项目 ⇒ 触发
+        assert!(is_reviewable_project_source("src/app.tsx", &project));
+        assert!(!is_reviewable_project_source("src/app.tsx", &tmp.join("missing")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unfinished_announcement_is_detected() {
+        // 只预告下一步、没有工具调用 ⇒ 判为未完成
+        assert!(looks_like_unfinished_announcement(
+            "接下来我会读取 harness-trace.jsonl 的最后 40 行。"
+        ));
+        assert!(looks_like_unfinished_announcement("下一步我将运行 cargo test 验证。"));
+        assert!(looks_like_unfinished_announcement("让我先查看一下这个文件"));
+        assert!(looks_like_unfinished_announcement(
+            "Next I will read the last 40 lines of harness-trace.jsonl."
+        ));
+        // 正常总结 / 有代码块 / 长回复 ⇒ 不纠偏
+        assert!(!looks_like_unfinished_announcement(
+            "已修复：把 `is_reviewable_code_path` 收紧到源码扩展名，并新增项目感知版本。测试 cargo test --lib 全部通过。"
+        ));
+        assert!(!looks_like_unfinished_announcement(
+            "接下来我会读取 xx。\n\n```rust\nlet a = 1;\n```"
+        ));
+        assert!(!looks_like_unfinished_announcement(""));
+        assert!(!looks_like_unfinished_announcement(
+            "接下来我会读取 harness-trace.jsonl；结果已确认：没有异常。"
+        ));
+        let long_announce = format!("{}。接下来我会读取文件。", "x".repeat(300));
+        assert!(!looks_like_unfinished_announcement(&long_announce));
     }
 
     #[test]
@@ -15704,13 +15990,14 @@ mod tests {
         assert!(!prompt.contains("src/f10.rs"));
         assert!(!prompt.contains("src/f11.rs"));
         assert!(prompt.contains("另有 2 个文件"), "应报剩余个数：{prompt}");
-        // 四条清单 + 收尾语
+        // 四条清单 + 静默化收尾语（Batch B：禁止把清单当审计表输出给用户）
         for needle in [
             "状态/基线被覆盖",
             "错误处理",
             "成对层一致性",
             "回退安全",
-            "If everything is clean, summarize briefly without extra edits. If you spot a real bug, fix it now and re-verify.",
+            "静默",
+            "严禁向用户输出",
         ] {
             assert!(prompt.contains(needle), "缺 {needle}：{prompt}");
         }

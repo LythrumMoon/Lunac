@@ -206,6 +206,23 @@ fn under_prefix(rel: &str, prefix: &str) -> bool {
     rel.starts_with(prefix)
 }
 
+/// Batch B：临时/草稿/缓存目录下的文件不参与跨层闭环自查。
+///
+/// 为什么：`.scratch/` `tmp/` `cache/` 里的一次性验证脚本与轨迹文件（如
+/// `gsv/verify.ps1`、`harness-trace.jsonl`）不是产品代码，把它们算进「跨层改动清单」
+/// 只会产出噪声警告，逼模型去给临时文件补 CSS/preload 闭环。
+///
+/// **只看项目内的相对路径**：绝对路径里的 `/\Temp\`（OS 临时目录）不算数 ——
+/// 单测工作区就建在 `std::env::temp_dir()` 下，把它一起筛掉等于把整条门禁关死。
+pub(crate) fn is_scratch_or_temp_path(rel: &str) -> bool {
+    const SCRATCH_ROOT_SEGMENTS: &[&str] = &[".scratch/", ".tmp/", "tmp/", "cache/", "temp/"];
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    let rel_lower = lower.trim_start_matches('/');
+    SCRATCH_ROOT_SEGMENTS
+        .iter()
+        .any(|seg| rel_lower.starts_with(seg))
+}
+
 /// 收集某目录下所有 `.css` 文件（递归；目录不存在则空）。
 fn collect_css_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -486,8 +503,22 @@ fn set_content_utf8_json_line(text: &str) -> Option<(usize, String)> {
 ///
 /// `inside_string` 为真时（`.ts` / `.rs` 里的脚本模板）只认字符串字面量开头的行，
 /// 否则会把宿主语言自己的 `//` 注释误判成 PS 注释。
+///
+/// 测试模块（`#[cfg(test)]` 及其之后）整段跳过：门禁自己的反例夹具**必须**含
+/// `"// comment\n…"` 这种坏脚本，否则这条规则就没法被测到；扫测试夹具等于让门禁
+/// 永远自我报警（Batch B）。
 fn ps_slash_comment_line(text: &str, inside_string: bool) -> Option<(usize, String)> {
+    let test_mod_line = text
+        .lines()
+        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
+        .map(|i| i + 1);
     for (i, line) in text.lines().enumerate() {
+        let ln = i + 1;
+        if let Some(cut) = test_mod_line {
+            if ln >= cut {
+                break;
+            }
+        }
         let trimmed = line.trim_start();
         let cand = if inside_string {
             let stripped = trimmed.trim_start_matches(['"', '\'', '`']);
@@ -499,7 +530,7 @@ fn ps_slash_comment_line(text: &str, inside_string: bool) -> Option<(usize, Stri
             trimmed
         };
         if cand.starts_with("//") {
-            return Some((i + 1, line.trim().to_string()));
+            return Some((ln, line.trim().to_string()));
         }
     }
     None
@@ -570,6 +601,9 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
             let text = std::fs::read_to_string(&abs).unwrap_or_default();
             (rel, text)
         })
+        // Batch B：项目内 `.scratch/` `tmp/` `cache/` 下的临时文件不参与闭环审计。
+        // 必须按 `rel`（项目内相对路径）判 —— 绝对路径里的 OS 临时目录不算数。
+        .filter(|(rel, _)| !is_scratch_or_temp_path(rel))
         .collect();
 
     // (a) TSX ↔ CSS 漏环：TSX 里新加的 `lunac-*` 类名在样式表里找不到定义。
@@ -1097,6 +1131,29 @@ mod tests {
         path
     }
 
+    // ── Batch B：临时目录过滤只认项目内相对路径 ──
+
+    #[test]
+    fn scratch_or_temp_path_filter_matches_project_relative_only() {
+        for rel in [
+            ".scratch/gsv/verify.ps1",
+            ".tmp/out.ts",
+            "tmp/run.ps1",
+            "cache/bundle.js",
+            "temp/out.ts",
+            r"tmp\run.ps1",
+        ] {
+            assert!(is_scratch_or_temp_path(rel), "{rel} 应被当作临时文件");
+        }
+        for rel in [
+            "app-electron/src/renderer/App.tsx",
+            "core-agent/src/lib.rs",
+            "src/template.ts",
+        ] {
+            assert!(!is_scratch_or_temp_path(rel), "{rel} 是项目源码，不能被筛掉");
+        }
+    }
+
     // ── ① 模糊需求先收敛 ──
 
     #[test]
@@ -1549,9 +1606,24 @@ mod tests {
         );
     }
 
-    // ── G1-3 single-owner-ipc ──
-
+    /// Batch B：门禁自己的反例夹具（`#[cfg(test)]` 之后）不得再触发
+    /// `ps1-and-bom-gate` —— 否则每次收口都自我报警。
     #[test]
+    fn g1_2_test_fixture_slash_comment_does_not_self_report() {
+        let src = include_str!("quality_gates.rs");
+        assert!(
+            ps_slash_comment_line(src, true).is_none(),
+            "本文件测试模块里的 `//` 夹具必须被跳过，否则门禁自我报警"
+        );
+        // 真脚本（无 `#[cfg(test)]`）里的 `//` 注释仍必须被拦截。
+        let bad = "// comment\nWrite-Output 'ok'\n";
+        assert!(
+            ps_slash_comment_line(bad, false).is_some(),
+            "普通 .ps1 里的 // 注释必须继续拦截"
+        );
+    }
+
+    // ── G1-3 single-owner-ipc ──    #[test]
     fn g1_3_two_use_effects_stealing_resize_launcher_both_warns() {
         let dir = tmp_dir("g1_3_dup");
         let tsx = write(
