@@ -51,6 +51,19 @@
   --lunac-motion-base: 280ms;
 
   --lunac-font-ui: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+
+  /*
+   * Code preview highlighting (VSCode Dark+ semantics). Raw values live here
+   * only; `02-chat-stream.css` reads them back through var(--lunac-syntax-*).
+   */
+  --lunac-syntax-keyword: #569cd6;
+  --lunac-syntax-function: #dcdcaa;
+  --lunac-syntax-variable: #9cdcfe;
+  --lunac-syntax-type: #4ec9b0;
+  --lunac-syntax-string: #ce9178;
+  --lunac-syntax-comment: #6a9955;
+  --lunac-syntax-number: #b5cea8;
+  --lunac-syntax-operator: #d4d4d4;
 }
 
 /* ------------------------------------------------------------------ */

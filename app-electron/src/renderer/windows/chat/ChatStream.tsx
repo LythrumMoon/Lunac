@@ -97,6 +97,11 @@ import {
   splitCommandPaths,
 } from "./stream/formatters";
 import { InlineTodoCard, type TodoItem } from "./stream/TodoWidgets";
+import {
+  formatActionIntent,
+  parseNumberedCodeLines,
+  tokenizeCodeLine,
+} from "./stream/codeHighlight";
 import { AnsweredQuestionCard, answeredQuestions } from "./stream/AnsweredQuestionCard";
 import {
   EDIT_TOOLS,
@@ -473,12 +478,21 @@ export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamPr
                 命令
               </button>
             ) : null}
+            {open ? (
+              <span
+                className="lunac-code-view__intent"
+                data-testid={`action-intent-${action.id}`}
+              >
+                {formatActionIntent(action)}
+              </span>
+            ) : null}
             {open && action.command ? (
               <CommandLine
                 command={action.command}
                 className="lunac-action-row__raw"
                 testId={`action-command-${action.id}`}
                 ariaLabel="完整命令"
+                lang="powershell"
               />
             ) : null}
             {open && action.output ? (
@@ -488,11 +502,12 @@ export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamPr
                 testId={`action-output-${action.id}`}
                 ariaLabel="执行输出"
                 dataError={Boolean(action.isError)}
+                lang="powershell"
               />
             ) : null}
             {body ? (
               <pre className="lunac-action-row__raw" data-testid={`action-raw-${action.id}`}>
-                {body}
+                <CodeView raw={body} />
               </pre>
             ) : null}
           </div>
@@ -584,11 +599,67 @@ export interface CommandLineProps {
   testId?: string;
   ariaLabel?: string;
   dataError?: boolean;
+  /** Source language drive the tokenizer (`ts`, `rs`, `json`, …). */
+  lang?: string;
+}
+
+/** Hard cap on preview lines: a 5 000-line dump must not stall the stream. */
+const CODE_VIEW_MAX_LINES = 200;
+
+export interface CodeViewProps {
+  raw: string;
+  lang?: string;
+}
+
+/**
+ * Line gutter + syntax colours. The gutter is `user-select: none` so copying
+ * the block never drags line numbers into the clipboard.
+ */
+export function CodeView({ raw, lang }: CodeViewProps) {
+  const lines = parseNumberedCodeLines(raw);
+  const visible = lines.slice(0, CODE_VIEW_MAX_LINES);
+  const hidden = lines.length - visible.length;
+  return (
+    <span className="lunac-code-view">
+      {visible.map((line, index) => (
+        <span className="lunac-code-view__row" key={index}>
+          <span className="lunac-code-view__lineno" aria-hidden="true">
+            {line.lineNo ?? ""}
+          </span>
+          <span className="lunac-code-view__code">
+            {tokenizeCodeLine(line.text, lang).map((token, tokenIndex) => (
+              <span
+                key={tokenIndex}
+                className="lunac-code-view__token"
+                data-token={token.kind}
+              >
+                {token.text}
+              </span>
+            ))}
+          </span>
+        </span>
+      ))}
+      {hidden > 0 ? (
+        <span className="lunac-code-view__row">
+          <span className="lunac-code-view__lineno" aria-hidden="true" />
+          <span className="lunac-code-view__code" data-truncated="true">
+            {`… 其余 ${hidden} 行已折叠`}
+          </span>
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** A payload gets the code view once it spans lines or carries a gutter. */
+function prefersCodeView(command: string): boolean {
+  return /[\r\n]/.test(command) || parseNumberedCodeLines(command)[0]?.lineNo != null;
 }
 
 /**
  * A read-only command / output block whose path tokens carry the semantic
- * yellow; every other character keeps the dim monospace styling.
+ * yellow; multi-line / numbered payloads upgrade to the syntax-highlighted
+ * code view with a right-aligned line gutter.
  */
 export function CommandLine({
   command,
@@ -596,15 +667,26 @@ export function CommandLine({
   testId,
   ariaLabel,
   dataError,
+  lang,
 }: CommandLineProps) {
+  const boxClass = className
+    ? `lunac-chat-action__cmd ${className}`
+    : "lunac-chat-action__cmd";
+  const meta = {
+    "data-testid": testId,
+    "data-error": dataError ? "true" : undefined,
+    "aria-label": ariaLabel,
+  };
+  if (prefersCodeView(command)) {
+    return (
+      <pre className={boxClass} {...meta}>
+        <CodeView raw={command} lang={lang} />
+      </pre>
+    );
+  }
   const parts = splitCommandPaths(command);
   return (
-    <pre
-      className={className ? `lunac-chat-action__cmd ${className}` : "lunac-chat-action__cmd"}
-      data-testid={testId}
-      data-error={dataError ? "true" : undefined}
-      aria-label={ariaLabel}
-    >
+    <pre className={boxClass} {...meta}>
       {parts.map((part, index) =>
         part.isPath ? (
           <span key={index} className="lunac-path">
@@ -1644,12 +1726,19 @@ export const TimelineActionRow = memo(function TimelineActionRow({
         </button>
         {open ? (
           <div className="lunac-chat-timeline__line-body">
+            <span
+              className="lunac-code-view__intent"
+              data-testid={`timeline-intent-${action.id}`}
+            >
+              {formatActionIntent(action)}
+            </span>
             {action.command ? (
               <CommandLine
                 command={action.command}
                 className="lunac-chat-timeline__raw"
                 testId={`timeline-command-${action.id}`}
                 ariaLabel="完整命令"
+                lang="powershell"
               />
             ) : null}
             {action.command && action.output ? (
@@ -1659,13 +1748,14 @@ export const TimelineActionRow = memo(function TimelineActionRow({
                 testId={`timeline-output-${action.id}`}
                 ariaLabel="执行输出"
                 dataError={Boolean(action.isError)}
+                lang="powershell"
               />
             ) : !action.command && action.output ? (
               <pre
                 className="lunac-chat-timeline__raw lunac-chat-timeline__output"
                 data-testid={`timeline-output-${action.id}`}
               >
-                {action.output}
+                <CodeView raw={action.output} />
               </pre>
             ) : null}
             {!action.command && !action.output && action.raw ? (
@@ -1673,7 +1763,7 @@ export const TimelineActionRow = memo(function TimelineActionRow({
                 className="lunac-chat-timeline__raw"
                 data-testid={`timeline-raw-${action.id}`}
               >
-                {action.raw}
+                <CodeView raw={action.raw} />
               </pre>
             ) : null}
             {action.diffPath ? (
