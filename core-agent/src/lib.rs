@@ -204,6 +204,12 @@ mod tools_r4;
 // 商业搜索主源（`tools_web`）、无 key 兜底抓取链 Bing RSS / Bing HTML / 百度（`tools_web_scrape`）。
 mod tools_web;
 mod tools_web_scrape;
+// Batch 6（从 `tools.rs` 纯机械拆出，零行为变更）：内置工具 schema 前半段
+// （`tools_schema_core`）、后半段 + 条件追加 + disallowed 过滤（`tools_schema_ext`）、
+// ToolGateway 的 schema/help 与走 MCP 桥的工具清单/schema（`tools_schema_bridge`）。
+mod tools_schema_core;
+mod tools_schema_ext;
+mod tools_schema_bridge;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
