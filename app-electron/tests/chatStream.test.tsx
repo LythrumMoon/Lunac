@@ -52,6 +52,7 @@ import {
   workspaceAncestorDirectories,
   splitCommandPaths,
   splitLegacyAttachmentPrefix,
+  shouldShowScrollBottom,
   summarizeThinking,
   todoProgress,
   todosFromToolInput,
@@ -303,8 +304,28 @@ describe("ChatStream", () => {
     expect(onLoadEarlier).toHaveBeenCalledTimes(1);
   });
 
-  it("shows a centered Scroll to Bottom button when away from the bottom", () => {
-    render(<ChatStream sessionId="s1" turns={[]} />);
+  it("only reports the scroll-to-bottom affordance for an overflowing stream away from the bottom", () => {
+    // 空流 / 未满屏 / 已贴底 => 一律不显示。
+    expect(
+      shouldShowScrollBottom({ hasTurns: false, scrollHeight: 1000, clientHeight: 100, scrollTop: 0 }),
+    ).toBe(false);
+    expect(
+      shouldShowScrollBottom({ hasTurns: true, scrollHeight: 110, clientHeight: 100, scrollTop: 0 }),
+    ).toBe(false);
+    expect(
+      shouldShowScrollBottom({ hasTurns: true, scrollHeight: 1000, clientHeight: 100, scrollTop: 900 }),
+    ).toBe(false);
+    expect(
+      shouldShowScrollBottom({ hasTurns: true, scrollHeight: 1000, clientHeight: 100, scrollTop: 870 }),
+    ).toBe(false);
+    // 内容真正溢出且用户离底部足够远 => 显示。
+    expect(
+      shouldShowScrollBottom({ hasTurns: true, scrollHeight: 1000, clientHeight: 100, scrollTop: 300 }),
+    ).toBe(true);
+  });
+
+  it("renders an icon-only scroll-to-bottom button when away from the bottom", () => {
+    render(<ChatStream sessionId="s1" turns={[completedTurn]} />);
     const stream = document.querySelector<HTMLElement>(".lunac-chat-stream")!;
     let top = 300;
     Object.defineProperty(stream, "scrollTop", {
@@ -319,11 +340,23 @@ describe("ChatStream", () => {
     const scrollTo = vi.fn();
     Object.defineProperty(stream, "scrollTo", { configurable: true, value: scrollTo });
 
+    expect(document.querySelector(".lunac-chat-stream__bottom-button")).toBeNull();
     fireEvent.scroll(stream);
-    const button = screen.getByRole("button", { name: "Scroll to Bottom" });
-    expect(button).toBeTruthy();
+    const button = screen.getByRole("button", { name: "回到底部" });
+    expect(button.getAttribute("title")).toBe("回到底部");
+    expect(button.textContent?.trim()).toBe("");
+    const svg = button.querySelector("svg")!;
+    expect(svg.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(svg.getAttribute("width")).toBe("16");
+    expect(svg.getAttribute("height")).toBe("16");
+    expect(button.innerHTML).not.toContain("Scroll to Bottom");
     fireEvent.click(button);
     expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+  });
+
+  it("hides the scroll-to-bottom control for an empty stream", () => {
+    render(<ChatStream sessionId="s1" turns={[]} />);
+    expect(document.querySelector(".lunac-chat-stream__bottom-button")).toBeNull();
   });
 });
 

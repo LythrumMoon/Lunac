@@ -213,6 +213,40 @@ describe("ChatWindow assembly", () => {
       container.querySelector(".lunac-chat-window")?.getAttribute("data-preview-open"),
     ).toBe("false");
   });
+
+  it("drags the preview resizer, remembers the ratio and never touches the window width", () => {
+    const setBounds = vi.fn();
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = { setBounds };
+    window.localStorage.removeItem("lunac.chat.previewSplitRatio");
+    const { container } = renderWindow({ previewOpen: true });
+    const root = container.querySelector<HTMLElement>(".lunac-chat-window")!;
+    root.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 600,
+        width: 1000,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const resizer = screen.getByTestId("chat-preview-resizer");
+    expect(resizer.getAttribute("data-dragging")).toBe("false");
+    fireEvent.mouseDown(resizer);
+    expect(resizer.getAttribute("data-dragging")).toBe("true");
+    fireEvent.mouseMove(window, { clientX: 400 });
+    // 预览宽 600 / 总宽 1000 => 60%
+    expect(resizer.getAttribute("aria-valuenow")).toBe("60");
+    fireEvent.mouseUp(window);
+    expect(resizer.getAttribute("data-dragging")).toBe("false");
+    expect(window.localStorage.getItem("lunac.chat.previewSplitRatio")).toBe("60");
+    expect(setBounds).not.toHaveBeenCalled();
+    cleanup();
+    window.localStorage.removeItem("lunac.chat.previewSplitRatio");
+  });
 });
 
 describe("ChatWindow welcome state", () => {

@@ -265,23 +265,42 @@
   word-break: break-word;
 }
 
+/* 非滚动外层：回到底部按钮钉在输入框正上方，不随正文滚动漂浮。 */
+.lunac-chat-stream-host {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
 .lunac-chat-stream__bottom {
-  position: sticky;
+  position: absolute;
+  left: 50%;
   bottom: 12px;
+  z-index: 3;
   display: flex;
   justify-content: center;
+  transform: translateX(-50%);
   pointer-events: none;
 }
 
 .lunac-chat-stream__bottom-button {
-  padding: 5px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 999px;
   background: var(--lunac-surface-raised);
   color: var(--lunac-text-dim);
-  font-size: 11.5px;
+  line-height: 0;
   cursor: pointer;
   pointer-events: auto;
+  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
 .lunac-chat-stream__bottom-button:hover {

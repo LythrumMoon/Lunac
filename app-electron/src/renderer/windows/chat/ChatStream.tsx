@@ -49,7 +49,31 @@ export type { TurnTerminalReason } from "../../stores/chatStore";
 
 export const CHAT_READING_WIDTH = 1400;
 export const ACTIVE_TAIL_THROTTLE_MS = 60;
-const BOTTOM_BUTTON_DISTANCE = 120;
+
+/** 内容溢出的最小余量：只比可视区高出几像素时不算「可以滚动」。 */
+const SCROLL_BOTTOM_OVERFLOW_SLACK = 24;
+/** 用户离底部超过这个距离才提示回到底部。 */
+const SCROLL_BOTTOM_DISTANCE = 80;
+
+/**
+ * 回到底部按钮的严格显示条件：
+ * 必须已经有对话轮次、内容真正溢出可视区(超出 slack)、且用户已经离开底部。
+ */
+export function shouldShowScrollBottom(metrics: {
+  hasTurns: boolean;
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+}): boolean {
+  const { hasTurns, scrollHeight, clientHeight, scrollTop } = metrics;
+  if (!hasTurns) {
+    return false;
+  }
+  if (!(scrollHeight > clientHeight + SCROLL_BOTTOM_OVERFLOW_SLACK)) {
+    return false;
+  }
+  return scrollHeight - scrollTop - clientHeight > SCROLL_BOTTOM_DISTANCE;
+}
 
 /* ------------------------------------------------------------------ */
 /* Slice M3: the pure card-navigation, agent-event, todo, answer-card  */
@@ -3278,6 +3302,44 @@ export function ChatStream({
   const streamRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
   const [showBottom, setShowBottom] = useState(false);
+
+  const lastTurnRevision = turns.length > 0 ? turns[turns.length - 1].revision : 0;
+
+  /** 统一从当前滑动容器读取尺寸，复用同一个纯函数判断。 */
+  const syncShowBottom = useCallback(
+    (element: HTMLElement | null) => {
+      setShowBottom(
+        element
+          ? shouldShowScrollBottom({
+              hasTurns: turns.length > 0,
+              scrollHeight: element.scrollHeight,
+              clientHeight: element.clientHeight,
+              scrollTop: element.scrollTop,
+            })
+          : false,
+      );
+    },
+    [turns.length],
+  );
+
+  // 切换会话 / 轮次增删 / 最后一轮内容更新时立刻重算，空流或新会话直接置 false。
+  useEffect(() => {
+    syncShowBottom(scrollRef.current);
+  }, [sessionId, turns.length, lastTurnRevision, syncShowBottom]);
+
+  // 窗口尺寸变化（或预览分界线拖动）改变可视高度时同步重算。
+  useEffect(() => {
+    if (!visible) {
+      return;
+    }
+    const element = scrollRef.current;
+    if (!element || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => syncShowBottom(element));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [visible, syncShowBottom]);
   const [epoch, setEpoch] = useState(0);
   const [selection, setSelection] = useState<
     (ChatSelection & { rect: { top: number; left: number; width: number } }) | null
@@ -3430,8 +3492,14 @@ export function ChatStream({
       onLoadEarlier?.();
     }
     lastScrollTop.current = top;
-    const distance = element.scrollHeight - top - element.clientHeight;
-    setShowBottom(distance > BOTTOM_BUTTON_DISTANCE);
+    setShowBottom(
+      shouldShowScrollBottom({
+        hasTurns: turns.length > 0,
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        scrollTop: top,
+      }),
+    );
     // The caption's anchor rect is page-space; scrolling invalidates it.
     setSelection(null);
   };
@@ -3451,17 +3519,18 @@ export function ChatStream({
   };
 
   return (
-    <div
-      className="lunac-chat-stream"
-      data-session-id={sessionId}
-      data-visible="true"
-      ref={(node) => {
-        scrollRef.current = node;
-        streamRef.current = node;
-      }}
-      onScroll={onScroll}
-      data-selection-capable={selectionEnabled ? "true" : "false"}
-    >
+    <div className="lunac-chat-stream-host">
+      <div
+        className="lunac-chat-stream"
+        data-session-id={sessionId}
+        data-visible="true"
+        ref={(node) => {
+          scrollRef.current = node;
+          streamRef.current = node;
+        }}
+        onScroll={onScroll}
+        data-selection-capable={selectionEnabled ? "true" : "false"}
+      >
       <div
         key={`${sessionId}:${epoch}`}
         className="lunac-chat-stream__inner"
@@ -3525,15 +3594,31 @@ export function ChatStream({
           onDismiss={() => setSelection(null)}
         />
       ) : null}
+      </div>
       {showBottom ? (
         <div className="lunac-chat-stream__bottom">
           <button
             type="button"
             className="lunac-chat-stream__bottom-button"
-            aria-label="Scroll to Bottom"
+            aria-label="回到底部"
+            title="回到底部"
             onClick={scrollToBottom}
           >
-            Scroll to Bottom
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path d="M12 5v14" />
+              <path d="M6 13l6 6 6-6" />
+            </svg>
           </button>
         </div>
       ) : null}

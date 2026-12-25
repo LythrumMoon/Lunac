@@ -849,9 +849,15 @@
    同级，而 scrim 在 DOM 里排在后面，于是 `backdrop-filter` 直接糊在空态引言
    上。抬到 `z-index: 2` 后，无论背景模糊强度 / 透明度怎么调，文字与快捷
    按钮都不受背景参数影响。 */
-.lunac-chat-window__stream-wrap > .lunac-chat-stream {
+.lunac-chat-window__stream-wrap .lunac-chat-stream {
   position: relative;
   z-index: 2;
+}
+
+/* 回到底部按钮挂在非滚动外层上，层叠顺序同样抬到 scrim 之上。 */
+.lunac-chat-window__stream-wrap > .lunac-chat-stream-host {
+  position: relative;
+  z-index: 3;
 }
 
 /* 欢迎区的居中定位来自 05-chat-window-preview.css 的 `position: absolute;

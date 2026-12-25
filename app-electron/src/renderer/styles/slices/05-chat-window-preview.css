@@ -24,18 +24,23 @@
 .lunac-chat-window__advisories {
   position: absolute;
   top: 10px;
-  left: 16px;
-  right: 16px;
+  left: 0;
+  right: 0;
   z-index: 40;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
+  width: 100%;
+  max-width: none;
+  padding: 0 16px;
+  box-sizing: border-box;
   pointer-events: none;
 }
 
 .lunac-chat-window__advisories > * {
   width: 100%;
+  max-width: none;
   pointer-events: auto;
 }
 
@@ -143,6 +148,12 @@
   min-height: 0;
 }
 
+.lunac-chat-window__stream-wrap .lunac-chat-stream-host {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
 .lunac-chat-window__stream-wrap .lunac-chat-stream {
   flex: 1;
 }
@@ -233,8 +244,10 @@
 /* Batch 5 / UI-3：对话区与预览区之间的可拖拽分割线（禁止 cursor: grab）。 */
 .lunac-chat-window__resizer {
   flex: none;
-  width: 6px;
-  margin: 0 -3px;
+  position: relative;
+  z-index: 5;
+  width: 8px;
+  margin: 0 -4px;
   border: 0;
   padding: 0;
   background: transparent;
@@ -243,11 +256,29 @@
   transition: background var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
+.lunac-chat-window__resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
 .lunac-chat-window__resizer:hover,
 .lunac-chat-window__resizer:focus-visible,
 .lunac-chat-window__resizer[data-dragging="true"] {
-  background: rgba(var(--lunac-accent-rgb), 0.35);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
   outline: none;
+}
+
+.lunac-chat-window__resizer:hover::after,
+.lunac-chat-window__resizer:focus-visible::after,
+.lunac-chat-window__resizer[data-dragging="true"]::after {
+  background: var(--lunac-accent);
 }
 
 .lunac-chat-window__preview-head {
@@ -575,8 +606,10 @@
   flex: 1;
   align-items: center;
   gap: 8px;
-  height: 30px;
-  padding: 0 8px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  box-sizing: border-box;
   border: 0;
   border-radius: var(--lunac-radius-sm);
   background: transparent;
