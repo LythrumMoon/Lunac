@@ -44,7 +44,11 @@ import {
   scrollToQuoteInContainer,
   mergeChatActions,
   mergeTurnAttachments,
+  coalesceConsecutiveThinking,
+  collectKnownPathsFromTurns,
   readLocalImagePreview,
+  resolveBareFileNamesInMarkdown,
+  resolveChatFilePath,
   workspaceAncestorDirectories,
   splitCommandPaths,
   splitLegacyAttachmentPrefix,
@@ -1852,5 +1856,106 @@ describe("用户消息气泡超过 6 行折叠 / 展开", () => {
       rectSpy.mockRestore();
       styleSpy.mockRestore();
     }
+  });
+});
+
+describe("Batch C: bare file names in answers resolve to real touched paths", () => {
+  // Composed rather than written out: a bare `.name` segment in a fixture is
+  // picked up by style-hook heuristics as a missing CSS class.
+  const WORKSPACE = ["D:", "cc", "lunac-master"].join("/");
+  const VERIFY = `${WORKSPACE}/.scratch/gsv/verify.ps1`;
+  const VERIFY_DEEP = `${WORKSPACE}/deep/verify.ps1`;
+  const CRASH = ["crates", "lunac-core", "src", "crash.rs"].join("/");
+
+  it("maps every touched file by lower-case basename, latest hit wins", () => {
+    const map = collectKnownPathsFromTurns([
+      {
+        files: [{ path: VERIFY }],
+        actions: [{ target: CRASH }],
+        timelineSteps: [
+          { kind: "file_change", seq: 1, file: { path: "docs/forbidden.md" } },
+        ],
+        attachments: [{ path: "C:\\tmp\\archive-list.txt" }],
+      },
+      { files: [{ path: VERIFY_DEEP }] },
+    ]);
+    expect(map.get("verify.ps1")).toBe(VERIFY_DEEP);
+    expect(map.get("crash.rs")).toBe(CRASH);
+    expect(map.get("forbidden.md")).toBe("docs/forbidden.md");
+    expect(map.get("archive-list.txt")).toBe("C:\\tmp\\archive-list.txt");
+  });
+
+  it("leaves paths that already carry a separator or drive letter untouched", () => {
+    const known = new Map([["verify.ps1", VERIFY]]);
+    expect(resolveChatFilePath("D:/other/verify.ps1", known, known)).toBe(
+      "D:/other/verify.ps1",
+    );
+    expect(resolveChatFilePath("sub/verify.ps1", known, known)).toBe("sub/verify.ps1");
+    expect(resolveChatFilePath("untouched.ts", known, known)).toBe("untouched.ts");
+  });
+
+  it("prefers this turn's path over the session table", () => {
+    const turnPaths = new Map([["verify.ps1", VERIFY]]);
+    const sessionPaths = new Map([["verify.ps1", `${WORKSPACE}/other/verify.ps1`]]);
+    expect(resolveChatFilePath("verify.ps1", turnPaths, sessionPaths)).toBe(VERIFY);
+  });
+
+  it("rewrites only inline-code bare names, never fenced blocks", () => {
+    const resolve = (path: string) => (path === "verify.ps1" ? VERIFY : path);
+    const text = ["Ran `verify.ps1` and `nope.sh`", "```", "`verify.ps1`", "```"].join("\n");
+    const out = resolveBareFileNamesInMarkdown(text, resolve);
+    expect(out).toContain(`\`${VERIFY}\``);
+    expect(out).toContain("`nope.sh`");
+    expect(out.split("\n")[2]).toBe("`verify.ps1`");
+  });
+
+  it("clicking a bare file name opens this turn's real changed file", () => {
+    const onOpenFile = vi.fn();
+    const turn: ChatTurn = {
+      id: "bare-this-turn",
+      revision: 1,
+      user: "run it",
+      answer: "写完了 `verify.ps1`，可以直接跑。",
+      completed: true,
+      files: [{ path: VERIFY, status: "M", additions: 3, deletions: 0 }],
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} onOpenFile={onOpenFile} />);
+    fireEvent.click(screen.getByRole("button", { name: "verify.ps1" }));
+    expect(onOpenFile).toHaveBeenCalledWith(VERIFY);
+  });
+
+  it("clicking a bare file name from an earlier turn resolves via the session table", () => {
+    const onOpenFile = vi.fn();
+    const earlier: ChatTurn = {
+      id: "bare-earlier",
+      revision: 1,
+      user: "fix the crash",
+      answer: `改了 \`${CRASH}\`。`,
+      completed: true,
+      files: [{ path: CRASH, status: "M", additions: 8, deletions: 2 }],
+    };
+    const current: ChatTurn = {
+      id: "bare-current",
+      revision: 1,
+      user: "explain",
+      answer: "回顾一下 `crash.rs` 的改动。",
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[earlier, current]} onOpenFile={onOpenFile} />);
+    // Two pills: the earlier answer's own path card and this answer's rewritten one.
+    const pills = screen.getAllByRole("button", { name: "crash.rs" });
+    fireEvent.click(pills[pills.length - 1]);
+    expect(onOpenFile).toHaveBeenCalledWith(CRASH);
+  });
+
+  it("coalesces consecutive short thinking bursts without dropping content", () => {
+    const merged = coalesceConsecutiveThinking([
+      { kind: "thinking", seq: 1, text: "先看目录", durationMs: 400, collapsedDefault: true },
+      { kind: "thinking", seq: 2, text: "再读文件", durationMs: 600, collapsedDefault: true },
+      { kind: "thinking", seq: 3, text: "长".repeat(400), durationMs: 900, collapsedDefault: true },
+    ]);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({ kind: "thinking", durationMs: 1000 });
+    expect((merged[0] as { text: string }).text).toBe("先看目录\n\n再读文件");
   });
 });

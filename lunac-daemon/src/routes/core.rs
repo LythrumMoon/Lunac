@@ -1,7 +1,7 @@
 //! Core launcher endpoints: search, launch, recency, clipboard, system catalog
 //! and workspace selection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -800,16 +800,96 @@ fn resolve_read_path(root: &Path, raw: &str, workspace: Option<&str>) -> PathBuf
     if expanded.is_absolute() {
         return expanded;
     }
-    let base = workspace
+    read_workspace_base(root, workspace).join(expanded)
+}
+
+/// Workspace directory a relative read path anchors on: the explicit
+/// `workspace` body field when present, otherwise the persisted one.
+fn read_workspace_base(root: &Path, workspace: Option<&str>) -> PathBuf {
+    workspace
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(expand_home)
         .unwrap_or_else(|| {
             let prefs = chat_settings::load(root);
             chat_settings::resolve_workspace(root, &prefs).0
-        });
-    base.join(expanded)
+        })
 }
+
+/// Depth cap of the bare-file-name fallback lookup.
+const FS_READ_LOOKUP_MAX_DEPTH: usize = 5;
+/// Entry budget of the bare-file-name fallback lookup.
+const FS_READ_LOOKUP_MAX_ENTRIES: usize = 2000;
+
+/// A relative / bare request the fallback may chase: no drive letter, not
+/// rooted, and no `..` traversal.
+fn is_relative_read_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    if matches!(chars.next(), Some('/') | Some('\\')) {
+        return false;
+    }
+    let drive = trimmed.as_bytes();
+    if drive.len() >= 2 && (drive[0] as char).is_ascii_alphabetic() && drive[1] == b':' {
+        return false;
+    }
+    !trimmed
+        .split(['/', '\\'])
+        .any(|segment| segment.trim() == "..")
+}
+
+fn fs_read_lookup_skipped(name: &OsStr) -> bool {
+    matches!(
+        name.to_string_lossy().as_ref(),
+        ".git" | "node_modules" | "target"
+    )
+}
+
+/// Batch C fallback: a model answer clicks a bare file name (`verify.ps1`)
+/// whose real file lives in a sub-directory of the workspace. Bounded
+/// breadth-first scan for a file whose relative suffix matches `raw`.
+fn find_relative_file(base: &Path, raw: &str) -> Option<PathBuf> {
+    let wanted = raw.trim().replace('\\', "/").to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let needle = format!("/{wanted}");
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((base.to_path_buf(), 0));
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if scanned >= FS_READ_LOOKUP_MAX_ENTRIES {
+                return None;
+            }
+            scanned += 1;
+            let name = entry.file_name();
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                if depth < FS_READ_LOOKUP_MAX_DEPTH && !fs_read_lookup_skipped(&name) {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
+            let relative = path
+                .strip_prefix(base)
+                .map(|value| value.to_string_lossy().replace('\\', "/").to_lowercase())
+                .unwrap_or_else(|_| name.to_string_lossy().to_lowercase());
+            if relative == wanted || relative.ends_with(&needle) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 
 /// Read one UTF-8 text file (`POST /api/core/fs/read`).
 pub fn fs_read(root: &Path, body: &[u8]) -> Response {
@@ -835,6 +915,20 @@ pub fn fs_read(root: &Path, body: &[u8]) -> Response {
         .filter(|text| !text.is_empty());
     let target = resolve_read_path(root, raw, workspace);
     let resolved = target.canonicalize().unwrap_or_else(|_| target.clone());
+    // Batch C: a model answer often clicks a bare file name (`verify.ps1`)
+    // whose real file sits in a sub-directory. When the direct path does not
+    // exist and the request is a plain relative name, look it up inside the
+    // workspace with a bounded scan and serve the real file.
+    let resolved = if !resolved.exists() && is_relative_read_name(raw) {
+        let base = read_workspace_base(root, workspace);
+        let base = if base.is_dir() { base } else { root.to_path_buf() };
+        match find_relative_file(&base, raw) {
+            Some(found) => found.canonicalize().unwrap_or(found),
+            None => resolved,
+        }
+    } else {
+        resolved
+    };
     if resolved.is_dir() {
         return Response::ok(json!({
             "ok": true,
@@ -1821,6 +1915,33 @@ mod tests {
         let response = super::super::dispatch(&root, "POST", "/api/core/fs/read", &json_body(body));
         let value: Value = serde_json::from_str(&response.body).expect("read JSON");
         assert_eq!(value["content"], "fn main() {}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Batch C: a bare file name clicked from a chat answer (`verify.ps1`)
+    /// must still find the real file in a nested workspace directory.
+    #[test]
+    fn fs_read_falls_back_to_a_nested_file_for_a_bare_name() {
+        let root = temp_dir("fs-read-bare-name");
+        let workspace = root.join("workspace");
+        let nested = workspace.join(".scratch").join("gsv");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        let real = nested.join("verify.ps1");
+        std::fs::write(&real, "Write-Host ok").expect("write");
+
+        let body = json!({ "path": "verify.ps1", "workspace": workspace.to_string_lossy() });
+        let response = super::super::dispatch(&root, "POST", "/api/core/fs/read", &json_body(body));
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("read JSON");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["kind"], "text");
+        assert_eq!(value["content"], "Write-Host ok");
+        let returned = value["path"].as_str().unwrap_or("").replace('\\', "/");
+        assert!(
+            returned.to_lowercase().ends_with("/.scratch/gsv/verify.ps1"),
+            "{returned}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

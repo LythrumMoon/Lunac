@@ -58,9 +58,12 @@ const BOTTOM_BUTTON_DISTANCE = 120;
 /* ------------------------------------------------------------------ */
 
 import {
+  collectKnownPathsFromTurns,
   dispatchCardTarget,
   inferCardTarget,
+  resolveChatFilePath,
   type CardTarget,
+  type KnownPathTurnLike,
 } from "./stream/cardTarget";
 import {
   answerSuppressedByError,
@@ -86,10 +89,12 @@ export type {
   CardNavigationHandlers,
 } from "./stream/cardTarget";
 export {
+  collectKnownPathsFromTurns,
   dispatchCardTarget,
   inferCardTarget,
   isPathInsideWorkspace,
   normalizeCardPath,
+  resolveChatFilePath,
   workspaceAncestorDirectories,
 } from "./stream/cardTarget";
 
@@ -980,11 +985,53 @@ export function TurnChangedFilesCompact({
   );
 }
 
+/**
+ * Batch C: a model answer usually writes a bare file name (`` `verify.ps1` ``).
+ * `ChatMarkdown` keeps bare names as plain inline code, so nothing would be
+ * clickable. Rewrite every inline-code span whose content is a bare file name
+ * we actually touched into its real path: the markdown renders it as a path
+ * pill whose label is still just the file name, and the click opens the real
+ * file. Fenced code blocks are left untouched.
+ */
+export function resolveBareFileNamesInMarkdown(
+  text: string,
+  resolve: (path: string) => string,
+): string {
+  if (!text.includes("`")) {
+    return text;
+  }
+  let inFence = false;
+  const lines = text.split("\n");
+  const out = lines.map((line) => {
+    if (line.trimStart().startsWith("```")) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence || !line.includes("`")) {
+      return line;
+    }
+    return line.replace(/`([^`\n]+)`/g, (whole, inner: string) => {
+      const trimmed = inner.trim();
+      if (!trimmed || trimmed.includes("/") || trimmed.includes("\\")) {
+        return whole;
+      }
+      const resolved = resolve(trimmed);
+      return resolved === trimmed ? whole : `\`${resolved}\``;
+    });
+  });
+  return out.join("\n");
+}
+
+/** Batch C: shared empty path table so memoized turns keep stable deps. */
+const EMPTY_KNOWN_PATHS: ReadonlyMap<string, string> = new Map();
+
 interface TurnViewProps {
   turn: ChatTurn;
   sessionId: string;
   /** 1-based turn number sent to the daemon rewind / fork routes. */
   turnNumber: number;
+  /** Batch C: session-wide real paths, keyed by lower-case basename. */
+  sessionKnownPaths?: ReadonlyMap<string, string>;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
@@ -1422,8 +1469,57 @@ function nextConcreteGroupKind(
  * inside that group instead of shattering it; narration (`step_note`) always
  * belongs to the step it introduces.
  */
+/** Batch C: a thinking burst this short is noise between two probes. */
+const SHORT_THINKING_MAX_CHARS = 200;
+const SHORT_THINKING_MAX_DURATION_MS = 2_000;
+
+function isShortThinkingStep(step: TimelineStep): boolean {
+  if (step.kind !== "thinking") {
+    return false;
+  }
+  if (step.text.trim().length > SHORT_THINKING_MAX_CHARS) {
+    return false;
+  }
+  return (step.durationMs ?? 0) <= SHORT_THINKING_MAX_DURATION_MS;
+}
+
+/**
+ * Batch C: consecutive short thinking bursts fold into ONE pill. Content is
+ * concatenated (never dropped) and durations summed, so the process stream
+ * stops shattering into one fold row per probe.
+ */
+export function coalesceConsecutiveThinking(
+  steps: readonly TimelineStep[],
+): TimelineStep[] {
+  const merged: TimelineStep[] = [];
+  for (const step of steps) {
+    const previous = merged[merged.length - 1];
+    if (
+      previous &&
+      previous.kind === "thinking" &&
+      step.kind === "thinking" &&
+      isShortThinkingStep(previous) &&
+      isShortThinkingStep(step)
+    ) {
+      const texts = [previous.text.trim(), step.text.trim()].filter(Boolean);
+      const durationMs =
+        previous.durationMs === undefined && step.durationMs === undefined
+          ? undefined
+          : (previous.durationMs ?? 0) + (step.durationMs ?? 0);
+      merged[merged.length - 1] = {
+        ...previous,
+        text: texts.join("\n\n"),
+        durationMs,
+      };
+      continue;
+    }
+    merged.push(step);
+  }
+  return merged;
+}
+
 export function groupTimelineSteps(steps: readonly TimelineStep[]): TimelineGroup[] {
-  const ordered = sortTimelineSteps(steps);
+  const ordered = coalesceConsecutiveThinking(sortTimelineSteps(steps));
   const groups: TimelineGroup[] = [];
   let current: TimelineGroup | null = null;
 
@@ -2733,6 +2829,7 @@ export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProp
 function TurnView({
   turn,
   turnNumber,
+  sessionKnownPaths,
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
@@ -2748,37 +2845,56 @@ function TurnView({
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
+  /** Batch C: real paths touched by this turn only, keyed by lower-case basename. */
+  const turnKnownPaths = useMemo(
+    () => collectKnownPathsFromTurns([turn as KnownPathTurnLike]),
+    [turn],
+  );
+  const sessionPaths = sessionKnownPaths ?? EMPTY_KNOWN_PATHS;
+  /** Batch C: restore a bare file name emitted by the model to its real path. */
+  const resolveBarePath = useCallback(
+    (path: string) => resolveChatFilePath(path, turnKnownPaths, sessionPaths),
+    [turnKnownPaths, sessionPaths],
+  );
+  /** Batch C: the answer text with bare file names rewritten to real paths. */
+  const linkedAnswer = useMemo(
+    () => resolveBareFileNamesInMarkdown(answer, resolveBarePath),
+    [answer, resolveBarePath],
+  );
   /** Every file-shaped click becomes a typed `file` target when a host listens. */
   const openFileCard = useCallback(
     (path: string) => {
+      const resolved = resolveBarePath(path);
       if (onOpenCard) {
-        onOpenCard({ type: "file", target: path });
+        onOpenCard({ type: "file", target: resolved });
         return;
       }
-      onOpenFile?.(path);
+      onOpenFile?.(resolved);
     },
-    [onOpenCard, onOpenFile],
+    [onOpenCard, onOpenFile, resolveBarePath],
   );
   /** Markdown paths infer directory vs file; explicit cards pass `file`. */
   const openInferredCard = useCallback(
     (path: string) => {
+      const resolved = resolveBarePath(path);
       if (onOpenCard) {
-        onOpenCard(inferCardTarget(path));
+        onOpenCard(inferCardTarget(resolved));
         return;
       }
-      onOpenFile?.(path);
+      onOpenFile?.(resolved);
     },
-    [onOpenCard, onOpenFile],
+    [onOpenCard, onOpenFile, resolveBarePath],
   );
   const openDiffCard = useCallback(
     (path: string, line?: number) => {
+      const resolved = resolveBarePath(path);
       if (onOpenCard) {
-        onOpenCard({ type: "file", target: path, line });
+        onOpenCard({ type: "file", target: resolved, line });
         return;
       }
-      onOpenDiff?.(path, line);
+      onOpenDiff?.(resolved, line);
     },
-    [onOpenCard, onOpenDiff],
+    [onOpenCard, onOpenDiff, resolveBarePath],
   );
   const cleaned = splitLegacyAttachmentPrefix(turn.user ?? "");
   // 批次 3 / Quote-1：历史里那份 `user` 可能已被展开成 `> [引用] 原文`（发给模型
@@ -2886,7 +3002,7 @@ function TurnView({
       {showAnswer ? (
         <div className="lunac-chat-turn__answer">
           <ChatMarkdown
-            text={answer}
+            text={linkedAnswer}
             onOpenFile={openInferredCard}
             onOpenUrl={(url) => {
               if (onOpenCard) {
@@ -3057,6 +3173,7 @@ const MemoizedTurn = memo(
     previous.turn === next.turn &&
     previous.sessionId === next.sessionId &&
     previous.turnNumber === next.turnNumber &&
+    previous.sessionKnownPaths === next.sessionKnownPaths &&
     previous.onOpenFile === next.onOpenFile &&
     previous.onOpenUrl === next.onOpenUrl &&
     previous.onOpenDiff === next.onOpenDiff &&
@@ -3166,6 +3283,11 @@ export function ChatStream({
     (ChatSelection & { rect: { top: number; left: number; width: number } }) | null
   >(null);
   const selectionEnabled = Boolean(onQuoteSelection || onSideChatSelection);
+  /** Batch C: every real path touched anywhere in this session. */
+  const sessionKnownPaths = useMemo(
+    () => collectKnownPathsFromTurns(turns as readonly KnownPathTurnLike[]),
+    [turns],
+  );
 
   useEffect(() => {
     // Switch/hide invalidates every memoized turn below this point.
@@ -3354,6 +3476,7 @@ export function ChatStream({
             turn={turn}
             sessionId={sessionId}
             turnNumber={index + 1}
+            sessionKnownPaths={sessionKnownPaths}
             onOpenFile={onOpenFile}
             onOpenUrl={onOpenUrl}
             onOpenDiff={onOpenDiff}
