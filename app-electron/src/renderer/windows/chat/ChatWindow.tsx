@@ -47,6 +47,7 @@ import {
   type TodoItem,
 } from "./ChatStream";
 import { DockedStatusStrip, type DockedStatusStripProps } from "./DockedStatusStrip";
+import { TaskStatusBar } from "./TaskStatusBar";
 import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
 import { WindowHeader } from "../../components/WindowHeader";
 
@@ -202,6 +203,8 @@ export interface ChatWindowProps {
   modifiedFileCount?: number;
   /** Overrides the pull-tab command status; defaults to the active session activity. */
   runningCommand?: string | null;
+  /** Aborts the background command surfaced in the resident task bar. */
+  onStopRunningCommand?: () => void;
 
   title?: string;
   pinned?: boolean;
@@ -290,7 +293,8 @@ export function ChatWindow({
   preview,
   previewTitle: _previewTitle = "预览",
   modifiedFileCount: _modifiedFileCount,
-  runningCommand: _runningCommand,
+  runningCommand,
+  onStopRunningCommand,
   title = "AI 助手",
   pinned = false,
   onTogglePin,
@@ -782,18 +786,25 @@ export function ChatWindow({
                   />
                 ) : null}
                 {approvals.length > 0 ? null : (
-                  <ChatInputCard
-                    {...inputProps}
-                    value={value}
-                    onChange={onChange}
-                    onSend={sendWithQuotes}
-                    onStop={onStop}
-                    running={running}
-                    quotes={quotes}
-                    onRemoveQuote={removeQuote}
-                    onJumpToQuote={jumpToQuote}
-                    coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
-                  />
+                  <>
+                    <TaskStatusBar
+                      todos={todos}
+                      runningCommand={runningCommand}
+                      onStopCommand={onStopRunningCommand}
+                    />
+                    <ChatInputCard
+                      {...inputProps}
+                      value={value}
+                      onChange={onChange}
+                      onSend={sendWithQuotes}
+                      onStop={onStop}
+                      running={running}
+                      quotes={quotes}
+                      onRemoveQuote={removeQuote}
+                      onJumpToQuote={jumpToQuote}
+                      coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
+                    />
+                  </>
                 )}
               </div>
 

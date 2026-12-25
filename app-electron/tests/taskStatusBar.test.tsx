@@ -1,0 +1,93 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TaskStatusBar } from "../src/renderer/windows/chat/TaskStatusBar";
+import type { TodoItem } from "../src/renderer/windows/chat/stream/TodoWidgets";
+
+afterEach(cleanup);
+
+const sampleTodos: TodoItem[] = [
+  { content: "梳理 ChatWindow 现状", status: "completed" },
+  { content: "实现常驻任务栏", status: "in_progress", activeForm: "正在实现常驻任务栏" },
+  { content: "补单元测试", status: "pending" },
+];
+
+describe("TaskStatusBar", () => {
+  it("空待办且无后台命令时零占位", () => {
+    const { container } = render(<TaskStatusBar todos={[]} runningCommand={null} />);
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByTestId("chat-task-status-bar")).toBeNull();
+  });
+
+  it("展示进度计数并区分三种待办状态", () => {
+    render(<TaskStatusBar todos={sampleTodos} runningCommand={null} />);
+    const bar = screen.getByTestId("chat-task-status-bar");
+    expect(bar.textContent).toContain("1/3");
+    expect(bar.textContent).toContain("正在实现常驻任务栏");
+    expect(screen.getAllByTestId("task-status-item-completed")).toHaveLength(1);
+    expect(screen.getAllByTestId("task-status-item-in_progress")).toHaveLength(1);
+    expect(screen.getAllByTestId("task-status-item-pending")).toHaveLength(1);
+  });
+
+  it("支持展开与收起切换", () => {
+    render(<TaskStatusBar todos={sampleTodos} runningCommand={null} />);
+    const toggle = screen.getByTestId("task-status-toggle");
+    expect(screen.getByTestId("task-status-list")).toBeTruthy();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("task-status-list")).toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("task-status-list")).toBeTruthy();
+  });
+
+  it("超过 6 项待办时默认收起为单行摘要", () => {
+    const many: TodoItem[] = Array.from({ length: 7 }, (_, index) => ({
+      content: `任务 ${index + 1}`,
+      status: index === 0 ? "in_progress" : "pending",
+    }));
+    render(<TaskStatusBar todos={many} runningCommand={null} />);
+    expect(screen.queryByTestId("task-status-list")).toBeNull();
+    expect(screen.getByTestId("chat-task-status-bar").textContent).toContain("0/7");
+  });
+
+  it("展示后台命令胶囊，点击中止触发回调", () => {
+    const onStopCommand = vi.fn();
+    render(
+      <TaskStatusBar todos={[]} runningCommand="npm run build --watch" onStopCommand={onStopCommand} />,
+    );
+    const bar = screen.getByTestId("chat-task-status-bar");
+    expect(bar.getAttribute("data-running")).toBe("true");
+    expect(screen.getByTestId("task-status-command-summary").textContent).toContain("npm run build");
+
+    fireEvent.click(screen.getByTestId("task-status-stop"));
+    expect(onStopCommand).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("task-status-toggle"));
+    expect(screen.getByTestId("task-status-command-line").textContent).toContain(
+      "npm run build --watch",
+    );
+  });
+
+  it("长命令摘要截断但完整命令保留在展开态", () => {
+    const long = `pnpm exec vitest run --pool=threads ${"tests/veryLongSuiteName.test.tsx ".repeat(4)}`;
+    render(<TaskStatusBar todos={[]} runningCommand={long} onStopCommand={() => undefined} />);
+    const summary = screen.getByTestId("task-status-command-summary");
+    expect(summary.textContent?.endsWith("…")).toBe(true);
+    expect(summary.textContent?.length).toBeLessThan(long.length);
+    fireEvent.click(screen.getByTestId("task-status-toggle"));
+    expect(screen.getByTestId("task-status-command-line").textContent).toContain(long.trim());
+  });
+
+  it("仅在待办与后台命令同时存在时同栏展示胶囊与计数", () => {
+    render(
+      <TaskStatusBar todos={sampleTodos} runningCommand="npm test" onStopCommand={() => undefined} />,
+    );
+    const bar = screen.getByTestId("chat-task-status-bar");
+    expect(bar.textContent).toContain("1/3");
+    expect(screen.getByTestId("task-status-command-summary").textContent).toContain("npm test");
+  });
+});
