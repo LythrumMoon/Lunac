@@ -19,6 +19,17 @@
   gap: 6px;
 }
 
+/* Batch 5：主对话输入框 10 行封顶，超出只滚不拓高。
+   更高特异性（0,2,0）压住 10-backdrop-and-late.css 里的 6 行旧规则；
+   侧对话的 6 行规则在 04-side-chat.css（同为 0,2,0 且更靠后）覆盖本规则。 */
+.lunac-input-card .lunac-input-card__editor {
+  box-sizing: border-box;
+  max-height: calc(1.5em * 10 + 12px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-behavior: smooth;
+}
+
 .lunac-input-card__spacer {
   flex: 1;
 }
@@ -124,9 +135,149 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
+  /* Batch 5：叠卡展开窗要往正上方溢出，附件条不能裁掉纵向溢出；
+     横向改为换行，避免多组附件溢出输入卡。 */
+  flex-wrap: wrap;
+  overflow: visible;
   padding: 1px 2px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Batch 5：同类型附件叠卡（微错位）+ 正上方悬浮展开窗                  */
+/* ------------------------------------------------------------------ */
+
+.lunac-attachment-stack {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.lunac-attachment-stack__trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 52px;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.lunac-attachment-stack__layer {
+  position: absolute;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 42px;
+  height: 42px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-muted);
+  overflow: hidden;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-attachment-stack__layer[data-index="0"] {
+  left: 0;
+  z-index: 3;
+}
+
+.lunac-attachment-stack__layer[data-index="1"] {
+  left: 5px;
+  top: 2px;
+  z-index: 2;
+  opacity: 0.9;
+}
+
+.lunac-attachment-stack__layer[data-index="2"] {
+  left: 10px;
+  top: 4px;
+  z-index: 1;
+  opacity: 0.75;
+}
+
+.lunac-attachment-stack__trigger:hover .lunac-attachment-stack__layer[data-index="0"],
+.lunac-attachment-stack__trigger:focus-visible .lunac-attachment-stack__layer[data-index="0"] {
+  border-color: var(--lunac-accent);
+}
+
+.lunac-attachment-stack__trigger:focus-visible {
+  outline: var(--lunac-border-width) solid var(--lunac-accent);
+  outline-offset: 1px;
+  border-radius: 8px;
+}
+
+.lunac-attachment-stack__img {
+  display: block;
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+
+.lunac-attachment-stack__fileicon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-attachment-stack__badge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--lunac-accent);
+  color: var(--lunac-background);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+}
+
+/* 正上方展开窗：与附件条同款卡片，逐项可移除 / 在文件管理器中定位。 */
+.lunac-attachment-stack__popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 26px rgba(var(--lunac-black-rgb), 0.42);
+}
+
+.lunac-input-card__attach-notice {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .lunac-input-card__thumb {

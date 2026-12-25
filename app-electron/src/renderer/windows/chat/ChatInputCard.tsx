@@ -9,6 +9,7 @@
 
 import {
   Fragment,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -17,6 +18,7 @@ import {
   type HTMLAttributes,
   type ReactNode,
 } from "react";
+import { daemonPostJson } from "../../api/daemonBridge";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -680,6 +682,11 @@ export interface ChatInputCardProps {
   attachments?: readonly InputAttachment[];
   onAddAttachment?: () => void;
   onRemoveAttachment?: (id: string) => void;
+  /**
+   * Batch 5：点击附件卡片「在文件管理器中打开」。缺省时走
+   * `window.lunac.revealInFolder`，再退到 daemon 的 `/api/core/fs/reveal`。
+   */
+  onRevealAttachment?: (path: string) => void;
   /** Files dropped onto the card or pasted with Ctrl+V. */
   onAttachFiles?: (attachments: InputAttachment[]) => void;
   personas?: readonly PersonaOption[];
@@ -895,6 +902,162 @@ export function isImageAttachment(attachment: InputAttachment): boolean {
 export function attachmentSrc(attachment: InputAttachment): string {
   return attachment.src && attachment.src.trim() ? attachment.src : fileUrl(attachment.path);
 }
+
+/* ------------------------------------------------------------------ */
+/* Batch 5：附件大小保护 / 同类型分类（纯函数，可单测）                */
+/* ------------------------------------------------------------------ */
+
+/** 单个附件上限：20 MB。 */
+export const ATTACHMENT_MAX_SINGLE_BYTES = 20 * 1024 * 1024;
+/** 一次对话里全部附件（已有 + 新增）的总上限：50 MB。 */
+export const ATTACHMENT_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+
+/** 人类可读大小：`1.4 MB` / `820 KB` / `12 B`。 */
+export function formatByteSize(bytes: number): string {
+  const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (value < 1024) {
+    return `${Math.round(value)} B`;
+  }
+  const kb = value / 1024;
+  if (kb < 1024) {
+    return `${Math.round(kb)} KB`;
+  }
+  const mb = kb / 1024;
+  return `${Number(mb.toFixed(1))} MB`;
+}
+
+/** 附件分类：图片 / 代码 / 文档 / 其它。 */
+export type AttachmentCategory = "image" | "code" | "document" | "other";
+
+const DOCUMENT_EXTENSIONS = new Set([
+  "pdf","doc","docx","txt","md","markdown","rtf","odt","pages","epub",
+  "ppt","pptx","key","xls","xlsx","csv","tsv","ods","numbers","log",
+]);
+
+/** 按扩展名 / MIME 把附件落到四个类别之一。 */
+export function attachmentCategory(attachment: InputAttachment): AttachmentCategory {
+  if (isImageAttachment(attachment)) {
+    return "image";
+  }
+  const ext = extensionOfFile(attachment.path) || extensionOfFile(attachment.name ?? "");
+  if (CODE_EXTENSIONS.has(ext)) {
+    return "code";
+  }
+  if (DOCUMENT_EXTENSIONS.has(ext)) {
+    return "document";
+  }
+  return "other";
+}
+
+/**
+ * Batch 5：按类别分组，保持首次出现的类别顺序与组内顺序，便于渲染叠卡。
+ */
+export function groupAttachmentsByCategory(
+  attachments: readonly InputAttachment[],
+): Array<{ category: AttachmentCategory; items: InputAttachment[] }> {
+  const order: AttachmentCategory[] = [];
+  const buckets = new Map<AttachmentCategory, InputAttachment[]>();
+  for (const attachment of attachments) {
+    const category = attachmentCategory(attachment);
+    const bucket = buckets.get(category);
+    if (bucket) {
+      bucket.push(attachment);
+    } else {
+      buckets.set(category, [attachment]);
+      order.push(category);
+    }
+  }
+  return order.map((category) => ({
+    category,
+    items: buckets.get(category) ?? [],
+  }));
+}
+
+export interface AttachmentSizeCheck {
+  /** 通过大小校验、可以加入的附件。 */
+  accepted: InputAttachment[];
+  /** 被拦下的附件（超单文件 20 MB 或累计超 50 MB）。 */
+  rejected: InputAttachment[];
+  /** 友好的中文提示；全部通过时为空串。 */
+  message: string;
+}
+
+/**
+ * Batch 5：附件大小保护。
+ *
+ * 单文件 > 20 MB 直接拦下；`existing` + 本次新增的累计大小 > 50 MB 时，只
+ * 接收还能装下的那些，其余拦下并给出提示，绝不撤销已有附件。
+ */
+export function validateAttachmentSizes(
+  existing: readonly InputAttachment[],
+  incoming: readonly InputAttachment[],
+): AttachmentSizeCheck {
+  const sizeOf = (attachment: InputAttachment): number =>
+    typeof attachment.size === "number" && Number.isFinite(attachment.size) && attachment.size > 0
+      ? attachment.size
+      : 0;
+
+  const accepted: InputAttachment[] = [];
+  const rejected: InputAttachment[] = [];
+  let total = existing.reduce((sum, item) => sum + sizeOf(item), 0);
+  let oversizeCount = 0;
+  let overTotalCount = 0;
+
+  for (const attachment of incoming) {
+    const size = sizeOf(attachment);
+    if (size > ATTACHMENT_MAX_SINGLE_BYTES) {
+      rejected.push(attachment);
+      oversizeCount += 1;
+      continue;
+    }
+    if (total + size > ATTACHMENT_MAX_TOTAL_BYTES) {
+      rejected.push(attachment);
+      overTotalCount += 1;
+      continue;
+    }
+    total += size;
+    accepted.push(attachment);
+  }
+
+  const parts: string[] = [];
+  if (oversizeCount > 0) {
+    parts.push(
+      `${oversizeCount} 个附件超过单文件 ${formatByteSize(ATTACHMENT_MAX_SINGLE_BYTES)} 上限，已忽略`,
+    );
+  }
+  if (overTotalCount > 0) {
+    parts.push(
+      `${overTotalCount} 个附件超过总大小 ${formatByteSize(ATTACHMENT_MAX_TOTAL_BYTES)} 上限，已忽略`,
+    );
+  }
+  return { accepted, rejected, message: parts.length > 0 ? `${parts.join("；")}。` : "" };
+}
+
+/**
+ * Batch 5：在系统文件管理器里定位附件。
+ *
+ * 顺序：显式回调 → `window.lunac.revealInFolder`（主进程原生
+ * `shell.showItemInFolder`）→ daemon `/api/core/fs/reveal`。
+ */
+export function revealAttachmentInFileManager(path: string): void {
+  const target = path.trim();
+  if (!target) {
+    return;
+  }
+  const bridge = (
+    window as unknown as { lunac?: { revealInFolder?: (path: string) => Promise<boolean> } }
+  ).lunac;
+  if (bridge?.revealInFolder) {
+    void bridge.revealInFolder(target).catch((cause: unknown) => {
+      console.warn("[chat] revealInFolder 失败", cause);
+    });
+    return;
+  }
+  void daemonPostJson("/api/core/fs/reveal", { path: target }).catch((cause: unknown) => {
+    console.warn("[chat] fs/reveal 失败", cause);
+  });
+}
+
 
 /**
  * Electron puts the real absolute path on the dropped `File`; the plain name is
@@ -1215,6 +1378,186 @@ function ComposerThumb({
         </button>
       ) : null}
     </>
+  );
+}
+
+export interface ComposerAttachmentCardProps {
+  attachment: InputAttachment;
+  onRemove?: (id: string) => void;
+  onOpenImage?: (payload: { src: string; label: string; title: string }) => void;
+  onReveal?: (path: string) => void;
+  testIdPrefix?: boolean;
+}
+
+/**
+ * Batch 5：输入卡里的单张附件卡片（图片 = 缩略图，其它 = 文件卡）。
+ * 叠卡展开窗与附件条共用同一份渲染，保证两处样式完全一致。
+ */
+export function ComposerAttachmentCard({
+  attachment,
+  onRemove,
+  onOpenImage,
+  onReveal,
+  testIdPrefix = true,
+}: ComposerAttachmentCardProps) {
+  const label = attachmentLabel(attachment);
+  const id = attachment.id ?? attachment.path;
+  const title = attachment.size
+    ? `${attachment.path} · ${formatByteSize(attachment.size)}`
+    : attachment.path;
+  if (isImageAttachment(attachment)) {
+    return (
+      <span
+        className="lunac-input-card__thumb"
+        data-testid={testIdPrefix ? "attachment-thumb-wrap" : "attachment-stack-thumb-wrap"}
+        title={title}
+      >
+        <ComposerThumb
+          attachment={attachment}
+          label={label}
+          onRemove={onRemove ? () => onRemove(id) : undefined}
+          onOpen={(src) => onOpenImage?.({ src, label, title: attachment.path })}
+        />
+      </span>
+    );
+  }
+  return (
+    <span
+      className="lunac-input-card__filecard"
+      data-testid={testIdPrefix ? "attachment-pill" : "attachment-stack-pill"}
+      title={title}
+      role="button"
+      tabIndex={0}
+      aria-label={`在文件管理器中显示 ${label}`}
+      onClick={() => {
+        if (attachment.path) {
+          onReveal?.(attachment.path);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          if (attachment.path) {
+            onReveal?.(attachment.path);
+          }
+        }
+      }}
+    >
+      <span className="lunac-input-card__filecard-icon" aria-hidden="true">
+        {fileTypeGlyph(attachment)}
+      </span>
+      <span className="lunac-input-card__filecard-name">{label}</span>
+      {onRemove ? (
+        <button
+          type="button"
+          className="lunac-input-card__filecard-remove"
+          aria-label={`移除附件 ${label}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onRemove(id);
+          }}
+        >
+          {CloseGlyph}
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
+export interface AttachmentStackProps {
+  items: readonly InputAttachment[];
+  onRemove?: (id: string) => void;
+  onOpenImage?: (payload: { src: string; label: string; title: string }) => void;
+  onReveal?: (path: string) => void;
+  /** `composer` = 输入卡附件条；`stream` = 对话流附件条。 */
+  variant?: "composer" | "stream";
+}
+
+/**
+ * Batch 5：同类型多附件 → 微错位叠卡 + 右下角 `×N` 角标。
+ * 鼠标悬浮（或键盘聚焦）时在正上方弹出同款卡片展开窗，逐项可移除 / 定位。
+ */
+export function AttachmentStack({
+  items,
+  onRemove,
+  onOpenImage,
+  onReveal,
+  variant = "composer",
+}: AttachmentStackProps) {
+  const [open, setOpen] = useState(false);
+  const count = items.length;
+  const preview = items.slice(0, 3);
+  return (
+    <span
+      className="lunac-attachment-stack"
+      data-testid="attachment-stack"
+      data-count={count}
+      data-variant={variant}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        className="lunac-attachment-stack__trigger"
+        data-testid="attachment-stack-trigger"
+        aria-label={`展开 ${count} 个同类附件`}
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {preview.map((attachment, index) => (
+          <span
+            key={attachment.id ?? `${attachment.path}:${index}`}
+            className="lunac-attachment-stack__layer"
+            data-index={index}
+            aria-hidden="true"
+          >
+            {isImageAttachment(attachment) ? (
+              <StackThumb attachment={attachment} />
+            ) : (
+              <span className="lunac-attachment-stack__fileicon">{fileTypeGlyph(attachment)}</span>
+            )}
+          </span>
+        ))}
+        <span className="lunac-attachment-stack__badge" data-testid="attachment-stack-badge">
+          ×{count}
+        </span>
+      </button>
+      {open ? (
+        <span className="lunac-attachment-stack__popover" data-testid="attachment-stack-popover">
+          {items.map((attachment, index) => (
+            <ComposerAttachmentCard
+              key={attachment.id ?? `${attachment.path}:${index}`}
+              attachment={attachment}
+              onRemove={onRemove}
+              onOpenImage={onOpenImage}
+              onReveal={onReveal}
+              testIdPrefix={false}
+            />
+          ))}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** 叠卡表层的静态缩略图（不参与交互，纯视觉）。 */
+function StackThumb({ attachment }: { attachment: InputAttachment }) {
+  const src = useAttachmentPreviewSrc(attachment);
+  return (
+    <img
+      className="lunac-attachment-stack__img"
+      src={src}
+      alt=""
+      width={ATTACHMENT_THUMB_SIZE}
+      height={ATTACHMENT_THUMB_SIZE}
+      aria-hidden="true"
+    />
   );
 }
 
@@ -1753,6 +2096,7 @@ export function ChatInputCard({
   attachments = [],
   onAddAttachment,
   onRemoveAttachment,
+  onRevealAttachment,
   onAttachFiles,
   personas = [],
   activePersonaId,
@@ -1790,6 +2134,20 @@ export function ChatInputCard({
     title?: string;
   } | null>(null);
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
+  /** Batch 5：被大小校验拦下时的轻量提示文案（不阻塞已有附件）。 */
+  const [attachNotice, setAttachNotice] = useState("");
+  /** Batch 5：同类型多附件 → 按类别分组，组内 >1 渲染成叠卡。 */
+  const attachmentGroups = useMemo(() => groupAttachmentsByCategory(attachments), [attachments]);
+  const reveal = useCallback(
+    (path: string) => {
+      if (onRevealAttachment) {
+        onRevealAttachment(path);
+        return;
+      }
+      revealAttachmentInFileManager(path);
+    },
+    [onRevealAttachment],
+  );
   const usageSlotRef = useRef<HTMLDivElement | null>(null);
   const usageCapsuleRef = useRef<HTMLButtonElement | null>(null);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
@@ -1948,8 +2306,14 @@ export function ChatInputCard({
       return;
     }
     void attachmentsFromFiles(files).then((added) => {
-      if (added.length > 0) {
-        onAttachFiles(added);
+      if (added.length === 0) {
+        return;
+      }
+      // Batch 5：单文件 20 MB / 累计 50 MB 大小保护，超限只拦下自己并给提示。
+      const check = validateAttachmentSizes(attachments, added);
+      setAttachNotice(check.message);
+      if (check.accepted.length > 0) {
+        onAttachFiles(check.accepted);
       }
     });
   };
@@ -2019,51 +2383,36 @@ export function ChatInputCard({
       <div className="lunac-input-card__top lunac-input-card__top--divided">
         {attachments.length > 0 ? (
           <div className="lunac-input-card__attach-strip" data-testid="composer-attachments">
-            {attachments.map((attachment) => {
-              const label = attachmentLabel(attachment);
-              const id = attachment.id ?? attachment.path;
-              const title = attachment.size
-                ? `${attachment.path} · ${attachment.size} B`
-                : attachment.path;
-              return isImageAttachment(attachment) ? (
-                <span
-                  key={id}
-                  className="lunac-input-card__thumb"
-                  data-testid="attachment-thumb-wrap"
-                  title={title}
-                >
-                  <ComposerThumb
-                    attachment={attachment}
-                    label={label}
-                    onRemove={onRemoveAttachment ? () => onRemoveAttachment(id) : undefined}
-                    onOpen={(src) => setImagePreview({ src, label, title: attachment.path })}
+            {attachmentGroups.map((group) => {
+              const category = group.category;
+              if (group.items.length === 1) {
+                return (
+                  <ComposerAttachmentCard
+                    key={`${category}:${group.items[0].id ?? group.items[0].path}`}
+                    attachment={group.items[0]}
+                    onRemove={onRemoveAttachment}
+                    onOpenImage={setImagePreview}
+                    onReveal={reveal}
                   />
-                </span>
-              ) : (
-                <span
-                  key={id}
-                  className="lunac-input-card__filecard"
-                  data-testid="attachment-pill"
-                  title={title}
-                >
-                  <span className="lunac-input-card__filecard-icon" aria-hidden="true">
-                    {fileTypeGlyph(attachment)}
-                  </span>
-                  <span className="lunac-input-card__filecard-name">{label}</span>
-                  {onRemoveAttachment ? (
-                    <button
-                      type="button"
-                      className="lunac-input-card__filecard-remove"
-                      aria-label={`移除附件 ${label}`}
-                      onClick={() => onRemoveAttachment(id)}
-                    >
-                      {CloseGlyph}
-                    </button>
-                  ) : null}
-                </span>
+                );
+              }
+              return (
+                <AttachmentStack
+                  key={category}
+                  items={group.items}
+                  onRemove={onRemoveAttachment}
+                  onOpenImage={setImagePreview}
+                  onReveal={reveal}
+                  variant="composer"
+                />
               );
             })}
           </div>
+        ) : null}
+        {attachNotice ? (
+          <span className="lunac-input-card__attach-notice" data-testid="attachment-size-notice">
+            {attachNotice}
+          </span>
         ) : null}
         <span className="lunac-input-card__spacer" />
         {compactSide ? null : (

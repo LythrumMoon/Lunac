@@ -116,6 +116,16 @@
   transform: rotate(180deg);
 }
 
+/* Batch 5：对话流内同类型多附件也合并成微错位叠卡（样式与输入卡同款，
+   复用 03-chat-input-overlays.css 里的 .lunac-attachment-stack 规则）。 */
+.lunac-turn__attachments .lunac-attachment-stack {
+  align-items: center;
+}
+
+.lunac-turn__attachments .lunac-attachment-stack__popover {
+  left: 0;
+}
+
 .lunac-chat-turn__answer {
   min-width: 0;
 }

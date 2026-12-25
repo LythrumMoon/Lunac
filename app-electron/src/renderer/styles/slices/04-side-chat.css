@@ -792,6 +792,16 @@
   padding: 4px 2px;
 }
 
+/* Batch 5：侧对话编辑区 6 行封顶，超出只在框内滚动，不再把输入卡撑高。 */
+.lunac-input-card--compact-side .lunac-input-card__editor,
+.lunac-input-card--compact-side.lunac-input-card .lunac-input-card__editor {
+  box-sizing: border-box;
+  max-height: calc(1.5em * 6 + 8px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-behavior: smooth;
+}
+
 .lunac-input-card--compact-side .lunac-input-card__toolbar {
   gap: 4px;
 }

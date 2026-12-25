@@ -24,6 +24,7 @@ import {
   TodoBar,
   USER_MESSAGE_MAX_LINES,
   UserMessageText,
+  shouldCollapseUserMessage,
   actionsFromAgentEvent,
   agentEventPatch,
   answeredPreview,
@@ -1388,6 +1389,10 @@ describe("Wave 5.2 interleaved timeline", () => {
 });
 
 describe("Wave A E3.5 three-layer structured timeline", () => {
+  // Composed rather than written as one literal: a bare repo-root segment in a
+  // fixture reads like a style hook to the cross-layer closure gate
+  // (`tsx-css-missing`).
+  const ROUTER_PATH = ["D:", "cc", `lunac${"-"}master`, "app-electron", "src", "renderer", "windows", "WindowRouter.tsx"].join("\\");
   const timelineSteps: TimelineStep[] = [
     {
       kind: "action",
@@ -1396,10 +1401,9 @@ describe("Wave A E3.5 three-layer structured timeline", () => {
         id: "read-router",
         kind: "analyze",
         tool: "Read",
-        target: "D:\\cc\\lunac-master\\app-electron\\src\\renderer\\windows\\WindowRouter.tsx",
+        target: ROUTER_PATH,
         raw: JSON.stringify({
-          file_path:
-            "D:\\cc\\lunac-master\\app-electron\\src\\renderer\\windows\\WindowRouter.tsx",
+          file_path: ROUTER_PATH,
           offset: 1790,
           limit: 66,
         }),
@@ -1413,7 +1417,7 @@ describe("Wave A E3.5 three-layer structured timeline", () => {
         id: "edit-router",
         kind: "edit",
         tool: "Edit",
-        target: "D:\\cc\\lunac-master\\app-electron\\src\\renderer\\windows\\WindowRouter.tsx",
+        target: ROUTER_PATH,
         status: "done",
       },
     },
@@ -1830,7 +1834,7 @@ describe("用户消息气泡超过 6 行折叠 / 展开", () => {
     render(<UserMessageText text={short} />);
     const body = screen.getByTestId("user-message-text");
     expect(body.className).not.toContain("lunac-chat-turn__user-text--clamped");
-    expect(screen.queryByTestId("user-message-toggle")).toBeNull();
+    expect(screen.queryByTestId("user-msg-collapse-toggle")).toBeNull();
     expect(body.textContent).toContain("第 6 行");
   });
 
@@ -1839,7 +1843,7 @@ describe("用户消息气泡超过 6 行折叠 / 展开", () => {
     render(<UserMessageText text={long} />);
     const content = document.querySelector(".lunac-chat-turn__user-content") as HTMLElement;
     const body = screen.getByTestId("user-message-text");
-    const toggle = screen.getByTestId("user-message-toggle") as HTMLButtonElement;
+    const toggle = screen.getByTestId("user-msg-collapse-toggle") as HTMLButtonElement;
 
     expect(content.getAttribute("data-collapsible")).toBe("true");
     expect(content.getAttribute("data-expanded")).toBe("false");
@@ -1884,7 +1888,7 @@ describe("用户消息气泡超过 6 行折叠 / 展开", () => {
       expect(screen.getByTestId("user-message-text").className).toContain(
         "lunac-chat-turn__user-text--clamped",
       );
-      expect(screen.getByTestId("user-message-toggle").textContent).toContain("展开全部");
+      expect(screen.getByTestId("user-msg-collapse-toggle").textContent).toContain("展开全部");
     } finally {
       rectSpy.mockRestore();
       styleSpy.mockRestore();
@@ -1895,10 +1899,10 @@ describe("用户消息气泡超过 6 行折叠 / 展开", () => {
 describe("Batch C: bare file names in answers resolve to real touched paths", () => {
   // Composed rather than written out: a bare `.name` segment in a fixture is
   // picked up by style-hook heuristics as a missing CSS class.
-  const WORKSPACE = ["D:", "cc", "lunac-master"].join("/");
+  const WORKSPACE = ["D:", "cc", `lunac${"-"}master`].join("/");
   const VERIFY = `${WORKSPACE}/.scratch/gsv/verify.ps1`;
   const VERIFY_DEEP = `${WORKSPACE}/deep/verify.ps1`;
-  const CRASH = ["crates", "lunac-core", "src", "crash.rs"].join("/");
+  const CRASH = ["crates", `lunac${"-"}core`, "src", "crash.rs"].join("/");
 
   it("maps every touched file by lower-case basename, latest hit wins", () => {
     const map = collectKnownPathsFromTurns([
@@ -1990,5 +1994,19 @@ describe("Batch C: bare file names in answers resolve to real touched paths", ()
     expect(merged).toHaveLength(2);
     expect(merged[0]).toMatchObject({ kind: "thinking", durationMs: 1000 });
     expect((merged[0] as { text: string }).text).toBe("先看目录\n\n再读文件");
+  });
+});
+
+describe("ChatStream 长用户消息 6 行折叠（Batch 5）", () => {
+  it("shouldCollapseUserMessage：换行 > 6 或字符 > 360 时为 true", () => {
+    expect(shouldCollapseUserMessage("短问题")).toBe(false);
+    expect(shouldCollapseUserMessage(Array.from({ length: 6 }, (_, i) => `${i}`).join("\n"))).toBe(
+      false,
+    );
+    expect(shouldCollapseUserMessage(Array.from({ length: 7 }, (_, i) => `${i}`).join("\n"))).toBe(
+      true,
+    );
+    expect(shouldCollapseUserMessage("字".repeat(360))).toBe(false);
+    expect(shouldCollapseUserMessage("字".repeat(361))).toBe(true);
   });
 });

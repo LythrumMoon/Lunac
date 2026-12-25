@@ -24,11 +24,13 @@ import {
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
   QuoteRefIcon,
+  attachmentCategory,
   inlineReferenceLabel,
   coreModeLabel,
   coreSwitchNotice,
   splitInlineReferences,
   restoreInlineReferences,
+  type AttachmentCategory,
   type CoreModeEffective,
 } from "./ChatInputCard";
 import { isFatalChatError, type ClassifiedChatError } from "./errorClassification";
@@ -2163,6 +2165,16 @@ function explicitLineCount(text: string): number {
   return text.split(/\r\n|\r|\n/).length;
 }
 
+/** Batch 5：用户消息超过 6 行或超过 360 字符就需要折叠。 */
+export const USER_MESSAGE_COLLAPSE_CHARS = 360;
+
+export function shouldCollapseUserMessage(text: string): boolean {
+  if (explicitLineCount(text) > USER_MESSAGE_MAX_LINES) {
+    return true;
+  }
+  return text.length > USER_MESSAGE_COLLAPSE_CHARS;
+}
+
 export function UserMessageText({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
   // 记录「按当前文本量过的高度是否超 6 行」；text 变化时旧测量自动失效，
@@ -2172,7 +2184,7 @@ export function UserMessageText({ text }: { text: string }) {
     overflow: false,
   });
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const explicitOverflow = explicitLineCount(text) > USER_MESSAGE_MAX_LINES;
+  const explicitOverflow = shouldCollapseUserMessage(text);
   const measuredOverflow = measured.text === text && measured.overflow;
   const collapsible = explicitOverflow || measuredOverflow;
 
@@ -2252,7 +2264,7 @@ export function UserMessageText({ text }: { text: string }) {
           type="button"
           className="lunac-chat-turn__user-toggle"
           aria-expanded={expanded}
-          data-testid="user-message-toggle"
+          data-testid="user-msg-collapse-toggle"
           onClick={() => setExpanded((value) => !value)}
         >
           <span>{expanded ? "收起" : "展开全部"}</span>
@@ -2852,37 +2864,190 @@ export interface TurnAttachmentsProps {
   onOpenFile?: (path: string) => void;
 }
 
+/** Batch 5：对话流附件按类别分组（复用了输入卡的分类函数）。 */
+function streamAttachmentCategory(attachment: ChatTurnAttachment): AttachmentCategory {
+  return attachmentCategory({
+    path: attachment.path,
+    name: attachment.name,
+    mime: attachment.isImage ? "image/*" : undefined,
+  });
+}
+
+function groupTurnAttachments(
+  attachments: readonly ChatTurnAttachment[],
+): Array<{ category: AttachmentCategory; items: ChatTurnAttachment[] }> {
+  const order: AttachmentCategory[] = [];
+  const buckets = new Map<AttachmentCategory, ChatTurnAttachment[]>();
+  for (const attachment of attachments) {
+    const category = streamAttachmentCategory(attachment);
+    const bucket = buckets.get(category);
+    if (bucket) {
+      bucket.push(attachment);
+    } else {
+      buckets.set(category, [attachment]);
+      order.push(category);
+    }
+  }
+  return order.map((category) => ({
+    category,
+    items: buckets.get(category) ?? [],
+  }));
+}
+
+/** Batch 5：对话流里的单张附件卡片（图片缩略图 / 文件气泡）。 */
+function TurnAttachmentCard({
+  attachment,
+  onOpenImage,
+  onOpenFile,
+}: {
+  attachment: ChatTurnAttachment;
+  onOpenImage?: (attachment: ChatTurnAttachment) => void;
+  onOpenFile?: (path: string) => void;
+}) {
+  if (attachment.isImage) {
+    return <AttachmentThumb attachment={attachment} onOpen={onOpenImage} />;
+  }
+  return (
+    <button
+      type="button"
+      className="lunac-turn__att-file"
+      data-testid="turn-attachment-file"
+      aria-label={`打开文件 ${attachment.name}`}
+      title={attachment.path || attachment.name}
+      onClick={() => onOpenFile?.(attachment.path)}
+    >
+      <span className="lunac-turn__att-file-icon" aria-hidden="true">
+        <AttachmentFileGlyph name={attachment.name} />
+      </span>
+      <span className="lunac-turn__att-file-name">{attachment.name}</span>
+    </button>
+  );
+}
+
+/**
+ * Batch 5：对话流里的同类型叠卡 + 正上方悬浮展开窗，与输入卡同款样式。
+ * 悬浮 / 聚焦时列出该组全部附件，逐项可点开。
+ */
+function TurnAttachmentStack({
+  items,
+  onOpenImage,
+  onOpenFile,
+}: {
+  items: readonly ChatTurnAttachment[];
+  onOpenImage?: (attachment: ChatTurnAttachment) => void;
+  onOpenFile?: (path: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const count = items.length;
+  const preview = items.slice(0, 3);
+  return (
+    <span
+      className="lunac-attachment-stack"
+      data-testid="attachment-stack"
+      data-count={count}
+      data-variant="stream"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        className="lunac-attachment-stack__trigger"
+        data-testid="attachment-stack-trigger"
+        aria-label={`展开 ${count} 个同类附件`}
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {preview.map((attachment, index) => (
+          <span
+            key={attachment.id ?? `${attachment.path}:${index}`}
+            className="lunac-attachment-stack__layer"
+            data-index={index}
+            aria-hidden="true"
+          >
+            {attachment.isImage ? (
+              <AttachmentStackThumb attachment={attachment} />
+            ) : (
+              <span className="lunac-attachment-stack__fileicon">
+                <AttachmentFileGlyph name={attachment.name} />
+              </span>
+            )}
+          </span>
+        ))}
+        <span className="lunac-attachment-stack__badge" data-testid="attachment-stack-badge">
+          ×{count}
+        </span>
+      </button>
+      {open ? (
+        <span
+          className="lunac-attachment-stack__popover"
+          data-testid="attachment-stack-popover"
+        >
+          {items.map((attachment, index) => (
+            <TurnAttachmentCard
+              key={attachment.id ?? `${attachment.path}:${index}`}
+              attachment={attachment}
+              onOpenImage={onOpenImage}
+              onOpenFile={onOpenFile}
+            />
+          ))}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** 叠卡表层图片：走与对话流缩略图相同的按需读取。 */
+function AttachmentStackThumb({ attachment }: { attachment: ChatTurnAttachment }) {
+  const source = useAttachmentThumbnail(attachment);
+  return (
+    <img
+      className="lunac-attachment-stack__img"
+      src={source}
+      alt=""
+      width={42}
+      height={42}
+      aria-hidden="true"
+    />
+  );
+}
+
 /**
  * Attachment strip ABOVE the question bubble: image thumbnails open the in-chat
  * lightbox, file bubbles open the file as a preview workspace tab.
+ * Batch 5：同类型多附件合并成叠卡，悬浮弹出展开窗查看全部。
  */
 export function TurnAttachments({ attachments, onOpenImage, onOpenFile }: TurnAttachmentsProps) {
   if (attachments.length === 0) {
     return null;
   }
+  const groups = groupTurnAttachments(attachments);
   return (
     <div className="lunac-turn__attachments" data-testid="turn-attachments" aria-label="附件">
-      {attachments.map((attachment, index) => {
-        const key = attachment.id ?? `${attachment.path}:${index}`;
-        const title = attachment.path || attachment.name;
-        if (attachment.isImage) {
-          return <AttachmentThumb key={key} attachment={attachment} onOpen={onOpenImage} />;
+      {groups.map((group) => {
+        if (group.items.length === 1) {
+          const attachment = group.items[0];
+          return (
+            <TurnAttachmentCard
+              key={`${group.category}:${attachment.id ?? attachment.path}`}
+              attachment={attachment}
+              onOpenImage={onOpenImage}
+              onOpenFile={onOpenFile}
+            />
+          );
         }
         return (
-          <button
-            key={key}
-            type="button"
-            className="lunac-turn__att-file"
-            data-testid="turn-attachment-file"
-            aria-label={`打开文件 ${attachment.name}`}
-            title={title}
-            onClick={() => onOpenFile?.(attachment.path)}
-          >
-            <span className="lunac-turn__att-file-icon" aria-hidden="true">
-              <AttachmentFileGlyph name={attachment.name} />
-            </span>
-            <span className="lunac-turn__att-file-name">{attachment.name}</span>
-          </button>
+          <TurnAttachmentStack
+            key={group.category}
+            items={group.items}
+            onOpenImage={onOpenImage}
+            onOpenFile={onOpenFile}
+          />
         );
       })}
     </div>

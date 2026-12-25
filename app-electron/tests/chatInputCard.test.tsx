@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  ATTACHMENT_MAX_SINGLE_BYTES,
+  ATTACHMENT_MAX_TOTAL_BYTES,
   ATTACHMENT_THUMB_SIZE,
   ChatInputCard,
   THINKING_EFFORTS,
   attachmentsFromFiles,
   findSlashPalette,
+  groupAttachmentsByCategory,
   inlineReferenceToken,
   inlineReferencesOf,
   insertInlineReferenceAtCaret,
@@ -22,6 +25,7 @@ import {
   serializeInlineEditor,
   thinkingEffortForModel,
   modelRowEffort,
+  validateAttachmentSizes,
 } from "../src/renderer/windows/chat/ChatInputCard";
 
 afterEach(() => {
@@ -904,19 +908,31 @@ describe("ChatInputCard 六行封顶与内部滚动", () => {
     );
   };
 
-  it("编辑区最大高度锁在 6 行（line-height × 6 + padding），超出后内部平滑纵向滚动", () => {
+  it("主对话编辑区最大高度锁在 10 行（line-height × 1.5 + padding），超出后内部平滑纵向滚动", () => {
     const css = loadCss();
     const editorRules = Array.from(css.matchAll(/\.lunac-input-card__editor\s*\{([^}]*)\}/g)).map(
       (match) => match[1],
     );
     const base = editorRules.find((body) => body.includes("max-height"));
     expect(base, "缺少 .lunac-input-card__editor 的 max-height 封顶规则").toBeTruthy();
-    expect(base).toContain("max-height: calc(6 * 1.45em + 16px)");
+    // Batch 5：主对话 10 行封顶。
+    expect(base).toContain("max-height: calc(1.5em * 10 + 12px)");
     expect(base).toContain("overflow-y: auto");
     expect(base).toContain("scroll-behavior: smooth");
     expect(base).toContain("box-sizing: border-box");
     // 禁止局部滚轮样式（统一滚动条只在 tokens.css 全局规则里）。
     expect(base).not.toContain("::-webkit-scrollbar");
+  });
+
+  it("侧对话编辑区最大高度锁在 6 行并内部滚动，不拓高输入卡", () => {
+    const css = loadCss();
+    const sideRule = css.match(
+      /\.lunac-input-card--compact-side \.lunac-input-card__editor[^{]*\{([^}]*max-height[^}]*)\}/,
+    );
+    expect(sideRule, "缺少侧对话编辑区的 max-height 封顶规则").toBeTruthy();
+    expect(sideRule?.[1]).toContain("max-height: calc(1.5em * 6 + 8px)");
+    expect(sideRule?.[1]).toContain("overflow-y: auto");
+    expect(sideRule?.[1]).not.toContain("::-webkit-scrollbar");
   });
 
   it("粘贴大段多行文本后编辑区仍在 6 行滚动容器内，不靠内联高度撑开输入卡", () => {
@@ -1069,5 +1085,127 @@ describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
     expect(restoreInlineReferences(refValue)).toBe(refValue);
     // 普通正文不动。
     expect(restoreInlineReferences("普通问题")).toBe("普通问题");
+  });
+});
+
+describe("ChatInputCard 附件大小保护与同类型叠卡（Batch 5）", () => {
+  const image = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    path: `C:\\pics\\${name}`,
+    name,
+    mime: "image/png",
+    src: "data:image/png;base64,AA",
+    ...extra,
+  });
+
+  it("单文件超过 20 MB 被拦下并给出友好提示，已有附件不受影响", () => {
+    expect(ATTACHMENT_MAX_SINGLE_BYTES).toBe(20 * 1024 * 1024);
+    expect(ATTACHMENT_MAX_TOTAL_BYTES).toBe(50 * 1024 * 1024);
+
+    const existing = [{ path: "C:\\docs\\keep.txt", name: "keep.txt", size: 1024 }];
+    const huge = {
+      path: "C:\\docs\\huge.bin",
+      name: "huge.bin",
+      size: ATTACHMENT_MAX_SINGLE_BYTES + 1,
+    };
+    const check = validateAttachmentSizes(existing, [huge]);
+    expect(check.accepted).toEqual([]);
+    expect(check.rejected).toEqual([huge]);
+    expect(check.message).toContain("20 MB");
+    expect(check.message).toContain("已忽略");
+  });
+
+  it("累计超过 50 MB 时只接收还能装下的附件并提示，已有附件保留", () => {
+    const existing = [
+      { path: "C:\\a.bin", name: "a.bin", size: 45 * 1024 * 1024 },
+    ];
+    const fits = { path: "C:\\b.bin", name: "b.bin", size: 2 * 1024 * 1024 };
+    const over = { path: "C:\\c.bin", name: "c.bin", size: 10 * 1024 * 1024 };
+    const check = validateAttachmentSizes(existing, [fits, over]);
+    expect(check.accepted).toEqual([fits]);
+    expect(check.rejected).toEqual([over]);
+    expect(check.message).toContain("50 MB");
+    // 刚好装满 50 MB 时不再接受更多。
+    expect(
+      validateAttachmentSizes(
+        [{ path: "C:\\full.bin", name: "full.bin", size: ATTACHMENT_MAX_TOTAL_BYTES }],
+        [{ path: "C:\\tiny.txt", name: "tiny.txt", size: 1 }],
+      ).accepted,
+    ).toEqual([]);
+  });
+
+  it("全部附件都在限制内时不产生提示", () => {
+    const check = validateAttachmentSizes(
+      [],
+      [{ path: "C:\\pics\\a.png", name: "a.png", size: 2 * 1024 * 1024 }],
+    );
+    expect(check.accepted).toHaveLength(1);
+    expect(check.rejected).toEqual([]);
+    expect(check.message).toBe("");
+  });
+
+  it("按类别分组：图片 / 代码 / 文档 / 其它四个桶", () => {
+    const groups = groupAttachmentsByCategory([
+      { path: "C:\\pics\\a.png" },
+      { path: "C:\\src\\a.ts" },
+      { path: "C:\\docs\\a.pdf" },
+      { path: "C:\\misc\\a.zip" },
+      { path: "C:\\pics\\b.png" },
+    ]);
+    expect(groups.map((group) => group.category)).toEqual([
+      "image",
+      "code",
+      "document",
+      "other",
+    ]);
+    expect(groups[0].items).toHaveLength(2);
+  });
+
+  it("三张同类型图片合并为叠卡（×3），悬浮弹出展开窗可逐项移除", () => {
+    const onRemoveAttachment = vi.fn();
+    render(
+      <ChatInputCard
+        value=""
+        onChange={() => undefined}
+        attachments={[
+          image("i1", "a.png"),
+          image("i2", "b.png"),
+          image("i3", "c.png"),
+        ]}
+        onRemoveAttachment={onRemoveAttachment}
+      />,
+    );
+    const strip = screen.getByTestId("composer-attachments");
+    // 三张图合并成一张叠卡，不再平铺三张。
+    expect(strip.querySelectorAll("[data-testid='attachment-stack']")).toHaveLength(1);
+    expect(strip.querySelectorAll("[data-testid='attachment-thumb-wrap']")).toHaveLength(0);
+    expect(screen.getByTestId("attachment-stack-badge").textContent).toBe("×3");
+    // 未悬浮时不渲染展开窗。
+    expect(screen.queryByTestId("attachment-stack-popover")).toBeNull();
+
+    const stack = screen.getByTestId("attachment-stack");
+    fireEvent.mouseEnter(stack);
+    const popover = screen.getByTestId("attachment-stack-popover");
+    // 展开窗里完整列出 3 项。
+    expect(popover.querySelectorAll("[data-testid='attachment-stack-thumb-wrap']")).toHaveLength(3);
+    fireEvent.click(within(popover).getByRole("button", { name: /移除附件 b\.png/ }));
+    expect(onRemoveAttachment).toHaveBeenCalledWith("i2");
+
+    fireEvent.mouseLeave(stack);
+    expect(screen.queryByTestId("attachment-stack-popover")).toBeNull();
+  });
+
+  it("点击带 path 的附件卡片在文件管理器中打开其位置", () => {
+    const onRevealAttachment = vi.fn();
+    render(
+      <ChatInputCard
+        value=""
+        onChange={() => undefined}
+        attachments={[{ id: "doc", path: "C:\\docs\\report.docx", name: "report.docx" }]}
+        onRevealAttachment={onRevealAttachment}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("attachment-pill"));
+    expect(onRevealAttachment).toHaveBeenCalledWith("C:\\docs\\report.docx");
   });
 });
