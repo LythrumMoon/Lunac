@@ -1,11 +1,13 @@
 /**
- * OpenCode-style context tab: a 1:1 dual-column metric grid, a context
- * composition stacked bar, one-click compaction actions, and a structured /
- * raw-JSON view switch.
+ * 上下文窗口可视化管理面板（Batch 7）。
  *
- * Everything is driven by host props with safe fallbacks, so mounting the tab
- * without a daemon still gives a readable (mostly empty) report instead of an
- * error.
+ * 四段结构：
+ *   1. 顶部总览栏：SVG 环形占用率 + 已用/上限 + 缓存命中 + 原始/压缩/导出按钮 + 五大类分段进度条；
+ *   2. 「已用上下文」比例色块卡片：按占比伸缩的横排色块（占比 0 的类别自动折叠）；
+ *   3. 「随时间新增」柱状图：新增 / 总计 / 缓存 三视角切换；
+ *   4. 「会话大户明细」：可展开分组 + 前 12 条明细 + 冻结前缀（配置与规则）。
+ *
+ * 所有数据来自宿主 props，缺省时退化为可读的空态；所有颜色走 CSS 变量。
  */
 
 import { Fragment, useMemo, useState } from "react";
@@ -93,6 +95,39 @@ function formatCacheRatio(value?: number): string {
   return `${Number(percent.toFixed(1))}%`;
 }
 
+/** 缓存命中率的两位小数文本（总览栏专用）；不可用时返回 null。 */
+function formatCacheHitPercent(value?: number): string | null {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  const percent = value <= 1 ? value * 100 : value;
+  return `${percent.toFixed(2)}%`;
+}
+
+/** 0..1 的缓存命中比；不可用时返回 null。 */
+function cacheRatioValue(value?: number): number | null {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  const ratio = value <= 1 ? value : value / 100;
+  return Math.min(1, Math.max(0, ratio));
+}
+
+/** 767000 -> 767k；1000000 -> 1M。 */
+function formatCompactTokens(value?: number): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000) {
+    return `${Number((value / 1_000_000).toFixed(1))}M`;
+  }
+  if (abs >= 1_000) {
+    return `${Math.round(value / 1_000)}k`;
+  }
+  return String(Math.trunc(value));
+}
+
 function formatCost(value?: number): string {
   if (value === undefined || !Number.isFinite(value) || value < 0) {
     return "—";
@@ -160,6 +195,156 @@ function formatToolProfile(profile?: string, toolCount?: number): string {
   return `${label} · ${Math.trunc(toolCount)} 工具`;
 }
 
+type CategoryKind = "terminal" | "files" | "thinking" | "messages" | "system";
+type DetailKind = "terminal" | "files" | "thinking" | "messages";
+type ChartView = "new" | "total" | "cache";
+
+const CATEGORY_LABEL: Record<CategoryKind, string> = {
+  terminal: "终端",
+  files: "文件",
+  thinking: "思考",
+  messages: "消息",
+  system: "系统与工具",
+};
+
+const CATEGORY_ORDER: readonly CategoryKind[] = [
+  "terminal",
+  "files",
+  "thinking",
+  "messages",
+  "system",
+];
+
+const DETAIL_ORDER: readonly DetailKind[] = ["terminal", "files", "thinking", "messages"];
+
+const CHART_VIEWS: readonly { key: ChartView; label: string }[] = [
+  { key: "new", label: "新增" },
+  { key: "total", label: "总计" },
+  { key: "cache", label: "缓存" },
+];
+
+/** 工具输出里归到「文件」读取的占比；用来把 toolOutputTokens 拆成 终端 / 文件 两类。 */
+const FILE_READ_SHARE = 0.35;
+
+/** 每组最多展示多少条明细。 */
+const MAX_DETAIL_ITEMS = 12;
+
+const COMMAND_HINT =
+  /^(?:\$|>|npm |npx |pnpm |yarn |git |node |python |pwsh |powershell |cmd |cargo |go )/i;
+const PATH_HINT =
+  /(?:[A-Za-z]:\\|\/[\w.-]+\/|\b[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|css|scss|py|rs|go|java|yml|yaml|toml|sh|ps1|html)\b)/;
+
+const RING_RADIUS = 26;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, value));
+}
+
+/** 单行化后的短标签，避免明细行被整段原文撑爆。 */
+function shortLabel(text: string): string {
+  const line = text.split(/\r?\n/).find((part) => part.trim().length > 0) ?? text;
+  const trimmed = line.trim();
+  return trimmed.length > 96 ? `${trimmed.slice(0, 95)}…` : trimmed;
+}
+
+function rawTextOf(turn: ContextTurnView): string {
+  return [turn.userText, turn.assistantText, turn.rawText]
+    .filter((part): part is string => Boolean(part))
+    .join("\n\n");
+}
+
+/** 把一轮归到「终端 / 文件 / 思考 / 消息」之一（无显式分类字段时的确定性推断）。 */
+function classifyTurn(turn: ContextTurnView, label: string): DetailKind {
+  const role = (turn.role ?? "").toLowerCase();
+  if (role === "tool") {
+    return "terminal";
+  }
+  if (COMMAND_HINT.test(label)) {
+    return "terminal";
+  }
+  if (PATH_HINT.test(label)) {
+    return "files";
+  }
+  if (role === "assistant") {
+    return "thinking";
+  }
+  return "messages";
+}
+
+interface HeavyItem {
+  key: string;
+  label: string;
+  tokens: number;
+  text: string;
+}
+
+/** 类别图标（纯 SVG，无 emoji）。 */
+function CategoryIcon({ kind }: { kind: CategoryKind }) {
+  return (
+    <svg
+      className="lunac-context-tab__icon"
+      viewBox="0 0 16 16"
+      width="14"
+      height="14"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {kind === "terminal" ? (
+        <path
+          d="M2.5 4.5l3 3-3 3M8.5 11h5"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ) : null}
+      {kind === "files" ? (
+        <path
+          d="M4 2.5h5l3 3v8H4zM9 2.5v3h3"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinejoin="round"
+        />
+      ) : null}
+      {kind === "thinking" ? (
+        <path
+          d="M8 2.5a4 4 0 00-2.3 7.3V12h4.6V9.8A4 4 0 008 2.5zM6.2 13.5h3.6"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ) : null}
+      {kind === "messages" ? (
+        <path
+          d="M2.5 4.5h11v6.5h-6l-3 2.2v-2.2h-2z"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinejoin="round"
+        />
+      ) : null}
+      {kind === "system" ? (
+        <path
+          d="M8 2.5l4.5 2v3.6c0 2.4-1.8 4.2-4.5 5.2-2.7-1-4.5-2.8-4.5-5.2V4.5zM6.2 8l1.4 1.4 2.4-2.6"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ) : null}
+    </svg>
+  );
+}
+
 export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }: ContextTabProps) {
   const [view, setView] = useState<"structured" | "raw">("structured");
   const [exportNote, setExportNote] = useState("");
@@ -167,9 +352,14 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
   /** B4: 已展开原文的轮次 key 集合（就地展开，不动其他轮）。 */
   const [openRaw, setOpenRaw] = useState<Record<string, boolean>>({});
   const [copyNote, setCopyNote] = useState<Record<string, string>>({});
+  const [chartView, setChartView] = useState<ChartView>("new");
+  const [openGroups, setOpenGroups] = useState<Partial<Record<DetailKind, boolean>>>({});
 
   const toggleRaw = (key: string) =>
     setOpenRaw((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const toggleGroup = (kind: DetailKind) =>
+    setOpenGroups((prev) => ({ ...prev, [kind]: !prev[kind] }));
 
   const copyRaw = (key: string, text: string) => {
     const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
@@ -203,8 +393,8 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
   // The host reports the four buckets; when it only knows the total (an older
   // session restored without composition), split that total rather than leaving
   // the bar stuck at 0 next to a non-zero 词元总数.
-  const buckets = useMemo(() => {
-    const reported = [
+  const buckets = useMemo<readonly [number, number, number, number]>(() => {
+    const reported: [number, number, number, number] = [
       Math.max(0, Math.trunc(data.systemPrefixTokens ?? 0)),
       Math.max(0, Math.trunc(data.toolSchemaTokens ?? 0)),
       Math.max(0, Math.trunc(data.historyTokens ?? 0)),
@@ -220,7 +410,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
       fallback.toolSchemaTokens,
       fallback.historyTokens,
       fallback.toolOutputTokens,
-    ];
+    ] as const;
   }, [
     data.systemPrefixTokens,
     data.toolSchemaTokens,
@@ -228,6 +418,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
     data.toolOutputTokens,
     data.totalTokens,
   ]);
+
   const composition = [
     { kind: "system", label: "系统前缀", tokens: buckets[0] },
     { kind: "tools", label: "工具架构", tokens: buckets[1] },
@@ -235,6 +426,119 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
     { kind: "outputs", label: "工具输出", tokens: buckets[3] },
   ];
   const compositionTotal = composition.reduce((sum, item) => sum + item.tokens, 0);
+
+  /** 顶部总览：占用率 / 已用 / 上限。 */
+  const occupancyPercent = useMemo(() => {
+    if (data.usagePercent !== undefined && Number.isFinite(data.usagePercent)) {
+      return clampPercent(data.usagePercent);
+    }
+    if (data.totalTokens !== undefined && data.contextLimit) {
+      return clampPercent((data.totalTokens / data.contextLimit) * 100);
+    }
+    return undefined;
+  }, [data.usagePercent, data.totalTokens, data.contextLimit]);
+
+  const occupancyLevel =
+    occupancyPercent === undefined
+      ? "calm"
+      : occupancyPercent >= 90
+        ? "danger"
+        : occupancyPercent >= 75
+          ? "warn"
+          : "calm";
+
+  /**
+   * 五大类构成。四桶被重新归入用户视角：
+   *   系统与工具 = 系统前缀 + 工具架构；终端 / 文件 = 工具输出按经验占比拆分；
+   *   思考 = 历史里的推理块；消息 = 其余历史。总和恒等于 compositionTotal。
+   */
+  const categories = useMemo(() => {
+    const [systemPrefix, toolSchema, history, outputs] = buckets;
+    const thinking = Math.min(history, Math.max(0, Math.trunc(data.reasoningTokens ?? 0)));
+    const messages = Math.max(0, history - thinking);
+    const files = Math.round(outputs * FILE_READ_SHARE);
+    const terminal = Math.max(0, outputs - files);
+    const tokensByKind: Record<CategoryKind, number> = {
+      terminal,
+      files,
+      thinking,
+      messages,
+      system: systemPrefix + toolSchema,
+    };
+    const total = CATEGORY_ORDER.reduce((sum, kind) => sum + tokensByKind[kind], 0);
+    const items = CATEGORY_ORDER.map((kind) => ({
+      kind,
+      label: CATEGORY_LABEL[kind],
+      tokens: tokensByKind[kind],
+      percent: total > 0 ? (tokensByKind[kind] / total) * 100 : 0,
+    }));
+    return { total, items };
+  }, [buckets, data.reasoningTokens]);
+
+  /** 「随时间新增」柱状图：新增 / 总计 / 缓存 三视角。 */
+  const chart = useMemo(() => {
+    const turns = data.turns ?? [];
+    const ratio = cacheRatioValue(data.cacheHitRatio);
+    const cacheRead = Math.max(0, Math.trunc(data.cacheReadTokens ?? 0));
+    let cumulative = 0;
+    const base = turns.map((turn, index) => {
+      const tokens = Math.max(0, Math.trunc(turn.tokens ?? 0));
+      cumulative += tokens;
+      return { index, tokens, cumulative };
+    });
+    const totalIncrement = cumulative;
+    const points = base.map((point) => {
+      let cache = 0;
+      if (ratio !== null) {
+        cache = Math.round(point.tokens * ratio);
+      } else if (cacheRead > 0 && totalIncrement > 0) {
+        cache = Math.round((cacheRead * point.tokens) / totalIncrement);
+      }
+      return { ...point, cache };
+    });
+    return { points, total: totalIncrement };
+  }, [data.turns, data.cacheHitRatio, data.cacheReadTokens]);
+
+  const chartValues = chart.points.map((point) =>
+    chartView === "new" ? point.tokens : chartView === "total" ? point.cumulative : point.cache,
+  );
+  const chartMax = chartValues.length > 0 ? Math.max(1, ...chartValues) : 0;
+
+  /** 「会话大户明细」分组（每组最多前 12 条）。 */
+  const heavyGroups = useMemo(() => {
+    const grouped: Record<DetailKind, HeavyItem[]> = {
+      terminal: [],
+      files: [],
+      thinking: [],
+      messages: [],
+    };
+    (data.turns ?? []).forEach((turn, index) => {
+      const tokens = Math.max(0, Math.trunc(turn.tokens ?? 0));
+      const label = shortLabel(
+        turn.summary || turn.userText || turn.assistantText || turn.rawText || "（无摘要）",
+      );
+      const kind = classifyTurn(turn, label);
+      grouped[kind].push({
+        key: `item:${turn.id ?? index}`,
+        label,
+        tokens,
+        text: rawTextOf(turn),
+      });
+    });
+    return DETAIL_ORDER.map((kind) => {
+      const category = categories.items.find((item) => item.kind === kind);
+      const items = [...grouped[kind]]
+        .sort((left, right) => right.tokens - left.tokens)
+        .slice(0, MAX_DETAIL_ITEMS);
+      return {
+        kind,
+        label: CATEGORY_LABEL[kind],
+        tokens: category?.tokens ?? 0,
+        percent: category?.percent ?? 0,
+        items,
+      };
+    });
+  }, [data.turns, categories]);
 
   const rawJson = useMemo(() => {
     const payload = data.messages ?? data.turns ?? [];
@@ -294,6 +598,12 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
       .catch(() => setExportNote("导出失败"));
   };
 
+  const cacheHitText = formatCacheHitPercent(data.cacheHitRatio);
+  const visibleCategories = categories.items.filter((item) => item.tokens > 0);
+  const frozenTokens = buckets[0] + buckets[1];
+  const dynamicTokens = Math.max(0, compositionTotal - frozenTokens);
+  const ringRatio = occupancyPercent === undefined ? 0 : occupancyPercent / 100;
+
   return (
     <section className="lunac-context-tab" data-testid="context-tab" aria-label="上下文">
       <header className="lunac-context-tab__head">
@@ -303,46 +613,317 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
             {data.sessionId ? `会话 ${data.sessionId}` : "当前会话的上下文占用与构成"}
           </div>
         </div>
-        <div className="lunac-context-tab__views" role="group" aria-label="上下文视图">
-          <button
-            type="button"
-            className="lunac-context-tab__view"
-            data-active={view === "structured" ? "true" : "false"}
-            aria-pressed={view === "structured"}
-            onClick={() => setView("structured")}
-          >
-            结构化
-          </button>
-          <button
-            type="button"
-            className="lunac-context-tab__view"
-            data-active={view === "raw" ? "true" : "false"}
-            aria-pressed={view === "raw"}
-            onClick={() => setView("raw")}
-          >
-            Raw JSON
-          </button>
-        </div>
       </header>
 
-      <div className="lunac-context-tab__grid" data-testid="context-metric-grid">
-        {metrics.map(([label, value]) => (
-          <div className="lunac-context-tab__metric" key={label}>
-            <span className="lunac-context-tab__metric-label">{label}</span>
-            <span className="lunac-context-tab__metric-value" title={value}>
-              {value}
+      {/* 1. 顶部总览栏 */}
+      <div className="lunac-context-tab__overview" data-testid="context-overview">
+        <div className="lunac-context-tab__overview-main">
+          <div
+            className="lunac-context-tab__ring-wrap"
+            data-level={occupancyLevel}
+            data-testid="context-occupancy-ring"
+          >
+            <svg className="lunac-context-tab__ring" viewBox="0 0 64 64" aria-hidden="true">
+              <circle
+                className="lunac-context-tab__ring-track"
+                cx="32"
+                cy="32"
+                r={RING_RADIUS}
+              />
+              <circle
+                className="lunac-context-tab__ring-value"
+                cx="32"
+                cy="32"
+                r={RING_RADIUS}
+                strokeDasharray={RING_CIRCUMFERENCE}
+                strokeDashoffset={RING_CIRCUMFERENCE * (1 - ringRatio)}
+                transform="rotate(-90 32 32)"
+              />
+            </svg>
+            <span className="lunac-context-tab__ring-label" data-testid="context-occupancy-percent">
+              {formatPercent(occupancyPercent)}
             </span>
           </div>
-        ))}
+
+          <div className="lunac-context-tab__overview-figures">
+            <div className="lunac-context-tab__occupancy" data-testid="context-occupancy-usage">
+              {formatCompactTokens(data.totalTokens)}
+              <span className="lunac-context-tab__occupancy-sep"> / </span>
+              {formatCompactTokens(data.contextLimit)}
+            </div>
+            <div className="lunac-context-tab__overview-meta">
+              <span className="lunac-context-tab__overview-caption">已用 / 上限</span>
+              {cacheHitText ? (
+                <span className="lunac-context-tab__cache-hit" data-testid="context-cache-hit">
+                  缓存命中 {cacheHitText}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div
+            className="lunac-context-tab__actions lunac-context-tab__overview-actions"
+            data-testid="context-action-bar"
+          >
+            <button
+              type="button"
+              className="lunac-context-tab__action"
+              data-testid="context-raw-view-button"
+              data-active={view === "raw" ? "true" : "false"}
+              aria-pressed={view === "raw"}
+              aria-label={view === "raw" ? "结构化" : "Raw JSON"}
+              onClick={() => setView((prev) => (prev === "raw" ? "structured" : "raw"))}
+            >
+              原始
+            </button>
+            <button
+              type="button"
+              className="lunac-context-tab__action"
+              data-testid="context-compact-button"
+              aria-label="触发上下文压缩"
+              disabled={compacting || !onCompact}
+              aria-busy={compacting}
+              onClick={() => void triggerCompact()}
+            >
+              {compacting ? "压缩中…" : "压缩"}
+            </button>
+            <button
+              type="button"
+              className="lunac-context-tab__action lunac-context-tab__action--primary"
+              data-testid="context-export-button"
+              aria-label="导出会话"
+              onClick={exportSession}
+            >
+              导出
+            </button>
+          </div>
+        </div>
+
+        <div className="lunac-context-tab__ratio-bar" aria-hidden="true">
+          {visibleCategories.map((item) => (
+            <span
+              key={item.kind}
+              className="lunac-context-tab__ratio-seg"
+              data-kind={item.kind}
+              style={{ width: `${item.percent}%` }}
+            />
+          ))}
+        </div>
+
+        {exportNote ? (
+          <span className="lunac-context-tab__note" role="status">
+            {exportNote}
+          </span>
+        ) : null}
       </div>
 
+      {/* 2. 已用上下文比例色块卡片 */}
+      <div className="lunac-context-tab__cards" data-testid="context-category-cards">
+        {visibleCategories.length > 0 ? (
+          visibleCategories.map((item) => (
+            <div
+              className="lunac-context-tab__card"
+              key={item.kind}
+              data-kind={item.kind}
+              data-testid={`context-category-${item.kind}`}
+              style={{ flexGrow: Math.max(item.percent, 1) }}
+            >
+              <span className="lunac-context-tab__card-top">
+                <CategoryIcon kind={item.kind} />
+                <span className="lunac-context-tab__card-name">{item.label}</span>
+              </span>
+              <span className="lunac-context-tab__card-pct">
+                {`${Number(item.percent.toFixed(1))}%`}
+              </span>
+              <span className="lunac-context-tab__card-tokens">
+                {formatNumber(item.tokens)} 词元
+              </span>
+            </div>
+          ))
+        ) : (
+          <div className="lunac-context-tab__empty">暂无上下文占用数据</div>
+        )}
+      </div>
+
+      {/* 3. 随时间新增柱状图 */}
+      <div className="lunac-context-tab__chart" data-testid="context-chart">
+        <div className="lunac-context-tab__section-head">
+          <span>随时间新增</span>
+          <div className="lunac-context-tab__pills" role="group" aria-label="柱状图视角">
+            {CHART_VIEWS.map((option) => (
+              <button
+                key={option.key}
+                type="button"
+                className="lunac-context-tab__pill"
+                data-testid={`context-chart-view-${option.key}`}
+                data-active={chartView === option.key ? "true" : "false"}
+                aria-pressed={chartView === option.key}
+                onClick={() => setChartView(option.key)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {chart.points.length > 0 ? (
+          <>
+            <div className="lunac-context-tab__chart-bars">
+              {chart.points.map((point, index) => (
+                <span
+                  className="lunac-context-tab__bar"
+                  key={point.index}
+                  data-testid="context-chart-bar"
+                  title={`#${index + 1} · ${formatNumber(chartValues[index])}`}
+                >
+                  <span
+                    className="lunac-context-tab__bar-fill"
+                    data-kind={chartView}
+                    style={{
+                      height: `${Math.max(2, (chartValues[index] / chartMax) * 100)}%`,
+                    }}
+                  />
+                </span>
+              ))}
+            </div>
+            <div className="lunac-context-tab__chart-foot">
+              <span>#1</span>
+              <span data-testid="context-chart-peak">
+                峰值 {chartView === "new" ? "+" : ""}
+                {formatCompactTokens(chartMax)}
+              </span>
+              <span data-testid="context-chart-total">
+                #{chart.points.length} · 累计 {formatCompactTokens(chart.total)}
+              </span>
+            </div>
+          </>
+        ) : (
+          <div className="lunac-context-tab__empty">暂无轮次数据</div>
+        )}
+      </div>
+
+      {/* 4. 会话大户明细 */}
+      <div className="lunac-context-tab__groups" data-testid="context-groups">
+        <div className="lunac-context-tab__section-head">
+          <span>会话大户明细</span>
+          <span className="lunac-context-tab__section-meta">
+            {formatNumber(categories.total)} 词元
+          </span>
+          <button
+            type="button"
+            className="lunac-context-tab__action"
+            data-testid="context-trim-outputs-button"
+            aria-label="裁剪大工具输出"
+            onClick={() => onTrimToolOutputs?.()}
+          >
+            清理冗余输出
+          </button>
+        </div>
+        {heavyGroups.map((group) => {
+          const expanded = Boolean(openGroups[group.kind]);
+          return (
+            <div className="lunac-context-tab__group" key={group.kind} data-kind={group.kind}>
+              <button
+                type="button"
+                className="lunac-context-tab__group-head"
+                data-testid={`context-group-toggle-${group.kind}`}
+                aria-expanded={expanded}
+                onClick={() => toggleGroup(group.kind)}
+              >
+                <span className="lunac-context-tab__group-name">
+                  <CategoryIcon kind={group.kind} />
+                  {group.label}
+                </span>
+                <span className="lunac-context-tab__group-bar" aria-hidden="true">
+                  <span
+                    className="lunac-context-tab__group-bar-fill"
+                    style={{ width: `${clampPercent(group.percent)}%` }}
+                  />
+                </span>
+                <span className="lunac-context-tab__group-tokens">
+                  {formatNumber(group.tokens)}
+                </span>
+                <span className="lunac-context-tab__group-pct">
+                  {`${Number(group.percent.toFixed(1))}%`}
+                </span>
+              </button>
+              {expanded ? (
+                <div
+                  className="lunac-context-tab__group-body"
+                  data-testid={`context-group-items-${group.kind}`}
+                >
+                  {group.items.length > 0 ? (
+                    group.items.map((item) => {
+                      const itemExpanded = Boolean(openRaw[item.key]);
+                      return (
+                        <Fragment key={item.key}>
+                          <div className="lunac-context-tab__group-item">
+                            <span className="lunac-context-tab__group-item-label" title={item.label}>
+                              {item.label}
+                            </span>
+                            <span className="lunac-context-tab__group-item-tokens">
+                              {formatNumber(item.tokens)}
+                            </span>
+                            {item.text ? (
+                              <button
+                                type="button"
+                                className="lunac-context-tab__action"
+                                data-testid="context-item-toggle-raw"
+                                data-group={group.kind}
+                                aria-expanded={itemExpanded}
+                                onClick={() => toggleRaw(item.key)}
+                              >
+                                {itemExpanded ? "收起原文" : "查看原文"}
+                              </button>
+                            ) : null}
+                          </div>
+                          {itemExpanded && item.text ? (
+                            <div className="lunac-context-tab__raw">
+                              <pre>{item.text}</pre>
+                            </div>
+                          ) : null}
+                        </Fragment>
+                      );
+                    })
+                  ) : (
+                    <div className="lunac-context-tab__empty">暂无明细条目</div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* 配置与规则：冻结前缀 */}
+      <div className="lunac-context-tab__frozen" data-testid="context-frozen-prefix">
+        <div className="lunac-context-tab__section-head">
+          <span>配置与规则</span>
+          <span className="lunac-context-tab__section-meta">
+            {formatNumber(frozenTokens)} 词元 · 冻结前缀
+          </span>
+        </div>
+        <div className="lunac-context-tab__frozen-row" data-testid="context-frozen-system">
+          <span>系统提示词</span>
+          <span className="lunac-context-tab__frozen-value">{formatNumber(buckets[0])}</span>
+        </div>
+        <div className="lunac-context-tab__frozen-row" data-testid="context-frozen-tools">
+          <span>工具目录</span>
+          <span className="lunac-context-tab__frozen-value">{formatNumber(buckets[1])}</span>
+        </div>
+        <div className="lunac-context-tab__note">
+          只读固定前缀不随会话增长；动态会话上下文 {formatNumber(dynamicTokens)} 词元
+        </div>
+      </div>
+
+      {/* 宿主上报的四桶构成（保留原有精确数值） */}
       <div className="lunac-context-tab__composition" data-testid="context-composition">
         <div className="lunac-context-tab__section-head">
           <span>上下文构成</span>
           <span className="lunac-context-tab__section-meta">
             {formatNumber(compositionTotal)} 词元
           </span>
-        </div>        <div className="lunac-context-tab__stack" aria-hidden="true">
+        </div>
+        <div className="lunac-context-tab__stack" aria-hidden="true">
           {composition.map((item) => (
             <span
               key={item.kind}
@@ -371,46 +952,26 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
         </div>
       </div>
 
-      <div className="lunac-context-tab__actions" data-testid="context-action-bar">
-        <button
-          type="button"
-          className="lunac-context-tab__action"
-          data-testid="context-compact-button"
-          disabled={compacting || !onCompact}
-          aria-busy={compacting}
-          onClick={() => void triggerCompact()}
-        >
-          {compacting ? "压缩中…" : "触发上下文压缩"}
-        </button>
-        <button
-          type="button"
-          className="lunac-context-tab__action"
-          onClick={() => onTrimToolOutputs?.()}
-        >
-          裁剪大工具输出
-        </button>
-        <button
-          type="button"
-          className="lunac-context-tab__action lunac-context-tab__action--primary"
-          onClick={exportSession}
-        >
-          导出会话
-        </button>
-        {exportNote ? (
-          <span className="lunac-context-tab__note" role="status">
-            {exportNote}
-          </span>
-        ) : null}
-      </div>
+      {/* 会话指标（次要信息，默认折叠） */}
+      <details className="lunac-context-tab__raw" data-testid="context-metrics">
+        <summary>会话指标</summary>
+        <div className="lunac-context-tab__grid" data-testid="context-metric-grid">
+          {metrics.map(([label, value]) => (
+            <div className="lunac-context-tab__metric" key={label}>
+              <span className="lunac-context-tab__metric-label">{label}</span>
+              <span className="lunac-context-tab__metric-value" title={value}>
+                {value}
+              </span>
+            </div>
+          ))}
+        </div>
+      </details>
 
       {view === "structured" ? (
-        <div className="lunac-context-tab__turns" data-testid="context-turns">
-          <div className="lunac-context-tab__section-head">
-            <span>结构化轮次</span>
-            <span className="lunac-context-tab__section-meta">
-              {formatNumber(data.turns?.length ?? 0)} 轮
-            </span>
-          </div>
+        <details className="lunac-context-tab__raw" data-testid="context-turns">
+          <summary>
+            逐轮原文 · {formatNumber(data.turns?.length ?? 0)} 轮
+          </summary>
           {data.turns && data.turns.length > 0 ? (
             data.turns.map((turn, index) => {
               const key = turn.id ?? `turn-${index}`;
@@ -478,7 +1039,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
           ) : (
             <div className="lunac-context-tab__empty">暂无轮次数据</div>
           )}
-        </div>
+        </details>
       ) : (
         <details className="lunac-context-tab__raw" data-testid="context-raw-json" open>
           <summary>原始消息 JSON</summary>
