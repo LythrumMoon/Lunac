@@ -231,6 +231,11 @@ mod tools_worktree;
 mod tools_shell;
 mod tools_terminal;
 mod tools_sandbox;
+// Batch 11（从 `tools.rs` 纯机械拆出，零行为变更）：路径解析 / 越界拦截 / 读禁目录 ＋
+// AskUserQuestion / TodoWrite / TaskPhase / PetControl / Preview / SendUserFile /
+// PushNotification（`tools_path` / `tools_ui`），`tools.rs` 收官批次。
+mod tools_path;
+mod tools_ui;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
