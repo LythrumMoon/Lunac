@@ -137,6 +137,149 @@ describe("额外分类的外部文件打开", () => {
   });
 });
 
+describe("额外挂载的单项移除", () => {
+  it("点击某一行的 × 只移除该项，其他挂载项保持不变", async () => {
+    const second = "D:/work/ext/docs";
+    const onRemove = vi.fn();
+    render(
+      <WorkspaceTree
+        projects={[]}
+        projectRoot={ROOT}
+        loadDirectory={loaderFrom(externalMap)}
+        onOpenFile={vi.fn()}
+        externalItems={[EXTERNAL_DIR, second]}
+        onClearExternal={vi.fn()}
+        onRemoveExternalItem={onRemove}
+        viewRequest={{ view: "external", nonce: 1 }}
+      />,
+    );
+
+    const buttons = await screen.findAllByLabelText(/^移除外部挂载 /);
+    expect(buttons).toHaveLength(2);
+
+    const first = containerButtonFor(EXTERNAL_DIR, buttons);
+    fireEvent.click(first);
+
+    expect(onRemove).toHaveBeenCalledTimes(1);
+    expect(onRemove).toHaveBeenCalledWith(EXTERNAL_DIR);
+  });
+});
+
+/** Pick the remove button whose aria-label names `path`'s file name. */
+function containerButtonFor(path: string, buttons: HTMLElement[]): HTMLElement {
+  const stem = path.split("/").pop() ?? path;
+  const match = buttons.find((button) =>
+    (button.getAttribute("aria-label") ?? "").endsWith(stem),
+  );
+  if (!match) {
+    throw new Error(`no remove button for ${path}`);
+  }
+  return match;
+}
+
+describe("无项目目录时的项目视图空态", () => {
+  it("渲染引导文案与「选择项目目录」按钮，点击触发 onChangeWorkspace", async () => {
+    const onChangeWorkspace = vi.fn();
+    render(
+      <WorkspaceTree
+        projects={[]}
+        projectRoot=""
+        loadDirectory={loaderFrom({})}
+        onOpenFile={vi.fn()}
+        onChangeWorkspace={onChangeWorkspace}
+        viewRequest={{ view: "all", nonce: 1 }}
+      />,
+    );
+
+    const empty = await screen.findByTestId("workspace-no-project-empty");
+    expect(empty.textContent).toContain("当前对话未绑定项目目录");
+
+    const action = screen.getByText("选择项目目录");
+    fireEvent.click(action);
+    expect(onChangeWorkspace).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("会话视图的临时文件折叠", () => {
+  it("默认折叠 .scratch 产物，点击「临时文件 (N)」后展开显示", async () => {
+    const projects = [
+      {
+        id: "p1",
+        name: "lunac",
+        workspace: ROOT,
+        sessions: [
+          {
+            id: "s1",
+            title: "会话一",
+            files: [
+              { path: `${ROOT}/src/app.ts`, status: "M" as const, additions: 4, deletions: 1 },
+              { path: `${ROOT}/.scratch/gsv/download.ps1` },
+            ],
+          },
+        ],
+      },
+    ];
+    render(
+      <WorkspaceTree
+        projects={projects}
+        projectRoot={ROOT}
+        loadDirectory={loaderFrom({})}
+        onOpenFile={vi.fn()}
+        viewRequest={{ view: "sessions", nonce: 1 }}
+      />,
+    );
+
+    // 会话行默认展开（collapsed 为空），文件直接可见。
+    const file = await screen.findByTitle((title) => title.includes("app.ts"));
+    expect(file).toBeTruthy();
+
+    // 临时产物默认折叠，只留折叠条。
+    const toggle = screen.getByTestId("workspace-scratch-toggle");
+    expect(toggle.textContent).toContain("临时文件 (1)");
+    expect(screen.queryByTitle((title) => title.includes("download.ps1"))).toBeNull();
+
+    fireEvent.click(toggle);
+    await screen.findByTitle((title) => title.includes("download.ps1"));
+  });
+
+  it("改动文件排在只读文件之前", async () => {
+    const projects = [
+      {
+        id: "p1",
+        name: "lunac",
+        workspace: ROOT,
+        sessions: [
+          {
+            id: "s1",
+            title: "会话一",
+            files: [
+              { path: `${ROOT}/src/readme.md` },
+              { path: `${ROOT}/src/app.ts`, status: "M" as const, additions: 2, deletions: 0 },
+            ],
+          },
+        ],
+      },
+    ];
+    const { container } = render(
+      <WorkspaceTree
+        projects={projects}
+        projectRoot={ROOT}
+        loadDirectory={loaderFrom({})}
+        onOpenFile={vi.fn()}
+        viewRequest={{ view: "sessions", nonce: 1 }}
+      />,
+    );
+
+    await screen.findByTitle((title) => title.includes("app.ts"));
+    const paths = Array.from(container.querySelectorAll(".lunac-workspace-tree__file")).map(
+      (row) => row.getAttribute("data-path") ?? "",
+    );
+    expect(paths.indexOf(`${ROOT}/src/app.ts`)).toBeLessThan(
+      paths.indexOf(`${ROOT}/src/readme.md`),
+    );
+  });
+});
+
 describe("PreviewPanel 的 externalMountRequest", () => {
   it("收到请求后自动挂载并切到「额外」视图", async () => {
     const { rerender } = render(

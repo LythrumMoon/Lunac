@@ -114,6 +114,8 @@ export interface WorkspaceTreeProps {
   externalItems?: readonly string[];
   /** `清空`: drop every mounted external item. */
   onClearExternal?: () => void;
+  /** Per-row `×` in the `额外` tab: unmount just this external item. */
+  onRemoveExternalItem?: (path: string) => void;
   /** Typed navigation from chat: switch to `all` and reveal this directory. */
   focusPath?: string;
   /** Bumps on every request so clicking the same directory works again. */
@@ -158,6 +160,33 @@ function normalizePath(path: string): string {
 export function fileName(path: string): string {
   const parts = normalizePath(path).split("/").filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+/**
+ * One-off scratch artifacts (`.scratch/`, `/.tmp/`, `/tmp/`). They are write
+ * products of a single turn — `download.ps1` and friends — and would otherwise
+ * bury the real deliverables in the `会话` file list, so they fold away.
+ */
+export function isScratchWorkspacePath(path: string): boolean {
+  const normalized = normalizePath(path ?? "").toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  const padded = `${normalized.startsWith("/") ? "" : "/"}${normalized}`;
+  return (
+    padded.includes("/.scratch/") ||
+    padded.includes("/.tmp/") ||
+    padded.includes("/tmp/")
+  );
+}
+
+/** `true` when the file carries any per-session change metadata. */
+function isChangedWorkspaceFile(file: WorkspaceFile): boolean {
+  return (
+    (file.status ?? "") !== "" ||
+    typeof file.additions === "number" ||
+    typeof file.deletions === "number"
+  );
 }
 
 /**
@@ -420,6 +449,7 @@ export function WorkspaceTree({
   onDelete,
   externalItems = [],
   onClearExternal,
+  onRemoveExternalItem,
   focusPath = "",
   focusNonce = 0,
   viewRequest = null,
@@ -438,6 +468,8 @@ export function WorkspaceTree({
    * 它们靠 `loadDirectory` 列举失败来判定，判定后不再显示展开箭头。
    */
   const [externalFiles, setExternalFiles] = useState<Set<string>>(() => new Set());
+  /** `会话` 标签里的一次性临时产物默认折叠，按会话记录展开状态。 */
+  const [scratchExpanded, setScratchExpanded] = useState<Set<string>>(() => new Set());
   /** Drill-down root: a temporary visual root, reset by the breadcrumb. */
   const [drillPath, setDrillPath] = useState("");
   const rowsRef = useRef<HTMLDivElement | null>(null);
@@ -1059,14 +1091,15 @@ export function WorkspaceTree({
     sessionId: string,
     projectId: string,
     keyPrefix: string,
+    flagExternal = false,
   ) => {
     const open = () => onOpenFile?.(file.path, sessionId, projectId);
     // Session rows follow the diff convention: `name +additions -deletions`,
     // shown for every changed file (explicit counts or an A/M/D status).
-    const hasDiff =
-      file.additions !== undefined
-      || file.deletions !== undefined
-      || file.status !== undefined;
+    const hasDiff = isChangedWorkspaceFile(file);
+    // `会话` mixes files from every project: flag the ones living outside the
+    // active project root so users see why they are not in the `项目` tree.
+    const isExternalFile = Boolean(root) && flagExternal && !isPathInsideWorkspace(file.path, root);
     return (
       <button
         key={`${keyPrefix}:${file.path}`}
@@ -1085,6 +1118,9 @@ export function WorkspaceTree({
             <span className="lunac-workspace-tree__diff-add">+{file.additions ?? 0}</span>
             <span className="lunac-workspace-tree__diff-del">-{file.deletions ?? 0}</span>
           </span>
+        ) : null}
+        {isExternalFile ? (
+          <span className="lunac-workspace-tree__external-badge">外部</span>
         ) : null}
         <span className="lunac-workspace-tree__size">{formatFileSize(file.size)}</span>
       </button>
@@ -1105,9 +1141,22 @@ export function WorkspaceTree({
         {groups.map(({ project, session }) => {
           const sessionKey = `session:${project.id}:${session.id}`;
           const sessionOpen = !collapsed.has(sessionKey);
-          const files = [...session.files].sort(
-            (left, right) => Number(Boolean(right.status)) - Number(Boolean(left.status)),
-          );
+          // Changed files first (they are what this session is about), then the
+          // read-only context; scratch artifacts fold away behind one bar.
+          const files = [...session.files].sort((left, right) => {
+            const changedDelta =
+              Number(isChangedWorkspaceFile(right)) - Number(isChangedWorkspaceFile(left));
+            if (changedDelta !== 0) {
+              return changedDelta;
+            }
+            return (
+              Number(isScratchWorkspacePath(left.path)) - Number(isScratchWorkspacePath(right.path))
+            );
+          });
+          const scratchFiles = files.filter((file) => isScratchWorkspacePath(file.path));
+          const visibleFiles = files.filter((file) => !isScratchWorkspacePath(file.path));
+          const renderRow = (file: WorkspaceFile) =>
+            renderFileRow(file, session.id, project.id, sessionKey, true);
           return (
             <div key={sessionKey} className="lunac-workspace-tree__session" data-level="session">
               <button
@@ -1134,7 +1183,34 @@ export function WorkspaceTree({
               </button>
               {sessionOpen ? (
                 <div className="lunac-workspace-tree__children">
-                  {files.map((file) => renderFileRow(file, session.id, project.id, sessionKey))}
+                  {visibleFiles.map((file) => renderRow(file))}
+                  {scratchFiles.length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="lunac-workspace-tree__scratch-toggle"
+                        data-testid="workspace-scratch-toggle"
+                        aria-expanded={scratchExpanded.has(sessionKey)}
+                        onClick={() => {
+                          setScratchExpanded((current) => {
+                            const next = new Set(current);
+                            if (next.has(sessionKey)) {
+                              next.delete(sessionKey);
+                            } else {
+                              next.add(sessionKey);
+                            }
+                            return next;
+                          });
+                        }}
+                      >
+                        <Chevron open={scratchExpanded.has(sessionKey)} />
+                        <span>{`临时文件 (${scratchFiles.length})`}</span>
+                      </button>
+                      {scratchExpanded.has(sessionKey)
+                        ? scratchFiles.map((file) => renderRow(file))
+                        : null}
+                    </>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -1332,7 +1408,19 @@ export function WorkspaceTree({
         {view === "sessions" ? renderSessionList() : null}
         {view === "all" ? (
           !root ? (
-            <div className="lunac-workspace-tree__empty">尚未绑定工作区</div>
+            <div
+              className="lunac-workspace-tree__no-project"
+              data-testid="workspace-no-project-empty"
+            >
+              <span className="lunac-workspace-tree__no-project-text">当前对话未绑定项目目录</span>
+              <button
+                type="button"
+                className="lunac-workspace-tree__no-project-action"
+                onClick={() => onChangeWorkspace?.()}
+              >
+                选择项目目录
+              </button>
+            </div>
           ) : (
             <div className="lunac-workspace-tree__project" data-level="project">
               <button
@@ -1406,6 +1494,20 @@ export function WorkspaceTree({
                     <span className="lunac-workspace-tree__name">{fileName(item)}</span>
                     <span className="lunac-workspace-tree__external-badge">外部</span>
                   </button>
+                  {onRemoveExternalItem ? (
+                    <button
+                      type="button"
+                      className="lunac-workspace-tree__external-remove"
+                      aria-label={`移除外部挂载 ${fileName(item)}`}
+                      title={`移除外部挂载 ${fileName(item)}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onRemoveExternalItem(item);
+                      }}
+                    >
+                      ×
+                    </button>
+                  ) : null}
                   {directory && open ? (
                     <div className="lunac-workspace-tree__children" data-depth={2}>
                       {loadingFolders.has(item) && !folderChildren[item] ? (

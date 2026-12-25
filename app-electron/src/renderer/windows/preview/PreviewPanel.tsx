@@ -1968,6 +1968,9 @@ export function PreviewPanel({
               onDelete={deletePath}
               externalItems={externalItems}
               onClearExternal={() => setExternalItems([])}
+              onRemoveExternalItem={(path) => {
+                setExternalItems((current) => current.filter((item) => item !== path));
+              }}
               focusPath={treeFocus.path}
               focusNonce={treeFocus.nonce}
               viewRequest={treeViewRequest}
