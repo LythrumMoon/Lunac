@@ -225,6 +225,12 @@ mod tools_edit;
 mod tools_search;
 mod tools_fetch;
 mod tools_worktree;
+// Batch 10（从 `tools.rs` 纯机械拆出，零行为变更）：CMD-116 后台命令空等拦截 ＋ Cmd /
+// PowerShell（含 OS 沙箱执行路径）＋ ApplyPatch（`tools_shell`）、Terminal* 持久交互会话
+// （`tools_terminal`）、SandboxExec ＋ 沙箱降级/受限目录提示（`tools_sandbox`）。
+mod tools_shell;
+mod tools_terminal;
+mod tools_sandbox;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
