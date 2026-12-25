@@ -2207,7 +2207,7 @@
 
 .lunac-workspace-tree__external-remove {
   position: absolute;
-  top: 50%;
+  top: 4px;
   right: 6px;
   display: inline-flex;
   align-items: center;
@@ -2224,7 +2224,6 @@
   line-height: 1;
   cursor: pointer;
   opacity: 0;
-  transform: translateY(-50%);
   transition: opacity var(--lunac-motion-fast) var(--lunac-ease-out),
     background-color var(--lunac-motion-fast) var(--lunac-ease-out),
     color var(--lunac-motion-fast) var(--lunac-ease-out);
