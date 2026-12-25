@@ -94,7 +94,14 @@ fn store_cache(apps: Vec<AppEntry>) {
 /// 当前应用列表 —— 搜索与列表命令的**唯一入口**。
 /// **永不阻塞**：正常情况下只读内存副本，只有进程内第一次调用会碰一次文件。
 pub fn apps() -> Vec<AppEntry> {
-    cached().map(|p| p.apps).unwrap_or_default()
+    let list = cached().map(|p| p.apps).unwrap_or_default();
+    if list.is_empty() && !REFRESHING.load(Ordering::SeqCst) && !is_test_process() {
+        // 空列表 = 索引此刻不可用（首启还没扫完 / 缓存文件丢失 / 上一轮写空了）。
+        // 顺手排一次后台重建做兜底自愈；本函数仍然立刻返回 `[]`，不阻塞搜索。
+        // 测试进程不排扫描：单测共用同一份缓存文件，后台线程会与用例互相覆盖。
+        refresh_in_background();
+    }
+    list
 }
 
 /// 列表新鲜度（内存副本优先，没有再问磁盘）。
@@ -105,7 +112,19 @@ fn saved_ms() -> Option<u64> {
 /// 原子写：先写同目录临时文件再 rename 覆盖。
 /// 搜索路径随时可能在读这个文件，直接 `fs::write`（截断+写入）会让读方
 /// 看到半截 JSON —— 表现为「结果突然空了」。失败一律静默（列表丢了只是下次重扫）。
+///
+/// 防空覆盖保护（2026-12 事故根治）：后台全量扫描偶尔会瞬时返回空列表
+/// （启动盘忙 / 杀软拦截 `walk_lnk` / APPDATA 环境变量未就绪）。旧实现照写不误，
+/// 于是「搜索栏搜不到任何应用」——而且这份空列表还会被后续搜索当唯一真相读走。
+/// 现在：新列表为空、而内存副本或磁盘上已有非空列表时，**直接放弃这次写入**。
 fn write_cache(apps: &[AppEntry]) {
+    if apps.is_empty() {
+        // `cached()` 内存副本优先，未命中时回落到磁盘 —— 两处任一处非空都算「已有索引」。
+        let existing = cached().map(|p| p.apps).unwrap_or_default();
+        if !existing.is_empty() {
+            return;
+        }
+    }
     let path = scan_cache_path();
     let Some(dir) = path.parent() else { return };
     if fs::create_dir_all(dir).is_err() {
@@ -902,6 +921,37 @@ mod tests {
             let _guard = RefreshingGuard;
         }
         assert!(!REFRESHING.load(Ordering::SeqCst));
+    }
+
+    /// 2026-12 事故回归：已有非空缓存时，后台扫描瞬时返回 `[]` **不得覆盖**它。
+    /// 旧行为：`write_cache(&[])` 照写，于是「搜索栏搜不到任何应用」。
+    #[test]
+    fn empty_write_never_overwrites_a_non_empty_cache() {
+        let _g = lock_files();
+        let original = apps();
+        let mut non_empty = original.clone();
+        non_empty.push(mk("LunacKeepMe", "custom"));
+        write_cache(&non_empty);
+        assert!(
+            apps().iter().any(|a| a.name == "LunacKeepMe"),
+            "前置：非空列表应已写入缓存"
+        );
+
+        write_cache(&[]);
+
+        assert!(
+            apps().iter().any(|a| a.name == "LunacKeepMe"),
+            "空列表写入必须被拒绝，已有非空索引不能被清空"
+        );
+        assert!(
+            search_apps("lunackeepme", 5)
+                .iter()
+                .any(|a| a.name == "LunacKeepMe"),
+            "防空覆盖后搜索结果仍要命中原条目"
+        );
+
+        // 收尾：把列表文件恢复成测试前的样子。
+        write_cache(&original);
     }
 
     /// 2026-12-06 事故回归：测试进程里 `launch_elevated` 必须**直接拒绝**。

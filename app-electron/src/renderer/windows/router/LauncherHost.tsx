@@ -22,8 +22,10 @@ import { dedupeById, filterBriefSearchResults } from "./sessionHelpers";
 import { BUILTIN_PLUGINS, SettingsHost } from "./SettingsHost";
 
 export function LauncherHost() {
-  const { client } = useDaemonConnection();
+  const { client, refresh } = useDaemonConnection();
   const [query, setQuery] = useState("");
+  /** 显式触发一次「重新搜索」（唤出复核结果为空 / 握手自愈后兜底）。 */
+  const [searchRetryTick, setSearchRetryTick] = useState(0);
   const [dynamicResults, setDynamicResults] = useState<LauncherResult[]>([]);
   const [fileResults, setFileResults] = useState<LauncherResult[]>([]);
   const [recentIds, setRecentIds] = useState<string[]>([]);
@@ -68,12 +70,19 @@ export function LauncherHost() {
 
   useEffect(() => loadRecency(), [loadRecency]);
 
+  /**
+   * 自动「刷新握手续搜」的去重键：`<port>|<token>|<query>`。
+   * 同一个 client + 同一个 query 只允许自动续搜一次 —— 否则「失败 → refresh →
+   * tick++ → 再失败」会变成死循环。换成新握手（新 port）后自然重新放行一次。
+   */
+  const autoRetryKey = useRef<string>("");
+
   useEffect(() => {
     if (!client) {
       return;
     }
     let cancelled = false;
-    const timer = window.setTimeout(() => {
+    const run = () => {
       client
         .coreSearch(query)
         .then((res) => {
@@ -115,13 +124,66 @@ export function LauncherHost() {
           }
           setDynamicResults(next);
         })
-        .catch(() => {});
-    }, 60);
+        .catch((error: unknown) => {
+          // 绝不静默吞掉：搜索失败说明手里的握手可能已过期（热更新热切 / daemon
+          // 重启换了新 port + token）。先核对最新握手，再兜底重搜一次。
+          console.error("[launcher] 检索失败", error);
+          if (cancelled) {
+            return;
+          }
+          const key = `${client.handshake.port}|${client.handshake.token}|${query}`;
+          if (autoRetryKey.current === key) {
+            // 这份握手 + 这个词已经自动续搜过一次：不再自激。
+            return;
+          }
+          autoRetryKey.current = key;
+          void refresh()
+            .catch(() => null)
+            .then(() => {
+              if (!cancelled) {
+                // 握手变了 → `client` 变更会自动起新一轮搜索；握手相同也允许延迟
+                // 重搜一次，避免瞬时抖动把列表卡空。
+                setSearchRetryTick((tick) => tick + 1);
+              }
+            });
+        });
+    };
+    const timer = window.setTimeout(run, 60);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [client, query]);
+  }, [client, query, refresh, searchRetryTick]);
+
+  /** 当前结果列表（唤出复核用 ref，免得订阅跟着每次搜索重绑）。 */
+  const dynamicResultsRef = useRef<LauncherResult[]>([]);
+  dynamicResultsRef.current = dynamicResults;
+
+  /**
+   * 唤出复核 + 空结果自愈：`Alt+Space` 重新唤出 Launcher（或窗口拿回焦点）时，
+   * 先轻量核对握手（daemon 可能刚被热切 / 重启过），再在「一条应用都没有」时
+   * 强制重新搜索 + 重拉最近使用，避免常驻窗口长期卡在旧空列表上。
+   */
+  useEffect(() => {
+    const recheck = () => {
+      void refresh().catch(() => null);
+      const hasApp = dynamicResultsRef.current.some((item) => item.kind === "app");
+      if (!hasApp) {
+        setSearchRetryTick((tick) => tick + 1);
+        loadRecency();
+      }
+    };
+    const unsubscribe = window.lunac?.onWindowVisibility?.((payload) => {
+      if (payload?.kind === "launcher" && payload.visible) {
+        recheck();
+      }
+    });
+    window.addEventListener("focus", recheck);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener("focus", recheck);
+    };
+  }, [refresh, loadRecency]);
 
   // Bug 6: detailed search always queries the full file index. An empty query
   // returns the recent / indexed files instead of clearing the list.
@@ -407,6 +469,9 @@ export function LauncherHost() {
           .coreLaunch(item.path, recencyId)
           .then(() => {
             loadRecency();
+            // 打开应用后清空搜索词（与打开内置插件一致）：否则下次 Alt+Space
+            // 唤出仍卡在旧词 / 旧空结果上。
+            clearLauncherQuery();
           })
           .catch((error: unknown) => {
             console.error("[launcher] 启动失败", item.path, error);
@@ -454,6 +519,8 @@ export function LauncherHost() {
         .coreLaunch(command, entry.id)
         .then(() => {
           loadRecency();
+          // 与普通应用启动保持一致：成功启动后清空搜索词。
+          clearLauncherQuery();
         })
         .catch((error: unknown) => {
           console.error("[launcher] 启动失败", command, error);
@@ -462,7 +529,7 @@ export function LauncherHost() {
           hideLauncherWindow();
         });
     },
-    [client, loadRecency],
+    [client, loadRecency, clearLauncherQuery],
   );
 
   const handleRemoveRecent = useCallback(

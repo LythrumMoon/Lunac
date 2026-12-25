@@ -97,6 +97,14 @@ declare global {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
       /**
+       * 主进程广播的新 daemon 握手（热更新空闲热切后端 / daemon 重启后端口与
+       * token 全换）。常驻窗口必须订阅它换掉手里的旧握手，否则核心搜索永远
+       * 打不通旧端口。
+       */
+      onDaemonChanged?(
+        callback: (handshake: { port: number; token: string; pid: number }) => void,
+      ): () => void;
+      /**
        * 模块 5：跨窗口一次性预填（Launcher → AI 插件）。两个窗口是各自独立的
        * BrowserWindow，渲染层 `CustomEvent` 跨不了窗口，只能经主进程直传。
        */

@@ -850,6 +850,30 @@ function broadcastHotUpdateStatus(status: HotUpdateStatus): void {
   }
 }
 
+/**
+ * 广播新的 daemon 握手给所有存活的渲染进程。
+ *
+ * 根治「运行一段时间后或打开应用后搜索栏搜不到任何应用」：`hotSwapDaemon`
+ * （热更新空闲自动热切后端）或 daemon 重启后，新 `lunac-daemon.exe` 会落在
+ * **全新的随机 port + token** 上。常驻隐藏池里的 Launcher 窗口只会在挂载时
+ * `getDaemon()` 一次，不广播就会终身锁死在旧握手、每次 `coreSearch` 全部失败。
+ */
+function broadcastDaemonHandshake(handshake: DaemonHandshake | null): void {
+  if (!handshake || handshake.port <= 0 || !handshake.token) {
+    return;
+  }
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue;
+    }
+    try {
+      win.webContents.send("lunac:daemon-changed", handshake);
+    } catch {
+      // 刚销毁的窗口不应打断握手广播。
+    }
+  }
+}
+
 /** 自举自更新快照广播（阶段 / 日志尾巴 / 结果）。 */
 function broadcastSelfUpdateStatus(snapshot: SelfUpdateSnapshot): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -1666,6 +1690,9 @@ async function bootstrap(): Promise<void> {
     .start()
     .then((handshake) => {
       console.log(`[boot] daemon=${Date.now() - daemonStartedAt}ms`);
+      // 启动路径同样要广播：首屏窗口可能在 `start()` 返回前就挂载完并拿了
+      // `null` 握手（冷启动 / 登录自启最常见），不广播就会一直空到下次重启。
+      broadcastDaemonHandshake(daemon?.handshake ?? handshake);
       return handshake;
     })
     .catch((error: unknown) => {
@@ -1692,7 +1719,13 @@ async function bootstrap(): Promise<void> {
       if (!daemon) {
         return { ok: false, rolledBack: false, reason: "stop-failed" };
       }
-      return daemon.hotSwapDaemon({ log: (message) => console.log(message) });
+      const result = await daemon.hotSwapDaemon({ log: (message) => console.log(message) });
+      if (result.ok || daemon.handshake) {
+        // 新后端落在全新随机 port + token 上：必须立刻广播，否则常驻窗口
+        // （隐藏池里的 Launcher）还拿着旧握手，搜索全挂。
+        broadcastDaemonHandshake(daemon.handshake);
+      }
+      return result;
     },
     reloadRenderers,
     broadcast: broadcastHotUpdateStatus,

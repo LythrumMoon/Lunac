@@ -175,6 +175,17 @@ if (windowKind === "screenshot-overlay") {
 
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
+  /**
+   * 根治「运行一段时间后 / 打开应用后搜不到任何应用」：热更新空闲热切后端或
+   * daemon 重启后，新 daemon 落在**全新的随机 port + token** 上。主进程用
+   * `lunac:daemon-changed` 把新握手广播给所有存活窗口，常驻窗口（尤其是隐藏池里
+   * 的 Launcher）必须靠这条推送换掉手里的旧握手，否则永远打不通旧端口。
+   */
+  onDaemonChanged: (callback: (handshake: DaemonHandshake) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: DaemonHandshake) => callback(payload);
+    ipcRenderer.on("lunac:daemon-changed", listener);
+    return () => ipcRenderer.removeListener("lunac:daemon-changed", listener);
+  },
   /** 包 2：当前热更新状态（已生效版本 / 待生效前端与新后端）。 */
   getHotUpdateStatus: (): Promise<HotUpdateStatus | null> =>
     ipcRenderer.invoke("lunac:hot-update-status"),
