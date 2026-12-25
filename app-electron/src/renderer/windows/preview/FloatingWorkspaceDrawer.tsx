@@ -1,0 +1,576 @@
+/**
+ * Floating workspace tree button + drawer.
+ *
+ * The preview used to spend a fixed ~240px column on the file tree. This
+ * component hands that width back to the document: a 36x36 button floats in
+ * the top-left corner of the render container, and the tree lives in a
+ * draggable overlay that already carries the workspace settings (project
+ * switch / add file / category pill with a live file search).
+ *
+ * Geometry, badge formatting and persistence live in
+ * `floatingWorkspaceGeometry.ts`; the button, the combobox dropdown and the
+ * shared icons live in their own files. Everything is re-exported here.
+ */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { WorkspaceFileEntry } from "./WorkspacePathBar";
+import {
+  WorkspaceTree,
+  type WorkspaceDirectoryEntry,
+  type WorkspaceProject,
+  type WorkspaceTreeView,
+} from "./WorkspaceTree";
+import {
+  DRAG_CLICK_THRESHOLD,
+  FAB_SIZE,
+  FLOAT_MARGIN,
+  clampFloatingPos,
+  computeDrawerPlacement,
+  drawerSizeFor,
+  fabPosFromRatio,
+  readStoredRatio,
+  writeStoredRatio,
+  type FloatingPoint,
+  type FloatingSize,
+} from "./floatingWorkspaceGeometry";
+import { FloatingTreeFab } from "./FloatingTreeFab";
+import { FloatingTreePopover, type PillCategory } from "./FloatingTreePopover";
+import { ICON_ADD_FILE, ICON_FOLDER, ICON_PIN, ICON_SWAP, StrokeIcon } from "./FloatingTreeChrome";
+
+export {
+  DRAWER_MAX_HEIGHT,
+  DRAWER_WIDTH,
+  DRAG_CLICK_THRESHOLD,
+  FAB_SIZE,
+  FLOAT_MARGIN,
+  FLOATING_TREE_POS_KEY,
+  badgeModeFor,
+  clampFloatingPos,
+  computeDrawerPlacement,
+  drawerSizeFor,
+  fabPosFromRatio,
+  floatingTreeTitle,
+  formatBadgeCount,
+  formatBadgeDelta,
+  readStoredRatio,
+  writeStoredRatio,
+} from "./floatingWorkspaceGeometry";
+export type {
+  DrawerPlacement,
+  DrawerQuadrant,
+  FloatingPoint,
+  FloatingSize,
+} from "./floatingWorkspaceGeometry";
+
+export interface FloatingWorkspaceDrawerProps {
+  projects?: WorkspaceProject[];
+  projectRoot?: string;
+  workspaceRoot?: string;
+  loadDirectory?: (path: string) => Promise<WorkspaceDirectoryEntry[]>;
+  onOpenFile?: (path: string, sessionId: string, projectId: string) => void;
+  onSelectSession?: (sessionId: string, projectId: string) => void;
+  onChangeWorkspace?: () => void;
+  onAddFile?: () => void;
+  onCreateFile?: (parent: string) => void;
+  onRevealInExplorer?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
+  onCopy?: (path: string) => void;
+  onDelete?: (path: string) => void;
+  externalItems?: readonly string[];
+  onClearExternal?: () => void;
+  onRemoveExternalItem?: (path: string) => void;
+  focusPath?: string;
+  focusNonce?: number;
+  viewRequest?: { view: WorkspaceTreeView; nonce?: number } | null;
+  onSearchWorkspaceFiles?: (query: string) => Promise<WorkspaceFileEntry[]>;
+  modifiedCount?: number;
+  deletedCount?: number;
+  /** Controlled open state. Omit to let the drawer own it. */
+  open?: boolean;
+  /** Called whenever the drawer wants to open or fold away. */
+  onOpenChange?: (next: boolean) => void;
+}
+
+export function FloatingWorkspaceDrawer({
+  projects = [],
+  projectRoot = "",
+  workspaceRoot = "",
+  loadDirectory,
+  onOpenFile,
+  onSelectSession,
+  onChangeWorkspace,
+  onAddFile,
+  onCreateFile,
+  onRevealInExplorer,
+  onCopyPath,
+  onCopy,
+  onDelete,
+  externalItems = [],
+  onClearExternal,
+  onRemoveExternalItem,
+  focusPath = "",
+  focusNonce = 0,
+  viewRequest = null,
+  onSearchWorkspaceFiles,
+  modifiedCount = 0,
+  deletedCount = 0,
+  open: openProp,
+  onOpenChange,
+}: FloatingWorkspaceDrawerProps) {
+  const root = (workspaceRoot || projectRoot || "").trim();
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const fabRef = useRef<HTMLButtonElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const appliedNonceRef = useRef(viewRequest?.nonce ?? 0);
+
+  const [container, setContainer] = useState<FloatingSize>({ width: 0, height: 0 });
+  const [fabPos, setFabPos] = useState<FloatingPoint>({ x: FLOAT_MARGIN, y: FLOAT_MARGIN });
+  const [openState, setOpenState] = useState(false);
+  const open = openProp ?? openState;
+  const setOpen = useCallback(
+    (next: boolean | ((current: boolean) => boolean)) => {
+      const want = typeof next === "function" ? next(open) : next;
+      if (openProp === undefined) {
+        setOpenState(want);
+      }
+      if (want !== open) {
+        onOpenChange?.(want);
+      }
+    },
+    [open, openProp, onOpenChange],
+  );
+  const [pinned, setPinned] = useState(false);
+  const [view, setView] = useState<WorkspaceTreeView>("sessions");
+  const [viewNonce, setViewNonce] = useState(0);
+  const [pillOpen, setPillOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<WorkspaceFileEntry[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [searching, setSearching] = useState(false);
+
+  /* ---- container measurement: re-clamp on mount and on every resize ---- */
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) {
+      return;
+    }
+    const measure = () => {
+      const rect = host.getBoundingClientRect();
+      const width = rect.width || host.clientWidth || 0;
+      const height = rect.height || host.clientHeight || 0;
+      setContainer((current) =>
+        current.width === width && current.height === height ? current : { width, height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+
+  const ready = container.width > 0 && container.height > 0;
+
+  useEffect(() => {
+    if (!ready) {
+      return;
+    }
+    setFabPos((current) =>
+      clampFloatingPos(current, { width: FAB_SIZE, height: FAB_SIZE }, container, FLOAT_MARGIN),
+    );
+  }, [ready, container]);
+
+  // First real measurement only: later resizes keep the live (clamped) position.
+  useEffect(() => {
+    if (ready) {
+      setFabPos(fabPosFromRatio(readStoredRatio(), container));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
+
+  useEffect(() => {
+    if (externalItems.length === 0 && view === "external") {
+      setView("sessions");
+      setViewNonce((nonce) => nonce + 1);
+    }
+  }, [externalItems.length, view]);
+
+  /** Typed navigation from chat forces the view and reveals the drawer. */
+  useEffect(() => {
+    const nonce = viewRequest?.nonce ?? 0;
+    if (!viewRequest || nonce <= appliedNonceRef.current) {
+      return;
+    }
+    appliedNonceRef.current = nonce;
+    setView(viewRequest.view);
+    setViewNonce(nonce);
+    setOpen(true);
+  }, [viewRequest]);
+
+  const closeDrawer = useCallback(() => {
+    setOpen(false);
+    setPillOpen(false);
+    setQuery("");
+    setResults([]);
+  }, []);
+
+  /** Un-pinned drawers fold away on Escape and on any click outside. */
+  useEffect(() => {
+    if (!open || pinned) {
+      return;
+    }
+    const outside = (target: EventTarget | null) =>
+      !(target instanceof Node) ||
+      (!hostRef.current?.contains(target) && !fabRef.current?.contains(target));
+    const onPointerDown = (event: MouseEvent) => {
+      if (outside(event.target)) {
+        closeDrawer();
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeDrawer();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, pinned, closeDrawer]);
+
+  /** Button drag vs click: travel above 4px is a drag, otherwise a toggle. */
+  const onFabPointerDown = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origin = fabPos;
+    let moved = false;
+    let latest = origin;
+    const onMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > DRAG_CLICK_THRESHOLD) {
+        moved = true;
+      }
+      if (!moved) {
+        return;
+      }
+      latest = clampFloatingPos(
+        { x: origin.x + dx, y: origin.y + dy },
+        { width: FAB_SIZE, height: FAB_SIZE },
+        container,
+        FLOAT_MARGIN,
+      );
+      setFabPos(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (moved) {
+        writeStoredRatio(latest, container);
+        return;
+      }
+      setOpen((current) => {
+        if (!current) {
+          return true;
+        }
+        setPillOpen(false);
+        return false;
+      });
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  /** Title text: the matching project name, else the workspace leaf. */
+  const projectName = useMemo(() => {
+    const matched = projects.find((project) => (project.workspace ?? "").trim() === root);
+    if (matched?.name) {
+      return matched.name;
+    }
+    if (projects[0]?.name) {
+      return projects[0].name;
+    }
+    const leaf = root.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop();
+    return leaf || "工作区";
+  }, [projects, root]);
+
+  const sessionFileCount = useMemo(() => {
+    const seen = new Set<string>();
+    for (const project of projects) {
+      for (const session of project.sessions ?? []) {
+        for (const file of session.files ?? []) {
+          seen.add(file.path);
+        }
+      }
+    }
+    return seen.size;
+  }, [projects]);
+
+  useEffect(() => {
+    if (!pillOpen) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => searchRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, [pillOpen]);
+
+  /** Debounced live workspace file search while the pill dropdown is open. */
+  useEffect(() => {
+    if (!pillOpen) {
+      return undefined;
+    }
+    const needle = query.trim();
+    if (!needle || !onSearchWorkspaceFiles) {
+      setResults([]);
+      setActiveIndex(0);
+      setSearching(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void onSearchWorkspaceFiles(needle)
+        .then((found) => {
+          if (!cancelled) {
+            setResults(found);
+            setActiveIndex(0);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setResults([]);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setSearching(false);
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [pillOpen, query, onSearchWorkspaceFiles]);
+
+  const pillLabel =
+    view === "sessions"
+      ? `会话 · ${sessionFileCount}`
+      : view === "all"
+        ? `项目 · ${projectName}`
+        : `额外 · ${externalItems.length}`;
+
+  const applyView = useCallback((next: WorkspaceTreeView) => {
+    setView(next);
+    setViewNonce((nonce) => nonce + 1);
+    setPillOpen(false);
+    setQuery("");
+    setResults([]);
+  }, []);
+
+  const openSearchFile = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      onOpenFile?.(entry.path, "", projects[0]?.id ?? "");
+      setPillOpen(false);
+      setQuery("");
+      setResults([]);
+      if (!pinned) {
+        closeDrawer();
+      }
+    },
+    [onOpenFile, projects, pinned, closeDrawer],
+  );
+
+  const onSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (results.length > 0) {
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActiveIndex((index) => (index + step + results.length) % results.length);
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      const picked = results[activeIndex];
+      if (picked) {
+        event.preventDefault();
+        openSearchFile(picked);
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (query) {
+        setQuery("");
+        setResults([]);
+      } else {
+        setPillOpen(false);
+      }
+    }
+  };
+
+  const drawerSize = drawerSizeFor(container, FLOAT_MARGIN);
+  const placement = computeDrawerPlacement(
+    fabPos,
+    { width: FAB_SIZE, height: FAB_SIZE },
+    drawerSize,
+    container,
+    FLOAT_MARGIN,
+  );
+  const needle = query.trim();
+  const treeViewRequest = useMemo(() => ({ view, nonce: viewNonce }), [view, viewNonce]);
+
+  const categories: PillCategory[] = [
+    { key: "sessions", label: "会话", meta: `${sessionFileCount} 个文件` },
+    { key: "all", label: "项目（全部文件）", meta: projectName },
+    ...(externalItems.length > 0
+      ? [{ key: "external" as WorkspaceTreeView, label: "额外挂载", meta: `${externalItems.length}` }]
+      : []),
+  ];
+
+  return (
+    <div className="lunac-float-tree__host" ref={hostRef}>
+      <FloatingTreeFab
+        buttonRef={fabRef}
+        pos={fabPos}
+        open={open}
+        modifiedCount={modifiedCount}
+        deletedCount={deletedCount}
+        onPointerDown={onFabPointerDown}
+        onToggle={() => setOpen((current) => !current)}
+      />
+
+      {open ? (
+        <section
+          className="lunac-float-tree__drawer"
+          data-testid="floating-workspace-tree-drawer"
+          data-quadrant={placement.quadrant}
+          role="dialog"
+          aria-label="工作区文件树"
+          style={{
+            left: `${placement.left}px`,
+            top: `${placement.top}px`,
+            width: `${drawerSize.width}px`,
+          }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <header className="lunac-float-tree__bar">
+            <div className="lunac-float-tree__pillwrap">
+              <button
+                type="button"
+                className="lunac-float-tree__pill"
+                data-testid="floating-tree-pill"
+                aria-haspopup="listbox"
+                aria-expanded={pillOpen}
+                title={root || projectName}
+                onClick={() => setPillOpen((current) => !current)}
+              >
+                <StrokeIcon d={ICON_FOLDER} size={13} />
+                <span className="lunac-float-tree__pill-label">{pillLabel}</span>
+                <span className="lunac-float-tree__pill-caret" aria-hidden="true">
+                  ▾
+                </span>
+              </button>
+              {root ? (
+                <div className="lunac-float-tree__path" title={root}>
+                  {root}
+                </div>
+              ) : null}
+
+              {pillOpen ? (
+                <FloatingTreePopover
+                  workspaceRoot={root}
+                  view={view}
+                  categories={categories}
+                  query={query}
+                  needle={needle}
+                  results={results}
+                  activeIndex={activeIndex}
+                  searching={searching}
+                  inputRef={searchRef}
+                  onQueryChange={setQuery}
+                  onKeyDown={onSearchKeyDown}
+                  onActiveIndex={setActiveIndex}
+                  onApplyView={applyView}
+                  onOpenFile={openSearchFile}
+                />
+              ) : null}
+            </div>
+
+            <div className="lunac-float-tree__actions">
+              <button
+                type="button"
+                className="lunac-float-tree__action"
+                data-testid="floating-tree-change-workspace"
+                title="更换项目 / 工作区"
+                aria-label="更换项目 / 工作区"
+                onClick={() => onChangeWorkspace?.()}
+              >
+                <StrokeIcon d={ICON_SWAP} />
+              </button>
+              <button
+                type="button"
+                className="lunac-float-tree__action"
+                data-testid="floating-tree-add-file"
+                title="添加文件"
+                aria-label="添加文件"
+                onClick={() => onAddFile?.()}
+              >
+                <StrokeIcon d={ICON_ADD_FILE} />
+              </button>
+              <button
+                type="button"
+                className="lunac-float-tree__action"
+                data-testid="floating-tree-pin"
+                data-active={pinned ? "true" : "false"}
+                title={pinned ? "取消固定浮层" : "固定浮层（常开）"}
+                aria-label="固定浮层"
+                aria-pressed={pinned}
+                onClick={() => setPinned((current) => !current)}
+              >
+                <StrokeIcon d={ICON_PIN} />
+              </button>
+            </div>
+          </header>
+
+          <div className="lunac-float-tree__body">
+            <WorkspaceTree
+              key={`float-tree-${root}`}
+              embedded
+              projects={projects}
+              projectRoot={projectRoot}
+              loadDirectory={loadDirectory}
+              onOpenFile={(path, sessionId, projectId) => {
+                onOpenFile?.(path, sessionId, projectId);
+                if (!pinned) {
+                  closeDrawer();
+                }
+              }}
+              onSelectSession={onSelectSession}
+              onCreateFile={onCreateFile}
+              onRevealInExplorer={onRevealInExplorer}
+              onCopyPath={onCopyPath}
+              onCopy={onCopy}
+              onDelete={onDelete}
+              externalItems={externalItems}
+              onClearExternal={onClearExternal}
+              onRemoveExternalItem={onRemoveExternalItem}
+              focusPath={focusPath}
+              focusNonce={focusNonce}
+              viewRequest={treeViewRequest}
+            />
+          </div>
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+export default FloatingWorkspaceDrawer;

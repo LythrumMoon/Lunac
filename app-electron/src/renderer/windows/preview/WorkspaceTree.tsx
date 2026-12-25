@@ -122,6 +122,12 @@ export interface WorkspaceTreeProps {
   focusNonce?: number;
   /** Forces a view (used when an external item is mounted). */
   viewRequest?: { view: WorkspaceTreeView; nonce?: number } | null;
+  /**
+   * Mounted inside the floating drawer: the drawer's own header already shows
+   * the workspace name, the 更换工作区 / 添加文件 buttons and the category pill,
+   * so the duplicate in-tree header row and tab strip are hidden.
+   */
+  embedded?: boolean;
 }
 
 export type WorkspaceTreeView = "sessions" | "all" | "external";
@@ -453,6 +459,7 @@ export function WorkspaceTree({
   focusPath = "",
   focusNonce = 0,
   viewRequest = null,
+  embedded = false,
 }: WorkspaceTreeProps) {
   const [view, setView] = useState<WorkspaceTreeView>(readStoredView);
   const [collapsed, setCollapsed] = useState<Set<string>>(readStoredCollapsed);
@@ -513,6 +520,24 @@ export function WorkspaceTree({
       setView("sessions");
     }
   }, [externalItems.length, view]);
+
+  /**
+   * Embedded mode: the host drawer owns the category pill, so a category change
+   * forwarded through `viewRequest` must also load the root level when it lands
+   * on `all` (otherwise the file view would sit there empty).
+   */
+  useEffect(() => {
+    if (!embedded || view !== "all" || !activeRoot) {
+      return;
+    }
+    if (expandedFolders.has(activeRoot) || folderChildren[activeRoot]) {
+      return;
+    }
+    setExpandedFolders((current) => new Set(current).add(activeRoot));
+    void loadFolder(activeRoot);
+    // `loadFolder` is recreated per render; the guard above makes this idempotent.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedded, view, activeRoot]);
 
   // Layout persistence is best-effort: a disabled storage backend must not
   // break the tree, so both writes swallow their errors.
@@ -1225,6 +1250,7 @@ export function WorkspaceTree({
       className={className ? `lunac-workspace-tree ${className}` : "lunac-workspace-tree"}
       data-testid="workspace-tree"
     >
+      {embedded ? null : (
       <div className="lunac-workspace-tree__head">
         <span className="lunac-workspace-tree__root-icon" aria-hidden="true">
           <svg
@@ -1295,7 +1321,9 @@ export function WorkspaceTree({
           </button>
         </div>
       </div>
+      )}
 
+      {embedded ? null : (
       <div className="lunac-workspace-tree__tabs" role="tablist" aria-label="文件树视图">
         <button
           type="button"
@@ -1357,6 +1385,7 @@ export function WorkspaceTree({
           </button>
         ) : null}
       </div>
+      )}
 
       <div
         className="lunac-workspace-tree__content"

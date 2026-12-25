@@ -11,7 +11,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 
@@ -60,7 +59,6 @@ import {
   type SideChatSender,
 } from "../chat/SideChatDrawer";
 import {
-  WorkspaceTree,
   type WorkspaceDirectoryEntry,
   type WorkspaceProject,
   type WorkspaceTreeView,
@@ -84,6 +82,7 @@ import {
   WorkspacePathBar,
 } from "./WorkspacePathBar";
 import { UrlPreview, urlTabTitle } from "./UrlPreview";
+import { FloatingWorkspaceDrawer } from "./FloatingWorkspaceDrawer";
 
 export type PreviewAction =
   | "file"
@@ -816,7 +815,6 @@ export function PreviewPanel({
   const [openMenu, setOpenMenu] = useState<PreviewMenuGroup | null>(null);
   const menuGroupRef = useRef<HTMLDivElement>(null);
   const [sidebarVisible, setSidebarVisible] = useState(defaultSidebarVisible);
-  const [treeWidth, setTreeWidth] = useState(readStoredTreeWidth);
   const [searchOpen, setSearchOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalTabs, setTerminalTabs] = useState<PreviewTerminalTab[]>([
@@ -896,6 +894,51 @@ export function PreviewPanel({
       }),
     [projects, searchHunks, sideChatSessions],
   );
+
+  /**
+   * 悬浮文件树按钮的徽章数据：优先统计 Review 的按轮次分组（同一路径去重，
+   * 后出现的 status 覆盖先前的），`reviewGroups` 为空时退回 `projects` 里
+   * 各会话的 `files`。`deleted` / `removed` / `D` 计入删除，其余变更计入更改。
+   */
+  const { modifiedCount, deletedCount } = useMemo(() => {
+    const byPath = new Map<string, string>();
+    const isDeletedStatus = (status?: string) => {
+      const normalized = (status ?? "").trim().toLowerCase();
+      return normalized === "deleted" || normalized === "removed" || normalized === "d";
+    };
+    const record = (path: string, status?: string) => {
+      const key = path.trim();
+      if (key) {
+        byPath.set(key, status ?? "");
+      }
+    };
+
+    for (const group of reviewGroups ?? []) {
+      for (const file of group.files ?? []) {
+        record(file.path, file.status);
+      }
+    }
+    if (byPath.size === 0) {
+      for (const project of projects) {
+        for (const session of project.sessions ?? []) {
+          for (const file of session.files ?? []) {
+            record(file.path, file.status);
+          }
+        }
+      }
+    }
+
+    let modified = 0;
+    let deleted = 0;
+    for (const status of byPath.values()) {
+      if (isDeletedStatus(status)) {
+        deleted += 1;
+      } else {
+        modified += 1;
+      }
+    }
+    return { modifiedCount: modified, deletedCount: deleted };
+  }, [reviewGroups, projects]);
 
   useEffect(() => {
     if (storageKey) {
@@ -1383,6 +1426,10 @@ export function PreviewPanel({
     }
     if (target.type === "directory") {
       setSidebarVisible(true);
+      // The tree switches itself to `全部文件` for a directory target, so the
+      // floating drawer's category pill has to be told to follow.
+      treeRequestRef.current += 1;
+      setTreeViewRequest({ view: "all", nonce: treeRequestRef.current });
       setTreeFocus((current) => ({ path: value, nonce: current.nonce + 1 }));
       return;
     }
@@ -1608,28 +1655,6 @@ export function PreviewPanel({
 
   const reorder = (from: number, to: number) => {
     setTabs((current) => visiblePreviewTabs(reorderPreviewTabs(current, from, to)));
-  };
-
-  const startTreeResize = (event: ReactMouseEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = treeWidth;
-    let latest = startWidth;
-    const onMove = (moveEvent: MouseEvent) => {
-      latest = clampTreeWidth(startWidth + moveEvent.clientX - startX);
-      setTreeWidth(latest);
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      try {
-        window.localStorage.setItem(PREVIEW_TREE_WIDTH_KEY, String(latest));
-      } catch {
-        // Width persistence is best-effort.
-      }
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
   };
 
   const handleSearchSelect = (item: UniversalSearchItem) => {
@@ -2046,53 +2071,6 @@ export function PreviewPanel({
             </button>
           </form>
         ) : null}
-        {sidebarVisible ? (
-          <div
-            className="lunac-preview-panel__tree"
-            style={{ width: `${treeWidth}px` }}
-            data-testid="preview-tree-sidebar"
-          >
-            <WorkspaceTree
-              key={`tree-${treeReloadToken}`}
-              projects={projects}
-              projectRoot={projectRoot}
-              loadDirectory={loadDirectory}
-              onOpenFile={(path) => openFile(path)}
-              onSelectSession={(sessionId) => onOpenSession?.(sessionId)}
-              onChangeWorkspace={onSwitchWorkspace ?? onOpenPicker}
-              onAddFile={onOpenPicker}
-              onCreateFile={(parent) => {
-                const base = parent || projectRoot || "";
-                setNewFileName("untitled.txt");
-                setNewFilePrompt({ parent: base });
-              }}
-              onRevealInExplorer={revealPath}
-              onCopyPath={copyPath}
-              onCopy={copyFile}
-              onDelete={deletePath}
-              externalItems={externalItems}
-              onClearExternal={() => setExternalItems([])}
-              onRemoveExternalItem={(path) => {
-                setExternalItems((current) => current.filter((item) => item !== path));
-              }}
-              focusPath={treeFocus.path}
-              focusNonce={treeFocus.nonce}
-              viewRequest={treeViewRequest}
-            />
-            <div
-              className="lunac-preview-panel__tree-resizer"
-              data-testid="preview-tree-resizer"
-              role="separator"
-              aria-label="调整文件树宽度"
-              aria-orientation="vertical"
-              aria-valuemin={TREE_MIN_WIDTH}
-              aria-valuemax={TREE_MAX_WIDTH}
-              aria-valuenow={treeWidth}
-              onMouseDown={startTreeResize}
-            />
-          </div>
-        ) : null}
-
         <div className="lunac-preview-panel__main">
           <div className="lunac-preview-panel__tabstrip">
             <TabBar
@@ -2119,6 +2097,38 @@ export function PreviewPanel({
           </div>
 
           <div className="lunac-preview-panel__editor">
+            <FloatingWorkspaceDrawer
+              projects={projects}
+              projectRoot={projectRoot}
+              workspaceRoot={workspaceRoot}
+              loadDirectory={loadDirectory}
+              onOpenFile={(path) => openFile(path)}
+              onSelectSession={(sessionId) => onOpenSession?.(sessionId)}
+              onChangeWorkspace={onSwitchWorkspace ?? onOpenPicker}
+              onAddFile={onOpenPicker}
+              onCreateFile={(parent) => {
+                const base = parent || projectRoot || "";
+                setNewFileName("untitled.txt");
+                setNewFilePrompt({ parent: base });
+              }}
+              onRevealInExplorer={revealPath}
+              onCopyPath={copyPath}
+              onCopy={copyFile}
+              onDelete={deletePath}
+              externalItems={externalItems}
+              onClearExternal={() => setExternalItems([])}
+              onRemoveExternalItem={(path) => {
+                setExternalItems((current) => current.filter((item) => item !== path));
+              }}
+              focusPath={treeFocus.path}
+              focusNonce={treeFocus.nonce}
+              viewRequest={treeViewRequest}
+              onSearchWorkspaceFiles={searchWorkspaceFiles}
+              modifiedCount={modifiedCount}
+              deletedCount={deletedCount}
+              open={sidebarVisible}
+              onOpenChange={setSidebarVisible}
+            />
             <div
               className="lunac-preview-panel__content"
               data-side-chat={sideChatOpen && sideChat ? "true" : "false"}

@@ -214,7 +214,10 @@ describe("Batch 3A composer usage bar", () => {
       />,
     );
     const active = screen.getByTestId("composer-usage-bar");
-    expect(active.getAttribute("data-percent")).toBe("13");
+    // Batch 2: the outer bar reports the cache-hit ratio (0 without
+    // `usageDetails`), while the right slot reports context occupancy.
+    expect(active.getAttribute("data-percent")).toBe("0");
+    expect(screen.getByTestId("composer-usage-right").getAttribute("data-percent")).toBe("13");
     expect(active.textContent).toContain("13%");
     expect(active.textContent).toContain("12.5k");
   });
@@ -267,20 +270,25 @@ describe("Batch 3A unified bottom actions", () => {
 });
 
 describe("Batch 3A preview tree resize and flat project view", () => {
-  it("clamps the tree width, drags it and persists it to localStorage", () => {
+  it("keeps the tree width clamp helper in range", () => {
     expect(clampTreeWidth(10)).toBe(TREE_MIN_WIDTH);
     expect(clampTreeWidth(9999)).toBe(TREE_MAX_WIDTH);
-    render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
-    const tree = screen.getByTestId("preview-tree-sidebar") as HTMLElement;
-    const handle = screen.getByTestId("preview-tree-resizer");
+    // The resizable sidebar gave way to the floating drawer: no width persists.
+    expect(PREVIEW_TREE_WIDTH_KEY).toBe("lunac.preview.treeWidth");
+  });
 
-    fireEvent.mouseDown(handle, { clientX: 240 });
-    fireEvent.mouseMove(window, { clientX: 900 });
-    expect(tree.style.width).toBe(`${TREE_MAX_WIDTH}px`);
-    fireEvent.mouseMove(window, { clientX: -900 });
-    expect(tree.style.width).toBe(`${TREE_MIN_WIDTH}px`);
+  it("opens the floating drawer instead of a resizable sidebar", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} />);
+    expect(screen.queryByTestId("preview-tree-sidebar")).toBeNull();
+    expect(screen.queryByTestId("preview-tree-resizer")).toBeNull();
+    expect(screen.queryByTestId("floating-workspace-tree-drawer")).toBeNull();
+    // The floating button is always there; the drawer is a floating overlay.
+    // Press is `mousedown` → `mouseup`: travel above 4px is a drag, not a click.
+    const fab = screen.getByTestId("floating-workspace-tree-fab");
+    expect(fab).toBeTruthy();
+    fireEvent.mouseDown(fab, { button: 0, clientX: 20, clientY: 20 });
     fireEvent.mouseUp(window);
-    expect(window.localStorage.getItem(PREVIEW_TREE_WIDTH_KEY)).toBe(String(TREE_MIN_WIDTH));
+    expect(screen.getByTestId("floating-workspace-tree-drawer")).toBeTruthy();
   });
 
   it("lists the active project root directly with folders first", async () => {
@@ -305,14 +313,17 @@ describe("Batch 3A preview tree resize and flat project view", () => {
         onOpenFile={onOpenFile}
       />,
     );
-    const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
-    fireEvent.click(within(tree).getByRole("tab", { name: "全部文件" }));
+    // The embedded tree drops its own 会话 / 全部文件 tabs: the host drawer's
+    // category pill switches the view instead.
+    fireEvent.click(screen.getByTestId("floating-tree-pill"));
+    fireEvent.click(screen.getByRole("option", { name: /项目（全部文件）/ }));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(loadDirectory).toHaveBeenCalledWith("D:/work/lunac");
+    const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
     const treeScope = within(tree);
+    expect(loadDirectory).toHaveBeenCalledWith("D:/work/lunac");
     expect(treeScope.getByRole("button", { name: /assets/ })).toBeTruthy();
     expect(treeScope.getByRole("button", { name: /src/ })).toBeTruthy();
     expect(treeScope.getByRole("button", { name: /readme\.md/ })).toBeTruthy();

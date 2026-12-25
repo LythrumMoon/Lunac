@@ -223,8 +223,9 @@ describe("usage breakdown passthrough", () => {
     );
     const left = screen.getByTestId("composer-usage-left");
     expect(left.getAttribute("data-mode")).toBe("turn");
-    // 13,220 of a 200,000 window = 7%.
-    expect(left.getAttribute("data-percent")).toBe("7");
+    // Batch 2: the left bar is the cache-hit ratio, which is 0 without
+    // `cacheHitRatio` — the turn's token total stays in the count slot.
+    expect(left.getAttribute("data-percent")).toBe("0");
     expect(screen.getByTestId("composer-usage-left-count").textContent).toBe("13.2k");
     const right = screen.getByTestId("composer-usage-right");
     expect(right.getAttribute("data-percent")).toBe("30");
@@ -239,7 +240,10 @@ describe("usage breakdown passthrough", () => {
     );
     const left = screen.getByTestId("composer-usage-left");
     expect(left.getAttribute("data-mode")).toBe("context");
-    expect(left.getAttribute("data-percent")).toBe("25");
+    // The left bar tracks cache hits (0 without `cacheHitRatio`); the occupancy
+    // of the fallback context window lives in the count slot instead.
+    expect(left.getAttribute("data-percent")).toBe("0");
+    expect(screen.getByTestId("composer-usage-left-count").textContent).toBe("25.0k");
     expect(turnUsageTotal(undefined)).toBe(0);
   });
 });

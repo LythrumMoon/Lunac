@@ -161,17 +161,21 @@ describe("PreviewPanel top actions", () => {
     expect(within(panelsMenu).queryByRole("menuitem", { name: "会话摘要" })).toBeNull();
   });
 
-  it("toggles the file tree from the 文件 dropdown", () => {
+  it("toggles the floating file tree from the 文件 dropdown", () => {
     const onOpenPicker = vi.fn();
     render(
       <PreviewPanel projects={projects} storageKey={null} onOpenPicker={onOpenPicker} />,
     );
+    // The resizable sidebar is gone: the tree lives in the floating drawer.
     expect(screen.queryByTestId("preview-tree-sidebar")).toBeNull();
     fireEvent.click(pickAction("文件树"));
-    expect(screen.getByTestId("preview-tree-sidebar")).toBeTruthy();
+    expect(screen.getByTestId("floating-workspace-tree-drawer")).toBeTruthy();
     // Acting on a row closes the menu it came from.
     expect(screen.queryByRole("menu")).toBeNull();
     expect(onOpenPicker).not.toHaveBeenCalled();
+
+    fireEvent.click(pickAction("文件树"));
+    expect(screen.queryByTestId("floating-workspace-tree-drawer")).toBeNull();
   });
 
   it("opens the terminal drawer and the Computer Use panel", () => {
@@ -480,6 +484,9 @@ describe("PreviewPanel tree multi-select", () => {
         onOpenFile={onOpenFile}
       />,
     );
+    // The floating drawer folds away after opening a file unless it is pinned,
+    // and a plain click is both "select" and "open" here.
+    fireEvent.click(screen.getByTestId("floating-tree-pin"));
     return {
       onOpenFile,
       rowA: screen.getByRole("button", { name: /a\.ts/ }),
@@ -536,8 +543,9 @@ describe("PreviewPanel tree multi-select", () => {
     const onOpenPicker = vi.fn();
     render(<PreviewPanel projects={projects} storageKey={null} onOpenPicker={onOpenPicker} />);
     fireEvent.click(pickAction("文件树"));
-    fireEvent.click(screen.getByTestId("workspace-change-root"));
-    fireEvent.click(screen.getByTestId("workspace-add-file"));
+    // The drawer's own header carries the workspace + add-file actions now.
+    fireEvent.click(screen.getByTestId("floating-tree-change-workspace"));
+    fireEvent.click(screen.getByTestId("floating-tree-add-file"));
     expect(onOpenPicker).toHaveBeenCalledTimes(2);
   });
 });
@@ -1052,7 +1060,7 @@ describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
       />,
     );
 
-    const sidebar = await screen.findByTestId("preview-tree-sidebar");
+    const sidebar = await screen.findByTestId("floating-workspace-tree-drawer");
     expect(sidebar).toBeTruthy();
     await waitFor(() => {
       expect(loader).toHaveBeenCalledWith(workspace);
@@ -1070,8 +1078,10 @@ describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
       "src / renderer",
     );
     expect(highlighted?.getAttribute("data-highlighted")).toBe("true");
-    expect(screen.getByRole("tab", { name: "全部文件" }).getAttribute("aria-selected"))
-      .toBe("true");
+    // The embedded tree has no 会话 / 全部文件 tabs: the host pill names the
+    // view, and navigation landed it on 项目（全部文件）.
+    expect(screen.queryByRole("tab", { name: "全部文件" })).toBeNull();
+    expect(screen.getByTestId("floating-tree-pill").textContent).toContain("项目");
   });
 
   it("prompts before opening an out-of-workspace path, then mounts and clears 额外", async () => {
@@ -1089,7 +1099,10 @@ describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
 
     const modal = await screen.findByTestId("external-path-modal");
     expect(modal).toBeTruthy();
-    expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
+    // Nothing is mounted yet: the floating drawer is still closed, so neither
+    // the pill nor the 额外 list exists.
+    expect(screen.queryByTestId("floating-tree-pill")).toBeNull();
+    expect(screen.queryByTestId("workspace-external-list")).toBeNull();
     // Nothing was opened yet: the user has to choose.
     expect(
       container.querySelector('[data-tab-id="file:d:/pictures/img_0044.jpg"]'),
@@ -1097,17 +1110,23 @@ describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
 
     fireEvent.click(within(modal).getByRole("button", { name: /挂载到「额外」分类/ }));
 
-    const externalTab = await screen.findByRole("tab", { name: /额外/ });
-    expect(externalTab).toBeTruthy();
+    const pill = await screen.findByTestId("floating-tree-pill");
+    await waitFor(() => {
+      expect(screen.getByTestId("floating-tree-pill").textContent).toContain("额外");
+    });
+    expect(pill).toBeTruthy();
     const list = await screen.findByTestId("workspace-external-list");
     expect(list.textContent).toContain("IMG_0044.JPG");
     expect(container.querySelector(`[data-path="${outside}"]`)).not.toBeNull();
 
-    fireEvent.click(screen.getByTestId("workspace-external-clear"));
+    // Removing the last mounted item must drop the 额外 category entirely.
+    fireEvent.click(
+      screen.getByRole("button", { name: /移除外部挂载 IMG_0044\.JPG/ }),
+    );
     await waitFor(() => {
-      expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
+      expect(screen.queryByTestId("workspace-external-list")).toBeNull();
     });
-    expect(screen.queryByTestId("workspace-external-list")).toBeNull();
+    expect(screen.getByTestId("floating-tree-pill").textContent).not.toContain("额外");
   });
 
   it("joins a workspace-relative target before the containment check", async () => {

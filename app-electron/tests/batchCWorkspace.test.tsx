@@ -88,16 +88,23 @@ describe("Batch C P1 unified preview top bar", () => {
 });
 
 describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
-  it("offers the v2 会话 / 全部文件 segmented switch", () => {
+  it("offers the floating drawer's 会话 / 项目 category pill", () => {
     render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
+    // The embedded tree drops its own segmented tabs; the category pill above
+    // it is the switch now.
     const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
-    expect(within(tree).getByRole("tab", { name: "会话" })).toBeTruthy();
-    expect(within(tree).getByRole("tab", { name: "全部文件" })).toBeTruthy();
+    expect(within(tree).queryByRole("tab", { name: "会话" })).toBeNull();
+    expect(within(tree).queryByRole("tab", { name: "全部文件" })).toBeNull();
     expect(within(tree).queryByRole("tab", { name: "AI 改动" })).toBeNull();
     expect(within(tree).queryByText("当前工作区文件")).toBeNull();
 
-    fireEvent.click(within(tree).getByRole("tab", { name: "全部文件" }));
-    expect(within(tree).getByRole("button", { name: /lunac/ })).toBeTruthy();
+    const pill = screen.getByTestId("floating-tree-pill");
+    expect(pill.textContent).toContain("会话");
+    fireEvent.click(pill);
+    expect(screen.getByRole("option", { name: /会话/ })).toBeTruthy();
+    expect(screen.getByRole("option", { name: /项目（全部文件）/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: /项目（全部文件）/ }));
+    expect(screen.getByTestId("floating-tree-pill").textContent).toContain("项目");
   });
 
   it("keeps the editor visible and opens a multi-tab bottom terminal drawer", () => {

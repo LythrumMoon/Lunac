@@ -11,6 +11,7 @@
 @import "./slices/09-batch-overrides.css";
 @import "./slices/10-backdrop-and-late.css";
 @import "./slices/11-primitives.css";
+@import "./floating-workspace-drawer.css";
 
 ::-webkit-scrollbar {
   width: 4px;
