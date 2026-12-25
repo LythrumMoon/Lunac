@@ -1623,7 +1623,8 @@ mod tests {
         );
     }
 
-    // ── G1-3 single-owner-ipc ──    #[test]
+    // ── G1-3 single-owner-ipc ──
+    #[test]
     fn g1_3_two_use_effects_stealing_resize_launcher_both_warns() {
         let dir = tmp_dir("g1_3_dup");
         let tsx = write(
