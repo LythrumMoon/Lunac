@@ -416,15 +416,15 @@ describe("PreviewPanel universal search", () => {
     },
   ];
 
-  it("opens from the top bar and from Ctrl+P", () => {
+  it("opens from Ctrl+P now that the top-bar field is gone", () => {
     render(<PreviewPanel projects={projects} storageKey={null} />);
-    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    // Batch 3: the baked-in top search field was removed from the preview
+    // workspace (Ctrl+P and the chat pull-tab keep the real search reachable).
+    expect(screen.queryByRole("button", { name: "全局搜索" })).toBeNull();
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
     expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
     fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
-
-    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
-    expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
   });
 
   it("searches sessions, files, commands and hunks, then jumps to the diff line", () => {
@@ -437,7 +437,7 @@ describe("PreviewPanel universal search", () => {
         onOpenDiff={onOpenDiff}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
     const input = screen.getByRole("combobox", { name: "全局搜索输入" });
 
     fireEvent.change(input, { target: { value: "Session A" } });
@@ -454,12 +454,12 @@ describe("PreviewPanel universal search", () => {
     expect(onOpenDiff).toHaveBeenCalledWith("D:/work/lunac/a.ts", 7);
   });
 
-  it("delegates the trigger to an outer shell when asked", () => {
+  it("delegates Ctrl+P to an outer shell when asked", () => {
     const onOpenSearch = vi.fn();
     render(
       <PreviewPanel projects={projects} storageKey={null} onOpenSearch={onOpenSearch} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
     expect(onOpenSearch).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("dialog")).toBeNull();
   });

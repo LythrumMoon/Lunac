@@ -15,10 +15,9 @@ import {
   type ReactNode,
 } from "react";
 
-import { daemonPostJson } from "../../api/daemonBridge";
+import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
 import {
   UniversalSearch,
-  UniversalSearchTrigger,
   buildUniversalSearchItems,
   useUniversalSearchShortcut,
   type BuiltinCommandId,
@@ -78,6 +77,11 @@ import {
 } from "./MonacoDiffView";
 import { ImagePreview, isPreviewImagePath } from "./ImagePreview";
 import { TextFilePreview } from "./TextFilePreview";
+import {
+  collectWorkspaceFiles,
+  rankWorkspaceFiles,
+  type WorkspaceFileEntry,
+} from "./WorkspacePathBar";
 import { UrlPreview, urlTabTitle } from "./UrlPreview";
 
 export type PreviewAction =
@@ -820,6 +824,16 @@ export function PreviewPanel({
   const [activeTerminalId, setActiveTerminalId] = useState("terminal-1");
   const [sideChatPending, setSideChatPending] = useState<string | null>(null);
   const [treeReloadToken, setTreeReloadToken] = useState(0);
+  /**
+   * 新建文件：内联输入条取代 `window.prompt`（Electron 渲染进程里它直接抛错）。
+   * `parent` 是目标目录，空串表示工作区根。
+   */
+  const [newFilePrompt, setNewFilePrompt] = useState<{ parent: string } | null>(null);
+  const [newFileName, setNewFileName] = useState("");
+  /** 惰性工作区文件索引：整个会话只扫一次，`treeReloadToken` 变化后重扫。 */
+  const workspaceFilesRef = useRef<{ root: string; token: number; files: WorkspaceFileEntry[] } | null>(
+    null,
+  );
   /** Local accept/reject results per reviewed file, keyed by absolute path. */
   const [reviewEdits, setReviewEdits] = useState<Record<string, string>>({});
   /** Wave 5.3: mounted out-of-workspace paths (`额外` is hidden while empty). */
@@ -1008,6 +1022,66 @@ export function PreviewPanel({
     if (!projectRoot || isPathInsideRoot(path, projectRoot)) {
       onOpenFile?.(path);
     }
+  };
+
+  /**
+   * 工作区文件检索：供预览路径栏的下拉框使用。
+   *
+   * `loadDirectory` 由宿主注入（daemon `/api/core/fs/list`）；没有注入时退回
+   * 直接调同一个路由。扫描结果对整个会话做惰性缓存，只有树刷新（新建/删除
+   * 文件）后才重扫，键入关键词只走内存里的排序。
+   */
+  const listWorkspaceDirectory = useCallback(
+    async (directory: string): Promise<WorkspaceDirectoryEntry[]> => {
+      if (loadDirectory) {
+        return loadDirectory(directory);
+      }
+      const raw = await daemonGetJson<{
+        ok?: boolean;
+        entries?: Array<{ name?: string; path?: string; isDir?: boolean; size?: number }>;
+      }>(`/api/core/fs/list?path=${encodeURIComponent(directory)}`);
+      return (raw?.entries ?? [])
+        .filter((entry) => typeof entry.path === "string")
+        .map((entry) => ({
+          name: entry.name ?? (entry.path as string),
+          path: entry.path as string,
+          isDir: Boolean(entry.isDir),
+          size: typeof entry.size === "number" ? entry.size : undefined,
+        }));
+    },
+    [loadDirectory],
+  );
+
+  const searchWorkspaceFiles = useCallback(
+    async (query: string): Promise<WorkspaceFileEntry[]> => {
+      const root = workspaceRoot;
+      if (!root) {
+        return [];
+      }
+      const cached = workspaceFilesRef.current;
+      if (!cached || cached.root !== root || cached.token !== treeReloadToken) {
+        const files = await collectWorkspaceFiles(root, listWorkspaceDirectory);
+        workspaceFilesRef.current = { root, token: treeReloadToken, files };
+        return rankWorkspaceFiles(files, query, root);
+      }
+      return rankWorkspaceFiles(cached.files, query, root);
+    },
+    [workspaceRoot, treeReloadToken, listWorkspaceDirectory],
+  );
+
+  /** 新建文件确认：写空文件、刷新树、顺手打开它。 */
+  const createWorkspaceFile = (base: string, rawName: string) => {
+    const clean = rawName.trim();
+    if (!clean) {
+      return;
+    }
+    const target = base ? `${base}/${clean}` : clean;
+    void postDaemon("/api/core/fs/write", { path: target, content: "" })
+      .catch(() => {})
+      .then(() => {
+        setTreeReloadToken((token) => token + 1);
+        openFile(target);
+      });
   };
 
   // Bug 10: an AI file write focuses that file in the workspace tab. The
@@ -1706,19 +1780,9 @@ export function PreviewPanel({
         className="lunac-preview-menu__item"
         onClick={() => {
           const base = parentDirectory(activeTab.target || projectRoot || "");
-          const name = window.prompt("新文件名", "untitled.txt");
-          const clean = name?.trim();
           setOpenMenu(null);
-          if (!clean) {
-            return;
-          }
-          const target = base ? `${base}/${clean}` : clean;
-          void postDaemon("/api/core/fs/write", { path: target, content: "" })
-            .catch(() => {})
-            .then(() => {
-              setTreeReloadToken((token) => token + 1);
-              openFile(target);
-            });
+          setNewFileName("untitled.txt");
+          setNewFilePrompt({ parent: base });
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
@@ -1921,17 +1985,66 @@ export function PreviewPanel({
         <div className="lunac-preview-panel__actions" ref={menuGroupRef}>
           {(["files", "panels"] as PreviewMenuGroup[]).map(menuGroup)}
         </div>
-        <div className="lunac-preview-panel__search">
-          <UniversalSearchTrigger
-            onPressed={openSearch}
-            className="lunac-preview-panel__search-trigger"
-            label="搜索会话、文件、命令与改动"
-          />
-        </div>
         <div className="lunac-preview-panel__top-tail" aria-hidden="true" />
       </header>
 
       <div className="lunac-preview-panel__body">
+        {newFilePrompt ? (
+          <form
+            className="lunac-preview-newfile"
+            data-testid="preview-new-file-bar"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const base = newFilePrompt.parent;
+              const name = newFileName;
+              setNewFilePrompt(null);
+              setNewFileName("");
+              createWorkspaceFile(base, name);
+            }}
+          >
+            <span className="lunac-preview-newfile__label">新建文件</span>
+            <input
+              className="lunac-preview-newfile__input"
+              data-testid="preview-new-file-input"
+              type="text"
+              value={newFileName}
+              autoFocus
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="文件名（回车确认，Esc 取消）"
+              aria-label="新文件名"
+              onChange={(event) => setNewFileName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setNewFilePrompt(null);
+                  setNewFileName("");
+                }
+              }}
+            />
+            <span className="lunac-preview-newfile__hint" aria-hidden="true">
+              回车确认 · Esc 取消
+            </span>
+            <button
+              type="submit"
+              className="lunac-preview-newfile__button"
+              data-testid="preview-new-file-confirm"
+            >
+              创建
+            </button>
+            <button
+              type="button"
+              className="lunac-preview-newfile__button"
+              data-testid="preview-new-file-cancel"
+              onClick={() => {
+                setNewFilePrompt(null);
+                setNewFileName("");
+              }}
+            >
+              取消
+            </button>
+          </form>
+        ) : null}
         {sidebarVisible ? (
           <div
             className="lunac-preview-panel__tree"
@@ -1949,18 +2062,8 @@ export function PreviewPanel({
               onAddFile={onOpenPicker}
               onCreateFile={(parent) => {
                 const base = parent || projectRoot || "";
-                const name = window.prompt("新文件名", "untitled.txt");
-                const clean = name?.trim();
-                if (!clean) {
-                  return;
-                }
-                const target = base ? `${base}/${clean}` : clean;
-                void postDaemon("/api/core/fs/write", { path: target, content: "" })
-                  .catch(() => {})
-                  .then(() => {
-                    setTreeReloadToken((token) => token + 1);
-                    openFile(target);
-                  });
+                setNewFileName("untitled.txt");
+                setNewFilePrompt({ parent: base });
               }}
               onRevealInExplorer={revealPath}
               onCopyPath={copyPath}
@@ -2123,6 +2226,17 @@ export function PreviewPanel({
                   path={activeTab.target}
                   resolvePath={resolveBareFileName}
                   workspace={workspaceRoot}
+                  workspaceRoot={workspaceRoot}
+                  onOpenPath={(next) => {
+                    const raw = (next ?? "").trim();
+                    if (!raw) {
+                      return;
+                    }
+                    // 绝对路径原样打开；相对路径按工作区根拼成绝对路径。
+                    const absolute = /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(raw);
+                    openFile(absolute || !workspaceRoot ? raw : `${workspaceRoot}/${raw}`);
+                  }}
+                  onSearchWorkspaceFiles={searchWorkspaceFiles}
                   onResolved={(resolved) => {
                     // Repair the tab in place so the next open uses the real path.
                     setTabs((current) =>

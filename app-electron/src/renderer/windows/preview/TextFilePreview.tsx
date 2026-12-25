@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { daemonPostJson } from "../../api/daemonBridge";
 import { MonacoFileView } from "./MonacoFileView";
+import { WorkspacePathBar, type WorkspaceFileEntry } from "./WorkspacePathBar";
 
 export interface FileTextReadResult {
   kind: "text" | "binary" | "missing" | "directory";
@@ -231,6 +232,12 @@ export interface TextFilePreviewProps {
    * 路径再读；同时作为 `workspace` 参数透传给 `/api/core/fs/read`。
    */
   workspace?: string;
+  /** Workspace root: resolves relative path input and shortens dropdown rows. */
+  workspaceRoot?: string;
+  /** Enter in the path bar: open this absolute or workspace-relative path. */
+  onOpenPath?: (path: string) => void;
+  /** Debounced workspace file search for the path bar dropdown (files only). */
+  onSearchWorkspaceFiles?: (query: string) => Promise<WorkspaceFileEntry[]>;
 }
 
 const NO_BRIDGE_MESSAGE = "当前窗口没有文件读取通道，无法显示文件内容";
@@ -242,6 +249,9 @@ export function TextFilePreview({
   resolvePath,
   onResolved,
   workspace,
+  workspaceRoot,
+  onOpenPath,
+  onSearchWorkspaceFiles,
 }: TextFilePreviewProps) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [reloadToken, setReloadToken] = useState(0);
@@ -374,6 +384,14 @@ export function TextFilePreview({
       data-path={effectivePath}
       data-status={state.status}
     >
+      {onOpenPath && onSearchWorkspaceFiles ? (
+        <WorkspacePathBar
+          path={effectivePath}
+          workspaceRoot={workspaceRoot ?? workspace}
+          onOpenPath={onOpenPath}
+          onSearchWorkspaceFiles={onSearchWorkspaceFiles}
+        />
+      ) : null}
       <header className="lunac-text-preview__bar">
         <span className="lunac-text-preview__name" title={effectivePath}>
           {fileNameOf(effectivePath)}

@@ -387,6 +387,24 @@
   writing-mode: vertical-rl;
 }
 
+/* Right-click search affordance: a feather-light magnifier that lights up on
+   hover, so "right-click here to search" reads at a glance. */
+.lunac-chat-window__pull-tab-search {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--lunac-text-muted);
+  opacity: 0.7;
+  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
+    opacity var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-window__pull-tab:hover .lunac-chat-window__pull-tab-search,
+.lunac-chat-window__pull-tab:focus-visible .lunac-chat-window__pull-tab-search {
+  color: var(--lunac-accent);
+  opacity: 1;
+}
+
 .lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-label {
   color: var(--lunac-accent);
 }
@@ -790,6 +808,178 @@
   color: var(--lunac-text-dim);
   font-family: Consolas, "Courier New", monospace;
   font-size: 12px;
+}
+
+/* Workspace path bar (WorkspacePathBar): the editable path field that doubles
+   as the workspace file search box. Sits above the file tab's slim header. */
+.lunac-preview-path-bar {
+  position: relative;
+  flex: 0 0 auto;
+  padding: 6px 10px 0;
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-preview-path-bar__input {
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-sunken);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.lunac-preview-path-bar__input::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-preview-path-bar__input:focus {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: var(--lunac-surface);
+}
+
+.lunac-preview-path-bar[data-open="true"] .lunac-preview-path-bar__input {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+/* Eight-row adaptive dropdown: only as tall as its rows, capped at eight rows
+   with smooth internal scrolling beyond that. The row height is a variable so
+   the cap and the row can never drift apart. */
+.lunac-preview-path-bar {
+  --lunac-path-row-height: 30px;
+}
+
+.lunac-preview-path-dropdown {
+  position: absolute;
+  top: 38px;
+  right: 10px;
+  left: 10px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 24px rgba(var(--lunac-black-rgb), 0.32);
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+}
+
+.lunac-preview-path-item {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  height: var(--lunac-path-row-height);
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-preview-path-item[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+.lunac-preview-path-item:hover {
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-preview-path-item__name {
+  flex: 0 0 auto;
+  max-width: 40%;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-preview-path-item__path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-preview-path-item__size {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.lunac-preview-path-dropdown__empty {
+  padding: 10px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+/* Inline 新建文件 bar: replaces `window.prompt`, which throws in Electron. */
+.lunac-preview-newfile {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-preview-newfile__label {
+  flex: 0 0 auto;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-preview-newfile__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-sunken);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.lunac-preview-newfile__input:focus {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-preview-newfile__hint {
+  flex: 0 0 auto;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-preview-newfile__button {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-preview-newfile__button:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: var(--lunac-text);
 }
 
 /* Text / source file tab (TextFilePreview): a slim header over the Monaco

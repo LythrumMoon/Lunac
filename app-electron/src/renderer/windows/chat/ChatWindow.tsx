@@ -812,8 +812,8 @@ export function ChatWindow({
                   aria-label="预览"
                   title={
                     searchItems
-                      ? "预览工作区（右键或 Ctrl+P 全局搜索）"
-                      : "预览工作区"
+                      ? "左键：展开/收起预览 · 右键：全局搜索"
+                      : "左键：展开/收起预览"
                   }
                   onClick={() => setOpen(!open)}
                   onContextMenu={(event) => {
@@ -837,6 +837,31 @@ export function ChatWindow({
                     </svg>
                   </span>
                   <span className="lunac-chat-window__pull-tab-label">预览</span>
+                  {searchItems ? (
+                    <span
+                      className="lunac-chat-window__pull-tab-search"
+                      data-testid="chat-preview-pull-tab-search"
+                      aria-hidden="true"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24">
+                        <circle
+                          cx="10.5"
+                          cy="10.5"
+                          r="6.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                        />
+                        <path
+                          d="M15.4 15.4L21 21"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    </span>
+                  ) : null}
                 </button>
               </div>
             </main>

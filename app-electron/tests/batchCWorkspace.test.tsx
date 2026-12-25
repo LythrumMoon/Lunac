@@ -73,15 +73,17 @@ describe("Batch C P1 unified preview top bar", () => {
     expect(preview.classList.contains("lunac-chat-window__preview")).toBe(true);
     // Controls must not migrate into the preview pane.
     expect(preview.querySelector(".lunac-window-header")).toBeNull();
-    // The preview's own 40px top row holds the three actions + search.
+    // The preview's own 40px top row holds the two actions only: the baked-in
+    // search field was dead weight (Ctrl+P and the pull-tab context menu both
+    // open the real search), so it is gone.
     const top = preview.querySelector(".lunac-preview-panel__top");
     expect(top).not.toBeNull();
     for (const name of ["文件", "面板"]) {
       expect(within(top as HTMLElement).getByRole("button", { name })).toBeTruthy();
     }
     expect(within(top as HTMLElement).queryByRole("button", { name: "侧栏" })).toBeNull();
-    const search = within(top as HTMLElement).getByRole("button", { name: "全局搜索" });
-    expect(search.closest(".lunac-preview-panel__search")).not.toBeNull();
+    expect(top!.querySelector(".lunac-preview-panel__search")).toBeNull();
+    expect(within(top as HTMLElement).queryByRole("button", { name: "全局搜索" })).toBeNull();
   });
 });
 
