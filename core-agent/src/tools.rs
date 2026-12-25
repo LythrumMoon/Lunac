@@ -4037,16 +4037,6 @@ fn r4_command_blacklisted(permissions: &R4Permissions, command: &str) -> bool {
         .any(|entry| haystack.contains(&entry))
 }
 
-fn r4_command_whitelisted(permissions: &R4Permissions, command: &str) -> bool {
-    let haystack = r4_collapse_ws(command);
-    permissions
-        .command_whitelist
-        .iter()
-        .map(|entry| r4_collapse_ws(entry))
-        .filter(|entry| !entry.is_empty())
-        .any(|entry| haystack == entry || haystack.starts_with(&format!("{entry} ")))
-}
-
 fn r4_network_host(target: &str) -> String {
     let lower = target.trim().to_ascii_lowercase();
     let rest = lower.split_once("://").map(|(_, tail)| tail).unwrap_or(&lower);
@@ -4148,75 +4138,6 @@ fn r4_remote_tool_verdict(
         });
     }
     None
-}
-
-const R4_KNOWN_COMMANDS: &[&str] = &[
-    "attrib", "cargo", "cd", "chcp", "cls", "copy", "date", "del", "dir", "dotnet", "echo",
-    "erase", "fc", "find", "findstr", "git", "go", "hostname", "ls", "mkdir", "more", "move",
-    "npm", "npx", "pnpm", "pwd", "python", "py", "ren", "rg", "rmdir", "robocopy", "rustc",
-    "set", "time", "type", "ver", "vol", "where", "whoami", "xcopy", "yarn",
-];
-
-const R4_INTERPRETERS: &[&str] = &[
-    "bash", "bun", "cmd", "cmd.exe", "deno", "node", "perl", "php", "powershell",
-    "powershell.exe", "pwsh", "py", "python", "python3", "ruby", "sh", "wsl", "wsl.exe",
-];
-
-fn r4_first_token(command: &str) -> String {
-    let token = command
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches('"')
-        .trim_matches('\'');
-    token
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(token)
-        .to_ascii_lowercase()
-}
-
-/// When the OS sandbox degraded to `RestrictedToken` / `JobOnly`, `auto` mode
-/// must not auto-approve interpreters or commands we cannot classify.
-fn r4_degraded_auto_decision(
-    command: &str,
-    permissions: Option<&R4Permissions>,
-    auto: bool,
-    app_container: bool,
-) -> Option<String> {
-    if !auto || app_container {
-        return None;
-    }
-    let first = r4_first_token(command);
-    let is_interpreter = R4_INTERPRETERS.contains(&first.as_str());
-    let is_known = R4_KNOWN_COMMANDS.contains(&first.as_str())
-        || permissions
-            .map(|p| r4_command_whitelisted(p, command))
-            .unwrap_or(false);
-    if is_interpreter || !is_known {
-        return Some(format!(
-            "OS sandbox is degraded (AppContainer unavailable; running as RestrictedToken or \
-             JobOnly). `auto` approval no longer covers {} commands: confirm this command \
-             explicitly, or make the workspace command use a known tool.",
-            if is_interpreter { "interpreter" } else { "unknown" }
-        ));
-    }
-    None
-}
-
-fn r4_auto_degraded_reason(
-    command: &str,
-    permissions: Option<&R4Permissions>,
-) -> Option<String> {
-    let auto = std::env::var("LUNAC_RUN_MODE")
-        .map(|value| value.trim().eq_ignore_ascii_case("auto"))
-        .unwrap_or(false);
-    r4_degraded_auto_decision(
-        command,
-        permissions,
-        auto,
-        crate::sandbox_win::app_container_available(),
-    )
 }
 
 /// 把一次工具调用映射到 zone 判定。无法解析路径的调用返回 `Allow`，让原工具
@@ -4456,20 +4377,9 @@ fn r4_preflight_with_tier(
                 if verdict.access != r4_zones::Access::Allow {
                     worst = r4_worst(worst, verdict);
                 }
-                // 3-tier honest degradation: only a real AppContainer may
-                // auto-approve; interpreters / unknown commands fall back to Ask.
-                if !bypass && name != "SandboxExec" {
-                    if let Some(reason) = r4_auto_degraded_reason(command, permissions_ref) {
-                        worst = r4_worst(
-                            worst,
-                            r4_zones::Verdict {
-                                access: r4_zones::Access::Ask,
-                                rule: "r4:sandbox:degraded-auto",
-                                target: PathBuf::from(reason),
-                            },
-                        );
-                    }
-                }
+                // Batch A：`auto` 不再因为沙箱降级（`JobOnly` / `RestrictedToken`）就把解释器
+                // 或未知命令降成 `Ask`。硬拒（`Deny`）与不可逆破坏命令已在本 match 臂上方
+                // 定下；能走到这里的普通工作命令在 `auto` 模式下直接放行。
                 if name == "SandboxExec" && !bypass {
                     if let Some(raw) = input.get("cwd").and_then(Value::as_str) {
                         if !raw.trim().is_empty() {
@@ -12876,28 +12786,6 @@ mod tests {
             .expect("job-only must be reported");
         assert!(job.contains("NO kernel filesystem"), "{job}");
         assert!(job.contains("degraded"), "{job}");
-
-        // 3-tier honest degradation: only AppContainer may auto-approve.
-        assert!(
-            r4_degraded_auto_decision("python -c \"print(1)\"", None, true, false).is_some(),
-            "degraded auto must ask for interpreters"
-        );
-        assert!(
-            r4_degraded_auto_decision("mystery-tool --write", None, true, false).is_some(),
-            "degraded auto must ask for unknown commands"
-        );
-        assert!(
-            r4_degraded_auto_decision("cargo test", None, true, false).is_none(),
-            "known workspace tools stay auto-approved"
-        );
-        assert!(
-            r4_degraded_auto_decision("python -c \"print(1)\"", None, true, true).is_none(),
-            "a real AppContainer keeps auto approval"
-        );
-        assert!(
-            r4_degraded_auto_decision("python -c \"print(1)\"", None, false, false).is_none(),
-            "manual / allowlist modes are unaffected"
-        );
 
         let _ = fs::remove_dir_all(&root);
     }

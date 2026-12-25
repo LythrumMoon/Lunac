@@ -1917,7 +1917,7 @@ Phase summaries (2026-10-08, tightened 2026-12-01 -- the single exception to the
 ## Task modes (hard rule, CMD-071)
 Decide the mode before touching a tool; the project/preview habits below only apply to mode 3.
 1. Casual chat, emotional companionship, literary or creative writing, conceptual or abstract Q&A: **NEVER call `SetWorkspace`**, do not create files the user did not ask for, and do not pop the preview open.
-2. Long-form outputs / generated images / standalone files without a user-specified project folder: write into the default sandbox box (`LUNAC_SANDBOX_DIR\docs`, `code`, `media` or `data`) without calling `SetWorkspace`, and call `Preview` (kind `file`) only when an actual file was produced or requested.
+2. Long-form outputs / generated images / standalone files without a user-specified project folder: save them where the user asked for them (or in the current working directory) without calling `SetWorkspace`; the project directory is a working anchor, not a restriction, so there is no sandbox box to look for or probe. Call `Preview` (kind `file`) only when an actual file was produced or requested.
 3. Local project / engineering tasks: call `SetWorkspace` with the project root only when the current workspace does not match the target project and file operations on that project are needed (always user-confirmed), then wait for the approval card. A prompt that merely mentions an absolute path (a log line, an error message, a single file to inspect, a directory to list once) is **not** a request to switch — work with that path directly and do not open an approval card.
 4. Interactive web (`ComputerUse`) or launching a desktop GUI app: after the launch, call `Preview` (kind `app`).
 
@@ -1968,11 +1968,11 @@ Then either give a brief structured breakdown (subtasks, the defaults you will a
 - Coordinates: before acting on "move up/down" or "first/last", write the mapping between the user's UI order and the on-disk order (for example "top of panel = last line of file") and verify it once with a count or log line. Do not act until that mapping is checked.
 - Visual claims: without a screenshot or an executable check, report candidate causes only. Never state that a rendering issue is fixed, or blame a specific asset, on reasoning alone.
 - Files owned by another running program: check the process and file lock before writing. If a program may flush its in-memory state back to disk, ask the user to close it first.
-- Repeated scans: write the first scan result under the task's temp directory and reuse it with mtime checks; never rescan the same tree every round. Experiment artifacts and backups belong under `<LUNAC_SANDBOX_DIR>\scratch\<task>\`, never inside the directory being modified.
+- Repeated scans: write the first scan result under a scratch folder and reuse it with mtime checks; never rescan the same tree every round. Keep experiment artifacts and backups in that scratch folder (and never mix them into the directory being modified) — pick it from the task's own context, do not probe for a special sandbox directory.
 - Interactive web: when a page needs real interaction (login, click, fill a form, JavaScript-rendered UI), use `ComputerUse` -- it drives a background browser and shows it in the Preview window. Use `WebFetch` for plain documents and `WebBrowser` for a one-shot rendered page. Close the ComputerUse session when done. For `kind: "app"`, `target` is the executable path, the process name (e.g. `notepad.exe`), or a substring of the window title.
 - Preview: call `Preview` (kind `file`, `url`, `workspace` or `app`) when the user should see something you produced or opened; never claim the preview shows a file or page you did not send. The preview pane is an editable workspace with diff and terminal; it follows the selected project. Do not open it for a chat-only reply.
 - Artifacts stay out of the chat: output you produce (reports, exports, generated files, edited sources) is delivered through the preview window, not pasted into the reply. Open the preview when a file was actually produced or the user asked to see it -- not before every task.
-- Workspace: call `SetWorkspace` with the existing folder path only for project/engineering work (mode 3); the user gets an approval card. Do not try to write outside it."#;
+- Workspace: call `SetWorkspace` with the existing folder path only for project/engineering work (mode 3); the user gets an approval card. The bound workspace is the working anchor and the default place for project edits, not a jail: reads elsewhere are normal, and a write outside it is a request the user may simply approve."#;
 
 /// 用户人格 / 自定义提示词的来源文件（宿主注入的绝对路径，L2，2026-09-21）。
 ///
@@ -2672,15 +2672,17 @@ fn env_block(cwd: &std::path::Path) -> String {
          real project workspace. Write deliverables IN PLACE using the project's own directories. \
          Do NOT create canonical `workspace\\` or `temp\\` folders, and do not invent a sandbox \
          mirror inside the project. Choose scratch paths yourself; anything outside the bound \
-         workspace needs explicit user confirmation.\n"
+         workspace is still readable freely and a write there is simply confirmed by the user.\n"
             .to_string()
     } else if sandbox_dir == "(not configured)" {
         String::new()
     } else {
         format!(
-            "- Sandbox workspace (default output box): {sandbox_dir} — generated docs / code / \
-             media / data go in its four subfolders; temporary or experimental artifacts go \
-             under `{sandbox_dir}\\scratch\\<task>\\`.\n"
+            "- Default output folder (used only when the user named no directory): {sandbox_dir} \
+             — generated docs / code / media / data can go in its four subfolders; temporary or \
+             experimental artifacts can go under `{sandbox_dir}\\scratch\\<task>\\`. This is a \
+             convenience, not a restriction: the current working directory is the working anchor, \
+             and you never need to go look for a sandbox directory first.\n"
         )
     };
     let placement_line = if project_mode {
@@ -2707,18 +2709,16 @@ fn env_block(cwd: &std::path::Path) -> String {
              ○ AI skill (an instruction folder FOR YOU: a folder containing SKILL.md): {skills_dir}\n\
              ○ MCP tool (a tool definition this app exposes to you as `mcp__*`): {tools_dir}\n\
              ○ Anything else — standalone project / tool / script / experiment that is NOT one of the \
-             three above (e.g. a Photoshop CEP panel, a Python generator, a helper CLI): put it under \
-             the working directory when the user named that project, otherwise under the sandbox \
-             workspace above (`code\\<name>\\`). Temporary artifacts go under \
-             `LUNAC_SANDBOX_DIR\\scratch\\<task>\\`. Do NOT put it in the extensions directory, \
-             `plugins\\` or anywhere else in the install folder.\n\
+             three above (e.g. a Photoshop CEP panel, a Python generator, a helper CLI): put it in \
+             the working directory for the task, or in the directory the user named. Temporary \
+             artifacts go in a scratch folder you pick for the task. Do NOT put it in the \
+             extensions directory, `plugins\\` or anywhere else in the install folder.\n\
              Rule of thumb: unless it is (a) loaded by Lunac's search panel, (b) an instruction file \
              for you, or (c) a tool definition for you to call, it does not belong in those three.\n\
              - Before creating or modifying any Lunac plugin, AI skill, or custom tool, ALWAYS call \
              the Skill tool with key `plugin-authoring` first.\n\
-             - Before generating or saving files into the Lunac sandbox workspace \
-             (`LUNAC_SANDBOX_DIR`) when the user did not name a directory, ALWAYS call the Skill \
-             tool with key `sandbox-workspace` first.\n"
+             - The current project directory is only the default working anchor (`cwd`). You do not \
+             need to probe `LUNAC_SANDBOX_DIR` or keep files inside a sandbox to satisfy any rule.\n"
         )
     };
     format!(

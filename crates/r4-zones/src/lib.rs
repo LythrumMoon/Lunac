@@ -186,7 +186,7 @@ impl Context {
     ) -> Verdict {
         let path_key = key(normalized);
 
-        if let Some((rule, denied)) = self.credential_rule(&path_key) {
+        if let Some((rule, denied)) = self.credential_rule(kind, &path_key) {
             let access = if denied { Access::Deny } else { Access::Allow };
             return Verdict::new(access, rule, normalized);
         }
@@ -210,14 +210,22 @@ impl Context {
             );
         }
 
-        // Off the bound workspace: reads and writes both need a human decision.
-        // The caller may tighten this to Deny via its own policy file, never
-        // loosen it to Allow.
-        Verdict::new(
-            Access::Ask,
-            "r4:file:outside-bound-workspace",
-            normalized,
-        )
+        // The bound workspace is an *anchor*, not a jail: ordinary reads outside
+        // it (logs, downloads, another repo) are allowed. Writes outside it still
+        // need a human decision, and the caller may tighten either to Deny via
+        // its own policy file, never loosen them to Allow.
+        match kind {
+            Kind::Read => Verdict::new(
+                Access::Allow,
+                "r4:file:outside-workspace-read",
+                normalized,
+            ),
+            Kind::Write => Verdict::new(
+                Access::Ask,
+                "r4:file:outside-bound-workspace",
+                normalized,
+            ),
+        }
     }
 
     fn classify_inside_root(
@@ -304,12 +312,12 @@ impl Context {
         }
     }
 
-    /// Credential / system paths are denied regardless of kind. Returns
-    /// `(rule, hard_deny)`; a `false` second value means "explicit allow" and is
-    /// currently only used by tests / future carve-outs.
-    fn credential_rule(&self, path_key: &str) -> Option<(&'static str, bool)> {
+    /// Credential / system paths are denied regardless of kind — except `hosts`,
+    /// which is only read (DNS troubleshooting) unless the command writes it.
+    /// Returns `(rule, hard_deny)`; a `false` second value means "explicit allow".
+    fn credential_rule(&self, kind: Kind, path_key: &str) -> Option<(&'static str, bool)> {
         if path_key == self.credential_hosts_key {
-            return Some(("r4:hard-protected:hosts", true));
+            return Some(("r4:hard-protected:hosts", kind == Kind::Write));
         }
         for (dir, rule) in &self.credential_dir_keys {
             if under_key(path_key, dir) {
@@ -437,6 +445,9 @@ pub fn is_write_like_command(command: &str) -> bool {
         "remove-item",
         "copy-item",
         "move-item",
+        "copy ",
+        "move ",
+        "output=",
         "rename-item",
         "set-acl",
         "del ",
@@ -847,7 +858,46 @@ mod tests {
     fn bound_workspace_and_outside() {
         assert_eq!(access(Kind::Write, r"D:\cc\lunac-master\src\lib.rs"), Access::Allow);
         assert_eq!(access(Kind::Write, r"D:\other\x.txt"), Access::Ask);
-        assert_eq!(access(Kind::Read, r"D:\other\x.txt"), Access::Ask);
+        assert_eq!(access(Kind::Read, r"D:\other\x.txt"), Access::Allow);
+    }
+
+    #[test]
+    fn outside_workspace_reads_are_allowed_writes_still_ask() {
+        let c = ctx();
+        for path in [
+            r"C:\Users\tester\Downloads\foo.log",
+            r"D:\Other\a.txt",
+        ] {
+            let read = c.classify_path(Kind::Read, Path::new(path));
+            assert_eq!(read.access, Access::Allow, "read {path}: {read:?}");
+            assert_eq!(read.rule, "r4:file:outside-workspace-read", "read {path}");
+
+            let write = c.classify_path(Kind::Write, Path::new(path));
+            assert_eq!(write.access, Access::Ask, "write {path}: {write:?}");
+            assert_eq!(write.rule, "r4:file:outside-bound-workspace", "write {path}");
+        }
+    }
+
+    #[test]
+    fn hosts_is_read_only_not_credential_denied() {
+        let hosts = r"C:\Windows\System32\drivers\etc\hosts";
+        assert_eq!(access(Kind::Read, hosts), Access::Allow);
+        assert_eq!(access(Kind::Write, hosts), Access::Deny);
+    }
+
+    #[test]
+    fn credential_paths_stay_denied_for_reads_and_writes() {
+        for path in [
+            r"C:\Users\tester\.ssh\id_rsa",
+            r"C:\Users\tester\.aws\credentials",
+            r"C:\Users\tester\.gnupg\pubring.kbx",
+            r"C:\Windows\System32\config\SAM",
+            r"C:\Users\tester\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\tester\AppData\Local\Microsoft\Edge\User Data\Default\Login Data",
+        ] {
+            assert_eq!(access(Kind::Read, path), Access::Deny, "read {path}");
+            assert_eq!(access(Kind::Write, path), Access::Deny, "write {path}");
+        }
     }
 
     #[test]
@@ -878,6 +928,10 @@ mod tests {
         let c = ctx();
         assert_eq!(
             c.classify_command(r"Get-Content -Path:C:\Windows\System32\drivers\etc\hosts").access,
+            Access::Allow
+        );
+        assert_eq!(
+            c.classify_command(r"Set-Content -Path:C:\Windows\System32\drivers\etc\hosts hi").access,
             Access::Deny
         );
         assert_eq!(

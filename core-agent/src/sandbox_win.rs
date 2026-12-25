@@ -342,8 +342,12 @@ impl ShellSandboxPolicy {
     /// 优先级（从高到低）：
     ///   ① `LUNAC_SANDBOX_STRICT=1` ⇒ 严格 AppContainer；
     ///   ② `LUNAC_SANDBOX_MODE=appcontainer|strict|job-only` ⇒ 显式档位；
-    ///   ③ `--permission-mode bypassPermissions` 或 `LUNAC_RUN_MODE=auto` ⇒ 用户态 Job 限额；
-    ///   ④ 其余（默认 / acceptEdits / plan / 白名单）⇒ 严格 AppContainer（保持原有行为）。
+    ///   ③ 其余（无论审批档位 / 运行模式）⇒ 用户态 Job 限额（默认）。
+    ///
+    /// Batch A：「项目 = 工作基准，不再 = 钣笼」。默认策略统一为 [`Self::JobOnly`]
+    /// （Job Object 进程树回收 + 4GiB 内存上限 + 超时强杀 + 防 fork-bomb），
+    /// 只有显式 `LUNAC_SANDBOX_STRICT=1` 或 `LUNAC_SANDBOX_MODE=appcontainer` 才启用
+    /// AppContainer。审批档位（bypass / auto / manual）不再影响沙箱层级。
     pub fn resolve(
         permission_mode: &str,
         run_mode: Option<&str>,
@@ -356,14 +360,8 @@ impl ShellSandboxPolicy {
         if let Some(tier) = Self::explicit_tier(tier_env) {
             return tier;
         }
-        let auto_run = run_mode
-            .map(|value| value.trim().eq_ignore_ascii_case("auto"))
-            .unwrap_or(false);
-        if Self::is_bypass_permission_mode(permission_mode) || auto_run {
-            Self::JobOnly
-        } else {
-            Self::StrictKernel
-        }
+        let _ = (permission_mode, run_mode);
+        Self::JobOnly
     }
 
     /// 生产入口：读进程级 `--permission-mode`（见 [`set_permission_mode`]）与当前环境。
@@ -2614,11 +2612,17 @@ mod tests {
             );
         }
 
-        // 默认 / acceptEdits / plan / 白名单档保持原有 AppContainer 行为。
+        // Batch A：默认档位（含 acceptEdits / plan / 白名单）统一走 JobOnly。
         for mode in ["", "acceptEdits", "default", "plan", "allowlist"] {
+            let policy = ShellSandboxPolicy::resolve(mode, None, None, None);
+            assert_eq!(policy, ShellSandboxPolicy::JobOnly, "{mode}");
+            assert_eq!(policy.level(), SandboxLevel::JobOnly, "{mode}");
+        }
+        // 显式 `job-only` 与默认一致，不再需要专门覆盖。
+        for mode in ["", "acceptEdits", "plan", "allowlist"] {
             assert_eq!(
-                ShellSandboxPolicy::resolve(mode, None, None, None),
-                ShellSandboxPolicy::StrictKernel,
+                ShellSandboxPolicy::resolve(mode, None, None, Some("job-only")),
+                ShellSandboxPolicy::JobOnly,
                 "{mode}"
             );
         }
