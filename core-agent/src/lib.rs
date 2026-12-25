@@ -220,6 +220,11 @@ mod tools_tasks;
 // ＋ M2 代码符号工具（`tools_read`）、Write / Edit / NotebookEdit ＋ 按路径分片写锁（`tools_edit`）。
 mod tools_read;
 mod tools_edit;
+// Batch 9（从 `tools.rs` 纯机械拆出，零行为变更）：Glob/Grep ＋ 只读扫描缓存（`tools_search`）、
+// WebFetch ＋ HTML 转纯文本（`tools_fetch`）、Enter/ExitWorktree ＋ SetWorkspace（`tools_worktree`）。
+mod tools_search;
+mod tools_fetch;
+mod tools_worktree;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
