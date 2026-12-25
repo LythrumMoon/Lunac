@@ -63,6 +63,31 @@ fn chat_endpoint(base: &str) -> String {
     }
 }
 
+/// Anthropic 的补全端点：`{base}/v1/messages`（`base` 可能已带 `/v1`）。
+fn messages_endpoint(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with("/messages") {
+        base.to_string()
+    } else if lower.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+/// 判定这只模型是否走 Anthropic `/v1/messages` 协议：`provider` 含
+/// `anthropic` / `claude`、显式 `protocol == "anthropic"`，或 `url` 含 `anthropic`。
+pub fn is_anthropic_protocol(input: &Value) -> bool {
+    let provider = text(input, "provider").to_ascii_lowercase();
+    let protocol = text(input, "protocol").to_ascii_lowercase();
+    let url = text(input, "url").to_ascii_lowercase();
+    provider.contains("anthropic")
+        || provider.contains("claude")
+        || protocol == "anthropic"
+        || url.contains("anthropic")
+}
+
 /// 从 `/v1/models`（或本地引擎 `/props`、`/api/show`）响应 JSON 中提取指定模型的上下文上限。
 pub fn extract_context_window(body: &Value, target_model: &str) -> Option<u64> {
     let pick_limit = |obj: &Value| -> Option<u64> {
@@ -372,23 +397,73 @@ pub fn complete_text(
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|error| error.to_string())?;
-    let body = json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user },
-        ],
-        "max_tokens": max_tokens,
-        "stream": false,
-    });
-    let request = send_headers(client.post(chat_endpoint(&base)).json(&body), &key, &provider);
+    let anthropic = is_anthropic_protocol(input);
+    let (url, body) = if anthropic {
+        (
+            messages_endpoint(&base),
+            json!({
+                "model": model,
+                "system": system,
+                "messages": [{ "role": "user", "content": user }],
+                "max_tokens": max_tokens,
+            }),
+        )
+    } else {
+        (
+            chat_endpoint(&base),
+            json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                ],
+                "max_tokens": max_tokens,
+                "stream": false,
+            }),
+        )
+    };
+    // Anthropic 只认 `x-api-key`，也不该混进 Bearer 头。
+    let request = if anthropic {
+        let mut request = client.post(&url).json(&body);
+        if !key.is_empty() {
+            request = request.header("x-api-key", &key);
+        }
+        request.header("anthropic-version", "2023-06-01")
+    } else {
+        send_headers(client.post(&url).json(&body), &key, &provider)
+    };
     let response = request.send().map_err(|error| error.to_string())?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
     let payload: Value = response.json().map_err(|error| error.to_string())?;
-    extract_completion_text(&payload).ok_or_else(|| "模型没有返回文本".to_string())
+    let extracted = if anthropic {
+        extract_anthropic_text(&payload)
+    } else {
+        extract_completion_text(&payload).or_else(|| extract_anthropic_text(&payload))
+    };
+    extracted.ok_or_else(|| "模型没有返回文本".to_string())
+}
+
+/// Anthropic `/v1/messages` 的响应：`{ content: [{ type: "text", text }] }`，
+/// 只取 `type == "text"` 的块（`thinking` 块不算回复文本）。
+fn extract_anthropic_text(payload: &Value) -> Option<String> {
+    let blocks = payload.get("content").and_then(Value::as_array)?;
+    let joined: String = blocks
+        .iter()
+        .filter(|block| {
+            block
+                .get("type")
+                .and_then(Value::as_str)
+                .map(|kind| kind == "text")
+                .unwrap_or(true)
+        })
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// OpenAI 兼容（`choices[0].message.content`）与 Anthropic（`content[].text`）
@@ -411,18 +486,7 @@ fn extract_completion_text(payload: &Value) -> Option<String> {
             }
         }
     }
-    if let Some(blocks) = payload.get("content").and_then(Value::as_array) {
-        let joined: String = blocks
-            .iter()
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("");
-        let trimmed = joined.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    extract_anthropic_text(payload)
 }
 
 #[cfg(test)]
@@ -460,6 +524,58 @@ mod tests {
         assert_eq!(
             chat_endpoint("https://example.com/v1"),
             "https://example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn routes_anthropic_models_to_v1_messages() {
+        assert!(is_anthropic_protocol(
+            &json!({ "provider": "Anthropic", "url": "https://api.anthropic.com" })
+        ));
+        assert!(is_anthropic_protocol(
+            &json!({ "provider": "claude", "url": "https://gateway.example.com" })
+        ));
+        assert!(is_anthropic_protocol(
+            &json!({ "protocol": "anthropic", "provider": "custom", "url": "https://x.test" })
+        ));
+        assert!(is_anthropic_protocol(
+            &json!({ "url": "https://api.anthropic.com/v1" })
+        ));
+        assert!(!is_anthropic_protocol(&json!({
+            "provider": "deepseek",
+            "url": "https://api.deepseek.com/v1"
+        })));
+
+        assert_eq!(
+            messages_endpoint("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            messages_endpoint("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn extracts_anthropic_response_text() {
+        let payload = json!({
+            "id": "msg_1",
+            "type": "message",
+            "content": [
+                { "type": "thinking", "thinking": "内部推理不该当标题" },
+                { "type": "text", "text": "修复卡片布局" },
+            ],
+        });
+        assert_eq!(
+            extract_anthropic_text(&payload).as_deref(),
+            Some("修复卡片布局")
+        );
+        assert_eq!(extract_anthropic_text(&json!({ "content": [] })), None);
+        assert_eq!(
+            extract_anthropic_text(&json!({
+                "content": [{ "type": "thinking", "text": "x" }]
+            })),
+            None
         );
     }
 }

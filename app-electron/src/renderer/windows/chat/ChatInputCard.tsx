@@ -778,6 +778,23 @@ export function thinkingEffortForModel(
   return parseThinkingEffort(model?.thinkingEffort) ?? fallback;
 }
 
+/**
+ * Batch 2 / 独立思考力度：模型选择弹窗里某一行的选中档位。
+ *
+ * - 该模型自己存过 `thinkingEffort` → 用它；
+ * - 否则只有**当前激活模型**才回落到全局 `thinkingEffort`；
+ * - 未激活且没单独设过的模型 → `undefined`（未覆盖态，一个档位都不亮）。
+ *
+ * 这样改了模型 A 的档位，模型 B 不会跟着一起亮。
+ */
+export function modelRowEffort(
+  model: Pick<ModelOption, "thinkingEffort"> | null | undefined,
+  isActive: boolean,
+  globalEffort: ThinkingEffort = "medium",
+): ThinkingEffort | undefined {
+  return parseThinkingEffort(model?.thinkingEffort) ?? (isActive ? globalEffort : undefined);
+}
+
 /** Batch 5 / UI-2：底栏左侧胶囊文案（用量 + 缓存命中率）。 */
 export const USAGE_CAPSULE_LABEL = "用量";
 /** Batch 5 / UI-2：底栏右侧胶囊文案。 */
@@ -1883,7 +1900,6 @@ export function ChatInputCard({
   const runModeLabel = RUN_MODES.find((item) => item.id === runMode)?.label ?? "白名单";
   const currentEffortLabel = effortLabel(thinkingEffort);
   const usageUsed = Math.max(0, Math.trunc(tokenUsage?.used ?? 0));
-  const usageLimit = Math.max(1, Math.trunc(tokenUsage?.limit ?? DEFAULT_CONTEXT_LIMIT));
   /**
    * The left slot reports 本轮总消耗 when a breakdown arrived, otherwise it falls
    * back to the context occupancy so an idle composer still shows a number.
@@ -1891,14 +1907,19 @@ export function ChatInputCard({
   const turnTotal = turnUsageTotal(usageDetails);
   const hasTurnUsage = turnTotal > 0;
   /**
-   * Both percentages divide by the SAME context limit: the left is 本轮消耗's
-   * share of it, the right is 当前上下文窗口占用's share. Same denominator is
-   * what makes the left bar, the right bar, the turn toolbar and the `上下文`
-   * tab mathematically aligned.
+   * Batch 2 / UI-1：左侧进度条 = 缓存命中率比例（0..100），不再拿
+   * `turnTotal / usageLimit` 当进度 —— 那个分母是上下文窗口，比例常年只有几个点，
+   * 看不出命中多少。没有 `cacheHitRatio` 时按 0 画。
    */
-  const usagePercent = hasTurnUsage
-    ? contextUsagePercent({ used: turnTotal, limit: usageLimit })
-    : contextUsagePercent(tokenUsage);
+  const cacheHitPercent = Math.round(
+    Math.min(1, Math.max(0, Number.isFinite(usageDetails?.cacheHitRatio)
+      ? (usageDetails?.cacheHitRatio as number)
+      : 0)) * 100,
+  );
+  /**
+   * 右侧上下文进度条仍按「当前上下文窗口占用 / 上下文窗口上限」画；两条 bar 各有
+   * 各自的口径，不再共用同一个分母。
+   */
   const contextPercent = contextUsagePercent(contextUsage ?? tokenUsage);
   const contextUsed = Math.max(0, Math.trunc((contextUsage ?? tokenUsage)?.used ?? 0));
   const contextLimit = Math.max(
@@ -2328,14 +2349,14 @@ export function ChatInputCard({
       <div
         className="lunac-input-card__dualslot"
         data-testid="composer-usage-bar"
-        data-percent={usagePercent}
-        aria-label={`上下文用量 ${usagePercent}%`}
-        title={`本轮总消耗 ${formatTokenCount(turnTotal)} · 上下文窗口占用 ${formatTokenCount(contextUsed)} / ${formatTokenCount(contextLimit)}（${contextPercent}%）`}
+        data-percent={cacheHitPercent}
+        aria-label={`缓存命中率 ${cacheHitPercent}%`}
+        title={`本轮总消耗 ${formatTokenCount(turnTotal)} · 缓存命中率 ${cacheHitPercent}% · 上下文窗口占用 ${formatTokenCount(contextUsed)} / ${formatTokenCount(contextLimit)}（${contextPercent}%）`}
       >
         <div
           className="lunac-input-card__slot lunac-input-card__slot--left"
           data-testid="composer-usage-left"
-          data-percent={usagePercent}
+          data-percent={cacheHitPercent}
           data-mode={hasTurnUsage ? "turn" : "context"}
           ref={usageSlotRef}
         >
@@ -2357,14 +2378,14 @@ export function ChatInputCard({
           <div
             className="lunac-input-card__usage-track"
             role="progressbar"
-            aria-label="Token 用量"
+            aria-label="缓存命中率"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={usagePercent}
+            aria-valuenow={cacheHitPercent}
           >
             <span
               className="lunac-input-card__usage-fill"
-              style={{ width: `${usagePercent}%` }}
+              style={{ width: `${cacheHitPercent}%` }}
             />
           </div>
           <span
@@ -2581,8 +2602,10 @@ export function ChatInputCard({
               ) : (
                 models.map((item) => {
                   const active = item.id === activeModelId;
-                  // Batch 5 / Model-1：每一行显示它自己的思考力度，没存过才回落全局默认。
-                  const rowEffort = thinkingEffortForModel(item, thinkingEffort);
+                  // Batch 2 / 独立思考力度：每一行只反映**这只模型自己**的档位；
+                  // 只有当前激活模型才回落到全局 `thinkingEffort`，其余未覆盖的
+                  // 模型保持「一个都不亮」，改 A 不会再让 B 跟着亮。
+                  const rowEffort = modelRowEffort(item, active, thinkingEffort);
                   return (
                     <div
                       key={item.id}

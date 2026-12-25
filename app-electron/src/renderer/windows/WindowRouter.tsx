@@ -1908,7 +1908,11 @@ function ChatHost() {
       const next = models.map((model) =>
         model.id === modelId ? { ...model, thinkingEffort: effort } : model,
       );
-      setThinkingEffort(effort);
+      // Batch 2 / 独立思考力度：只有改的是**当前激活模型**时才动会话级的
+      // `thinkingEffort`；改别的模型不该把当前会话的档位一起带跑。
+      if (modelId === activeModelId) {
+        setThinkingEffort(effort);
+      }
       void persistModels(next, activeModelId || next[0]?.id || "");
     },
     [activeModelId, models, persistModels],

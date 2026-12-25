@@ -401,7 +401,8 @@ fn observe_agent_event(root: &Path, slot: &str, line: &str) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return;
     };
-    let status = match value.get("type").and_then(Value::as_str).unwrap_or("") {
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    let status = match kind {
         "control_request" => "waiting_approval",
         "control_response" => "running",
         // Every shape that ends a turn must settle the row: the agent used to
@@ -411,7 +412,220 @@ fn observe_agent_event(root: &Path, slot: &str, line: &str) {
         "result" | "turn_end" | "turn_complete" | "done" | "error" | "agent_stopped" => "completed",
         _ => return,
     };
+    // Batch 2 / 用量落盘：`result` 帧是唯一带 `usage` 的终态帧。记账失败绝不
+    // 影响对话 —— `usage::append` 的 Err 只打日志。
+    if kind == "result" {
+        record_turn_usage(root, slot, &value);
+    }
     update_session_status(root, slot, status);
+}
+
+/// 本地日期 `YYYY-MM-DD`（与 `usage::read_log` 的分片键同口径）。
+///
+/// 东八区等非 UTC 时区必须取本地日期，否则晚上 8 点后的一轮会被记到「明天」，
+/// 面板当天看不到。Win32 `GetLocalTime` 的取法与 `cron::local_offset_minutes` 一致。
+#[cfg(windows)]
+fn local_today() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeParts {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(out: *mut SystemTimeParts);
+    }
+    let mut now = SystemTimeParts::default();
+    unsafe {
+        GetLocalTime(&mut now);
+    }
+    format!("{:04}-{:02}-{:02}", now.year, now.month, now.day)
+}
+
+#[cfg(not(windows))]
+fn local_today() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    // Howard Hinnant 的 civil_from_days。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// 从 `usage` 对象里按候选键名取计数（缺键 / 非数字都当没有）。
+fn usage_count(usage: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        let value = usage.get(*key)?;
+        value
+            .as_u64()
+            .or_else(|| value.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
+    })
+}
+
+/// 嵌套用量明细（OpenAI 的 `prompt_tokens_details.cached_tokens` /
+/// `completion_tokens_details.reasoning_tokens`）。
+fn usage_count_nested(usage: &Value, group: &str, key: &str) -> Option<u64> {
+    usage.get(group)?.get(key)?.as_u64()
+}
+
+/// 当前激活模型的模型名（`ai.json` → `savedModels[activeModelId].model`）。
+fn active_model_name(root: &Path) -> String {
+    let snapshot = agent::models_snapshot(root);
+    let active_id = snapshot
+        .get("activeModelId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let from_list = snapshot
+        .get("savedModels")
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|model| {
+                    model.get("id").and_then(Value::as_str).unwrap_or("") == active_id
+                })
+                .and_then(|model| model.get("model").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if !from_list.trim().is_empty() {
+        return from_list;
+    }
+    snapshot
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Batch 2 / 用量：把一帧 `result` 折成 `usage::UsageRecord` 的 JSON 形状。
+///
+/// 字段名必须与 `lunac_core::usage::UsageRecord`（`rename_all = "camelCase"`）
+/// 逐字一致：`ts` / `model` / `sessionId` / `source` / `input` / `output` /
+/// `cacheRead` / `cacheCreate` / `requests[{in,read,create,out}]`。
+///
+/// 三种 `usage` 口径都要认：
+/// - Anthropic：`input_tokens` **不含**缓存（`cache_read_input_tokens` /
+///   `cache_creation_input_tokens` 单列）；
+/// - OpenAI：`prompt_tokens` **含**缓存（要从 `prompt_tokens_details.cached_tokens`
+///   里减出来），输出走 `completion_tokens`；
+/// - 一切都没有：返回 `None`，压根不写账本行。
+fn usage_record_from_result(root: &Path, slot: &str, value: &Value) -> Option<Value> {
+    let usage = value.get("usage")?;
+    if !usage.is_object() {
+        return None;
+    }
+    let cache_read = usage_count(
+        usage,
+        &[
+            "cache_read_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_tokens",
+            "cacheRead",
+        ],
+    )
+    .or_else(|| usage_count_nested(usage, "prompt_tokens_details", "cached_tokens"))
+    .or_else(|| usage_count_nested(usage, "input_tokens_details", "cached_tokens"))
+    .unwrap_or(0);
+    let cache_create = usage_count(
+        usage,
+        &[
+            "cache_creation_input_tokens",
+            "cacheCreationInputTokens",
+            "cache_write_tokens",
+            "cacheCreate",
+        ],
+    )
+    .unwrap_or(0);
+    let explicit_input = usage_count(usage, &["input_tokens", "inputTokens"]);
+    let prompt = usage_count(usage, &["prompt_tokens", "promptTokens"]);
+    // Anthropic 的 `input_tokens` 已经是「未命中缓存的输入」；OpenAI 的
+    // `prompt_tokens` 把缓存命中的也算在内，必须减掉，否则输入与缓存会双计。
+    let input = match (explicit_input, prompt) {
+        (Some(value), _) => value,
+        (None, Some(value)) => value.saturating_sub(cache_read + cache_create),
+        (None, None) => 0,
+    };
+    let reasoning = usage_count(usage, &["reasoning_tokens", "reasoningTokens"])
+        .or_else(|| usage_count_nested(usage, "completion_tokens_details", "reasoning_tokens"))
+        .unwrap_or(0);
+    let output = usage_count(
+        usage,
+        &[
+            "output_tokens",
+            "outputTokens",
+            "completion_tokens",
+            "completionTokens",
+        ],
+    )
+    .unwrap_or_else(|| reasoning);
+    if input + output + cache_read + cache_create == 0 {
+        return None;
+    }
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|message| message.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| active_model_name(root));
+    let session_id = value
+        .get("session_id")
+        .or_else(|| value.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| bound_session_id(slot))
+        .unwrap_or_default();
+    let source = if slot == agent::SLOT_PET { "pet" } else { "" };
+    Some(json!({
+        "ts": now_millis(),
+        "model": model,
+        "sessionId": session_id,
+        "source": source,
+        "input": input,
+        "output": output,
+        "cacheRead": cache_read,
+        "cacheCreate": cache_create,
+        "requests": [{ "in": input, "read": cache_read, "create": cache_create, "out": output }],
+    }))
+}
+
+/// 把一帧 `result` 的用量追加进当日账本（`usage-<YYYY-MM-DD>.jsonl`）。
+fn record_turn_usage(root: &Path, slot: &str, value: &Value) {
+    let Some(record) = usage_record_from_result(root, slot, value) else {
+        return;
+    };
+    if let Err(error) = lunac_core::usage::append(root, &local_today(), &record) {
+        eprintln!("[lunac-daemon] usage append failed ({slot}): {error}");
+    }
 }
 
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
@@ -1724,6 +1938,86 @@ mod tests {
             "message": { "role": "user", "content": prompt },
         })
         .to_string()
+    }
+
+    /// Batch 2 / 用量：一帧带 `usage` 的 `result` 必须落进当日账本，且
+    /// `usage::read_range` 能读出非零请求数、命中率与输出 token。
+    #[test]
+    fn result_frame_appends_usage_record_readable_by_read_range() {
+        let root = temp_root("usage-result");
+        let before = lunac_core::usage::read_range(&root, &[local_today()], 480);
+        assert!(before.is_empty(), "空目录应当没有用量");
+
+        observe_agent_event(
+            &root,
+            "main",
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "session_id": "usage-session",
+                "usage": {
+                    "input_tokens": 400,
+                    "output_tokens": 250,
+                    "reasoning_tokens": 128,
+                    "cache_read_input_tokens": 600,
+                    "cache_creation_input_tokens": 50,
+                },
+            })
+            .to_string(),
+        );
+
+        let today = local_today();
+        let days = lunac_core::usage::read_range(&root, &[today.clone()], 480);
+        assert_eq!(days.len(), 1, "当日账本应当有一行: {days:?}");
+        let day = &days[0];
+        assert_eq!(day.date, today);
+        assert_eq!(day.turns, 1);
+        assert_eq!(day.requests, 1, "一帧 result 记一次请求");
+        assert_eq!(day.input, 400);
+        assert_eq!(day.output, 250);
+        assert_eq!(day.cache_read, 600);
+        assert_eq!(day.cache_create, 50);
+
+        // 命中率 = 命中 / (未命中 + 命中 + 写缓存) = 600 / 1050 ≈ 57%。
+        let total_input = day.input + day.cache_read + day.cache_create;
+        assert!(total_input > 0);
+        let hit_percent = day.cache_read * 100 / total_input;
+        assert_eq!(hit_percent, 57, "缓存命中率应当非零可算");
+        assert_eq!(day.models.len(), 1);
+        assert_eq!(day.models[0].model, "", "未配置模型时模型名留空");
+        assert_eq!(day.models[0].output, 250);
+
+        // OpenAI 口径：`prompt_tokens` 含缓存，必须减掉避免双计。
+        observe_agent_event(
+            &root,
+            "main",
+            &json!({
+                "type": "result",
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 30,
+                    "prompt_tokens_details": { "cached_tokens": 800 },
+                },
+            })
+            .to_string(),
+        );
+        let days = lunac_core::usage::read_range(&root, &[today.clone()], 480);
+        let day = &days[0];
+        assert_eq!(day.turns, 2);
+        assert_eq!(day.input, 400 + 200, "prompt_tokens 要减去缓存命中部分");
+        assert_eq!(day.cache_read, 600 + 800);
+        assert_eq!(day.output, 250 + 30);
+
+        // 没带 usage 的 result 不该多记一行。
+        observe_agent_event(
+            &root,
+            "main",
+            r#"{"type":"result","subtype":"success"}"#,
+        );
+        let days = lunac_core::usage::read_range(&root, &[today.clone()], 480);
+        assert_eq!(days[0].turns, 2, "无 usage 帧不记账");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn listed(root: &Path) -> Value {

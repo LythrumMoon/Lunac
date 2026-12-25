@@ -21,6 +21,7 @@ import {
   rememberComposerCaret,
   serializeInlineEditor,
   thinkingEffortForModel,
+  modelRowEffort,
 } from "../src/renderer/windows/chat/ChatInputCard";
 
 afterEach(() => {
@@ -199,6 +200,71 @@ describe("ChatInputCard", () => {
     expect(onModelEffort).toHaveBeenCalledWith("m2", "off");
     expect(onModelEffort).not.toHaveBeenCalledWith("m1", expect.anything());
     expect(onEffort).not.toHaveBeenCalled();
+  });
+
+  it("keeps thinking effort independent per model (Batch 2)", () => {
+    const onModelEffort = vi.fn();
+    // deepseek 是激活模型、没单独设过 → 回落到全局 medium；deep 未激活且没设过 →
+    // 一个档位都不亮（未覆盖态）。
+    const twoModels = [
+      { id: "deepseek", name: "DeepSeek", thinkingEffort: "" },
+      { id: "deep", name: "Deep", thinkingEffort: "" },
+    ];
+    const { unmount } = render(
+      <ChatInputCard
+        value="hello"
+        onChange={() => undefined}
+        models={twoModels}
+        activeModelId="deepseek"
+        thinkingEffort="medium"
+        onModelThinkingEffortChange={onModelEffort}
+      />,
+    );
+
+    // 纯函数口径：未激活且未覆盖 → undefined；激活模型才回落到全局。
+    expect(modelRowEffort({ thinkingEffort: "" }, false, "high")).toBeUndefined();
+    expect(modelRowEffort({ thinkingEffort: "" }, true, "high")).toBe("high");
+    expect(modelRowEffort({ thinkingEffort: "low" }, false, "high")).toBe("low");
+
+    fireEvent.click(screen.getByRole("button", { name: /模型 .*思考/ }));
+    const rows = screen.getAllByTestId("composer-model-row");
+    expect(rows).toHaveLength(2);
+    // 第一行（激活）回落全局 medium → 「中」亮。
+    expect(
+      rows[0].querySelector('.lunac-model-row__segment[aria-pressed="true"]')?.textContent,
+    ).toBe("中");
+    // 第二行未覆盖 → 一个都不亮，不会因为第一行是「中」就一起亮。
+    expect(rows[1].querySelector('.lunac-model-row__segment[aria-pressed="true"]')).toBeNull();
+
+    // 改第二行只通知 deep，绝不动 deepseek。
+    fireEvent.click(rows[1].querySelectorAll(".lunac-model-row__segment")[3] as HTMLElement);
+    expect(onModelEffort).toHaveBeenCalledWith("deep", "high");
+    expect(onModelEffort).not.toHaveBeenCalledWith("deepseek", expect.anything());
+    unmount();
+
+    // 现在把 deep 自己的档位设成 high：deepseek 那行必须还是它自己的值。
+    const { unmount: unmount2 } = render(
+      <ChatInputCard
+        value="hello"
+        onChange={() => undefined}
+        models={[
+          { id: "deepseek", name: "DeepSeek", thinkingEffort: "" },
+          { id: "deep", name: "Deep", thinkingEffort: "high" },
+        ]}
+        activeModelId="deepseek"
+        thinkingEffort="medium"
+        onModelThinkingEffortChange={onModelEffort}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /模型 .*思考/ }));
+    const rows2 = screen.getAllByTestId("composer-model-row");
+    expect(
+      rows2[0].querySelector('.lunac-model-row__segment[aria-pressed="true"]')?.textContent,
+    ).toBe("中");
+    expect(
+      rows2[1].querySelector('.lunac-model-row__segment[aria-pressed="true"]')?.textContent,
+    ).toBe("高");
+    unmount2();
   });
 
   it("keeps the toolbar on one row and never clips the send button", () => {
@@ -648,13 +714,69 @@ describe("ChatInputCard", () => {
       const left = screen.getByTestId("composer-usage-left");
       const middle = screen.getByTestId("composer-usage-middle");
       const right = screen.getByTestId("composer-usage-right");
-      expect(left.getAttribute("data-percent")).toBe("25");
+      // Batch 2 / UI-1：左侧槽位是缓存命中率比例，没有 usageDetails 时为 0，
+      // 不再拿 `turnTotal / usageLimit`（25%）当进度。
+      expect(left.getAttribute("data-percent")).toBe("0");
       expect(right.getAttribute("data-percent")).toBe("60");
       // The middle 30% is intentionally an empty spacer.
       expect(middle.textContent).toBe("");
       expect(left.className).toContain("slot--left");
       expect(middle.className).toContain("slot--middle");
       expect(right.className).toContain("slot--right");
+    });
+
+    it("drives the left bar from cacheHitRatio, not turnTotal / usageLimit (Batch 2)", () => {
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          // turnTotal = 57.5k、limit = 1M → 旧口径只有 6%。新口径是命中率 81%。
+          tokenUsage={{ used: 57_500, limit: 1_000_000 }}
+          contextUsage={{ used: 60_000, limit: 1_000_000 }}
+          usageDetails={{
+            inputTokens: 11_000,
+            outputTokens: 8_500,
+            reasoningTokens: 2_000,
+            cacheReadTokens: 46_500,
+            cacheHitRatio: 0.809,
+          }}
+        />,
+      );
+      const left = screen.getByTestId("composer-usage-left");
+      expect(left.getAttribute("data-percent")).toBe("81");
+      const fill = left.querySelector(".lunac-input-card__usage-fill") as HTMLElement;
+      expect(fill.style.width).toBe("81%");
+      const track = left.querySelector('[role="progressbar"]') as HTMLElement;
+      expect(track.getAttribute("aria-valuenow")).toBe("81");
+      // 右侧上下文条仍按自己的口径算（60k / 1M = 6%）。
+      expect(
+        screen.getByTestId("composer-usage-right").getAttribute("data-percent"),
+      ).toBe("6");
+    });
+
+    it("clamps an out-of-range cacheHitRatio and treats a missing one as zero", () => {
+      const { unmount } = render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          usageDetails={{ cacheHitRatio: 1.42 }}
+        />,
+      );
+      expect(
+        screen.getByTestId("composer-usage-left").getAttribute("data-percent"),
+      ).toBe("100");
+      unmount();
+
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          usageDetails={{ inputTokens: 1_000, outputTokens: 100 }}
+        />,
+      );
+      expect(
+        screen.getByTestId("composer-usage-left").getAttribute("data-percent"),
+      ).toBe("0");
     });
 
     it("reveals the left usage capsule and its usage popover", () => {

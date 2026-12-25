@@ -339,6 +339,42 @@ mod tests {
         assert_eq!(normalize_model_endpoint(base)["url"], json!("https://api.x.com/v1"));
     }
 
+    /// Batch 2：标题总结走 `complete_text`；Anthropic 模型（provider 含
+    /// anthropic / claude，或 url 含 anthropic）必须被认成 `/v1/messages` 协议，
+    /// 否则会去 POST `/chat/completions` 吃 404。
+    #[test]
+    fn recognizes_anthropic_models_for_title_summary() {
+        let anthropic = normalize_model_endpoint(json!({
+            "url": "https://api.anthropic.com/v1/messages",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+        }));
+        assert_eq!(
+            anthropic["url"],
+            json!("https://api.anthropic.com/v1"),
+            "端点后缀要剥回 base"
+        );
+        assert!(lunac_core::model_probe::is_anthropic_protocol(&anthropic));
+
+        // 只靠 url 含 anthropic 也能判出来。
+        assert!(lunac_core::model_probe::is_anthropic_protocol(&json!({
+            "url": "https://api.anthropic.com/v1",
+            "model": "m",
+        })));
+        // provider 写 friend 名 claude 也算。
+        assert!(lunac_core::model_probe::is_anthropic_protocol(&json!({
+            "url": "https://gateway.x.test/v1",
+            "provider": "Claude",
+            "model": "m",
+        })));
+        // OpenAI 兼容厂商不能被误判。
+        assert!(!lunac_core::model_probe::is_anthropic_protocol(&json!({
+            "url": "https://api.deepseek.com/v1",
+            "provider": "deepseek",
+            "model": "deepseek-v4.1-flash",
+        })));
+    }
+
     #[test]
     fn keeps_colons_that_are_not_a_title_prefix() {
         // 冒号前的不是「标题 / title」这类标签 ⇒ 整行保留，不能砍掉前半句。
