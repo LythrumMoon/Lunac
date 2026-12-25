@@ -216,6 +216,10 @@ mod tools_schema_bridge;
 mod tools_repomap;
 mod tools_cron;
 mod tools_tasks;
+// Batch 8（从 `tools.rs` 纯机械拆出，零行为变更）：Read ＋ 会话级重复读缓存 / 读后乐观锁账本
+// ＋ M2 代码符号工具（`tools_read`）、Write / Edit / NotebookEdit ＋ 按路径分片写锁（`tools_edit`）。
+mod tools_read;
+mod tools_edit;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
