@@ -872,6 +872,138 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
         }
     }
 
+    // (i) G4-1 monolith-growth（非阻塞提醒）：防巨石化 —— 新建源码文件 > 800 行，或
+    //     历史巨石（原 > 1,500 行）单回合净增 > 80 行，都提示把新增逻辑抽成子模块。
+    //     git 不可用（无 `.git` 的临时目录）时整条短路，绝不误报。
+    warnings.extend(audit_monolith_growth(&files, cwd));
+
+    warnings
+}
+
+// ── ⑤ G4-1：防巨石化门禁（Monolith Growth Gate）────────────────────
+
+/// 新建源码文件的硬上限：超过就是一块新巨石，必须按子职责拆文件。
+const NEW_FILE_MAX_LINES: usize = 800;
+/// 历史巨石阈值：原文件已超过它，本回合只许「只减不增」。
+const LEGACY_MONOLITH_LINES: usize = 1500;
+/// 历史巨石单回合允许的净增行数（5–15 行胶水接入绰绰有余）。
+const LEGACY_MONOLITH_MAX_DELTA: usize = 80;
+
+/// 参与「防巨石化」统计的源码后缀（`.json` / `.md` / `.ps1` 不算）。
+fn is_monolith_tracked_src(rel: &str) -> bool {
+    [".rs", ".ts", ".tsx", ".js", ".jsx", ".css"]
+        .iter()
+        .any(|ext| rel.ends_with(ext))
+}
+
+/// 纯测试文件（`tests/` 目录、`.test.` / `.spec.` 后缀）：不计入巨石账。
+fn is_monolith_test_file(rel: &str) -> bool {
+    let rel = rel.replace('\\', "/");
+    rel.contains("/tests/")
+        || rel.starts_with("tests/")
+        || rel.contains(".test.")
+        || rel.contains(".spec.")
+}
+
+/// 非测试源码行数：`.rs` 只数 `#[cfg(test)]` 之前的产品代码，其它后缀数全部行。
+///
+/// 单测动辄上千行，算进巨石账只会让这条门禁立刻变成噪音。
+pub fn non_test_line_count(rel: &str, text: &str) -> usize {
+    let total = text.lines().count();
+    if !rel.ends_with(".rs") {
+        return total;
+    }
+    match text
+        .lines()
+        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
+    {
+        Some(i) => i,
+        None => total,
+    }
+}
+
+/// 纯函数版防巨石化判定（不读盘、不碰 git，单测可直接覆盖）。
+///
+/// `old_lines` = 改动前的非测试行数（`None` = 新建文件）。命中任一条件即返回
+/// `monolith-growth` 警告：
+///   1. 新建文件 > `NEW_FILE_MAX_LINES`（800 行）；
+///   2. 历史巨石（原 > 1,500 行）本回合净增 > `LEGACY_MONOLITH_MAX_DELTA`（80 行）。
+pub fn check_monolith_growth(
+    rel: &str,
+    old_lines: Option<usize>,
+    new_lines: usize,
+) -> Option<ClosureWarning> {
+    if is_monolith_test_file(rel) || !is_monolith_tracked_src(rel) {
+        return None;
+    }
+    match old_lines {
+        None => {
+            if new_lines > NEW_FILE_MAX_LINES {
+                return Some(ClosureWarning {
+                    category: "monolith-growth",
+                    file: rel.to_string(),
+                    message: format!(
+                        "新建源码文件 {new_lines} 行（硬上限 {NEW_FILE_MAX_LINES} 行，默认 ≤ 600 行）：请按子职责拆成多个小文件，别让新文件一开始就是巨石"
+                    ),
+                });
+            }
+            None
+        }
+        Some(old) => {
+            if old > LEGACY_MONOLITH_LINES && new_lines > old + LEGACY_MONOLITH_MAX_DELTA {
+                return Some(ClosureWarning {
+                    category: "monolith-growth",
+                    file: rel.to_string(),
+                    message: format!(
+                        "历史巨石 {old} → {new_lines} 行（净增 {} 行，原文件已超 {LEGACY_MONOLITH_LINES} 行）：新增逻辑请抽成独立子模块，原文件只留 5–15 行胶水接入",
+                        new_lines - old
+                    ),
+                });
+            }
+            None
+        }
+    }
+}
+
+/// 取 `git show HEAD:<rel>` 的旧内容（`Ok(None)` = HEAD 里没有这个路径 ⇒ 新建）。
+/// `Err(())` = git 不可用（无 `.git` / 没有 HEAD 提交），调用方整条短路。
+fn git_head_content(rel: &str, cwd: &Path) -> Result<Option<String>, ()> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .arg("show")
+        .arg(format!("HEAD:{rel}"))
+        .output()
+        .map_err(|_| ())?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).to_string()));
+    }
+    let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    if err.contains("exists on disk, but not in") || err.contains("does not exist in") {
+        return Ok(None);
+    }
+    Err(())
+}
+
+/// G4-1：对本回合改动的源码文件跑一次防巨石化门禁。
+///
+/// 旧行数来自 `git show HEAD:<rel>`；git 不可用就直接返回空（纯临时目录单测不误报）。
+fn audit_monolith_growth(files: &[(String, String)], cwd: &Path) -> Vec<ClosureWarning> {
+    let mut warnings = Vec::new();
+    for (rel, text) in files {
+        if is_monolith_test_file(rel) || !is_monolith_tracked_src(rel) {
+            continue;
+        }
+        let old_lines = match git_head_content(rel, cwd) {
+            Ok(Some(old_text)) => Some(non_test_line_count(rel, &old_text)),
+            Ok(None) => None,
+            Err(()) => return warnings,
+        };
+        let new_lines = non_test_line_count(rel, text);
+        if let Some(w) = check_monolith_growth(rel, old_lines, new_lines) {
+            warnings.push(w);
+        }
+    }
     warnings
 }
 
@@ -1821,5 +1953,64 @@ mod tests {
         for needle in ["①", "②", "③", "④", "调用链", "不变量", "边界文件", "验证命令"] {
             assert!(nudge.contains(needle), "契约模板必须含 `{needle}`：{nudge}");
         }
+    }
+
+    // ── G4-1：防巨石化 monolith-growth ──
+
+    fn numbered_lines(n: usize) -> String {
+        (0..n).map(|i| format!("const v{i} = {i};\n")).collect()
+    }
+
+    #[test]
+    fn monolith_growth_flags_new_file_over_800_lines() {
+        let text = numbered_lines(850);
+        let rel = "app-electron/src/renderer/new-panel.ts";
+        let lines = non_test_line_count(rel, &text);
+        assert_eq!(lines, 850);
+        let w = check_monolith_growth(rel, None, lines)
+            .expect("新建 850 行 .ts 必须触发 monolith-growth");
+        assert_eq!(w.category, "monolith-growth");
+        assert!(w.message.contains("800"), "{}", w.message);
+    }
+
+    #[test]
+    fn monolith_growth_allows_new_file_within_800_lines() {
+        assert!(check_monolith_growth("app-electron/src/renderer/small.tsx", None, 500).is_none());
+        assert!(check_monolith_growth("core-agent/src/small.rs", None, 800).is_none());
+    }
+
+    #[test]
+    fn monolith_growth_flags_legacy_monolith_growing_more_than_80_lines() {
+        let w = check_monolith_growth(
+            "app-electron/src/renderer/WindowRouter.tsx",
+            Some(2000),
+            2100,
+        )
+        .expect("2,000 行巨石净增 100 行必须触发 monolith-growth");
+        assert_eq!(w.category, "monolith-growth");
+        assert!(
+            w.message.contains("2000") && w.message.contains("2100"),
+            "{}",
+            w.message
+        );
+    }
+
+    #[test]
+    fn monolith_growth_allows_glue_only_growth_on_legacy_monolith() {
+        assert!(check_monolith_growth("core-agent/src/lib.rs", Some(2000), 2030).is_none());
+        assert!(check_monolith_growth("core-agent/src/tools.rs", Some(2000), 2080).is_none());
+    }
+
+    #[test]
+    fn monolith_growth_skips_test_files_and_rust_test_modules() {
+        assert!(check_monolith_growth("app-electron/tests/foo.test.tsx", None, 1200).is_none());
+        assert!(check_monolith_growth("core-agent/tests/foo.spec.ts", Some(2000), 2600).is_none());
+        let mut rs = numbered_lines(400);
+        rs.push_str("#[cfg(test)]\nmod tests {\n");
+        rs.push_str(&numbered_lines(1200));
+        rs.push_str("}\n");
+        let n = non_test_line_count("core-agent/src/lib.rs", &rs);
+        assert_eq!(n, 400, "`#[cfg(test)]` 之后的行不得计入巨石账");
+        assert!(check_monolith_growth("core-agent/src/lib.rs", None, n).is_none());
     }
 }
