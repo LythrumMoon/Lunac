@@ -200,6 +200,10 @@ mod subagent_session;
 mod tools;
 // R4 预检 / 权限策略解析 / 命令与路径裁决（Batch 2 从 `tools.rs` 独立拆出，单一真相源）。
 mod tools_r4;
+// Batch 5（从 `tools.rs` 纯机械拆出，零行为变更）：WebSearch / SemanticSearch 与
+// 商业搜索主源（`tools_web`）、无 key 兜底抓取链 Bing RSS / Bing HTML / 百度（`tools_web_scrape`）。
+mod tools_web;
+mod tools_web_scrape;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
