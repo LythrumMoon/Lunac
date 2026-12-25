@@ -1391,13 +1391,15 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  box-sizing: border-box;
   width: 100%;
+  max-width: none;
   margin: 0;
   padding: 10px 14px 10px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 10px;
   background: var(--lunac-surface-raised);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 10px 26px rgba(var(--lunac-black-rgb), 0.45);
   overflow-y: auto;
 }
 
@@ -1406,26 +1408,37 @@
 .lunac-chat-window__advisory-modal {
   position: absolute;
   inset: 0;
+  box-sizing: border-box;
   z-index: 60;
   display: flex;
   align-items: flex-start;
   justify-content: stretch;
-  padding: 8px 12px 24px;
+  width: 100%;
+  max-width: none;
+  padding: 8px 0 24px;
 }
 
 .lunac-chat-window__advisory-modal .lunac-advisory-questionnaire {
   position: relative;
   z-index: 1;
+  width: 100%;
+  max-width: none;
   margin: 0;
 }
 
+/* 宽窗下也不在右侧露出多余的微型黑底层：scrim 铺满、无外边距、无圆角。 */
 .lunac-chat-window__advisory-scrim {
   position: absolute;
   inset: 0;
+  box-sizing: border-box;
   z-index: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   padding: 0;
   border: 0;
-  background: rgba(0, 0, 0, 0.4);
+  border-radius: 0;
+  background: rgba(var(--lunac-black-rgb), 0.4);
   cursor: default;
 }
 

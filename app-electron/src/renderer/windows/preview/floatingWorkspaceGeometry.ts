@@ -7,15 +7,20 @@
  */
 
 /** localStorage key for the button's relative position `{ rx, ry }`. */
-export const FLOATING_TREE_POS_KEY = "lunac.preview.floatingTreePos";
+export const FLOATING_TREE_POS_KEY = "lunac.preview.floatingTreePos.v2";
 /** Edge of the square floating button, in px. */
-export const FAB_SIZE = 36;
+export const FAB_SIZE = 38;
 /** Minimum gap kept between a floating box and the container edges. */
 export const FLOAT_MARGIN = 14;
+/**
+ * Top lane the button keeps clear of by default, so it starts below the path
+ * bar (top-right of the content area) instead of covering it.
+ */
+export const FLOAT_TOP_OFFSET = 44;
 /** Drawer width, in px. */
-export const DRAWER_WIDTH = 320;
-/** Cap on the drawer's own height, in px (`min(65%, 520px)`). */
-export const DRAWER_MAX_HEIGHT = 520;
+export const DRAWER_WIDTH = 360;
+/** Cap on the drawer's own height, in px (`min(72%, 580px)`). */
+export const DRAWER_MAX_HEIGHT = 580;
 /** Pointer travel (px) above which a press counts as a drag, not a click. */
 export const DRAG_CLICK_THRESHOLD = 4;
 
@@ -159,11 +164,13 @@ export function writeStoredRatio(pos: FloatingPoint, container: FloatingSize): v
     return;
   }
   try {
+    const travelX = Math.max(1, container.width - FAB_SIZE - FLOAT_MARGIN * 2);
+    const travelY = Math.max(1, container.height - FAB_SIZE - FLOAT_MARGIN - FLOAT_TOP_OFFSET);
     window.localStorage.setItem(
       FLOATING_TREE_POS_KEY,
       JSON.stringify({
-        rx: pos.x / Math.max(1, container.width - FAB_SIZE),
-        ry: pos.y / Math.max(1, container.height - FAB_SIZE),
+        rx: Math.min(1, Math.max(0, (pos.x - FLOAT_MARGIN) / travelX)),
+        ry: Math.min(1, Math.max(0, (pos.y - FLOAT_TOP_OFFSET) / travelY)),
       }),
     );
   } catch {
@@ -177,14 +184,25 @@ export function fabPosFromRatio(
   container: FloatingSize,
 ): FloatingPoint {
   const maxX = Math.max(FLOAT_MARGIN, container.width - FAB_SIZE - FLOAT_MARGIN);
-  const maxY = Math.max(FLOAT_MARGIN, container.height - FAB_SIZE - FLOAT_MARGIN);
-  const raw = ratio
-    ? { x: ratio.rx * maxX, y: ratio.ry * maxY }
-    : { x: Math.min(FLOAT_MARGIN, maxX), y: Math.min(FLOAT_MARGIN, maxY) };
-  return clampFloatingPos(raw, { width: FAB_SIZE, height: FAB_SIZE }, container, FLOAT_MARGIN);
+  const maxY = Math.max(FLOAT_TOP_OFFSET, container.height - FAB_SIZE - FLOAT_MARGIN);
+  // Default (no stored ratio): top-right of the content area, below the path
+  // bar — never over the top menu / tab strip.
+  const stored = ratio
+    ? {
+        x: FLOAT_MARGIN + ratio.rx * Math.max(0, maxX - FLOAT_MARGIN),
+        y: FLOAT_TOP_OFFSET + ratio.ry * Math.max(0, maxY - FLOAT_TOP_OFFSET),
+      }
+    : { x: maxX, y: FLOAT_TOP_OFFSET };
+  const clamped = clampFloatingPos(
+    stored,
+    { width: FAB_SIZE, height: FAB_SIZE },
+    container,
+    FLOAT_MARGIN,
+  );
+  return { x: clamped.x, y: Math.min(maxY, Math.max(FLOAT_TOP_OFFSET, clamped.y)) };
 }
 
-/** Drawer size for a container: 320px wide, at most `min(65%, 520px)` tall. */
+/** Drawer size for a container: 360px wide, at most `min(72%, 580px)` tall. */
 export function drawerSizeFor(container: FloatingSize, margin: number = FLOAT_MARGIN): FloatingSize {
   return {
     width: Math.max(0, Math.min(DRAWER_WIDTH, container.width - margin * 2)),
@@ -192,7 +210,7 @@ export function drawerSizeFor(container: FloatingSize, margin: number = FLOAT_MA
       0,
       Math.min(
         DRAWER_MAX_HEIGHT,
-        container.height * 0.65,
+        container.height * 0.72,
         Math.max(0, container.height - margin * 2),
       ),
     ),

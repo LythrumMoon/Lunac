@@ -214,7 +214,7 @@ describe("ChatWindow assembly", () => {
     ).toBe("false");
   });
 
-  it("drags the preview resizer, remembers the ratio and never touches the window width", () => {
+  it("drags the preview resizer, remembers the ratio and never touches the window width", async () => {
     const setBounds = vi.fn();
     (window as unknown as { lunac?: Record<string, unknown> }).lunac = { setBounds };
     window.localStorage.removeItem("lunac.chat.previewSplitRatio");
@@ -234,18 +234,73 @@ describe("ChatWindow assembly", () => {
       }) as DOMRect;
 
     const resizer = screen.getByTestId("chat-preview-resizer");
+    const preview = screen.getByTestId("chat-preview");
     expect(resizer.getAttribute("data-dragging")).toBe("false");
     fireEvent.mouseDown(resizer);
     expect(resizer.getAttribute("data-dragging")).toBe("true");
     fireEvent.mouseMove(window, { clientX: 400 });
-    // 预览宽 600 / 总宽 1000 => 60%
-    expect(resizer.getAttribute("aria-valuenow")).toBe("60");
+    // 拖拽中不触发 React 重渲染：比例只经 rAF 写进 CSS 变量。
+    await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    expect(preview.style.getPropertyValue("--lunac-preview-ratio")).toBe("60%");
+    expect(resizer.getAttribute("aria-valuenow")).not.toBe("60");
+
+    // 松手才一次性提交 state + localStorage：预览宽 600 / 总宽 1000 => 60%
     fireEvent.mouseUp(window);
     expect(resizer.getAttribute("data-dragging")).toBe("false");
+    expect(resizer.getAttribute("aria-valuenow")).toBe("60");
     expect(window.localStorage.getItem("lunac.chat.previewSplitRatio")).toBe("60");
     expect(setBounds).not.toHaveBeenCalled();
     cleanup();
     window.localStorage.removeItem("lunac.chat.previewSplitRatio");
+  });
+
+  it("resizes the session sidebar within 180-340px and remembers the width", async () => {
+    window.localStorage.removeItem("lunac.chat.sidebarWidth");
+    const { container } = renderWindow();
+    const slot = container.querySelector<HTMLElement>(".lunac-chat-window__sidebar-slot")!;
+    slot.getBoundingClientRect = () =>
+      ({
+        left: 100,
+        top: 0,
+        right: 400,
+        bottom: 600,
+        width: 300,
+        height: 600,
+        x: 100,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    // 默认 220px，scope 在 180~340px 之间。
+    expect(slot.style.getPropertyValue("--lunac-sidebar-width")).toBe("220px");
+    const resizer = screen.getByTestId("session-sidebar-resizer");
+    expect(resizer.getAttribute("aria-valuenow")).toBe("220");
+
+    fireEvent.mouseDown(resizer);
+    expect(resizer.getAttribute("data-dragging")).toBe("true");
+    // 拖到 100+260 => 260px；拖拽中只写 CSS 变量，不提交 state。
+    fireEvent.mouseMove(window, { clientX: 360 });
+    await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    expect(slot.style.getPropertyValue("--lunac-sidebar-width")).toBe("260px");
+    expect(screen.getByTestId("session-sidebar-resizer").getAttribute("aria-valuenow")).toBe("220");
+
+    fireEvent.mouseUp(window);
+    expect(screen.getByTestId("session-sidebar-resizer").getAttribute("aria-valuenow")).toBe("260");
+    expect(window.localStorage.getItem("lunac.chat.sidebarWidth")).toBe("260");
+
+    // 越界值被夹回 180~340px。
+    fireEvent.mouseDown(screen.getByTestId("session-sidebar-resizer"));
+    fireEvent.mouseMove(window, { clientX: 9999 });
+    fireEvent.mouseUp(window);
+    expect(screen.getByTestId("session-sidebar-resizer").getAttribute("aria-valuenow")).toBe("340");
+
+    fireEvent.mouseDown(screen.getByTestId("session-sidebar-resizer"));
+    fireEvent.mouseMove(window, { clientX: 0 });
+    fireEvent.mouseUp(window);
+    expect(screen.getByTestId("session-sidebar-resizer").getAttribute("aria-valuenow")).toBe("180");
+
+    cleanup();
+    window.localStorage.removeItem("lunac.chat.sidebarWidth");
   });
 });
 

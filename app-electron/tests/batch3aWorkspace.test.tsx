@@ -337,6 +337,70 @@ describe("Batch 3A preview tree resize and flat project view", () => {
     fireEvent.click(treeScope.getByRole("button", { name: /main\.ts/ }));
     expect(onOpenFile).toHaveBeenCalledWith("D:/work/lunac/src/main.ts");
   });
+
+  it("never shows a blank folder: loading, failure-retry and truly-empty states", async () => {
+    let failAssets = true;
+    const loadDirectory = vi.fn(async (path: string) => {
+      if (path === "D:/work/lunac") {
+        return [
+          { name: "src", path: "D:/work/lunac/src", isDir: true },
+          { name: "assets", path: "D:/work/lunac/assets", isDir: true },
+        ];
+      }
+      if (path === "D:/work/lunac/assets") {
+        if (failAssets) {
+          throw new Error("EPERM");
+        }
+        return [];
+      }
+      return [];
+    });
+    render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot="D:/work/lunac"
+        loadDirectory={loadDirectory}
+        storageKey={null}
+        defaultSidebarVisible
+      />,
+    );
+    fireEvent.click(screen.getByTestId("floating-tree-pill"));
+    fireEvent.click(screen.getByRole("option", { name: /项目（全部文件）/ }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
+    const treeScope = within(tree);
+
+    // 真·空文件夹：显示「空文件夹」，不是一片空白。
+    fireEvent.click(treeScope.getByRole("button", { name: /src/ }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(treeScope.getByText("空文件夹")).toBeTruthy();
+
+    // 读取失败：显示可重试按钮，而不是伪装成空文件夹。
+    fireEvent.click(treeScope.getByRole("button", { name: /assets/ }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const retry = treeScope.getByTestId("workspace-folder-retry");
+    expect(retry.textContent).toBe("读取失败，点击重试");
+    expect(treeScope.queryByText("空文件夹")).toBeTruthy(); // 仍只有 src 那一处
+
+    // 点击重试即重新读盘，成功后落到「空文件夹」。
+    failAssets = false;
+    fireEvent.click(retry);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(treeScope.queryByTestId("workspace-folder-retry")).toBeNull();
+    expect(treeScope.getAllByText("空文件夹")).toHaveLength(2);
+  });
 });
 
 describe("Batch 3A multi-terminal and Computer Use panel", () => {
@@ -345,7 +409,7 @@ describe("Batch 3A multi-terminal and Computer Use panel", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label"))).toEqual([
       "工作区",
     ]);
-    fireEvent.click(pickPreviewAction("终端"));
+    fireEvent.click(pickPreviewAction("终端", "面板"));
     expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label"))).toEqual([
       "工作区",
       "终端 1",

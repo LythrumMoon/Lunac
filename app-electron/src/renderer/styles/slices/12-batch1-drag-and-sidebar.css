@@ -1,0 +1,114 @@
+/* ------------------------------------------------------------------ */
+/* Batch 1 前端精修：拖拽零卡顿 + 会话栏调宽 + 树/编辑器小修补          */
+/*                                                                     */
+/* 从 05-chat-window-preview.css（历史巨石）抽出的独立分片，由 tokens   */
+/* 末尾统一引入：选择器特异性更高，且引入顺序靠后，可以安全地覆盖       */
+/* 05 里的基础规则。                                                   */
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* 1. 分界线拖拽：零过渡、零命中测试                                    */
+/*    Monaco / iframe 不会抢事件，也不会每帧触发重排。                  */
+/* ------------------------------------------------------------------ */
+.lunac-chat-window__split[data-dragging="true"],
+.lunac-chat-window__split[data-dragging="true"] * {
+  transition: none !important;
+}
+
+.lunac-chat-window__split[data-dragging="true"] .lunac-chat-window__main,
+.lunac-chat-window__split[data-dragging="true"] .lunac-chat-window__main *,
+.lunac-chat-window[data-preview-dragging="true"] .lunac-chat-window__preview,
+.lunac-chat-window[data-preview-dragging="true"] .lunac-chat-window__preview * {
+  pointer-events: none;
+}
+
+/* 拖拽期间整个会话窗口零过渡（分界线 + 侧栏共用）。 */
+.lunac-chat-window[data-preview-dragging="true"],
+.lunac-chat-window[data-preview-dragging="true"] * {
+  transition: none !important;
+}
+
+/* 拖拽中整个文档也不选字、光标全程 col-resize。 */
+body:has(.lunac-chat-window__resizer[data-dragging="true"]),
+body:has(.lunac-chat-window__sidebar-resizer[data-dragging="true"]) {
+  cursor: col-resize;
+  user-select: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. 会话栏调宽：180～340px，默认 220px                                */
+/* ------------------------------------------------------------------ */
+.lunac-chat-window__sidebar-slot {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  width: var(--lunac-sidebar-width, 220px);
+  min-width: 0;
+  min-height: 0;
+}
+
+.lunac-chat-window__sidebar-slot > .lunac-session-rail {
+  flex: 1 1 auto;
+  width: 100%;
+}
+
+.lunac-chat-window__sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  z-index: 4;
+  width: 6px;
+  background: transparent;
+  cursor: col-resize;
+}
+
+.lunac-chat-window__sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+
+.lunac-chat-window__sidebar-resizer:hover::after,
+.lunac-chat-window__sidebar-resizer:focus-visible::after,
+.lunac-chat-window__sidebar-resizer[data-dragging="true"]::after {
+  background: rgba(var(--lunac-accent-rgb), 0.55);
+}
+
+.lunac-chat-window__sidebar-resizer:focus-visible {
+  outline: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. 文件树目录展开后的三种占位：                                     */
+/*    正在读取 / 读取失败可重试 / 空文件夹。                            */
+/* ------------------------------------------------------------------ */
+.lunac-workspace-tree__empty.lunac-workspace-tree__retry {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-accent);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-workspace-tree__empty.lunac-workspace-tree__retry:hover {
+  text-decoration: underline;
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. 预览顶部只保留唯一一条 34px 路径栏：                             */
+/*    `hidden` 必须压过 `.lunac-monaco-file__head { display: flex }`，  */
+/*    否则 `showHeader={false}` 的头仍会渲染出第二行灰色路径。          */
+/* ------------------------------------------------------------------ */
+.lunac-monaco-file__head[hidden] {
+  display: none;
+}

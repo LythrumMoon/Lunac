@@ -13,6 +13,7 @@
 @import "./slices/11-primitives.css";
 @import "./floating-workspace-drawer.css";
 @import "./preview-unified-editor.css";
+@import "./slices/12-batch1-drag-and-sidebar.css";
 
 ::-webkit-scrollbar {
   width: 4px;

@@ -184,7 +184,7 @@ describe("ChatWindow preview pull tab", () => {
     expect(container.querySelector(".lunac-session-rail")).toBe(sidebar);
   });
 
-  it("auto-hides and disables the sidebar toggle while preview is open", () => {
+  it("keeps the sidebar toggle independent from the preview pane", () => {
     const { container } = renderWindow();
     const toggle = screen.getByRole("button", { name: "隐藏会话栏" });
     expect((toggle as HTMLButtonElement).disabled).toBe(false);
@@ -192,11 +192,18 @@ describe("ChatWindow preview pull tab", () => {
       container.querySelector(".lunac-session-rail")?.getAttribute("data-hidden"),
     ).toBe("false");
 
+    // 打开预览不再自动收起 / 禁用会话栏：两者完全独立开关。
     fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-    const disabled = screen.getByRole("button", { name: "显示会话栏" });
-    expect((disabled as HTMLButtonElement).disabled).toBe(true);
-    expect(disabled.getAttribute("data-disabled")).toBe("true");
-    // Still mounted, only visually hidden: the chat scroll/session state survives.
+    const still = screen.getByRole("button", { name: "隐藏会话栏" });
+    expect((still as HTMLButtonElement).disabled).toBe(false);
+    expect(still.getAttribute("data-disabled")).toBeNull();
+    expect(still.getAttribute("title")).toBe("隐藏会话栏");
+    expect(
+      container.querySelector(".lunac-session-rail")?.getAttribute("data-hidden"),
+    ).toBe("false");
+
+    // 仍然可以手动收起，且收起走同一条路径（保持挂载，只视觉隐藏）。
+    fireEvent.click(still);
     expect(
       container.querySelector(".lunac-session-rail")?.getAttribute("data-hidden"),
     ).toBe("true");

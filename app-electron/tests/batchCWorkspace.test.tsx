@@ -109,7 +109,7 @@ describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
 
   it("keeps the editor visible and opens a multi-tab bottom terminal drawer", () => {
     render(<PreviewPanel projects={projects} storageKey={null} />);
-    fireEvent.click(pickPreviewAction("终端"));
+    fireEvent.click(pickPreviewAction("终端", "面板"));
 
     expect(screen.queryByRole("tab", { name: "终端" })).toBeNull();
     expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
@@ -128,7 +128,7 @@ describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭终端面板" }));
     expect(document.querySelector(".lunac-preview-terminal")).toBeNull();
     // Terminals survive closing the drawer; the toolbar re-opens them.
-    fireEvent.click(pickPreviewAction("终端"));
+    fireEvent.click(pickPreviewAction("终端", "面板"));
     expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
   });
 });

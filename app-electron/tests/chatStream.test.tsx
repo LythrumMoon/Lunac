@@ -1829,6 +1829,16 @@ describe("用户消息气泡超过 6 行折叠 / 展开", () => {
     expect(toggle).not.toContain("::-webkit-scrollbar");
   });
 
+  it("展开后在块内限高 300px 纵向滚动，不再把整条对话流撑爆", () => {
+    const expanded =
+      css.match(
+        /\.lunac-chat-turn__user-content\[data-expanded="true"\]\s+\.lunac-chat-turn__user-text\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    expect(expanded).toContain("max-height: 300px");
+    expect(expanded).toContain("overflow-y: auto");
+    expect(expanded).not.toContain("::-webkit-scrollbar");
+  });
+
   it("≤6 行短消息不折叠、不显示切换按钮", () => {
     const short = Array.from({ length: 6 }, (_, i) => `第 ${i + 1} 行`).join("\n");
     render(<UserMessageText text={short} />);

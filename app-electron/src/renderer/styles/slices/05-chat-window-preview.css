@@ -128,6 +128,9 @@
   min-height: 0;
 }
 
+/* Batch 1：拖拽零卡顿 + 会话栏调宽的规则已抽到
+   `slices/12-batch1-drag-and-sidebar.css`（本文件是历史巨石，不再加长）。 */
+
 .lunac-chat-window__main {
   position: relative;
   display: flex;
@@ -1582,6 +1585,9 @@
   text-align: center;
 }
 
+/* Batch 1：目录展开占位（正在读取 / 重试 / 空文件夹）的样式在
+   `slices/12-batch1-drag-and-sidebar.css`。 */
+
 .lunac-workspace-tree__list {
   display: flex;
   flex: 1;
@@ -1899,6 +1905,9 @@
   border-bottom: var(--lunac-border-width) solid var(--lunac-border);
   background: var(--lunac-surface);
 }
+
+/* Batch 1：`.lunac-monaco-file__head[hidden] { display: none }` 在
+   `slices/12-batch1-drag-and-sidebar.css`（靠后引入，压住上面的 flex）。 */
 
 .lunac-monaco-file__path,
 .lunac-diff-view__path {

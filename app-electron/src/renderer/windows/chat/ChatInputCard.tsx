@@ -14,11 +14,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type DragEvent,
   type HTMLAttributes,
   type ReactNode,
 } from "react";
 import { daemonPostJson } from "../../api/daemonBridge";
+import { anchorRectOf, fixedPopoverStyle } from "./inlineRefAnchor";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -1891,12 +1893,36 @@ export function InlineReferenceChip({
 }: InlineReferenceChipProps) {
   const [draft, setDraft] = useState(excerpt);
   const [hover, setHover] = useState(false);
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
   useEffect(() => {
     if (editing) {
       setDraft(excerpt);
     }
   }, [editing, excerpt]);
   const open = editing || hover;
+  // 浮窗走 position: fixed，用锚点实时坐标定位，父级 overflow 再也裁不到它。
+  useEffect(() => {
+    if (!open) {
+      setPopoverStyle(null);
+      return;
+    }
+    const measure = () => {
+      setPopoverStyle(
+        fixedPopoverStyle(anchorRectOf(anchorRef.current), {
+          width: window.innerWidth,
+          height: window.innerHeight,
+        }),
+      );
+    };
+    measure();
+    window.addEventListener("scroll", measure, true);
+    window.addEventListener("resize", measure);
+    return () => {
+      window.removeEventListener("scroll", measure, true);
+      window.removeEventListener("resize", measure);
+    };
+  }, [open]);
   const commit = () => {
     const next = draft.trim();
     if (next && next !== excerpt) {
@@ -1907,6 +1933,7 @@ export function InlineReferenceChip({
   return (
     <span
       className="lunac-inline-ref"
+      ref={anchorRef}
       data-inline-ref="true"
       data-ref-excerpt={excerpt}
       data-editing={editing ? "true" : "false"}
@@ -1944,6 +1971,7 @@ export function InlineReferenceChip({
           data-testid="inline-ref-popover"
           role="dialog"
           aria-label="引用原文"
+          style={popoverStyle ?? undefined}
         >
           {editing ? (
             <>

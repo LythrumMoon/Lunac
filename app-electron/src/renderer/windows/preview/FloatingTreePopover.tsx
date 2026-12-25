@@ -7,8 +7,14 @@
 import type { RefObject } from "react";
 import type { WorkspaceFileEntry } from "./WorkspacePathBar";
 import { relativeToWorkspace } from "./WorkspacePathBar";
-import { formatFileSize } from "./TextFilePreview";
 import type { WorkspaceTreeView } from "./WorkspaceTree";
+
+/** Just the parent folder name — the full path lives in the row's `title`. */
+function parentDirLabel(path: string, workspaceRoot: string): string {
+  const relative = relativeToWorkspace(path, workspaceRoot) || path;
+  const parts = relative.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.length > 1 ? parts[parts.length - 2] : "";
+}
 
 export interface PillCategory {
   key: WorkspaceTreeView;
@@ -58,6 +64,9 @@ export function FloatingTreePopover({
         value={query}
         placeholder="搜索工作区文件或切换归类…"
         aria-label="搜索工作区文件或切换归类"
+        spellCheck={false}
+        autoCorrect="off"
+        autoCapitalize="off"
         onChange={(event) => onQueryChange(event.target.value)}
         onKeyDown={onKeyDown}
       />
@@ -81,11 +90,8 @@ export function FloatingTreePopover({
                 onClick={() => onOpenFile(entry)}
               >
                 <span className="lunac-float-tree__option-name">{entry.name}</span>
-                <span className="lunac-float-tree__option-path">
-                  {relativeToWorkspace(entry.path, workspaceRoot) || entry.path}
-                </span>
-                <span className="lunac-float-tree__option-size">
-                  {formatFileSize(entry.size)}
+                <span className="lunac-float-tree__option-path" aria-hidden="true">
+                  {parentDirLabel(entry.path, workspaceRoot)}
                 </span>
               </button>
             ))

@@ -34,7 +34,14 @@ import {
 } from "./floatingWorkspaceGeometry";
 import { FloatingTreeFab } from "./FloatingTreeFab";
 import { FloatingTreePopover, type PillCategory } from "./FloatingTreePopover";
-import { ICON_ADD_FILE, ICON_FOLDER, ICON_PIN, ICON_SWAP, StrokeIcon } from "./FloatingTreeChrome";
+import {
+  ICON_ADD_FILE,
+  ICON_COLLAPSE,
+  ICON_FOLDER,
+  ICON_PIN,
+  ICON_SWAP,
+  StrokeIcon,
+} from "./FloatingTreeChrome";
 
 export {
   DRAWER_MAX_HEIGHT,
@@ -215,6 +222,12 @@ export function FloatingWorkspaceDrawer({
     setQuery("");
     setResults([]);
   }, []);
+
+  /** 收起浮窗：即使开启 Pin 也强制一键收起（同时关掉胶囊搜索）。 */
+  const collapseDrawer = useCallback(() => {
+    setPinned(false);
+    closeDrawer();
+  }, [closeDrawer]);
 
   /** Un-pinned drawers fold away on Escape and on any click outside. */
   useEffect(() => {
@@ -478,11 +491,6 @@ export function FloatingWorkspaceDrawer({
                   ▾
                 </span>
               </button>
-              {root ? (
-                <div className="lunac-float-tree__path" title={root}>
-                  {root}
-                </div>
-              ) : null}
 
               {pillOpen ? (
                 <FloatingTreePopover
@@ -536,6 +544,16 @@ export function FloatingWorkspaceDrawer({
                 onClick={() => setPinned((current) => !current)}
               >
                 <StrokeIcon d={ICON_PIN} />
+              </button>
+              <button
+                type="button"
+                className="lunac-float-tree__action lunac-float-tree__action--collapse"
+                data-testid="floating-tree-collapse"
+                title="收起浮窗"
+                aria-label="收起浮窗"
+                onClick={() => collapseDrawer()}
+              >
+                <StrokeIcon d={ICON_COLLAPSE} size={16} />
               </button>
             </div>
           </header>

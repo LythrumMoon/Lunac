@@ -64,6 +64,30 @@ const MIN_CHAT_WIDTH = 360;
 /** 没有可用宽度时（未布局）的兜底比例，与原来固定的 44% 一致。 */
 const DEFAULT_PREVIEW_RATIO = 44;
 
+/** 左侧会话栏宽度：默认 220px，拖拽限制在 180～340px，持久化恢复。 */
+const SIDEBAR_WIDTH_KEY = "lunac.chat.sidebarWidth";
+export const SIDEBAR_WIDTH_DEFAULT = 220;
+export const SIDEBAR_WIDTH_MIN = 180;
+export const SIDEBAR_WIDTH_MAX = 340;
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) {
+    return SIDEBAR_WIDTH_DEFAULT;
+  }
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)));
+}
+
+/** 读出持久化的会话栏宽度；缺失 / 损坏 / 越界时回到 220px。 */
+export function readSidebarWidth(): number {
+  try {
+    const raw = window.localStorage?.getItem(SIDEBAR_WIDTH_KEY);
+    const parsed = raw === null || raw === undefined ? NaN : Number(raw);
+    return Number.isFinite(parsed) ? clampSidebarWidth(parsed) : SIDEBAR_WIDTH_DEFAULT;
+  } catch {
+    return SIDEBAR_WIDTH_DEFAULT;
+  }
+}
+
 /** 读出持久化的比例；缺失 / 损坏 / 越界时回到 44%。 */
 export function readPreviewSplitRatio(): number {
   try {
@@ -320,6 +344,11 @@ export function ChatWindow({
    * 解析的，所以拖拽换算也必须量这一层，量内层会自己追自己、一路漂移。
    */
   const splitHostRef = useRef<HTMLElement | null>(null);
+  /** 拖拽期间只写这个元素的 `--lunac-preview-ratio`，不走 React 重渲染。 */
+  const previewPaneRef = useRef<HTMLElement | null>(null);
+  /** 最新比例的事务外快照：拖拽中只改 ref，松手才 setState。 */
+  const splitRatioRef = useRef<number>(splitRatio);
+  splitRatioRef.current = splitRatio;
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
   const [internalSidebarHidden, setInternalSidebarHidden] = useState(false);
   const sidebarHidden = sidebarOpen === undefined ? internalSidebarHidden : !sidebarOpen;
@@ -346,7 +375,13 @@ export function ChatWindow({
   void runningSessionIds;
   const open = previewOpen ?? internalOpen;
   const searchIsOpen = searchOpen ?? internalSearchOpen;
-  const sidebarVisible = !sidebarHidden && !open;
+  // 左侧会话栏与预览工作区完全独立开关：预览打开不再自动收起会话栏。
+  const sidebarVisible = !sidebarHidden;
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => readSidebarWidth());
+  const [sidebarDragging, setSidebarDragging] = useState(false);
+  const sidebarHostRef = useRef<HTMLDivElement | null>(null);
+  const sidebarWidthRef = useRef<number>(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
   // While the Preview workspace is open, Ctrl+P covers only that pane.
   const searchScope = open && preview ? ("container" as const) : ("viewport" as const);
   const empty = turns.length === 0 && value.trim().length === 0;
@@ -367,16 +402,45 @@ export function ChatWindow({
     if (!splitDragging) {
       return;
     }
-    const onMove = (event: MouseEvent) => {
+    let frame = 0;
+    let pendingX: number | null = null;
+    let latest = splitRatioRef.current;
+    const flush = () => {
+      frame = 0;
+      if (pendingX === null) {
+        return;
+      }
       const rect = splitHostRef.current?.getBoundingClientRect();
-      setSplitRatio(
-        previewRatioFromPointer(event.clientX, rect ? { left: rect.left, width: rect.width } : null),
+      latest = previewRatioFromPointer(
+        pendingX,
+        rect ? { left: rect.left, width: rect.width } : null,
       );
+      pendingX = null;
+      // 拖拽过程只写 CSS 变量：不触发 React 重渲染，避免 Monaco / iframe 每帧重排。
+      previewPaneRef.current?.style.setProperty("--lunac-preview-ratio", `${latest}%`);
+      splitRatioRef.current = latest;
     };
-    const onUp = () => setSplitDragging(false);
+    const onMove = (event: MouseEvent) => {
+      pendingX = event.clientX;
+      if (frame === 0) {
+        frame = window.requestAnimationFrame(flush);
+      }
+    };
+    const onUp = () => {
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame);
+        flush();
+      }
+      // 松手才一次性提交到 React + localStorage。
+      setSplitRatio(latest);
+      setSplitDragging(false);
+    };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     return () => {
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame);
+      }
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -392,6 +456,60 @@ export function ChatWindow({
       // 存储被禁用时只是不持久化，当前会话的比例照旧生效。
     }
   }, [splitDragging, splitRatio]);
+
+  /**
+   * 会话栏拖拽：同样走 rAF 写 CSS 变量，松手才提交 state + 落盘，
+   * 拖动时一帧也不触发左侧列表的重渲染。
+   */
+  useEffect(() => {
+    if (!sidebarDragging) {
+      return;
+    }
+    let frame = 0;
+    let pendingX: number | null = null;
+    let latest = sidebarWidthRef.current;
+    const flush = () => {
+      frame = 0;
+      if (pendingX === null) {
+        return;
+      }
+      const rect = sidebarHostRef.current?.getBoundingClientRect();
+      if (rect) {
+        latest = clampSidebarWidth(pendingX - rect.left);
+      }
+      pendingX = null;
+      sidebarHostRef.current?.style.setProperty("--lunac-sidebar-width", `${latest}px`);
+      sidebarWidthRef.current = latest;
+    };
+    const onMove = (event: MouseEvent) => {
+      pendingX = event.clientX;
+      if (frame === 0) {
+        frame = window.requestAnimationFrame(flush);
+      }
+    };
+    const onUp = () => {
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame);
+        flush();
+      }
+      setSidebarWidth(latest);
+      setSidebarDragging(false);
+      try {
+        window.localStorage?.setItem(SIDEBAR_WIDTH_KEY, String(latest));
+      } catch {
+        // 存不了也不影响本次会话。
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame);
+      }
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [sidebarDragging]);
 
   /**
    * Command approval reminders ride the same iOS banner. Every resolved or
@@ -568,10 +686,7 @@ export function ChatWindow({
         className="lunac-chat-window__sidebar-toggle"
         aria-label={sidebarVisible ? "隐藏会话栏" : "显示会话栏"}
         aria-pressed={!sidebarVisible}
-        aria-disabled={open}
-        disabled={open}
-        data-disabled={open ? "true" : "false"}
-        title={open ? "预览打开时自动收起会话栏" : sidebarVisible ? "隐藏会话栏" : "显示会话栏"}
+        title={sidebarVisible ? "隐藏会话栏" : "显示会话栏"}
         onClick={() => changeSidebarHidden((hidden) => !hidden)}
       >
         <svg
@@ -622,6 +737,7 @@ export function ChatWindow({
       className="lunac-chat-window"
       ref={splitHostRef}
       data-preview-open={open ? "true" : "false"}
+      data-preview-dragging={splitDragging ? "true" : "false"}
       data-settings-open={settingsView ? "true" : "false"}
     >
       <div className="lunac-chat-window__chat-column">
@@ -638,6 +754,12 @@ export function ChatWindow({
         />
 
       <div className="lunac-chat-window__body">
+      <div
+        className="lunac-chat-window__sidebar-slot"
+        ref={sidebarHostRef}
+        data-dragging={sidebarDragging ? "true" : "false"}
+        style={{ "--lunac-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
+      >
         <SessionSidebar
           {...sidebarProps}
           onAddProject={sidebarProps?.onAddProject ?? onAddProject}
@@ -647,11 +769,43 @@ export function ChatWindow({
           activities={activities}
           hidden={!sidebarVisible}
         />
+        {sidebarVisible ? (
+          <div
+            className="lunac-chat-window__sidebar-resizer"
+            data-testid="session-sidebar-resizer"
+            data-dragging={sidebarDragging ? "true" : "false"}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整会话栏宽度"
+            aria-valuemin={SIDEBAR_WIDTH_MIN}
+            aria-valuemax={SIDEBAR_WIDTH_MAX}
+            aria-valuenow={sidebarWidth}
+            aria-valuetext={`会话栏宽度 ${sidebarWidth} 像素`}
+            tabIndex={0}
+            title="拖动调整会话栏宽度"
+            onMouseDown={(event) => {
+              event.preventDefault();
+              setSidebarDragging(true);
+            }}
+            onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
+            onKeyDown={(event) => {
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+                return;
+              }
+              event.preventDefault();
+              setSidebarWidth((current) =>
+                clampSidebarWidth(current + (event.key === "ArrowRight" ? 16 : -16)),
+              );
+            }}
+          />
+        ) : null}
+      </div>
 
         <div className="lunac-chat-window__workspace">
           <div
             className="lunac-chat-window__split"
             data-preview-open={open ? "true" : "false"}
+            data-dragging={splitDragging ? "true" : "false"}
             style={{ transitionDuration: `${CHAT_SPLIT_MS}ms` }}
           >
             <main className="lunac-chat-window__main">
@@ -920,6 +1074,7 @@ export function ChatWindow({
       <aside
         id="lunac-chat-preview"
         className="lunac-chat-window__preview"
+        ref={previewPaneRef}
         aria-hidden={open ? "false" : "true"}
         data-testid="chat-preview"
         style={{ "--lunac-preview-ratio": `${splitRatio}%` } as CSSProperties}

@@ -7,6 +7,12 @@
  */
 
 /* ---------------------------------------------------------------- host ---- */
+/* The drawer lives inside the content area only: `.lunac-preview-panel__editor`
+   is the positioning context, so it can never ride over the menu / tab strip. */
+.lunac-preview-panel__editor {
+  position: relative;
+}
+
 .lunac-float-tree__host {
   position: absolute;
   inset: 0;
@@ -20,31 +26,34 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   padding: 0;
-  border: 1px solid var(--lunac-divider);
+  border: 1.5px solid rgba(var(--lunac-accent-rgb), 0.55);
   border-radius: 10px;
   background: var(--lunac-surface-raised);
   color: var(--lunac-text);
   pointer-events: auto;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+  box-shadow:
+    0 4px 14px rgba(var(--lunac-black-rgb), 0.38),
+    0 0 0 1px rgba(var(--lunac-accent-rgb), 0.22);
   transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  -webkit-app-region: no-drag;
   -webkit-user-select: none;
   user-select: none;
 }
 
 .lunac-float-tree__fab:hover {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  border-color: rgba(var(--lunac-accent-rgb), 0.85);
   color: var(--lunac-accent);
 }
 
 .lunac-float-tree__fab:active {
-  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  border-color: rgba(var(--lunac-accent-rgb), 0.95);
 }
 
 .lunac-float-tree__fab[data-open="true"] {
-  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  border-color: rgba(var(--lunac-accent-rgb), 0.85);
   background: rgba(var(--lunac-accent-rgb), 0.14);
   color: var(--lunac-accent);
 }
@@ -115,8 +124,9 @@
   border: 1px solid var(--lunac-divider);
   border-radius: 12px;
   background: var(--lunac-surface-raised);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  box-shadow: 0 12px 32px rgba(var(--lunac-black-rgb), 0.42);
   pointer-events: auto;
+  -webkit-app-region: no-drag;
 }
 
 /* ------------------------------------------------------------ top bar ---- */
@@ -175,21 +185,11 @@
   line-height: 1;
 }
 
-.lunac-float-tree__path {
-  overflow: hidden;
-  margin-top: 3px;
-  padding: 0 2px;
-  color: var(--lunac-text-muted);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* --------------------------------------------------------- action icons --- */
 .lunac-float-tree__actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   flex: 0 0 auto;
 }
 
@@ -197,20 +197,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border: 1px solid transparent;
-  border-radius: 7px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 8px;
   background: transparent;
-  color: var(--lunac-text-muted);
+  color: var(--lunac-text-dim);
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
 }
 
 .lunac-float-tree__action:hover {
-  border-color: var(--lunac-divider);
-  background: rgba(var(--lunac-accent-rgb), 0.1);
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
   color: var(--lunac-text);
 }
 
@@ -225,19 +225,30 @@
   outline-offset: 1px;
 }
 
+/* 收起浮窗：与其它图标同尺寸，但用主题色弱轮廓提示「一键关掉这一整层」。 */
+.lunac-float-tree__action--collapse {
+  border-color: rgba(var(--lunac-accent-rgb), 0.35);
+  color: var(--lunac-text);
+}
+
+.lunac-float-tree__action--collapse:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.75);
+  color: var(--lunac-accent);
+}
+
 /* -------------------------------------------- combobox pill dropdown ----- */
 .lunac-float-tree__pop {
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
+  right: 0;
   z-index: 2;
   overflow: hidden;
-  width: 100%;
-  min-width: 240px;
+  width: auto;
   border: 1px solid var(--lunac-divider);
   border-radius: 10px;
   background: var(--lunac-surface-raised);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 10px 26px rgba(var(--lunac-black-rgb), 0.4);
 }
 
 .lunac-float-tree__search {
@@ -259,21 +270,21 @@
 
 .lunac-float-tree__list {
   overflow-y: auto;
-  max-height: 232px;
+  max-height: 264px;
   padding: 4px;
 }
 
 .lunac-float-tree__option {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--lunac-text);
-  font-size: 12px;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -284,15 +295,19 @@
 }
 
 .lunac-float-tree__option-name {
-  flex: 0 1 auto;
+  /* 文件名吃满整行：不再被同行塞进来的路径 / 大小挤成 `call_ddd...`。 */
+  flex: 1 1 auto;
   overflow: hidden;
-  max-width: 46%;
+  min-width: 0;
+  color: var(--lunac-text);
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .lunac-float-tree__option-path {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
+  max-width: 38%;
   overflow: hidden;
   color: var(--lunac-text-muted);
   font-size: 11px;
@@ -300,6 +315,7 @@
   white-space: nowrap;
 }
 
+/* 归类行的计数（如「12 个文件」）：搜索结果行不再塞文件大小。 */
 .lunac-float-tree__option-size {
   flex: 0 0 auto;
   color: var(--lunac-text-muted);
@@ -331,4 +347,23 @@
   border-radius: 0;
   background: transparent;
   box-shadow: none;
+}
+
+/* 视力友好：嵌入式文件树放大字号 / 行高，加亮展开箭头与层级引导线。 */
+.lunac-float-tree__body .lunac-workspace-tree__row {
+  min-height: 30px;
+  font-size: 13px;
+  line-height: 30px;
+}
+
+.lunac-float-tree__body .lunac-workspace-tree__indicator {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-float-tree__body .lunac-workspace-tree__indent-guides {
+  opacity: 0.85;
+}
+
+.lunac-float-tree__body .lunac-workspace-tree__size {
+  color: var(--lunac-text-dim);
 }

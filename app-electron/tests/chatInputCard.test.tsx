@@ -1013,6 +1013,32 @@ describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
     expect(screen.queryByTestId("inline-ref-editor")).toBeNull();
   });
 
+  it("引用浮窗用 fixed 定位，父容器的 overflow 裁不到它", () => {
+    render(<ChatInputCard value={refValue} onChange={() => undefined} />);
+    const capsule = screen.getByTestId("inline-ref-capsule");
+    // 锚点是包住胶囊的 `.lunac-inline-ref` 容器：浮窗钉在它正上方。
+    const anchor = capsule.closest(".lunac-inline-ref") as HTMLElement;
+    anchor.getBoundingClientRect = () =>
+      ({
+        left: 120,
+        top: 640,
+        right: 260,
+        bottom: 664,
+        width: 140,
+        height: 24,
+        x: 120,
+        y: 640,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    fireEvent.mouseOver(capsule);
+    const popover = screen.getByTestId("inline-ref-popover");
+    // 浮窗脱离父容器裁切框：position fixed + 高 z-index + 按锚点算出的坐标。
+    expect(popover.style.position).toBe("fixed");
+    expect(Number(popover.style.zIndex)).toBeGreaterThanOrEqual(90);
+    expect(popover.style.left).toBe("120px");
+    expect(Number.parseFloat(popover.style.bottom)).toBeGreaterThan(0);
+  });
+
   it("在正文光标处插入引用令牌：令牌落在两段文字之间", () => {
     rememberComposerCaret(null);
     const token = inlineReferenceToken("没有可确认的上一轮上下文");

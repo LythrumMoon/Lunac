@@ -625,18 +625,18 @@
   display: none;
 }
 
-/* 正上方悬浮的独立编辑小窗：绝不遮挡当前输入行。 */
+/* 正上方悬浮的独立编辑小窗：绝不遮挡当前输入行。
+   Batch 1：改 `position: fixed` + 高 z-index（坐标由 inlineRefAnchor.ts 写入
+   内联样式），输入卡的 `overflow-y: auto` 再也裁不到它。 */
 .lunac-inline-ref__popover {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 6px);
-  z-index: 40;
+  position: fixed;
+  z-index: 90;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  width: min(320px, 78vw);
+  max-width: min(340px, 78vw);
   max-height: 200px;
-  overflow: hidden;
+  box-sizing: border-box;
   padding: 8px;
   border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
   border-radius: 10px;
@@ -645,6 +645,7 @@
   color: var(--lunac-text);
   font-size: 11.5px;
   line-height: 1.5;
+  overflow: visible;
 }
 
 .lunac-inline-ref__full {

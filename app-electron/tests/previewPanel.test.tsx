@@ -65,6 +65,16 @@ function pickAction(item: string, group: "文件" | "面板" = "文件"): HTMLEl
   return within(menu).getByRole("menuitem", { name: item });
 }
 
+/**
+ * 浮窗改由右上角高亮按钮开关（文件树已从「文件」菜单移出）：
+ * 按下 → 松手即 toggle，移动超过 4px 才算拖拽。
+ */
+function openFloatingTree(): void {
+  const fab = screen.getByTestId("floating-workspace-tree-fab");
+  fireEvent.mouseDown(fab, { button: 0, clientX: 40, clientY: 40 });
+  fireEvent.mouseUp(window);
+}
+
 describe("out-of-workspace preview tabs", () => {
   // Real Windows path; a JSX string literal would double the backslashes.
   const attachmentPath = "D:\\Pictures\\IMG_0044.JPG";
@@ -141,9 +151,12 @@ describe("PreviewPanel top actions", () => {
     fireEvent.click(files);
     expect(files.getAttribute("aria-expanded")).toBe("true");
     const filesMenu = screen.getByRole("menu", { name: "文件" });
-    for (const label of ["文件树", "终端"]) {
+    // 「文件」只留纯文件操作：文件树与终端都不在这里。
+    for (const label of ["新建文件", "保存", "刷新", "定位当前文件", "在资源管理器中打开"]) {
       expect(within(filesMenu).getByRole("menuitem", { name: label })).toBeTruthy();
     }
+    expect(within(filesMenu).queryByRole("menuitem", { name: "文件树" })).toBeNull();
+    expect(within(filesMenu).queryByRole("menuitem", { name: "终端" })).toBeNull();
 
     // The panel never covers its own button: the trigger stays mounted and a
     // second click folds the menu back up.
@@ -154,7 +167,7 @@ describe("PreviewPanel top actions", () => {
     const panels = screen.getByRole("button", { name: "面板" });
     fireEvent.click(panels);
     const panelsMenu = screen.getByRole("menu", { name: "面板" });
-    for (const label of ["计算机使用", "并行", "上下文"]) {
+    for (const label of ["终端", "计算机使用", "并行", "上下文"]) {
       expect(within(panelsMenu).getByRole("menuitem", { name: label })).toBeTruthy();
     }
     // 会话摘要 已从面板菜单与标签页体系中移除。
@@ -168,13 +181,13 @@ describe("PreviewPanel top actions", () => {
     );
     // The resizable sidebar is gone: the tree lives in the floating drawer.
     expect(screen.queryByTestId("preview-tree-sidebar")).toBeNull();
-    fireEvent.click(pickAction("文件树"));
+    openFloatingTree();
     expect(screen.getByTestId("floating-workspace-tree-drawer")).toBeTruthy();
     // Acting on a row closes the menu it came from.
     expect(screen.queryByRole("menu")).toBeNull();
     expect(onOpenPicker).not.toHaveBeenCalled();
 
-    fireEvent.click(pickAction("文件树"));
+    openFloatingTree();
     expect(screen.queryByTestId("floating-workspace-tree-drawer")).toBeNull();
   });
 
@@ -192,7 +205,7 @@ describe("PreviewPanel top actions", () => {
       />,
     );
 
-    fireEvent.click(pickAction("终端"));
+    fireEvent.click(pickAction("终端", "面板"));
     expect(onOpenTerminal).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("tab", { name: "终端" })).toBeNull();
 
@@ -233,7 +246,7 @@ describe("PreviewPanel top actions", () => {
       />,
     );
 
-    fireEvent.click(pickAction("终端"));
+    fireEvent.click(pickAction("终端", "面板"));
     expect(onCloseTerminal).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: /关闭 终端/ }));
@@ -246,7 +259,7 @@ describe("PreviewPanel top actions", () => {
     expect(screen.queryByTestId("preview-tree-toggle")).toBeNull();
     expect(document.querySelector(".lunac-preview-panel__tree-toggle")).toBeNull();
     expect(document.querySelector(".lunac-workspace-tree")).toBeNull();
-    fireEvent.click(pickAction("文件树"));
+    openFloatingTree();
     expect(document.querySelector(".lunac-workspace-tree")).not.toBeNull();
   });
 
@@ -337,7 +350,7 @@ describe("PreviewPanel workspace tree and empty state", () => {
     // Nothing open yet: the placeholder is the only tab.
     expect(previewTabs()).toEqual(["工作区"]);
 
-    fireEvent.click(pickAction("文件树"));
+    openFloatingTree();
     fireEvent.click(screen.getByRole("button", { name: /a\.ts/ }));
     // A real file tab appears and 工作区 leaves the strip.
     expect(previewTabs()).toEqual(["a.ts"]);
@@ -542,7 +555,7 @@ describe("PreviewPanel tree multi-select", () => {
   it("routes the workspace header buttons to the workspace picker", () => {
     const onOpenPicker = vi.fn();
     render(<PreviewPanel projects={projects} storageKey={null} onOpenPicker={onOpenPicker} />);
-    fireEvent.click(pickAction("文件树"));
+    openFloatingTree();
     // The drawer's own header carries the workspace + add-file actions now.
     fireEvent.click(screen.getByTestId("floating-tree-change-workspace"));
     fireEvent.click(screen.getByTestId("floating-tree-add-file"));

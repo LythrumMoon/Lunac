@@ -142,7 +142,9 @@
 }
 
 /* The shared editor header stays hidden inside the unified preview (the path
-   bar is the only header) and never draws its own border there. */
+   bar is the only header) and never draws its own border there.
+   `.lunac-monaco-file__head[hidden] { display: none }` lives in
+   `slices/12-batch1-drag-and-sidebar.css` — one definition, no duplicate. */
 .lunac-text-preview .lunac-monaco-file__head {
   border-bottom: 0;
   background: transparent;

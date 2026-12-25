@@ -10,11 +10,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FloatingTreeFab } from "../src/renderer/windows/preview/FloatingTreeFab";
 import { FloatingWorkspaceDrawer } from "../src/renderer/windows/preview/FloatingWorkspaceDrawer";
 import {
+  DRAWER_MAX_HEIGHT,
+  DRAWER_WIDTH,
   FAB_SIZE,
   FLOAT_MARGIN,
+  FLOAT_TOP_OFFSET,
+  FLOATING_TREE_POS_KEY,
   badgeModeFor,
   clampFloatingPos,
   computeDrawerPlacement,
+  drawerSizeFor,
+  fabPosFromRatio,
   formatBadgeCount,
 } from "../src/renderer/windows/preview/floatingWorkspaceGeometry";
 import type { WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
@@ -294,5 +300,89 @@ describe("FloatingWorkspaceDrawer pill dropdown", () => {
     expect(left).toBeGreaterThanOrEqual(FLOAT_MARGIN);
     expect(top).toBeGreaterThanOrEqual(FLOAT_MARGIN);
     expect(left + width).toBeLessThanOrEqual(CONTAINER_RECT.width);
+  });
+
+  it("collapses the drawer in one click even while it is pinned", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    // Uncontrolled `open`: the collapse button must close the panel on its own.
+    renderDrawer({ open: undefined });
+    const fab = screen.getByTestId("floating-workspace-tree-fab");
+    fireEvent.mouseDown(fab, { button: 0, clientX: 40, clientY: 40 });
+    fireEvent.mouseUp(window);
+    expect(screen.getByTestId("floating-workspace-tree-drawer")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("floating-tree-pin"));
+    expect(screen.getByTestId("floating-workspace-tree-drawer")).toBeTruthy();
+
+    const collapse = screen.getByTestId("floating-tree-collapse");
+    expect(collapse.getAttribute("title")).toBe("收起浮窗");
+    expect(collapse.getAttribute("aria-label")).toBe("收起浮窗");
+    fireEvent.click(collapse);
+    expect(screen.queryByTestId("floating-workspace-tree-drawer")).toBeNull();
+  });
+
+  it("drops the duplicate grey path line below the pill", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    renderDrawer();
+    expect(document.querySelector(".lunac-float-tree__path")).toBeNull();
+    // 完整路径仍留在胶囊的 title 里。
+    expect(screen.getByTestId("floating-tree-pill").getAttribute("title")).toContain("lunac");
+  });
+
+  it("turns off spell-check in the search input", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    renderDrawer();
+    fireEvent.click(screen.getByTestId("floating-tree-pill"));
+    const input = screen.getByLabelText("搜索工作区文件或切换归类");
+    expect(input.getAttribute("spellcheck")).toBe("false");
+  });
+
+  it("gives workspace search rows the full width for the file name", async () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    const { onSearchWorkspaceFiles } = renderDrawer();
+    fireEvent.click(screen.getByTestId("floating-tree-pill"));
+    fireEvent.change(screen.getByLabelText("搜索工作区文件或切换归类"), {
+      target: { value: "a.ts" },
+    });
+    await waitFor(() => expect(onSearchWorkspaceFiles).toHaveBeenCalledWith("a.ts"));
+    const option = await screen.findByRole("option", { name: /a\.ts/ });
+    // 同行不再塞路径与文件大小：文件名独占主行，整条路径进 title。
+    expect(option.querySelector(".lunac-float-tree__option-name")?.textContent).toBe("a.ts");
+    expect(option.querySelector(".lunac-float-tree__option-size")).toBeNull();
+    expect(option.getAttribute("title")).toContain("a.ts");
+  });
+});
+
+describe("floating drawer geometry (Batch 1)", () => {
+  it("upgraded the storage key so the new default position applies", () => {
+    expect(FLOATING_TREE_POS_KEY).toBe("lunac.preview.floatingTreePos.v2");
+  });
+
+  it("defaults to the content area's top-right, clear of the path bar", () => {
+    const container = { width: 1200, height: 800 };
+    const pos = fabPosFromRatio(null, container);
+    expect(pos.x).toBe(container.width - FAB_SIZE - FLOAT_MARGIN);
+    expect(pos.y).toBe(FLOAT_TOP_OFFSET);
+  });
+
+  it("keeps a stored ratio inside the same safe lane", () => {
+    const container = { width: 1200, height: 800 };
+    const pos = fabPosFromRatio({ rx: -5, ry: -5 }, container);
+    expect(pos.x).toBeGreaterThanOrEqual(FLOAT_MARGIN);
+    expect(pos.y).toBeGreaterThanOrEqual(FLOAT_TOP_OFFSET);
+    const far = fabPosFromRatio({ rx: 9, ry: 9 }, container);
+    expect(far.x).toBe(container.width - FAB_SIZE - FLOAT_MARGIN);
+    expect(far.y).toBe(container.height - FAB_SIZE - FLOAT_MARGIN);
+  });
+
+  it("caps the drawer at 360px wide and min(72%, 580px) tall, clamping narrow panes", () => {
+    expect(DRAWER_WIDTH).toBe(360);
+    expect(DRAWER_MAX_HEIGHT).toBe(580);
+    const wide = drawerSizeFor({ width: 1200, height: 1000 });
+    expect(wide.width).toBe(360);
+    expect(wide.height).toBe(580);
+    const narrow = drawerSizeFor({ width: 300, height: 1000 });
+    expect(narrow.width).toBe(300 - 28);
+    expect(drawerSizeFor({ width: 1200, height: 500 }).height).toBe(500 * 0.72);
   });
 });

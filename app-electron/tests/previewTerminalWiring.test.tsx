@@ -103,11 +103,11 @@ describe("preview terminal wiring from the chat window", () => {
       await screen.findByRole("button", { name: "AI 设置" }, { timeout: 5000 });
 
       fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-      // 终端 lives in the 文件 dropdown group. 预览面板是懒加载的，并发跑测时
+      // 终端 lives in the 面板 dropdown group. 预览面板是懒加载的，并发跑测时
       // 挂载可能慢于默认的 1s 轮询窗口，这里显式放宽。
-      fireEvent.click(await screen.findByRole("button", { name: "文件" }, { timeout: 5000 }));
+      fireEvent.click(await screen.findByRole("button", { name: "面板" }, { timeout: 5000 }));
       fireEvent.click(
-        within(await screen.findByRole("menu", { name: "文件" }, { timeout: 5000 })).getByRole(
+        within(await screen.findByRole("menu", { name: "面板" }, { timeout: 5000 })).getByRole(
           "menuitem",
           { name: "终端" },
         ),

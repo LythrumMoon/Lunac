@@ -107,8 +107,9 @@ export const PREVIEW_MENU_LABELS: Record<PreviewMenuGroup, string> = {
 };
 
 export const PREVIEW_MENU_ACTIONS: Record<PreviewMenuGroup, readonly PreviewAction[]> = {
-  files: ["file", "terminal"],
-  panels: ["session", "worktrees", "side-chat", "context"],
+  // 文件 = 纯文件操作；终端属于面板。
+  files: [],
+  panels: ["terminal", "session", "worktrees", "side-chat", "context"],
 };
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
@@ -1725,7 +1726,8 @@ export function PreviewPanel({
     const actions = PREVIEW_MENU_ACTIONS[group].filter(
       (action) => action !== "side-chat" || Boolean(sideChat),
     );
-    if (actions.length === 0) {
+    // 「文件」组不靠 actions 支撑：它的内容是 fileOpsPanel() 的纯文件操作。
+    if (actions.length === 0 && group !== "files") {
       return null;
     }
     const open = openMenu === group;

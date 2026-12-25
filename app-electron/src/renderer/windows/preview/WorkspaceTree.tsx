@@ -466,6 +466,7 @@ export function WorkspaceTree({
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [folderChildren, setFolderChildren] = useState<Record<string, WorkspaceDirectoryEntry[]>>({});
   const [loadingFolders, setLoadingFolders] = useState<Set<string>>(() => new Set());
+  const [failedFolders, setFailedFolders] = useState<Set<string>>(() => new Set());
   const [selection, setSelection] = useState<Set<string>>(() => new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
   const [context, setContext] = useState<TreeContextState | null>(null);
@@ -587,13 +588,22 @@ export function WorkspaceTree({
     if (!loadDirectory || !path || folderChildren[path]) {
       return;
     }
+    // 上一次失败：下一次点击/展开即重试，重试前先清掉失败标记。
+    setFailedFolders((current) => {
+      if (!current.has(path)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.delete(path);
+      return next;
+    });
     setLoadingFolders((current) => new Set(current).add(path));
     try {
       const entries = await loadDirectory(path);
       setFolderChildren((current) => ({ ...current, [path]: sortDirectoryEntries(entries) }));
     } catch {
-      // Keep whatever we had: an empty listing here would read as `该文件夹为空`
-      // even though the real cause was an unreadable folder.
+      // 失败必须留痕：否则空列表会伪装成「空文件夹」，用户只见箭头朝下却一片空白。
+      setFailedFolders((current) => new Set(current).add(path));
     } finally {
       setLoadingFolders((current) => {
         const next = new Set(current);
@@ -985,6 +995,38 @@ export function WorkspaceTree({
    * Folder/file rows are full-width buttons: a click anywhere on a folder row
    * expands or collapses it, its children live in an indented guide group.
    */
+  /** 展开后的占位：加载中 / 读取失败可重试 / 真·空文件夹（不再一片空白）。 */
+  const renderFolderChildren = (
+    path: string,
+    depth: number,
+    render: (parent: string, level: number) => ReactNode[],
+  ): ReactNode => {
+    const entries = folderChildren[path];
+    if (loadingFolders.has(path) && !entries) {
+      return <div className="lunac-workspace-tree__empty">正在读取…</div>;
+    }
+    if (!entries && failedFolders.has(path)) {
+      return (
+        <button
+          type="button"
+          className="lunac-workspace-tree__empty lunac-workspace-tree__retry"
+          data-testid="workspace-folder-retry"
+          title={`重新读取 ${path}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            void loadFolder(path);
+          }}
+        >
+          读取失败，点击重试
+        </button>
+      );
+    }
+    if (entries && entries.length === 0) {
+      return <div className="lunac-workspace-tree__empty">空文件夹</div>;
+    }
+    return render(path, depth);
+  };
+
   const renderProjectEntries = (parent: string, depth: number): ReactNode[] => {
     const entries = folderChildren[parent] ?? [];
     return entries.map((entry) => {
@@ -1047,11 +1089,7 @@ export function WorkspaceTree({
           </button>
           {entry.isDir && open ? (
             <div className="lunac-workspace-tree__children" data-depth={depth + 1}>
-              {loadingFolders.has(chain.path) && !folderChildren[chain.path] ? (
-                <div className="lunac-workspace-tree__empty">正在读取...</div>
-              ) : (
-                renderProjectEntries(chain.path, depth + 1)
-              )}
+              {renderFolderChildren(chain.path, depth + 1, renderProjectEntries)}
             </div>
           ) : null}
         </div>
@@ -1099,11 +1137,7 @@ export function WorkspaceTree({
           </button>
           {entry.isDir && open ? (
             <div className="lunac-workspace-tree__children" data-depth={depth + 1}>
-              {loadingFolders.has(entry.path) && !folderChildren[entry.path] ? (
-                <div className="lunac-workspace-tree__empty">正在读取...</div>
-              ) : (
-                renderExternalEntries(entry.path, depth + 1)
-              )}
+              {renderFolderChildren(entry.path, depth + 1, renderExternalEntries)}
             </div>
           ) : null}
         </div>
@@ -1477,9 +1511,7 @@ export function WorkspaceTree({
               */}
               <div className="lunac-workspace-tree__children">
                 {loadDirectory
-                  ? loadingFolders.has(activeRoot) && !folderChildren[activeRoot] ? (
-                    <div className="lunac-workspace-tree__empty">正在读取...</div>
-                  ) : renderProjectEntries(activeRoot, 1)
+                  ? renderFolderChildren(activeRoot, 1, renderProjectEntries)
                   : projects
                       .flatMap((project) => project.sessions.flatMap((session) => session.files))
                       .map((file) => renderFileRow(file, "project", "project", "flat"))}
@@ -1539,11 +1571,7 @@ export function WorkspaceTree({
                   ) : null}
                   {directory && open ? (
                     <div className="lunac-workspace-tree__children" data-depth={2}>
-                      {loadingFolders.has(item) && !folderChildren[item] ? (
-                        <div className="lunac-workspace-tree__empty">正在读取...</div>
-                      ) : (
-                        renderExternalEntries(item, 2)
-                      )}
+                      {renderFolderChildren(item, 2, renderExternalEntries)}
                     </div>
                   ) : null}
                 </div>

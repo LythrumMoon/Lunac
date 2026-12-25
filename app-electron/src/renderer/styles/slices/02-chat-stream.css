@@ -80,6 +80,13 @@
   text-overflow: ellipsis;
 }
 
+/* 展开后不无限拉高：限高 300px 在块内纵向滚动，对话流整体不被撑爆。 */
+.lunac-chat-turn__user-content[data-expanded="true"] .lunac-chat-turn__user-text {
+  max-height: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .lunac-chat-turn__user-toggle {
   display: inline-flex;
   align-items: center;
