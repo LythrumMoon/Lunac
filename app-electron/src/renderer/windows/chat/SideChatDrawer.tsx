@@ -17,7 +17,7 @@ import { attachmentLabel, attachmentsFromFiles, ChatInputCard } from "./ChatInpu
 import type { InputAttachment, QuoteChip } from "./ChatInputCard";
 import { ChatStream } from "./ChatStream";
 import type { ChatTurn, ChatTurnAttachment } from "./ChatStream";
-import { clipSessionTitle, sessionTopicFor, stripAttachmentNoise } from "./SessionSidebar";
+import { clipSessionTitle, summarizeSessionTitle } from "./SessionSidebar";
 
 export interface SideChatAttachment {
   id: string;
@@ -121,60 +121,35 @@ function safeHead(text: string, maxUnits: number): string {
 }
 
 /**
- * First message → session title. Reuses the main-chat local summary rules
- * (`stripAttachmentNoise` + `sessionTopicFor` + 24-char clip) so a side title
- * reads like a main-chat title instead of a raw slice of the prompt.
+ * First message → session title. Reuses the main-chat local summary
+ * (`summarizeSessionTitle`: attachment noise stripped, politeness shells
+ * removed, URL-only prompts turned into a readable short title, 24-char clip)
+ * so a side title never glues intent keywords in front of the user's sentence.
  */
 export function sideChatTitle(text: string): string {
-  const flat = stripAttachmentNoise(text ?? "");
-  if (!flat) {
+  const titled = summarizeSessionTitle([{ user: text ?? "" }], "");
+  if (!titled || titled === "未命名对话") {
     return SIDE_CHAT_DEFAULT_TITLE;
   }
-  // 中文没有词间空格，所以整句子句就是摘要，不再取前几个 word。
-  const topic = sessionTopicFor(flat);
-  const clause = flat.split(/[。!?！？；;\n]|\.\s/)[0]?.trim() || flat;
-  const words = clause.split(/\s+/);
-  const subject = clipSessionTitle(
-    words.length > 1 ? words.slice(0, 4).join(" ") : clause,
-    SIDE_CHAT_TITLE_CHARS,
-  );
-  // 关键词已经在主题里就不再叠一层前缀（主对话同一条规则）。
-  if (!topic || !subject || subject.includes(topic)) {
-    return subject || SIDE_CHAT_DEFAULT_TITLE;
-  }
-  return clipSessionTitle(`${topic} · ${subject}`, SIDE_CHAT_TITLE_CHARS) || SIDE_CHAT_DEFAULT_TITLE;
+  return clipSessionTitle(titled, SIDE_CHAT_TITLE_CHARS) || SIDE_CHAT_DEFAULT_TITLE;
 }
 
 /**
- * Whole-session title: every user turn contributes a keyword, and the first
- * crisp clause is the subject. Falls back to the default title before the
- * first message.
+ * Whole-session title: the same local summary as the main chat, driven by the
+ * user's own first sentence. No keyword prefixes are ever stitched in.
  */
 function sideChatSessionTitle(messages: readonly SideChatMessage[]): string {
-  const questions = messages
+  const turns = messages
     .filter((message) => message.mine)
-    .map((message) => stripAttachmentNoise(message.text))
-    .filter((text) => text.length > 0);
-  if (questions.length === 0) {
+    .map((message) => ({ user: message.text }));
+  if (turns.length === 0) {
     return SIDE_CHAT_DEFAULT_TITLE;
   }
-  const topics: string[] = [];
-  for (const question of questions) {
-    const topic = sessionTopicFor(question);
-    if (topic && !topics.includes(topic)) {
-      topics.push(topic);
-    }
+  const titled = summarizeSessionTitle(turns, "");
+  if (!titled || titled === "未命名对话") {
+    return SIDE_CHAT_DEFAULT_TITLE;
   }
-  const subject =
-    clipSessionTitle(questions[0].split(/[。!?！？；;\n]|\.\s/)[0]?.trim() || questions[0]) || "";
-  // 只补主题里还没有的关键词，不把已经说清楚的主题换掉。
-  const extra = topics.filter((topic) => !subject.includes(topic));
-  if (extra.length === 0) {
-    return subject || SIDE_CHAT_DEFAULT_TITLE;
-  }
-  return (
-    clipSessionTitle(`${extra.slice(0, 2).join(" · ")} · ${subject}`) || SIDE_CHAT_DEFAULT_TITLE
-  );
+  return clipSessionTitle(titled, SIDE_CHAT_TITLE_CHARS) || SIDE_CHAT_DEFAULT_TITLE;
 }
 
 function normalizeMessages(raw: unknown): SideChatMessage[] {

@@ -221,6 +221,102 @@ describe("PreviewPanel with the path bar", () => {
   });
 });
 
+describe("PreviewPanel empty state path bar", () => {
+  it("shows the path bar even before any file is open", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} />);
+    // 空态占位页也露出路径搜索栏，展开预览即可直接输路径 / 搜工作区文件。
+    expect(screen.getByTestId("preview-path-input")).toBeTruthy();
+    expect(screen.getByText("AI 的产出物和修改文件会自动出现在这里")).toBeTruthy();
+  });
+
+  it("opens a typed path straight from the empty state", () => {
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        loadDirectory={async () => makeEntries()}
+      />,
+    );
+    const input = screen.getByTestId("preview-path-input");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "D:/work/lunac/src/main.ts" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("tab", { name: "main.ts" })).toBeTruthy();
+  });
+});
+
+describe("PreviewPanel multi-tab middle click and right click close", () => {
+  const tabs: PreviewTab[] = [
+    WORKSPACE_TAB,
+    fileTab,
+    { id: "file:b.ts", title: "b.ts", kind: "file", target: "D:/work/lunac/b.ts" },
+    { id: "file:c.ts", title: "c.ts", kind: "file", target: "D:/work/lunac/c.ts" },
+  ];
+
+  it("closes the tab on middle click", () => {
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        initialTabs={tabs}
+        initialActiveTabId={fileTab.id}
+      />,
+    );
+    const tabB = screen.getByRole("tab", { name: "b.ts" });
+    fireEvent(tabB, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    expect(screen.queryByRole("tab", { name: "b.ts" })).toBeNull();
+    // 其他标签不受影响。
+    expect(screen.getByRole("tab", { name: "a.ts" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "c.ts" })).toBeTruthy();
+  });
+
+  it("ignores middle click on the pinned workspace tab", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} />);
+    const workspace = screen.getByRole("tab", { name: WORKSPACE_TAB.title });
+    fireEvent(workspace, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    expect(screen.getByRole("tab", { name: WORKSPACE_TAB.title })).toBeTruthy();
+  });
+
+  it("closes other tabs and tabs to the right from the right-click menu", () => {
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        initialTabs={tabs}
+        initialActiveTabId={fileTab.id}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "a.ts" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签" }));
+    expect(screen.queryByRole("tab", { name: "b.ts" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "c.ts" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "a.ts" })).toBeTruthy();
+
+    // 重新渲染三标签，再验证「关闭右侧标签」。
+    cleanup();
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        initialTabs={tabs}
+        initialActiveTabId={fileTab.id}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "a.ts" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭右侧标签" }));
+    expect(screen.queryByRole("tab", { name: "b.ts" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "c.ts" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "a.ts" })).toBeTruthy();
+
+    // Esc 收起右键菜单。
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "a.ts" }));
+    expect(screen.getByRole("menu")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+});
+
 describe("TextFilePreview path bar wiring", () => {
   it("renders the editable path bar when the host wires the callbacks", () => {
     render(

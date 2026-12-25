@@ -42,13 +42,13 @@ describe("sideChatTitle", () => {
   });
 
   it("summarizes the intent and drops attachment noise", () => {
-    // 主对话标题规则：附件噪音先剥掉，再加意图关键词。
+    // 主对话同一条规则：附件噪音先剥掉，不把关键词前缀硬拼在原句前。
     const titled = sideChatTitle("[附件]\n- notes.md (D:/w/notes.md)\n帮我看看这个函数");
-    expect(titled).toBe("帮我看看这个函数");
+    expect(titled).toBe("这个函数");
     expect(titled).not.toContain("附件");
-    // 主题里已经有「重构」就不再叠前缀；主题之外的关键词才补一层。
     expect(sideChatTitle("重构这一块的历史菜单")).toBe("重构这一块的历史菜单");
-    expect(sideChatTitle("refactor the menu")).toBe("重构 · refactor the menu");
+    // 英文句子不再被拼上「重构 · 」前缀，原句就是标题。
+    expect(sideChatTitle("refactor the menu")).toBe("refactor the menu");
     expect(sideChatTitle("这一块的历史菜单怎么改")).toBe("这一块的历史菜单怎么改");
   });
 });
@@ -176,10 +176,10 @@ describe("SideChatDrawer", () => {
 
     controller.send("再看看样式");
     act(() => controller.finish("好的"));
-    // 完成后按整段对话重算：补上正文里没有的意图关键词，主题仍是首句。
-    expect(controller.getSnapshot().title).toBe("样式 · 这一块菜单怎么改");
+    // 完成后按整段对话重算，仍只取首句核心子句，不叠关键词前缀。
+    expect(controller.getSnapshot().title).toBe("这一块菜单怎么改");
     // 历史列表里的标题跟着会话走。
-    expect(controller.getSnapshot().sessions[0]?.title).toBe("样式 · 这一块菜单怎么改");
+    expect(controller.getSnapshot().sessions[0]?.title).toBe("这一块菜单怎么改");
   });
 
   it("never overwrites a title the user set by hand", () => {

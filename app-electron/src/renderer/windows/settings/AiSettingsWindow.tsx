@@ -2,10 +2,11 @@
  * Embedded AI Settings view (Batch 3B): the v2 panes share a dark canvas,
  * a 180px category rail and an open section-bar aesthetic.
  *
- * 左侧导航 5 项：`模型` / `能力` / `人格` / `用量与成本` / `认知与演进`。
- * 「能力」页把原先分开的「工具」与「能力与技能」合成一页的三个子页签
- * （能力 / 技能 / 工具与 MCP），并保留 `initialTab="tools"` / `"skills"` 的
- * 兼容映射：两者都落到「能力」页，并定位到对应子页签。
+ * 左侧导航 5 项：`模型` / `技能与工具` / `人格` / `用量与成本` / `认知与演进`。
+ * 「技能与工具」页（内部 tab id 仍为 `capability`）只保留真正有用的两个子页签
+ * （技能 / 工具与 MCP）；能力包那层冗余 UI 已在批次 3 收口移除。
+ * 仍保留 `initialTab="tools"` / `"skills"` 的兼容映射：两者都落到这一页，
+ * 并定位到对应子页签。
  */
 
 import { useEffect, useState, type ReactNode } from "react";
@@ -24,13 +25,13 @@ export type AiSettingsTab = "model" | "tools" | "skills" | "capability" | "perso
 
 export const AI_SETTINGS_TABS: ReadonlyArray<{ id: AiSettingsTab; label: string }> = [
   { id: "model", label: "模型" },
-  { id: "capability", label: "能力" },
+  { id: "capability", label: "技能与工具" },
   { id: "persona", label: "人格" },
   { id: "cost", label: "用量与成本" },
   { id: "mind", label: "认知与演进" },
 ];
 
-/** 旧 tab id → 归一后的导航项。`tools` / `skills` 都落到「能力」。 */
+/** 旧 tab id → 归一后的导航项。`tools` / `skills` 都落到「技能与工具」。 */
 export function normalizeAiSettingsTab(tab: AiSettingsTab): AiSettingsTab {
   if (tab === "tools" || tab === "skills") {
     return "capability";
@@ -38,7 +39,7 @@ export function normalizeAiSettingsTab(tab: AiSettingsTab): AiSettingsTab {
   return tab;
 }
 
-/** 旧 tab id → 「能力」页的子页签（其他 tab 不给初始子页签）。 */
+/** 旧 tab id → 「技能与工具」页的子页签（其他 tab 不给初始子页签）。 */
 export function capabilitySubTabFor(tab: AiSettingsTab): CapabilitySubTab | undefined {
   if (tab === "tools") {
     return "tools";
@@ -53,7 +54,7 @@ export interface AiSettingsWindowProps {
   initialTab?: AiSettingsTab;
   onClose?: () => void;
   modelsPane?: ModelsPaneProps;
-  /** 「能力」页（能力包 + 技能 + 工具与 MCP）。 */
+  /** 「技能与工具」页（技能 + 工具与 MCP）。 */
   capabilityPane?: CapabilitiesPaneProps;
   /** 兼容旧调用方：`skillsPane` 与 `capabilityPane` 指向同一个页面。 */
   skillsPane?: CapabilitiesPaneProps;

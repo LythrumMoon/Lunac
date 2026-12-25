@@ -1,5 +1,7 @@
 /**
- * Capability packs & skills (Batch 3B).
+ * Skills & external standard skills (Batch 3B). Batch 3 dropped the redundant
+ * 「能力包 / CapabilityPack」 shell: `packs` / `onPackInstall` / `onPackUninstall`
+ * stay in the props type only so existing callers keep compiling.
  *
  * Two v2 sections: pack installation from a local directory, then the real
  * discovered skill catalog (built-in + user + sub-agent) with a read-only
@@ -39,9 +41,12 @@ export interface ExternalSkillEntry {
 
 export interface SkillsPacksPaneProps {
   skills?: SkillEntry[];
+  /** @deprecated 能力包 UI 已移除，仅为兼容旧调用方保留。 */
   packs?: CapabilityPackEntry[];
   extensionsDir?: string;
+  /** @deprecated 能力包 UI 已移除，仅为兼容旧调用方保留。 */
   onPackInstall?: (dir: string) => void | Promise<void>;
+  /** @deprecated 能力包 UI 已移除，仅为兼容旧调用方保留。 */
   onPackUninstall?: (id: string) => void | Promise<void>;
   onRefresh?: () => void;
   onSkillRead?: (key: string) => Promise<string>;
@@ -54,15 +59,11 @@ export interface SkillsPacksPaneProps {
 }
 
 const EMPTY_SKILLS: SkillEntry[] = [];
-const EMPTY_PACKS: CapabilityPackEntry[] = [];
 const EMPTY_EXTERNAL: ExternalSkillEntry[] = [];
 
 export function SkillsPacksPane({
   skills = EMPTY_SKILLS,
-  packs = EMPTY_PACKS,
   extensionsDir = "",
-  onPackInstall,
-  onPackUninstall,
   onRefresh,
   onSkillRead,
   onSkillDelete,
@@ -71,9 +72,6 @@ export function SkillsPacksPane({
   onExternalSkillAdd,
   onExternalSkillDelete,
 }: SkillsPacksPaneProps) {
-  const [packPath, setPackPath] = useState("");
-  const [installing, setInstalling] = useState(false);
-  const [message, setMessage] = useState("");
   const [viewing, setViewing] = useState<SkillEntry | null>(null);
   const [viewingText, setViewingText] = useState("");
   const [viewingLoading, setViewingLoading] = useState(false);
@@ -95,24 +93,6 @@ export function SkillsPacksPane({
     }
   };
 
-  const install = async () => {
-    const dir = packPath.trim();
-    if (!dir || installing) {
-      return;
-    }
-    setInstalling(true);
-    setMessage("");
-    try {
-      await onPackInstall?.(dir);
-      setMessage("能力包已安装");
-      setPackPath("");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "安装失败");
-    } finally {
-      setInstalling(false);
-    }
-  };
-
   const openSkill = async (skill: SkillEntry) => {
     setViewing(skill);
     setViewingText("");
@@ -131,73 +111,6 @@ export function SkillsPacksPane({
 
   return (
     <section className="lunac-settings-pane" aria-label="技能">
-      <div className="lunac-settings-section-bar">
-        <span>能力包</span>
-        <span className="lunac-settings-section-bar__count">CapabilityPack abi: 3</span>
-      </div>
-      <div className="lunac-settings-inline">
-        <input
-          className="lunac-settings-grow"
-          aria-label="能力包目录"
-          value={packPath}
-          placeholder="能力包目录，例如 D:\packs\my-pack"
-          onChange={(event) => setPackPath(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              void install();
-            }
-          }}
-        />
-        <button
-          type="button"
-          className="lunac-settings-button lunac-settings-button--primary"
-          disabled={!packPath.trim() || installing}
-          onClick={() => void install()}
-        >
-          {installing ? "安装中…" : "安装本地能力包"}
-        </button>
-        <button type="button" className="lunac-settings-button" onClick={onRefresh}>
-          刷新
-        </button>
-      </div>
-      {packs.length === 0 ? (
-        <div className="lunac-settings-empty">
-          还没有安装任何能力包。填一个目录（内含 capability-pack.json）就能装上。
-        </div>
-      ) : (
-        <ul className="lunac-skill-list" aria-label="已安装能力包">
-          {packs.map((pack) => (
-            <li key={pack.id} className="lunac-skill-row">
-              <div className="lunac-skill-row__main">
-                <span className="lunac-skill-row__title">
-                  {pack.name}
-                  <span className="lunac-settings-badge">abi: {pack.abi}</span>
-                  {pack.version ? <span className="lunac-skill-row__version">{pack.version}</span> : null}
-                </span>
-                <span className="lunac-skill-row__desc">
-                  {pack.description ?? `${pack.nodes ?? 0} 节点 · ${pack.edges ?? 0} 边`}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="lunac-settings-button lunac-settings-button--danger"
-                onClick={() => void onPackUninstall?.(pack.id)}
-              >
-                卸载
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className="lunac-settings-hint">
-        能力包把工具 / 技能 / 应用适配器一键装进认知图谱，装错 = 信任谁。
-      </p>
-      {message ? (
-        <div className="lunac-settings-note" role="status">
-          {message}
-        </div>
-      ) : null}
-
       <div className="lunac-settings-section-bar">
         <span>技能</span>
         <span className="lunac-settings-section-bar__count">{skills.length}</span>

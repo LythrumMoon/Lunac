@@ -217,31 +217,24 @@ describe("ToolsMcpPane", () => {
 });
 
 describe("SkillsPacksPane", () => {
-  it("installs a pack from a directory, reads a skill and deletes user skills", async () => {
-    const onPackInstall = vi.fn().mockResolvedValue(undefined);
+  it("lists skills and reads / deletes a user skill without the pack shell", async () => {
     const onSkillRead = vi.fn().mockResolvedValue("---\nname: review\n---\nbody");
     const onSkillDelete = vi.fn().mockResolvedValue(undefined);
     render(
       <SkillsPacksPane
-        packs={[{ id: "p1", name: "Core Pack", abi: 3, version: "1.0.0" }]}
         skills={[
           { key: "code-review", name: "code-review", description: "审查", builtin: true },
         ]}
         extensionsDir="D:/Lunac/extensions"
-        onPackInstall={onPackInstall}
         onSkillRead={onSkillRead}
         onSkillDelete={onSkillDelete}
       />,
     );
-    expect(screen.getByText("abi: 3")).toBeTruthy();
     expect(screen.getByText("D:/Lunac/extensions")).toBeTruthy();
-
-    fireEvent.change(screen.getByLabelText("能力包目录"), { target: { value: "D:/packs/my-pack" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "安装本地能力包" }));
-      await Promise.resolve();
-    });
-    expect(onPackInstall).toHaveBeenCalledWith("D:/packs/my-pack");
+    // 能力包那层空壳（CapabilityPack abi: 3 / 能力包目录 / 安装本地能力包）已移除。
+    expect(screen.queryByText(/CapabilityPack/)).toBeNull();
+    expect(screen.queryByLabelText("能力包目录")).toBeNull();
+    expect(screen.queryByRole("button", { name: "安装本地能力包" })).toBeNull();
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "查看" }));
@@ -659,43 +652,28 @@ describe("MindGraphPane", () => {
 });
 
 describe("CapabilitiesPane", () => {
-  it("labels each capability pack with its fused node count and composes a new ability", async () => {
-    const onAbilitySave = vi.fn().mockResolvedValue(undefined);
+  it("drops the redundant CapabilityPack shell and lands on skills + tools", () => {
     render(
       <CapabilitiesPane
         packs={[{ id: "p1", name: "Core Pack", abi: 3, version: "1.0.0", nodes: 12, edges: 7 }]}
         skills={[{ key: "code-review", name: "code-review", description: "审查", builtin: true }]}
         tools={[{ id: "Read", name: "Read", enabled: true }]}
-        onAbilitySave={onAbilitySave}
       />,
     );
 
-    // 能力 = 技能 + 工具 + 记忆的组合单元，卡片标出糅合的节点与关系数。
-    expect(screen.getByText("糅合 12 个记忆节点 · 7 条关系")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "能力 = 技能 + 工具 + 记忆的组合单元：一张能力卡片就是一组能一起干活的技能、 工具与它自己的记忆命名空间。",
-      ),
-    ).toBeTruthy();
+    // 能力 / 能力包那层空壳整块移除：默认就落在「技能」。
+    expect(screen.queryByRole("tab", { name: "能力" })).toBeNull();
+    expect(screen.queryByText(/CapabilityPack/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存能力组合" })).toBeNull();
+    expect(screen.queryByText(/编排 \/ 新建能力/)).toBeNull();
+    expect(screen.getByRole("tab", { name: "技能" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText("能力名称"), { target: { value: "代码审查" } });
-    fireEvent.click(screen.getByRole("checkbox", { name: "技能 code-review" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "工具 Read" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "记忆命名空间 skill" }));
-    expect(screen.getByText("预览：技能 1 · 工具 1 · 记忆命名空间 1")).toBeTruthy();
+    // 只剩「技能」与「工具与 MCP」两个子页签。
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["技能", "工具与 MCP"]);
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "保存能力组合" }));
-      await Promise.resolve();
-    });
-    expect(onAbilitySave).toHaveBeenCalledWith({
-      name: "代码审查",
-      description: "",
-      skills: ["code-review"],
-      tools: ["Read"],
-      memoryNamespaces: ["skill"],
-    });
-    expect(await screen.findByText("能力组合已保存")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "工具与 MCP" }));
+    expect(screen.getByText("内置工具与权限")).toBeTruthy();
   });
 
   it("links an external SKILL.md path without rewriting the original format", async () => {
@@ -807,15 +785,14 @@ describe("Settings windows", () => {  it("navigates global settings categories w
       />,
     );
     expect(screen.getByText("还没有模型配置")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "能力" }));
-    expect(screen.getByRole("region", { name: "能力" })).toBeTruthy();
-    // 工具与能力技能合成一页的三个子页签。
+    fireEvent.click(screen.getByRole("button", { name: "技能与工具" }));
+    expect(screen.getByRole("region", { name: "技能与工具" })).toBeTruthy();
+    // 技能 / 工具两个子页签，先看技能再看工具与 MCP。
     fireEvent.click(screen.getByRole("tab", { name: "工具与 MCP" }));
     expect(screen.getByText("内置工具与权限")).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "技能" }));
     expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "能力" }));
-    expect(screen.getByText("CapabilityPack abi: 3")).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "能力" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "人格" }));
     expect(screen.getByRole("region", { name: "人格" })).toBeTruthy();
@@ -828,14 +805,14 @@ describe("Settings windows", () => {  it("navigates global settings categories w
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("maps legacy tools/skills initial tabs onto the capability page sub-tabs", () => {
+  it("maps legacy tools/skills initial tabs onto the 技能与工具 page sub-tabs", () => {
     const { unmount } = render(<AiSettingsWindow initialTab="tools" />);
-    expect(screen.getByRole("region", { name: "能力" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "技能与工具" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "工具与 MCP" }).getAttribute("aria-selected")).toBe("true");
     unmount();
 
     render(<AiSettingsWindow initialTab="skills" />);
-    expect(screen.getByRole("region", { name: "能力" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "技能与工具" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "技能" }).getAttribute("aria-selected")).toBe("true");
   });
 });

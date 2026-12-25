@@ -81,6 +81,7 @@ import {
   collectWorkspaceFiles,
   rankWorkspaceFiles,
   type WorkspaceFileEntry,
+  WorkspacePathBar,
 } from "./WorkspacePathBar";
 import { UrlPreview, urlTabTitle } from "./UrlPreview";
 
@@ -2177,6 +2178,20 @@ export function PreviewPanel({
                 />
               ) : activeTab.kind === "workspace" ? (
                 <div className="lunac-preview-panel__empty">
+                  {/* 空态也露出路径搜索栏：展开预览即可直接输路径/搜文件打开。 */}
+                  <WorkspacePathBar
+                    path=""
+                    workspaceRoot={workspaceRoot}
+                    onOpenPath={(next) => {
+                      const raw = (next ?? "").trim();
+                      if (!raw) {
+                        return;
+                      }
+                      const absolute = /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(raw);
+                      openFile(absolute || !workspaceRoot ? raw : `${workspaceRoot}/${raw}`);
+                    }}
+                    onSearchWorkspaceFiles={searchWorkspaceFiles}
+                  />
                   <div className="lunac-preview-panel__empty-text">
                     AI 的产出物和修改文件会自动出现在这里
                   </div>

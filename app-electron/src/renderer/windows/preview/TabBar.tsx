@@ -303,6 +303,13 @@ export function TabBar({
             data-kind={tab.kind}
             data-active={tab.id === activeTabId ? "true" : "false"}
             onClick={() => onSelect(tab.id)}
+            onAuxClick={(event) => {
+              if (event.button !== 1 || tab.kind === "workspace") {
+                return;
+              }
+              event.preventDefault();
+              onClose(tab.id);
+            }}
             onContextMenu={(event) => {
               event.preventDefault();
               onSelect(tab.id);

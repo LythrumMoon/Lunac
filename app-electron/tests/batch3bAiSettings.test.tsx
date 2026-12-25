@@ -288,13 +288,15 @@ describe("Batch 3B embedded AI settings", () => {
 
     expect(screen.getByText("保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。")).toBeTruthy();
 
-    // 导航精简为 5 项：模型 / 能力 / 人格 / 用量与成本 / 认知与演进。
+    // 导航精简为 5 项：模型 / 技能与工具 / 人格 / 用量与成本 / 认知与演进。
     expect(settings.queryByRole("button", { name: "工具" })).toBeNull();
     expect(settings.queryByRole("button", { name: "能力与技能" })).toBeNull();
 
-    fireEvent.click(settings.getByRole("button", { name: "能力" }));
-    expect(screen.getByText("能力 = 技能 + 工具 + 记忆的组合单元：一张能力卡片就是一组能一起干活的技能、 工具与它自己的记忆命名空间。")).toBeTruthy();
-    expect(screen.getByText("CapabilityPack abi: 3")).toBeTruthy();
+    // 「能力 / 能力包」那层冗余壳已收口，导航项直接叫「技能与工具」。
+    expect(settings.queryByRole("button", { name: "能力" })).toBeNull();
+    fireEvent.click(settings.getByRole("button", { name: "技能与工具" }));
+    expect(screen.queryByText(/CapabilityPack/)).toBeNull();
+    expect(screen.queryByRole("tab", { name: "能力" })).toBeNull();
     expect(screen.getByRole("tab", { name: "技能" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "工具与 MCP" })).toBeTruthy();
     expect(document.querySelector(".lunac-settings-section")).toBeNull();
@@ -315,14 +317,14 @@ describe("Batch 3B embedded AI settings", () => {
     expect(screen.getByTestId("roadmap-diag-btn").getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("folds tools and skills into three capability sub-tabs with external SKILL.md and MCP entry", async () => {
+  it("folds tools and skills into two sub-tabs with external SKILL.md and MCP entry", async () => {
     render(<WindowRouter kind="chat" />);
     fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
     const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "能力" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "技能与工具" }));
 
-    // 技能子页签：内置技能 + 外部标准技能导入入口。
-    fireEvent.click(screen.getByRole("tab", { name: "技能" }));
+    // 默认就落在技能子页签：内置技能 + 外部标准技能导入入口。
+    expect(screen.getByRole("tab", { name: "技能" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
     expect(screen.getByRole("button", { name: "导入 / 关联外部技能" })).toBeTruthy();
     expect(screen.getByText("D:/Lunac/extensions")).toBeTruthy();
