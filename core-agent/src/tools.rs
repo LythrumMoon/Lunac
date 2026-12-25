@@ -33,12 +33,14 @@ use serde_json::{json, Value};
 
 /// 单条工具输出的**内联预算**（字符）：超过就把全文落盘、只内联「头 + 尾 + 路径」。
 /// 旧实现是硬截断，超出部分对模型永久消失 —— 见 `apply_budget`。
-const SPILL_THRESHOLD: usize = 12_000;
+/// Batch 1：从 12_000 放宽到 20_000，减少正常 `PowerShell` / `Grep` 查代码时的误折叠。
+const SPILL_THRESHOLD: usize = 20_000;
 /// `Read` 单条结果的**内联预算**（字符）：与 CMD-084 的 800 行默认窗口对齐。
-/// 读大文件 400–800 行约 2–3 万字符，沿用 12k 会在 ~220 行处就落盘截断，模型只能再发
+/// 读大文件 400–800 行约 2–3 万字符，沿用偏小的预算会很快落盘截断，模型只能再发
 /// 一次带 `offset` 的 Read（白烧一轮）。**只有 `Read` 用这个数**，其它工具仍是
 /// `SPILL_THRESHOLD`。
-const READ_SPILL_THRESHOLD: usize = 32_000;
+/// Batch 1：从 32_000 放宽到 48_000（800 行大文件基本一次读完，不再被迫二次带 offset 读）。
+const READ_SPILL_THRESHOLD: usize = 48_000;
 /// 预览保留的头部字符数
 const INLINE_HEAD_CHARS: usize = 8_000;
 /// 预览保留的尾部字符数（构建/报错的结论通常压在末尾，尾部比中部值钱）
@@ -9959,7 +9961,7 @@ const REPO_MAP_MAX_DEPTH: usize = 12;
 /// 每个文件最多列出的符号数（按引用计数取前 N）。
 const REPO_MAP_MAX_SYMBOLS_PER_FILE: usize = 40;
 /// 输出字符预算（约 2750 token）。超预算按文件分从低到高截断。
-/// **刻意低于 `tools::SPILL_THRESHOLD`（12000）**：给截断 / 上限提示留出余量，
+/// **刻意低于 `tools::SPILL_THRESHOLD`（20000）**：给截断 / 上限提示留出余量，
 /// 免得自身再触发外层「落盘 + 头尾预览」（那就等于「没压到预算」）。
 const REPO_MAP_MAX_CHARS: usize = 11_000;
 
@@ -10314,7 +10316,7 @@ fn repo_map(ctx: &Ctx, input: &Value) -> Result<String, String> {
 /// `LUNAC_LOG_LEVEL=debug` 能在日志里翻到），长构建日志/整页抓取经常因此表现成
 /// 「像是什么都没输出」。
 ///
-/// 预算按工具名分流（`spill_threshold`）：`Read` 32k（对齐 800 行窗口），其余 12k。
+/// 预算按工具名分流（`spill_threshold`）：`Read` 48k（对齐 800 行窗口），其余 20k。
 ///
 /// 落盘失败（磁盘满 / 无权限）时仍按内联预算收口，只把末尾说明换成「已丢弃」——
 /// 宁可让模型知道内容不全，也不能把十几万字符塞进上下文。
@@ -10349,7 +10351,7 @@ pub fn apply_budget(name: &str, body: String) -> String {
     preview(&body, total, lines, &note)
 }
 
-/// 按工具名取内联预算：`Read` 用 32k（匹配 800 行窗口），其余维持 12k。
+/// 按工具名取内联预算：`Read` 用 48k（匹配 800 行窗口），其余维持 20k。
 fn spill_threshold(name: &str) -> usize {
     if name == "Read" {
         READ_SPILL_THRESHOLD
@@ -15069,34 +15071,42 @@ mod tests {
         assert_eq!(apply_budget("Cmd", s.clone()), s);
     }
 
-    /// CMD-104（S-2）：`Read` 的内联预算提到 32k（匹配 800 行窗口），其余工具仍是 12k。
-    /// 20k 的 Read 结果必须原样内联；40k 的仍要落盘，且内联预览体积受控。
+    /// Batch 1：`Read` 的内联预算 48k、其余工具 20k（两者都较旧的 32k/12k 放宽，
+    /// 减少正常查代码时误折叠）。35k 的 Read 结果必须原样内联；60k 的仍要落盘。
     #[test]
     fn read_budget_is_32k_while_other_tools_stay_at_12k() {
         assert_eq!(spill_threshold("Read"), READ_SPILL_THRESHOLD);
         assert_eq!(spill_threshold("Cmd"), SPILL_THRESHOLD);
         assert_eq!(spill_threshold("Grep"), SPILL_THRESHOLD);
         assert!(READ_SPILL_THRESHOLD > SPILL_THRESHOLD);
+        assert_eq!(SPILL_THRESHOLD, 20_000);
+        assert_eq!(READ_SPILL_THRESHOLD, 48_000);
 
-        // 20k 的 Read 输出：逐字原样内联，不落盘、不加说明。
-        let inline = "x".repeat(20_000);
+        // 15k 输出：Read 与其它工具都逐字原样内联（旧的 12k 档会落盘）。
+        let mid = "x".repeat(15_000);
+        assert_eq!(apply_budget("Read", mid.clone()), mid);
+        assert_eq!(apply_budget("Cmd", mid.clone()), mid, "20k 档也不再误折叠");
+
+        // 35k 的 Read 输出：仍是逐字原样内联，不落盘、不加说明。
+        let inline = "x".repeat(35_000);
         assert_eq!(apply_budget("Read", inline.clone()), inline);
 
-        // 同样 20k 交给别的工具：仍按 12k 收口（预算分流没波及别的工具）。
-        let other = apply_budget("Cmd", inline.clone());
-        assert_ne!(other, inline, "Cmd 的预算不许跟着 Read 一起放宽");
-        assert!(other.len() < inline.len(), "Cmd 超预算必须收口");
+        // 同样 15k 之外的 25k 交给别的工具：仍按 20k 收口（预算分流没波及别的工具）。
+        let other_src = "x".repeat(25_000);
+        let other = apply_budget("Cmd", other_src.clone());
+        assert_ne!(other, other_src, "Cmd 的预算不许跟着 Read 一起放宽");
+        assert!(other.len() < other_src.len(), "Cmd 超预算必须收口");
 
-        // 40k 的 Read 输出：仍然落盘，预览里带路径，内联体积受控。
-        let big = format!("READ_BUDGET_TEST{}", "y".repeat(40_000));
+        // 60k 的 Read 输出：仍然落盘，预览里带路径，内联体积受控。
+        let big = format!("READ_BUDGET_TEST{}", "y".repeat(60_000));
         let out = apply_budget("Read", big.clone());
-        assert!(out.contains("output saved to"), "40k 必须落盘");
+        assert!(out.contains("output saved to"), "60k 必须落盘");
         assert!(out.chars().count() < READ_SPILL_THRESHOLD, "内联体积仍受控");
-        // 清掉本次两次落盘（Cmd 的 20k、Read 的 40k），不留垃圾
+        // 清掉本次两次落盘（Cmd 的 25k、Read 的 60k），不留垃圾
         if let Ok(entries) = fs::read_dir(output_dir()) {
             for path in entries.flatten().map(|e| e.path()) {
                 if let Ok(text) = fs::read_to_string(&path) {
-                    if text == big || text == inline {
+                    if text == big || text == other_src {
                         let _ = fs::remove_file(&path);
                     }
                 }

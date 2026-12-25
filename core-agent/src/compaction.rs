@@ -1373,12 +1373,15 @@ pub(crate) fn foldable_chars_since(history: &[Value], start: usize) -> usize {
 // Batch 24 · M1 #1：旧 `tool_result` 的滚动折叠（每次发请求前调用，纯函数）
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 滚动折叠默认保留的尾部消息条数（≈ 6 轮：assistant `tool_use` + user `tool_result`）。
-pub(crate) const FOLD_KEEP_RECENT_MSGS: usize = 12;
+/// 滚动折叠默认保留的尾部消息条数（≈ 12 轮：assistant `tool_use` + user `tool_result`）。
+/// Batch 1：从 12 提到 24，避免模型刚 Read 过的代码原文在下一轮就被折叠而被迫重读。
+pub(crate) const FOLD_KEEP_RECENT_MSGS: usize = 24;
 /// `tool_result` 正文超过该字符数才算「值得折叠的大块」（与 `ELIDE_TOOL_RESULT_CHARS` 同口径）。
 pub(crate) const FOLD_MIN_CHARS: usize = 2_000;
 /// 折叠后单行指针里保留的首行预览长度。
 pub(crate) const FOLD_PREVIEW_CHARS: usize = 120;
+/// 折叠指针里保留的 Read 定位串（`路径 #L起-止`）的最大字符数。
+pub(crate) const FOLD_READ_REF_CHARS: usize = 160;
 /// 折叠指针的前缀：既用来生成，也用来判「已经折叠过」（幂等）。
 pub(crate) const FOLD_PREFIX: &str = "[folded old tool result (";
 
@@ -1406,14 +1409,76 @@ fn tool_result_body_text(block: &Value) -> Option<String> {
 }
 
 /// 折叠指针本体：`[folded old tool result (N chars): <首行预览>]`（保证单行）。
+#[allow(dead_code)]
 pub(crate) fn folded_tool_result_pointer(chars: usize, body: &str) -> String {
+    folded_tool_result_pointer_with_ref(chars, body, None)
+}
+
+/// 同 [`folded_tool_result_pointer`]，但 Read 结果额外带上「文件路径 + 行号区间」，
+/// 让模型知道被折掉的是哪一段，能直接用 offset/limit 窄行段重读（根治「读→折→重读」螺旋）。
+fn folded_tool_result_pointer_with_ref(chars: usize, body: &str, read_ref: Option<&str>) -> String {
     let first_line = body
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
     let preview = cap_chars(first_line, FOLD_PREVIEW_CHARS);
-    format!("{FOLD_PREFIX}{chars} chars): {preview}]")
+    let mut out = format!("{FOLD_PREFIX}{chars} chars): {preview}]");
+    if let Some(r) = read_ref {
+        out.push_str(&format!(
+            " [已折叠 Read: {}，如需精确原文请用 Read 指定 offset/limit 重读窄行段]",
+            cap_chars(r, FOLD_READ_REF_CHARS)
+        ));
+    }
+    out
+}
+
+/// Read 正文的行号区间：Read 输出每行都是 `N\t<正文>`，取首末行号（无行号格式返回 None）。
+fn read_body_line_span(body: &str) -> Option<(usize, usize)> {
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    for line in body.lines() {
+        let Some((num, _)) = line.split_once('\t') else {
+            continue;
+        };
+        let Ok(n) = num.trim().parse::<usize>() else {
+            continue;
+        };
+        if first.is_none() {
+            first = Some(n);
+        }
+        last = Some(n);
+    }
+    Some((first?, last?))
+}
+
+/// `tool_use_id -> (工具名, Read 的 file_path)`：折叠 Read 结果时要带上路径与行号区间。
+fn fold_tool_refs(history: &[Value]) -> std::collections::HashMap<String, (String, Option<String>)> {
+    let mut out: std::collections::HashMap<String, (String, Option<String>)> =
+        std::collections::HashMap::new();
+    for msg in history {
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let (Some(id), Some(name)) = (
+                block.get("id").and_then(Value::as_str),
+                block.get("name").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let file_path = block
+                .get("input")
+                .and_then(|i| i.get("file_path"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            out.insert(id.to_string(), (name.to_string(), file_path));
+        }
+    }
+    out
 }
 
 /// 滚动折叠：把「足够旧」的大块 `tool_result` 正文换成一行指针。
@@ -1434,6 +1499,9 @@ pub(crate) fn fold_stale_tool_results(
     if tail_start == 0 {
         return 0;
     }
+    // Batch 1：旧 `Read` 结果的折叠摘要必须保留「文件路径 + 行号区间」，
+    // 否则模型只知道「被折过」却不知道在哪 ⇒ 只能整文件重读，形成死亡螺旋。
+    let refs = fold_tool_refs(history);
     let mut folded = 0usize;
     for msg in history.iter_mut().take(tail_start) {
         let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
@@ -1456,7 +1524,19 @@ pub(crate) fn fold_stale_tool_results(
             if chars <= min_chars {
                 continue;
             }
-            let pointer = folded_tool_result_pointer(chars, &body);
+            let read_ref = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .and_then(|id| refs.get(id))
+                .filter(|(name, _)| name == "Read")
+                .map(|(_, path)| match (path.as_deref(), read_body_line_span(&body)) {
+                    (Some(p), Some((s, e))) => format!("{p} #L{s}-{e}"),
+                    (Some(p), None) => p.to_string(),
+                    _ => String::new(),
+                })
+                .filter(|s| !s.is_empty());
+            let pointer =
+                folded_tool_result_pointer_with_ref(chars, &body, read_ref.as_deref());
             if let Some(obj) = block.as_object_mut() {
                 obj.insert("content".to_string(), Value::String(pointer));
                 folded += 1;
@@ -5473,5 +5553,43 @@ core-agent/src/main.rs
         let second = fold_stale_tool_results(&mut h, 0, 2_000);
         assert_eq!(second, 0, "已折叠的不得再折");
         assert_eq!(h, snapshot, "第二次调用必须零改动");
+    }
+
+    /// Batch 1：旧 `Read` 结果的折叠摘要必须带「文件路径 + 行号区间」，
+    /// 否则模型不知道被折掉的是哪一段 ⇒ 反复重读同一文件（59 轮死亡螺旋）。
+    #[test]
+    fn fold_stale_read_result_keeps_path_and_line_span() {
+        let body: String = (300..500)
+            .map(|n| format!("{n}\tconst line_{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut h = vec![
+            json!({"role":"assistant","content":[{
+                "type":"tool_use","id":"tu_read","name":"Read",
+                "input":{"file_path":"src/petWindow.ts","offset":300,"limit":200}
+            }]}),
+            fold_tr_msg("tu_read", &body, false),
+            fold_tu_msg("tu_tail", "Read"),
+            fold_tr_msg("tu_tail", "tiny", false),
+        ];
+        let n = fold_stale_tool_results(&mut h, 2, 2_000);
+        assert_eq!(n, 1);
+        let pointer = h[1]["content"][0]["content"].as_str().unwrap();
+        assert!(pointer.starts_with(FOLD_PREFIX), "仍是一行指针：{pointer}");
+        assert!(pointer.contains("src/petWindow.ts"), "必须保留文件路径：{pointer}");
+        assert!(pointer.contains("#L300-499"), "必须保留行号区间：{pointer}");
+        assert!(pointer.contains("offset/limit"), "必须给出窄行段重读指引：{pointer}");
+        assert!(!pointer.contains('\n'), "折叠后必须是单行");
+        // 幂等：已折叠的不再折。
+        let snapshot = h.clone();
+        assert_eq!(fold_stale_tool_results(&mut h, 2, 2_000), 0);
+        assert_eq!(h, snapshot);
+    }
+
+    /// Batch 1：尾部保留条数从 12 提到 24（≈ 12 轮），别把刚读过的原文提前折掉。
+    #[test]
+    fn fold_keep_recent_msgs_is_24() {
+        assert_eq!(FOLD_KEEP_RECENT_MSGS, 24);
+        assert!(FOLD_KEEP_RECENT_MSGS >= 24, "至少保护最近 12 轮读取结果");
     }
 }

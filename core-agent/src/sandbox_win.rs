@@ -78,6 +78,7 @@ impl Default for JobLimits {
 /// workspace commands. A degraded backend (`RestrictedToken` / `JobOnly`) must
 /// fall back to `Ask` for interpreters and unknown commands — the result is
 /// cached because probing creates a profile SID.
+#[allow(dead_code)]
 pub fn app_container_available() -> bool {
     #[cfg(windows)]
     {
