@@ -420,6 +420,46 @@ fn label_rule(label: &str) -> &'static str {
     }
 }
 
+/// Strip redirection / arrow markers that look like `>` but never write a file.
+///
+/// Covers the null-device and stream-merge forms (`2>nul`, `2>$null`, `2>&1`,
+/// `1>nul`, `1>$null`, `>$null`, `>nul`, optionally with spaces around `>`) and
+/// the arrow tokens `=>` / `->` used inside PowerShell string templates.
+/// Everything else — notably `> file` and `>> file` — is left untouched so the
+/// real write classification still sees the `>`.
+fn strip_harmless_redirections(lower: &str) -> String {
+    const BENIGN: &[&str] = &[
+        "2>nul",
+        "2>$null",
+        "2>&1",
+        "1>nul",
+        "1>$null",
+        ">$null",
+        ">nul",
+    ];
+    // Remove `=>` / `->` arrows first: they are pure text, never redirection.
+    let mut text = lower.replace("=>", " ").replace("->", " ");
+    // Collapse the whitespace once so `2> nul` / `>  nul` become matchable.
+    text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The markers may be glued to a preceding token (`foo2>nul`), so the padded
+    // form lets a plain `find` spot them at any position.
+    let mut padded = format!(" {text} ");
+    for marker in BENIGN {
+        let needle = format!(" {marker} ");
+        while let Some(index) = padded.find(&needle) {
+            padded.replace_range(index..index + needle.len(), "  ");
+        }
+    }
+    // Same markers with spaces around `>`: `2> nul`, `> $null`.
+    for spaced in ["2> nul", "2> $null", "2>& 1", "1> nul", "1> $null", "> $null", "> nul"] {
+        let needle = format!(" {spaced} ");
+        while let Some(index) = padded.find(&needle) {
+            padded.replace_range(index..index + needle.len(), "  ");
+        }
+    }
+    padded.trim().to_string()
+}
+
 /// Is this command going to write? This is a **classification hint** (which
 /// policy bucket an `Ask` verdict falls into), so it must be deliberately
 /// broad: false positives only route a command through the write-side policy,
@@ -434,6 +474,11 @@ pub fn is_write_like_command(command: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
+    // Harmless redirection / arrow markers carry `>` without writing anything:
+    // `dir /b D:\Lunac\*.log 2>nul`, `Get-ChildItem D:\Lunac 2>$null`,
+    // `Get-PSDrive | ForEach-Object { "$t => $p" }`. Strip them before the
+    // `>` check so read-only commands are not misread as writing to a path.
+    let lower = strip_harmless_redirections(&lower);
     const NEEDLES: &[&str] = &[
         ">",
         "set-content",
@@ -973,6 +1018,36 @@ mod tests {
         }
         for command in ["git status", "dir /b", "rg needle src", "echo hello"] {
             assert!(!is_write_like_command(command), "should be read-like: {command}");
+        }
+    }
+
+    #[test]
+    fn harmless_redirections_and_arrows_stay_read_only() {
+        for command in [
+            r"dir /b /s /o-d D:\Lunac\*.log 2>nul",
+            r"dir /b /s /o-d D:\Lunac\*.log 2> NUL",
+            r"Get-ChildItem D:\Lunac 2>$null",
+            r"Get-ChildItem D:\Lunac 2> $null",
+            r"Get-ChildItem D:\Lunac 1>nul",
+            r"Get-ChildItem D:\Lunac >$null",
+            r"Get-ChildItem D:\Lunac >nul",
+            r"Get-ChildItem D:\Lunac 2>&1",
+            r#"Get-PSDrive | ForEach-Object { "$t => $p" }"#,
+            r"Get-ChildItem D:\Lunac | ForEach-Object -> count",
+        ] {
+            assert!(!is_write_like_command(command), "should be read-like: {command}");
+        }
+    }
+
+    #[test]
+    fn real_write_redirections_are_still_write_like() {
+        for command in [
+            r"echo hi > D:\Lunac\a.txt",
+            r"cat a >> b.log",
+            r"dir /b D:\Lunac 2>nul > D:\Lunac\a.txt",
+            r"Get-ChildItem D:\Lunac 2>$null > D:\Lunac\out.txt",
+        ] {
+            assert!(is_write_like_command(command), "should be write-like: {command}");
         }
     }
 

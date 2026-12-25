@@ -3157,7 +3157,7 @@ fn str_arg(input: &Value, key: &str) -> Result<String, String> {
 
 /// 词法规范化（不要求路径存在，故不能用 canonicalize）：
 /// 去掉 `.` 与 `..`，避免 `..\..\` 绕过工作区前缀判断。
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -3171,7 +3171,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve(ctx: &Ctx, raw: &str) -> PathBuf {
+pub(crate) fn resolve(ctx: &Ctx, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
         normalize(p)
@@ -3188,7 +3188,7 @@ fn resolve(ctx: &Ctx, raw: &str) -> PathBuf {
 /// 由启动时并进的 `add_dirs` 放行（与 `output_dir` / `image_dir` 同法）；
 /// 原始工作区里的文件也照旧可达。
 /// 有效工作目录（相对路径解析 / shell 落点）：worktree 覆盖 > 会话工作区覆盖 > 进程 cwd。
-fn effective_cwd(ctx: &Ctx) -> PathBuf {
+pub(crate) fn effective_cwd(ctx: &Ctx) -> PathBuf {
     if let Some(dir) = ctx.worktree.lock().ok().and_then(|g| g.clone()) {
         return dir;
     }
@@ -3598,7 +3598,7 @@ fn within_components(path: &Path, root: &Path) -> bool {
 }
 
 /// 剥掉 Windows 的扩展长度前缀：`\\?\D:\a` → `D:\a`，`\\?\UNC\srv\s` → `\\srv\s`。
-fn strip_verbatim(p: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(p: &Path) -> PathBuf {
     let s = p.as_os_str().to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));
@@ -3633,7 +3633,7 @@ fn components_prefix_eq(path: &Path, root: &Path) -> bool {
 /// 返回 `None` = 连根都不存在（那就没法谈「真实路径」，交给词法结果）。
 /// 为什么要它：`D:\PROGRA~1\x` 与 `D:\Program Files\x` 是同一个位置，
 /// 只有 `canonicalize` 能把它折成同一个字符串 —— 否则 8.3 短名就是一条绕过。
-fn canonical_prefix(p: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_prefix(p: &Path) -> Option<PathBuf> {
     let mut cur = p.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -3670,962 +3670,7 @@ fn in_deny_read_dirs(dirs: &[PathBuf], path: &Path) -> Option<PathBuf> {
     })
 }
 
-// ── R4：AI 对话落盘契约与自动审批零越界护栏 ─────────────────────────
-//
-// 与 `crates/lunac-core/src/policy.rs` 的 R4 矩阵同源，但 core-agent 是独立二进制，
-// 不引入 lunac-core 依赖（R1 的体积/启动纪律），所以这里保留一份**宿主层硬执行**：
-//   · config/ai/*           → 只读，写一律拒；
-//   · state/ai/* + chat.db / mind.db → 仅宿主可写；
-//   · cache/tool-outputs/*  → 允许临时落盘；
-//   · logs/plugins/ai/*     → 允许追加日志；
-//   · 用户任务写           → 仅绑定工作区或 <root>/workspace/default。
-// 以及 5 道硬防线：canonicalize + junction 逃逸、不可覆盖敏感路径黑名单、高危命令硬拒、
-// Job Object 进程树（Cmd/PowerShell 的 run_shell 已强制 `process_tree`）、100% 追加审计。
-// 这些判定**不看 `LUNAC_RUN_MODE`**：auto 只影响审批通道，永远不能绕过这里。
-
-fn r4_system_root() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-}
-
-/// R4 的根上下文：安装根 + 当前绑定工作区 + `--add-dir` 注入的额外根。
-///
-/// 2026-12-12：具体分区判定搬到 `r4-zones`（与 `lunac-core::policy` 共用一张表），
-/// 这里只负责把 `Ctx` 映射成绝对路径。安装根不再写死 `D:\Lunac`。
-fn r4_context(ctx: &Ctx) -> r4_zones::Context {
-    let root = crate::install_root_dir()
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        })
-        .unwrap_or_else(|| effective_cwd(ctx));
-    r4_zones::Context::new(root, effective_cwd(ctx), ctx.add_dirs.clone())
-}
-
-/// R4 写判定：返回 `(allow, matched_rule, target_canonical)`。
-///
-/// `Ask` 在执行侧按“已由审批闸放行”处理（真正的强制点在 `lib.rs` 的
-/// `r4_preflight`：auto / 无人值守档会把 `Ask` 直接拒掉，绝不让它静默落盘）。
-fn r4_write_decision(ctx: &Ctx, path: &Path) -> (bool, &'static str, String) {
-    let lexical = normalize(&strip_verbatim(path));
-    let canonical = canonical_prefix(&lexical).unwrap_or_else(|| lexical.clone());
-    let target = canonical.to_string_lossy().to_string();
-    // E8.5：敏感硬红线优先于 zone 表 —— `config\` 的**读**在 zone 里是 Allow，
-    // 但它含 API Key，任何档位都不许静默读写。
-    if let Some(rule) = sensitive_hard_redline(&canonical) {
-        return (false, rule, target);
-    }
-    let verdict = r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
-    let allow = verdict.access != r4_zones::Access::Deny;
-    (allow, verdict.rule, target)
-}
-
-/// 写类工具的统一 R4 预检。审批闸在弹卡 / 自动放行**之前**调用它：
-///   * `Deny`  ⇒ 不弹卡，直接拒绝；
-///   * `Ask`   ⇒ 强制人工确认（auto 档与无人值守档都不放行）；
-///   * `Allow` ⇒ 交给原有审批逻辑（写类仍会弹普通审批卡）。
-///
-/// 与执行侧的 [`r4_write_decision`] 使用同一张 zone 表，避免“先批准、后拒绝”。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum R4Preflight {
-    Allow,
-    Ask(String),
-    Deny(String),
-}
-
-fn r4_path_verdict_kind(ctx: &Ctx, raw: &str, kind: r4_zones::Kind) -> Option<r4_zones::Verdict> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let path = resolve(ctx, raw);
-    let lexical = normalize(&strip_verbatim(&path));
-    let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
-    Some(r4_context(ctx).classify_path(kind, &canonical))
-}
-
-fn r4_path_verdict(ctx: &Ctx, raw: &str) -> Option<r4_zones::Verdict> {
-    r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Write)
-}
-
-fn r4_worst(current: Option<r4_zones::Verdict>, next: r4_zones::Verdict) -> Option<r4_zones::Verdict> {
-    match current {
-        Some(current) if current.access >= next.access => Some(current),
-        _ => Some(next),
-    }
-}
-
-// ── M5 `permissions.json`（执行侧最小面）─────────────────────────────
-//
-// 与 `crates/lunac-core/src/policy.rs` 同一份文件格式（camelCase）：
-// `<root>/config/permissions.json` + `<workspace>/.lunac/permissions.json`。
-// core-agent 不依赖 lunac-core（R1 体积纪律），所以这里只实现**执行必需**的
-// 维度：outside_read / outside_write / network_* / command_* / protected_paths。
-// 合并规则与宿主一致：项目级默认只能收紧；只有全局 `allowRelax: true` 才允许放宽。
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
-enum R4NetworkMode {
-    #[default]
-    AllowAll,
-    Allowlist,
-    DenyAll,
-}
-
-#[derive(Clone, Debug, Default)]
-struct R4Permissions {
-    outside_read: Option<r4_zones::Access>,
-    outside_write: Option<r4_zones::Access>,
-    network_mode: Option<R4NetworkMode>,
-    network_allow_domains: Vec<String>,
-    command_whitelist: Vec<String>,
-    command_blacklist: Vec<String>,
-    protected_paths: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct R4PolicyFile {
-    allow_relax: bool,
-    values: R4Permissions,
-}
-
-const R4_BUILTIN_NETWORK_DOMAINS: &[&str] = &[
-    "api.anthropic.com",
-    "api.deepseek.com",
-    "api.openai.com",
-    "crates.io",
-    "fonts.googleapis.com",
-    "github.com",
-    "localhost",
-    "pypi.org",
-    "raw.githubusercontent.com",
-    "registry.npmjs.org",
-    "static.crates.io",
-    "127.0.0.1",
-    "::1",
-];
-
-fn r4_json_field<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
-    value.get(camel).or_else(|| value.get(snake))
-}
-
-fn r4_parse_access(value: &Value) -> Option<r4_zones::Access> {
-    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
-        "allow" => Some(r4_zones::Access::Allow),
-        "ask" => Some(r4_zones::Access::Ask),
-        "deny" => Some(r4_zones::Access::Deny),
-        _ => None,
-    }
-}
-
-fn r4_parse_network_mode(value: &Value) -> Option<R4NetworkMode> {
-    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
-        "allow_all" | "allowall" => Some(R4NetworkMode::AllowAll),
-        "allowlist" | "allow_list" => Some(R4NetworkMode::Allowlist),
-        "deny_all" | "denyall" => Some(R4NetworkMode::DenyAll),
-        _ => None,
-    }
-}
-
-fn r4_string_list(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn r4_read_policy_file(path: &Path) -> Option<R4PolicyFile> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let mut out = R4PolicyFile {
-        allow_relax: r4_json_field(&value, "allowRelax", "allow_relax")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        ..R4PolicyFile::default()
-    };
-    out.values.outside_read = r4_json_field(&value, "outsideRead", "outside_read")
-        .and_then(r4_parse_access);
-    out.values.outside_write = r4_json_field(&value, "outsideWrite", "outside_write")
-        .and_then(r4_parse_access);
-    out.values.network_mode = r4_json_field(&value, "networkMode", "network_mode")
-        .and_then(r4_parse_network_mode);
-    out.values.network_allow_domains =
-        r4_json_field(&value, "networkAllowDomains", "network_allow_domains")
-            .map(r4_string_list)
-            .unwrap_or_default();
-    out.values.command_whitelist =
-        r4_json_field(&value, "commandWhitelist", "command_whitelist")
-            .map(r4_string_list)
-            .unwrap_or_default();
-    out.values.command_blacklist =
-        r4_json_field(&value, "commandBlacklist", "command_blacklist")
-            .map(r4_string_list)
-            .unwrap_or_default();
-    out.values.protected_paths = r4_json_field(&value, "protectedPaths", "protected_paths")
-        .map(r4_string_list)
-        .unwrap_or_default();
-    Some(out)
-}
-
-fn r4_merge_access(
-    global: Option<r4_zones::Access>,
-    project: Option<r4_zones::Access>,
-    relax: bool,
-) -> r4_zones::Access {
-    let mut current = global.unwrap_or(r4_zones::Access::Ask);
-    if let Some(candidate) = project {
-        if relax || candidate >= current {
-            current = candidate;
-        }
-    }
-    current
-}
-
-/// Load and merge the two `permissions.json` layers. `None` = no file at all,
-/// so callers keep the pre-M5 behaviour (zero new false blocks on fresh installs).
-fn r4_merge_permissions(
-    global: Option<R4PolicyFile>,
-    project: Option<R4PolicyFile>,
-) -> Option<R4Permissions> {
-    if global.is_none() && project.is_none() {
-        return None;
-    }
-    let relax = global.as_ref().map(|file| file.allow_relax).unwrap_or(false);
-    let global_values = global.map(|file| file.values).unwrap_or_default();
-    let project_values = project.map(|file| file.values).unwrap_or_default();
-
-    let mut out = R4Permissions {
-        outside_read: Some(r4_merge_access(
-            global_values.outside_read,
-            project_values.outside_read,
-            relax,
-        )),
-        outside_write: Some(r4_merge_access(
-            global_values.outside_write,
-            project_values.outside_write,
-            relax,
-        )),
-        ..R4Permissions::default()
-    };
-
-    let mut network_mode = global_values.network_mode.unwrap_or(R4NetworkMode::AllowAll);
-    if let Some(candidate) = project_values.network_mode {
-        if relax || candidate >= network_mode {
-            network_mode = candidate;
-        }
-    }
-    out.network_mode = Some(network_mode);
-    out.network_allow_domains = R4_BUILTIN_NETWORK_DOMAINS
-        .iter()
-        .map(|domain| domain.to_string())
-        .collect();
-    out.network_allow_domains.extend(global_values.network_allow_domains);
-    if relax {
-        out.network_allow_domains.extend(project_values.network_allow_domains);
-    }
-    out.command_whitelist = global_values.command_whitelist;
-    if relax {
-        out.command_whitelist.extend(project_values.command_whitelist);
-    }
-    out.command_blacklist = global_values.command_blacklist;
-    out.command_blacklist.extend(project_values.command_blacklist);
-    out.protected_paths = global_values.protected_paths;
-    out.protected_paths.extend(project_values.protected_paths);
-    Some(out)
-}
-
-fn r4_permissions(ctx: &Ctx) -> Option<R4Permissions> {
-    let workspace = effective_cwd(ctx);
-    let global_path =
-        crate::install_root_dir().map(|root| root.join("config").join("permissions.json"));
-    let project_path = workspace.join(".lunac").join("permissions.json");
-    let global = global_path.as_deref().and_then(r4_read_policy_file);
-    let project = r4_read_policy_file(&project_path);
-    r4_merge_permissions(global, project)
-}
-
-fn r4_protected_hit(
-    ctx: &Ctx,
-    permissions: &R4Permissions,
-    path: &Path,
-) -> Option<r4_zones::Verdict> {
-    let zones = r4_context(ctx);
-    let target_key = r4_zones::key(path);
-    for raw in &permissions.protected_paths {
-        let rule_path = zones.expand_token(raw);
-        if r4_zones::under_key(&target_key, &r4_zones::key(&rule_path)) {
-            return Some(r4_zones::Verdict {
-                access: r4_zones::Access::Deny,
-                rule: "r4:permissions:protected-path",
-                target: path.to_path_buf(),
-            });
-        }
-    }
-    None
-}
-
-fn r4_apply_path_permissions(
-    ctx: &Ctx,
-    permissions: Option<&R4Permissions>,
-    kind: r4_zones::Kind,
-    verdict: r4_zones::Verdict,
-) -> r4_zones::Verdict {
-    // E8.5：敏感硬红线在**任何档位**（含 bypassPermissions）都是 Deny，
-    // 且不弹卡 —— 用户也没有「批准」这条路径。
-    if let Some(rule) = sensitive_hard_redline(&verdict.target) {
-        return r4_zones::Verdict {
-            access: r4_zones::Access::Deny,
-            rule,
-            target: verdict.target,
-        };
-    }
-    // 会话级外部目录白名单：用户已在本会话点过「本次会话允许该目录」⇒ 直接放行，
-    // 不再重复弹 R4 确认卡（敏感硬红线在上方已优先 Deny）。
-    if path_in_session_allowed_roots(ctx, &verdict.target) {
-        return r4_zones::Verdict {
-            access: r4_zones::Access::Allow,
-            rule: "r4:session:outside-grant",
-            target: verdict.target,
-        };
-    }
-    let Some(permissions) = permissions else {
-        return verdict;
-    };
-    if let Some(hit) = r4_protected_hit(ctx, permissions, &verdict.target) {
-        return hit;
-    }
-    if verdict.access != r4_zones::Access::Ask {
-        return verdict;
-    }
-    let configured = if kind == r4_zones::Kind::Write {
-        permissions.outside_write
-    } else {
-        permissions.outside_read
-    };
-    match configured {
-        Some(r4_zones::Access::Allow) => r4_zones::Verdict {
-            access: r4_zones::Access::Allow,
-            rule: "r4:permissions:outside-allow",
-            target: verdict.target,
-        },
-        Some(r4_zones::Access::Deny) => r4_zones::Verdict {
-            access: r4_zones::Access::Deny,
-            rule: "r4:permissions:outside-deny",
-            target: verdict.target,
-        },
-        _ => verdict,
-    }
-}
-
-fn r4_collapse_ws(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
-}
-
-fn r4_command_blacklisted(permissions: &R4Permissions, command: &str) -> bool {
-    let haystack = r4_collapse_ws(command);
-    permissions
-        .command_blacklist
-        .iter()
-        .map(|entry| r4_collapse_ws(entry))
-        .filter(|entry| !entry.is_empty())
-        .any(|entry| haystack.contains(&entry))
-}
-
-fn r4_network_host(target: &str) -> String {
-    let lower = target.trim().to_ascii_lowercase();
-    let rest = lower.split_once("://").map(|(_, tail)| tail).unwrap_or(&lower);
-    rest.split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
-fn r4_domain_allowed(host: &str, domains: &[String]) -> bool {
-    domains.iter().any(|domain| {
-        let domain = domain.trim().to_ascii_lowercase();
-        if let Some(suffix) = domain.strip_prefix("*.") {
-            host == suffix || host.ends_with(&format!(".{suffix}"))
-        } else {
-            host == domain || host.ends_with(&format!(".{domain}"))
-        }
-    })
-}
-
-fn r4_network_verdict(
-    permissions: &R4Permissions,
-    target: &str,
-) -> Option<r4_zones::Verdict> {
-    let mode = permissions.network_mode.unwrap_or_default();
-    let deny = |rule: &'static str| {
-        Some(r4_zones::Verdict {
-            access: r4_zones::Access::Deny,
-            rule,
-            target: PathBuf::from(target),
-        })
-    };
-    match mode {
-        R4NetworkMode::AllowAll => None,
-        R4NetworkMode::DenyAll => deny("r4:permissions:network-deny-all"),
-        R4NetworkMode::Allowlist => {
-            let host = r4_network_host(target);
-            if host.is_empty() || r4_domain_allowed(&host, &permissions.network_allow_domains) {
-                None
-            } else {
-                deny("r4:permissions:network-not-in-allowlist")
-            }
-        }
-    }
-}
-
-/// Collect `http(s)://…` strings from arbitrary tool input (MCP tools can carry
-/// a URL in a nested argument, not only in a top-level `url` field).
-fn r4_collect_urls(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::String(text) => {
-            let lower = text.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                out.push(text.clone());
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|item| r4_collect_urls(item, out)),
-        Value::Object(map) => map.values().for_each(|item| r4_collect_urls(item, out)),
-        _ => {}
-    }
-}
-
-fn r4_remote_tool_verdict(
-    permissions: Option<&R4Permissions>,
-    name: &str,
-    input: &Value,
-) -> Option<r4_zones::Verdict> {
-    let permissions = permissions?;
-    let haystack = format!("{name} {input}");
-    if r4_command_blacklisted(permissions, &haystack) {
-        return Some(r4_zones::Verdict {
-            access: r4_zones::Access::Deny,
-            rule: "r4:permissions:command-blacklist",
-            target: PathBuf::from(name),
-        });
-    }
-    let mut urls = Vec::new();
-    r4_collect_urls(input, &mut urls);
-    for url in &urls {
-        if let Some(verdict) = r4_network_verdict(permissions, url) {
-            return Some(verdict);
-        }
-    }
-    if urls.is_empty()
-        && permissions.network_mode == Some(R4NetworkMode::DenyAll)
-        && (name.starts_with("mcp__") || name == "ComputerUse")
-    {
-        return Some(r4_zones::Verdict {
-            access: r4_zones::Access::Deny,
-            rule: "r4:permissions:network-deny-all",
-            target: PathBuf::from(name),
-        });
-    }
-    None
-}
-
-/// 把一次工具调用映射到 zone 判定。无法解析路径的调用返回 `Allow`，让原工具
-/// 自己报“路径缺失 / JSON 语法错误”，R4 不抢这个错误。
-///
-/// 覆盖所有能碰本机 / 网络的工具（A-R4-1）：`Read` / `Glob` / `Grep` /
-/// `ListDir` / `WebFetch` / `WebSearch` / `mcp__*` / `ComputerUse` /
-/// `Cmd` / `PowerShell` / `SandboxExec`。`Write` 系沿用原有硬闸。
-pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight {
-    r4_preflight_with_tier(
-        ctx,
-        name,
-        input,
-        crate::sandbox_win::bypass_permissions_active(),
-    )
-}
-
-/// [`r4_preflight`] 的纯参数版本（`bypass_tier` 由调用方给，便于单测）。
-///
-/// `bypass_tier = true` 表示用户显式选定了「完全放行」档：**常规工作区外路径**
-/// 直接放行；敏感硬红线、危险命令、`CMD_BLACKLIST` 仍是 `Deny`（`forbidden.md` §禁用 1）。
-fn r4_preflight_with_tier(
-    ctx: &Ctx,
-    name: &str,
-    input: &Value,
-    bypass_tier: bool,
-) -> R4Preflight {
-    let permissions = r4_permissions(ctx);
-    let permissions_ref = permissions.as_ref();
-    let mut worst: Option<r4_zones::Verdict> = None;
-    let apply = |kind: r4_zones::Kind, verdict: r4_zones::Verdict| {
-        r4_apply_path_permissions(ctx, permissions_ref, kind, verdict)
-    };
-
-    if name.starts_with("mcp__") {
-        if let Some(verdict) = r4_remote_tool_verdict(permissions_ref, name, input) {
-            worst = Some(verdict);
-        }
-        return r4_finish_preflight(name, worst, bypass_tier);
-    }
-
-    match name {
-        "Write" | "Edit" => {
-            if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
-                worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
-            }
-        }
-        "Read" | "ListDir" => {
-            let key = if name == "Read" { "file_path" } else { "path" };
-            if let Some(raw) = input.get(key).and_then(Value::as_str) {
-                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
-                    .map(|v| apply(r4_zones::Kind::Read, v));
-            }
-        }
-        "Glob" | "Grep" => {
-            // No path ⇒ defaults to the workspace cwd (always inside).
-            if let Some(raw) = input.get("path").and_then(Value::as_str) {
-                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
-                    .map(|v| apply(r4_zones::Kind::Read, v));
-            }
-        }
-        "CodeOutline" | "ReadSymbol" | "RepoMap" => {
-            if let Some(raw) = input.get("path").and_then(Value::as_str) {
-                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
-                    .map(|v| apply(r4_zones::Kind::Read, v));
-            }
-        }
-        "FindSymbol" => {
-            if let Some(raw) = input.get("scope").and_then(Value::as_str) {
-                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
-                    .map(|v| apply(r4_zones::Kind::Read, v));
-            }
-        }
-        "LSP" => {
-            if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
-                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
-                    .map(|v| apply(r4_zones::Kind::Read, v));
-            }
-        }
-        "NotebookEdit" => {
-            if let Some(raw) = input.get("notebook_path").and_then(Value::as_str) {
-                worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
-            }
-        }
-        "ImageAnnotate" => {
-            if let Some(raw) = input.get("output_path").and_then(Value::as_str) {
-                worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
-            } else if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
-                let source = resolve(ctx, raw);
-                let stem = source
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("image");
-                let derived = source.with_file_name(format!("{stem}.annotated.png"));
-                let lexical = normalize(&strip_verbatim(&derived));
-                let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
-                let verdict = r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
-                worst = Some(apply(r4_zones::Kind::Write, verdict));
-            }
-        }
-        "ApplyPatch" => {
-            if let Some(text) = input.get("patch").and_then(Value::as_str) {
-                if let Ok(patch) = crate::apply_patch::parse(text) {
-                    for raw in patch.paths() {
-                        let path = resolve(ctx, &raw);
-                        let lexical = normalize(&strip_verbatim(&path));
-                        let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
-                        let verdict =
-                            r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
-                        worst = r4_worst(worst, apply(r4_zones::Kind::Write, verdict));
-                    }
-                }
-            }
-        }
-        "WebFetch" => {
-            if let Some(url) = input.get("url").and_then(Value::as_str) {
-                if let Some(verdict) = permissions_ref.and_then(|p| r4_network_verdict(p, url)) {
-                    worst = Some(verdict);
-                }
-            }
-        }
-        "WebSearch" => {
-            // The provider host is not part of the tool input; only a hard
-            // deny-all policy can be enforced without guessing the domain.
-            if permissions_ref.and_then(|p| p.network_mode) == Some(R4NetworkMode::DenyAll) {
-                worst = Some(r4_zones::Verdict {
-                    access: r4_zones::Access::Deny,
-                    rule: "r4:permissions:network-deny-all",
-                    target: PathBuf::from("WebSearch"),
-                });
-            }
-        }
-        "ComputerUse" => {
-            if let Some(verdict) = r4_remote_tool_verdict(permissions_ref, name, input) {
-                worst = Some(verdict);
-            }
-        }
-        "Cmd" | "PowerShell" | "SandboxExec" => {
-            if let Some(command) = input.get("command").and_then(Value::as_str) {
-                // 高危命令与 path token 都在这里先判一次；执行侧还会复核。
-                let report = crate::bash_safety::analyze(command);
-                if let Some(label) = report.dangerous.first() {
-                    return R4Preflight::Deny(format!(
-                        "R4 policy denied {name}: r4:builtin:dangerous-command ({label})"
-                    ));
-                }
-                if let Some(rule) = r4_dangerous_command(command) {
-                    return R4Preflight::Deny(format!("R4 policy denied {name}: {rule}"));
-                }
-                // E8.5：命令里出现敏感硬红线（config\ / Modules\ / .ssh …）⇒ 任何档位硬拒，
-                // 连卡都不弹。`bypassPermissions` 也不例外。
-                if let Some((path, rule)) = r4_context(ctx)
-                    .command_paths(command)
-                    .into_iter()
-                    .find_map(|path| sensitive_hard_redline(&path).map(|rule| (path, rule)))
-                {
-                    return R4Preflight::Deny(format!(
-                        "R4 policy denied {name} on {} ({rule}). Protected directories are never \
-                         readable or writable, in any approval mode.",
-                        path.display()
-                    ));
-                }
-                let bypass = input
-                    .get("bypass_sandbox")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if bypass {
-                    worst = Some(r4_zones::Verdict {
-                        access: r4_zones::Access::Ask,
-                        rule: "r4:sandbox:bypass-sandbox",
-                        target: PathBuf::from(name),
-                    });
-                }
-                if name == "SandboxExec" {
-                    let mode = input
-                        .get("mode")
-                        .and_then(Value::as_str)
-                        .unwrap_or("workspace-write");
-                    let full = mode.trim().eq_ignore_ascii_case("full-access")
-                        || mode.trim().eq_ignore_ascii_case("full_access");
-                    if full && worst.is_none() {
-                        worst = Some(r4_zones::Verdict {
-                            access: r4_zones::Access::Ask,
-                            rule: "r4:sandbox:full-access-requires-approval",
-                            target: PathBuf::from(name),
-                        });
-                    }
-                    let network = input
-                        .get("network")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if network && !bypass {
-                        worst = r4_worst(
-                            worst,
-                            r4_zones::Verdict {
-                                access: r4_zones::Access::Ask,
-                                rule: "r4:sandbox:network-requires-bypass",
-                                target: PathBuf::from(name),
-                            },
-                        );
-                    }
-                }
-                if let Some(permissions) = permissions_ref {
-                    if name != "SandboxExec" && r4_command_blacklisted(permissions, command) {
-                        return R4Preflight::Deny(format!(
-                            "R4 policy denied {name}: r4:permissions:command-blacklist"
-                        ));
-                    }
-                    if let Some(deny) = r4_context(ctx)
-                        .command_paths(command)
-                        .iter()
-                        .find_map(|path| r4_protected_hit(ctx, permissions, path))
-                    {
-                        return R4Preflight::Deny(format!(
-                            "R4 policy denied {name} on {} ({}).",
-                            deny.target.display(),
-                            deny.rule
-                        ));
-                    }
-                }
-                let kind = if r4_zones::is_write_like_command(command) {
-                    r4_zones::Kind::Write
-                } else {
-                    r4_zones::Kind::Read
-                };
-                let verdict = r4_context(ctx).classify_command(command);
-                let mut verdict = apply(kind, verdict);
-                // 2026-12-24：工作区外命令不再直接 Deny —— 一律交给审批卡（Ask）。
-                // 敏感红线 / 危险命令 / 黑名单已在上面硬拒；只读命令与写入类命令都走
-                // 同一条人工确认，避免 `cargo check --manifest-path ...` / `git -C ...` 被误杀。
-                if verdict.access == r4_zones::Access::Ask
-                    && path_in_session_allowed_roots(ctx, &verdict.target)
-                {
-                    verdict.access = r4_zones::Access::Allow;
-                    verdict.rule = "r4:session:outside-grant";
-                }
-                if verdict.access != r4_zones::Access::Allow {
-                    worst = r4_worst(worst, verdict);
-                }
-                // Batch A：`auto` 不再因为沙箱降级（`JobOnly` / `RestrictedToken`）就把解释器
-                // 或未知命令降成 `Ask`。硬拒（`Deny`）与不可逆破坏命令已在本 match 臂上方
-                // 定下；能走到这里的普通工作命令在 `auto` 模式下直接放行。
-                if name == "SandboxExec" && !bypass {
-                    if let Some(raw) = input.get("cwd").and_then(Value::as_str) {
-                        if !raw.trim().is_empty() {
-                            if let Some(cwd_verdict) =
-                                r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
-                            {
-                                // cwd 在工作区外：落入 worst，由 r4_finish_preflight 返回 Ask
-                                //（带 outside_workspace 标注），不再无条件硬拒。
-                                if cwd_verdict.access != r4_zones::Access::Allow {
-                                    worst = r4_worst(worst, cwd_verdict);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        _ => return R4Preflight::Allow,
-    }
-
-    r4_finish_preflight(name, worst, bypass_tier)
-}
-
-/// 这条 `Ask` 是否只是「路径在工作区之外」（供审批卡标注 `outside_workspace: true`）。
-///
-/// 敏感硬红线 / 危险命令走的是 `Deny`，永远不会到这里 —— 标注只描述「可审批的界外路径」。
-pub(crate) fn r4_ask_is_outside_workspace(reason: &str) -> bool {
-    reason.contains("r4:file:outside-bound-workspace")
-}
-
-fn r4_finish_preflight(
-    name: &str,
-    worst: Option<r4_zones::Verdict>,
-    bypass_tier: bool,
-) -> R4Preflight {
-    // Batch 2-3：只读类工具（`Read` / `Glob` / `Grep`）的**常规**界外路径直接放行。
-    // 为什么：每个跨目录只读都弹一张卡，长期任务会被几十张无意义的审批打断
-    // （用户报障）。硬红线不放宽：敏感目录 / `state\` / 系统 hosts 走的是 `Deny`（上面的
-    // match 臂）—— 预检直接硬拒，走不到这里；`permissions.json` 的 `outsideRead: deny`
-    // 与 `protectedPaths` 也已在进本文时就已把 `Ask` 收紧成 `Deny`。
-    let read_like = matches!(
-        name,
-        "Read"
-            | "Glob"
-            | "Grep"
-            | "ListDir"
-            | "CodeOutline"
-            | "FindSymbol"
-            | "ReadSymbol"
-            | "LSP"
-            | "RepoMap"
-    );
-    match worst {
-        Some(verdict) if verdict.access == r4_zones::Access::Deny => {
-            R4Preflight::Deny(format!(
-                "R4 policy denied {name} on {} ({}).",
-                verdict.target.display(),
-                verdict.rule
-            ))
-        }
-        Some(verdict) if verdict.access == r4_zones::Access::Ask => {
-            // 完全放行档：常规界外路径直接放行（敏感红线 / 危险命令是 Deny，走不到这里）。
-            if bypass_tier && verdict.rule == "r4:file:outside-bound-workspace" {
-                return R4Preflight::Allow;
-            }
-            // Batch 2-3：**非敏感**的工作区外只读直接放行（不弹无意义的跨目录只读卡）。
-            // 只限 `Read` / `Glob` / `Grep` 且只限 `outside-bound-workspace` 这一条规则 ——
-            // 其它任何 `Ask`（网络 / 沙箱 bypass / degraded-auto …）照旧强制人工确认。
-            if read_like && verdict.rule == "r4:file:outside-bound-workspace" {
-                return R4Preflight::Allow;
-            }
-            R4Preflight::Ask(format!(
-                "R4 requires user confirmation for {name} on {} ({}).",
-                verdict.target.display(),
-                verdict.rule
-            ))
-        }
-        _ => R4Preflight::Allow,
-    }
-}
-
-/// 100% 追加式安全审计：只写 `logs/plugins/ai/security-audit.jsonl`（R2 单一真相源）。
-///
-/// `cache/logs/security-audit.jsonl` 旧镜像已在第六阶段 Wave 0（A-R2-1）废弃。
-fn r4_audit(tool: &str, target: &str, rule: &str, decision: &str, exit_code: Option<i32>) {
-    let Some(root) = crate::install_root_dir() else {
-        return;
-    };
-    let record = json!({
-        "ts": crate::now_ms(),
-        "session_id": crate::session_id(),
-        "tool": tool,
-        "target_canonical": target,
-        "matched_rule": rule,
-        "decision": decision,
-        "sandbox_job_id": "",
-        "exit_code": exit_code,
-    });
-    let Ok(line) = serde_json::to_string(&record) else {
-        return;
-    };
-    let dir = root.join("logs").join("plugins").join("ai");
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("security-audit.jsonl"))
-    {
-        let _ = writeln!(file, "{line}");
-    }
-}
-
-/// 写类工具（Write / Edit / ApplyPatch / NotebookEdit）的统一 R4 硬闸。
-pub(crate) fn r4_guard_write(ctx: &Ctx, tool: &str, path: &Path) -> Result<(), String> {
-    let (allow, rule, target) = r4_write_decision(ctx, path);
-    r4_audit(tool, &target, rule, if allow { "allow" } else { "deny" }, None);
-    if allow {
-        Ok(())
-    } else {
-        Err(format!(
-            "R4 policy denied {tool} on {target} ({rule}). This hard guardrail applies even in \
-             fully automatic approval mode: config/ai is read-only, state is host-only, managed \
-             market/downloads are immutable, and credential / system paths are never writable."
-        ))
-    }
-}
-
-fn r4_collapse(command: &str) -> String {
-    command.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
-}
-
-/// R4 高危命令硬拒（与 `bash_safety` 叠加，不替代它）。
-fn r4_dangerous_command(command: &str) -> Option<&'static str> {
-    let lower = r4_collapse(command);
-    let normalized = lower.replace('/', "\\");
-    let system_root = r4_system_root().to_string_lossy().to_ascii_lowercase();
-
-    if (lower.contains("format ")
-        && (lower.contains(" /fs:")
-            || lower.contains(" c:")
-            || lower.contains(" d:")
-            || lower.contains(" e:")))
-        || ["diskpart", "format-volume", "clear-disk", "initialize-disk", "cipher /w"]
-            .iter()
-            .any(|needle| lower.contains(needle))
-    {
-        return Some("r4:builtin:disk-format");
-    }
-    if lower.contains("runas ") || lower.contains("runas.exe") {
-        return Some("r4:builtin:privilege-escalation-runas");
-    }
-    if lower.contains("start-process") && lower.contains("-verb runas") {
-        return Some("r4:builtin:privilege-escalation-runas");
-    }
-    if lower.contains("sudo ") {
-        return Some("r4:builtin:privilege-escalation-sudo");
-    }
-    if (lower.contains("net user ") && lower.contains("/add"))
-        || lower.contains("net localgroup administrators")
-        || (lower.contains("schtasks") && lower.contains("/create"))
-    {
-        return Some("r4:builtin:privilege-escalation");
-    }
-    if normalized.contains("\\.ssh")
-        || normalized.contains("\\.aws")
-        || normalized.contains("\\.gnupg")
-        || normalized.contains("windows\\system32\\config\\sam")
-        || normalized.contains("windows\\system32\\config\\security")
-        || lower.contains("mimikatz")
-        || lower.contains("vaultcmd")
-        || lower.contains("cmdkey /list")
-        || lower.contains("id_rsa")
-        || lower.contains("id_ed25519")
-        || lower.contains("id_ecdsa")
-        || lower.contains("login data")
-        || lower.contains("local state")
-    {
-        return Some("r4:builtin:credential-access");
-    }
-
-    let recursive = (lower.contains("remove-item")
-        && (lower.contains("-recurse") || lower.contains(" -r ")))
-        || lower.contains("rm -rf")
-        || lower.contains("rm -fr")
-        || (lower.contains("del ") && lower.contains("/s"))
-        || lower.contains("rd /s")
-        || lower.contains("rmdir /s");
-    let system_hit = [
-        system_root.as_str(),
-        r"c:\windows",
-        r"c:\program files",
-        r"c:\program files (x86)",
-        r"c:\programdata",
-        "$env:systemroot",
-        "%systemroot%",
-    ]
-    .iter()
-    .any(|needle| !needle.is_empty() && normalized.contains(needle));
-    if recursive && (system_hit || normalized.ends_with("c:\\") || normalized.contains("rm -rf \\")) {
-        return Some("r4:builtin:recursive-delete");
-    }
-    None
-}
-
-/// 命令类工具（Cmd / PowerShell / SandboxExec）的统一 R4 硬闸。
-///
-/// 路径 token 走与文件类相同的 zone 表；`Ask` 在这里按“已由审批闸放行”处理
-/// （未授权的 `Ask` 在 `lib.rs` 的预检阶段就已经被拒）。
-pub(crate) fn r4_guard_command(ctx: &Ctx, tool: &str, command: &str) -> Result<(), String> {
-    let mut denied: Option<(&'static str, String)> = None;
-    let report = crate::bash_safety::analyze(command);
-    if let Some(label) = report.dangerous.first() {
-        denied = Some(("r4:builtin:dangerous-command", label.clone()));
-    } else if let Some(rule) = r4_dangerous_command(command) {
-        denied = Some((rule, command.to_string()));
-    } else if let Some((path, rule)) = r4_context(ctx)
-        .command_paths(command)
-        .into_iter()
-        .find_map(|path| sensitive_hard_redline(&path).map(|rule| (path, rule)))
-    {
-        // E8.5：命令里出现 config\ / Modules\ / .ssh 等敏感硬红线 ⇒ 任何档位硬拒。
-        denied = Some((rule, path.display().to_string()));
-    } else {
-        let verdict = r4_context(ctx).classify_command(command);
-        if verdict.access == r4_zones::Access::Deny {
-            denied = Some((verdict.rule, verdict.target.to_string_lossy().to_string()));
-        }
-    }
-
-    match denied {
-        Some((rule, target)) => {
-            r4_audit(tool, &target, rule, "deny", None);
-            Err(format!(
-                "R4 policy denied {tool}: {rule}. Dangerous commands, credential access and \
-                 writes to AI-managed config/state are hard-rejected even in fully automatic \
-                 approval mode."
-            ))
-        }
-        None => {
-            r4_audit(tool, command, "r4:command:checked", "allow", None);
-            Ok(())
-        }
-    }
-}
+pub(crate) use crate::tools_r4::*;
 
 /// `LUNAC_DENY_READ_DIRS` 的解析口径：`;` 分隔、忽略空白项、**只收绝对路径**
 /// （相对路径的含义取决于 agent 的 cwd，宿主已约定传绝对路径 ⇒ 相对项静默丢弃）。
@@ -12159,22 +11204,28 @@ mod tests {
         );
         assert!(matches!(deny, R4Preflight::Deny(_)), "{deny:?}");
 
+        // 2026-12-24 语义：工作区外的**只读**命令/路径读取放行（不再弹卡），
+        // 写入类才 Ask；`bypass_sandbox` 无论读写一律强制人工确认。
         let outside_cmd = r4_preflight(&ctx, "Cmd", &json!({ "command": "dir D:\\" }));
-        assert!(
-            matches!(outside_cmd, R4Preflight::Ask(_)),
-            "out-of-workspace read-only command must go to approval card: {outside_cmd:?}"
-        );
-        assert!(
-            matches!(
-                &outside_cmd,
-                R4Preflight::Ask(reason) if r4_ask_is_outside_workspace(reason)
-            ),
-            "outside_workspace marker missing: {outside_cmd:?}"
+        assert_eq!(
+            outside_cmd,
+            R4Preflight::Allow,
+            "out-of-workspace read-only command stays allowed: {outside_cmd:?}"
         );
         let outside_ps = r4_preflight(&ctx, "PowerShell", &json!({ "command": "Get-ChildItem D:\\" }));
+        assert_eq!(
+            outside_ps,
+            R4Preflight::Allow,
+            "out-of-workspace read-only PowerShell stays allowed: {outside_ps:?}"
+        );
+        // 界外写仍必须走审批卡，且带 outside_workspace 标注。
+        let R4Preflight::Ask(reason) = &ask else {
+            panic!("界外写应进审批卡：{ask:?}");
+        };
+        let reason = reason.clone();
         assert!(
-            matches!(outside_ps, R4Preflight::Ask(_)),
-            "out-of-workspace PowerShell must go to approval card: {outside_ps:?}"
+            r4_ask_is_outside_workspace(&reason),
+            "outside_workspace marker missing: {reason}"
         );
         let outside_cmd_bypass = r4_preflight(
             &ctx,
@@ -12185,10 +11236,11 @@ mod tests {
             matches!(outside_cmd_bypass, R4Preflight::Ask(_)),
             "bypass_sandbox must still force a human card: {outside_cmd_bypass:?}"
         );
+        // 凭据（系统 hive）读也必须硬拒；`hosts` 是只读白名单，不再算凭据。
         let credential_cmd = r4_preflight(
             &ctx,
             "Cmd",
-            &json!({ "command": r"type C:\Windows\System32\drivers\etc\hosts" }),
+            &json!({ "command": r"type C:\Windows\System32\config\SAM" }),
         );
         assert!(matches!(credential_cmd, R4Preflight::Deny(_)), "{credential_cmd:?}");
 
@@ -12404,7 +11456,8 @@ mod tests {
             }
         }
 
-        // 硬红线 ②：宿主独占 `state\` 与系统 hosts 仍是 Deny（界外只读的放行不得漏到它们）。
+        // 硬红线 ②：宿主独占 `state\` 仍是 Deny（界外只读的放行不得漏到它）。
+        // `hosts` 依 `r4-zones` 语义是**只读**白名单：读 Allow、写 Deny。
         for tier in [false, true] {
             let state = r4_preflight_with_tier(
                 &ctx,
@@ -12413,13 +11466,27 @@ mod tests {
                 tier,
             );
             assert!(matches!(state, R4Preflight::Deny(_)), "tier={tier}: {state:?}");
-            let hosts = r4_preflight_with_tier(
+            let hosts_read = r4_preflight_with_tier(
                 &ctx,
                 "Read",
                 &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
                 tier,
             );
-            assert!(matches!(hosts, R4Preflight::Deny(_)), "tier={tier}: {hosts:?}");
+            assert_eq!(
+                hosts_read,
+                R4Preflight::Allow,
+                "tier={tier}: hosts 读取是只读白名单"
+            );
+            let hosts_write = r4_preflight_with_tier(
+                &ctx,
+                "Write",
+                &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
+                tier,
+            );
+            assert!(
+                matches!(hosts_write, R4Preflight::Deny(_)),
+                "tier={tier}: hosts 写入必须 Deny, 实际 {hosts_write:?}"
+            );
         }
 
         // 硬红线 ③：`CMD_BLACKLIST` 与毁灭命令在任何档位依旧 Deny（越权命令绝不自动放行）。
@@ -12528,12 +11595,22 @@ mod tests {
             &json!({ "path": root.join("state").to_string_lossy() }),
         );
         assert!(matches!(state_glob, R4Preflight::Deny(_)), "{state_glob:?}");
+        // `r4-zones` 的既定语义：hosts 是**只读**白名单（读 Allow / 写 Deny）。
         let hosts = r4_preflight(
             &ctx,
             "Read",
             &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
         );
-        assert!(matches!(hosts, R4Preflight::Deny(_)), "{hosts:?}");
+        assert_eq!(hosts, R4Preflight::Allow, "hosts 读取是只读白名单：{hosts:?}");
+        let hosts_write = r4_preflight(
+            &ctx,
+            "Write",
+            &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
+        );
+        assert!(
+            matches!(hosts_write, R4Preflight::Deny(_)),
+            "hosts 写入必须硬拒：{hosts_write:?}"
+        );
 
         // 没有 permissions.json 时网络工具不新增误拦。
         let fetch_ok = r4_preflight(
@@ -12611,12 +11688,17 @@ mod tests {
             &json!({ "command": r"Remove-Item -Recurse -Force C:\Windows\System32" }),
         );
         assert!(matches!(dangerous, R4Preflight::Deny(_)), "{dangerous:?}");
+        // Batch 2：`full-access` / `network` 是旧 AppContainer 残留，默认 `JobOnly`
+        // 档下不再产生审批卡；只有 `bypass_sandbox` 仍强制人工确认。
         let full = r4_preflight(
             &ctx,
             "SandboxExec",
             &json!({ "command": "dir", "mode": "full-access" }),
         );
-        assert!(matches!(full, R4Preflight::Ask(_)), "{full:?}");
+        assert!(
+            matches!(full, R4Preflight::Allow),
+            "默认 JobOnly 下 full-access 不该弹卡：{full:?}"
+        );
         let bypass = r4_preflight(
             &ctx,
             "Cmd",
@@ -12628,7 +11710,10 @@ mod tests {
             "SandboxExec",
             &json!({ "command": "ping example.com", "network": true }),
         );
-        assert!(matches!(network, R4Preflight::Ask(_)), "{network:?}");
+        assert!(
+            matches!(network, R4Preflight::Allow),
+            "默认 JobOnly 下 network 不该弹卡：{network:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&outside);
@@ -12801,7 +11886,7 @@ mod tests {
             r"diskpart",
             r"runas /user:Administrator cmd.exe",
             r"mimikatz",
-            r"type C:\Windows\System32\drivers\etc\hosts",
+            r"type C:\Windows\System32\config\SAM",
         ] {
             let why = r4_guard_command(&ctx, "Cmd", command)
                 .expect_err("高危命令/凭据读取必须在宿主层硬拒");
@@ -16354,11 +15439,25 @@ mod tests {
                 &json!({ "command": command }),
                 false,
             );
-            assert!(
-                matches!(&verdict, R4Preflight::Ask(reason) if r4_ask_is_outside_workspace(reason)),
-                "{tool} 界外非敏感命令必须 Ask 并带 outside_workspace: {verdict:?}"
+            // 2026-12-24 语义：非敏感**只读**命令不再弹卡（零噪声）。
+            assert_eq!(
+                verdict,
+                R4Preflight::Allow,
+                "{tool} 界外非敏感只读命令直接放行: {verdict:?}"
             );
         }
+        // 界外**写入**命令仍走审批卡并带 outside_workspace 标注。
+        let write_outside = format!("copy \"{}\" \"{}\"", outside_file.display(), outside_file.display());
+        let verdict = r4_preflight_with_tier(
+            &ctx,
+            "Cmd",
+            &json!({ "command": write_outside }),
+            false,
+        );
+        assert!(
+            matches!(&verdict, R4Preflight::Ask(reason) if r4_ask_is_outside_workspace(reason)),
+            "Cmd 界外写命令必须 Ask 并带 outside_workspace: {verdict:?}"
+        );
 
         let sensitive_config = root.join("config").join("ai").join("ai.json");
         if let Some(profile) = std::env::var_os("USERPROFILE") {
