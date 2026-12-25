@@ -18,7 +18,18 @@ const TRANSCRIPT_MAX_CHARS: usize = 1_200;
 /// 单条消息截断长度。
 const MESSAGE_MAX_CHARS: usize = 240;
 
-const TITLE_SYSTEM_PROMPT: &str = "你是会话标题生成器。只输出一段 10 到 16 字的会话标题，中英文可混排；不要标点、引号、序号，不要解释，不要复述提示词。";
+/// Batch 2：模型必须给出一句**自然中文短语**，并且明确禁止旧的关键词拼接
+/// （「测试 · 修复」这类机械前缀）—— 这是侧栏满屏僵硬标题的直接来源。
+const TITLE_SYSTEM_PROMPT: &str = "你是会话标题生成器。读下面这段对话，用一句 6 到 14 字的中文自然短语概括用户在做什么，像人随手起的标题。禁止把「测试」「界面」「修复」「样式」这类关键词用「·」「/」「-」拼在一起，禁止引号、书名号、序号、句末标点，不要解释，不要复述提示词。";
+
+/// 总结请求的 token 上限：`64` 对带推理的模型会被思考过程吃光，返回空文本，
+/// 前端于是静默退回本地规则 —— 这是标题「经常没生效」的主因之一。
+const TITLE_MAX_TOKENS: u32 = 128;
+
+/// `normalize_title` 认定的「纯意图关键词」段：出现在 `·` 拼接里就整段丢掉。
+const KEYWORD_SEGMENTS: [&str; 12] = [
+    "测试", "界面", "修复", "样式", "重构", "调试", "排查", "优化", "实现", "开发", "部署", "联调",
+];
 
 /// 只接这一条轻量端点，其余 `/api/chat/*` 仍然交给 `agent` 路由。
 pub fn dispatch(root: &Path, method: &str, rest: &str, body: &[u8]) -> Option<Response> {
@@ -57,7 +68,7 @@ fn summarize_title(root: &Path, body: &[u8]) -> Response {
         &model,
         TITLE_SYSTEM_PROMPT,
         &transcript,
-        64,
+        TITLE_MAX_TOKENS,
     ) else {
         return Response::ok(json!({ "ok": false }));
     };
@@ -110,6 +121,30 @@ fn utility_model(root: &Path) -> Option<Value> {
         .or_else(|| pick(active))
         .or_else(|| models.first())
         .cloned()
+        .map(normalize_model_endpoint)
+}
+
+/// Batch 2：`complete_text` 会无条件拼 `{base}/chat/completions`，所以存成
+/// `.../v1/chat/completions` 的 base_url 会被拼成 `.../chat/completions/chat/completions`
+/// 并 404 —— 前端只看到 `{ ok: false }`，表现为「语义标题经常没生效」。这里先
+/// 把已知的对话端点后缀剥回 base，再交给 `complete_text` 拼一次。
+fn normalize_model_endpoint(mut model: Value) -> Value {
+    let Some(url) = model.get("url").and_then(Value::as_str) else {
+        return model;
+    };
+    let mut base = url.trim().trim_end_matches('/').to_string();
+    let lower = base.to_ascii_lowercase();
+    for suffix in ["/chat/completions", "/messages", "/completions"] {
+        if lower.ends_with(suffix) {
+            base.truncate(base.len() - suffix.len());
+            break;
+        }
+    }
+    let base = base.trim_end_matches('/').to_string();
+    if !base.is_empty() && base != url {
+        model["url"] = json!(base);
+    }
+    model
 }
 
 fn transcript_text(payload: &Value) -> String {
@@ -157,7 +192,7 @@ fn normalize_title(raw: &str) -> String {
         .trim()
         .trim_end_matches(|c: char| is_trailing(c))
         .trim_start_matches(|c: char| is_trailing(c) || c.is_ascii_digit());
-    clip(cleaned.trim(), TITLE_MAX_CHARS)
+    clip(drop_keyword_prefixes(cleaned.trim()), TITLE_MAX_CHARS)
 }
 
 /// 剥掉模型爱加的「标题：」一类的前缀壳。
@@ -183,6 +218,36 @@ fn strip_title_prefix(line: &str) -> &str {
     line[idx..]
         .trim_start_matches(|c| c == '：' || c == ':')
         .trim()
+}
+
+/// 丢掉模型偶尔仍会输出的「测试 · 修复 · …」机械关键词前缀。
+///
+/// 只剥**整段恰好是意图关键词**的前导段；`抢救测试数据` 这类真标题整段不匹配，
+/// 原样保留。剥完为空则退回原串，宁可用旧标题也不要空标题。
+fn drop_keyword_prefixes(title: &str) -> &str {
+    let rest = title.trim();
+    let mut cursor = rest;
+    loop {
+        let trimmed = cursor.trim_start_matches(|c: char| is_trailing(c));
+        let Some(idx) = trimmed.find(['·', '/', '|']) else {
+            break;
+        };
+        let head = trimmed[..idx].trim();
+        if !KEYWORD_SEGMENTS.contains(&head) {
+            break;
+        }
+        let tail = trimmed[idx..].trim_start_matches(|c: char| is_trailing(c));
+        if tail.is_empty() {
+            break;
+        }
+        cursor = tail;
+    }
+    let kept = cursor.trim();
+    if kept.is_empty() || kept == rest {
+        rest
+    } else {
+        kept
+    }
 }
 
 fn is_wrapping(c: char) -> bool {
@@ -220,6 +285,58 @@ mod tests {
         );
         assert_eq!(normalize_title("  1. 会话标题  "), "会话标题");
         assert_eq!(normalize_title(""), "");
+    }
+
+    #[test]
+    fn drops_mechanical_keyword_prefixes_and_clamps() {
+        // Batch 2：模型偶尔仍会吐回旧的「测试 · 修复」机械拼接 —— 前导关键词段整段丢掉。
+        assert_eq!(normalize_title("测试 · 修复"), "修复");
+        assert_eq!(normalize_title("测试 · 界面 · 11"), "11");
+        assert_eq!(
+            normalize_title("修复 · 帮我清理一下 c d盘"),
+            "帮我清理一下 c d盘"
+        );
+        // 只剥「整段恰好是关键词」的前导段：真标题不能被误伤。
+        assert_eq!(
+            normalize_title("抢救测试数据"),
+            "抢救测试数据"
+        );
+        // 关键词不在开头时不动它。
+        assert_eq!(
+            normalize_title("侧栏标题测试"),
+            "侧栏标题测试"
+        );
+        // 提示词要求 6–14 字；超长仍按 TITLE_MAX_CHARS 掐断。
+        assert_eq!(normalize_title(&"标".repeat(40)), "标".repeat(TITLE_MAX_CHARS));
+        // 全是关键词的拼接不能被清成空标题。
+        assert_eq!(normalize_title("测试 ·"), "测试");
+    }
+
+    #[test]
+    fn title_prompt_bans_keyword_glue_and_asks_six_to_fourteen_chars() {
+        assert!(TITLE_SYSTEM_PROMPT.contains("6 到 14 字"));
+        assert!(TITLE_SYSTEM_PROMPT.contains("禁止"));
+        assert!(TITLE_SYSTEM_PROMPT.contains('·'));
+        // 64 token 会被带推理的模型吃光 ⇒ 空返回 ⇒ 前端静默降级。
+        assert!(TITLE_MAX_TOKENS >= 128);
+    }
+
+    #[test]
+    fn strips_a_stored_chat_endpoint_back_to_its_base() {
+        // `complete_text` 自己会拼 `/chat/completions`；存成完整端点就会 404。
+        let model = json!({ "url": "https://api.x.com/v1/chat/completions/", "model": "m" });
+        assert_eq!(
+            normalize_model_endpoint(model)["url"],
+            json!("https://api.x.com/v1")
+        );
+        let anthropic = json!({ "url": "https://api.anthropic.com/v1/messages", "model": "m" });
+        assert_eq!(
+            normalize_model_endpoint(anthropic)["url"],
+            json!("https://api.anthropic.com/v1")
+        );
+        // 已经是 base 的不动它。
+        let base = json!({ "url": "https://api.x.com/v1", "model": "m" });
+        assert_eq!(normalize_model_endpoint(base)["url"], json!("https://api.x.com/v1"));
     }
 
     #[test]

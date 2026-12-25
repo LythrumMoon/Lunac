@@ -155,7 +155,12 @@ const SESSION_TOPICS: ReadonlyArray<{ keyword: string; label: string }> = [
   { keyword: "plugin", label: "插件" },
 ];
 
-/** Keyword label for one user turn, or `""` when nothing matches. */
+/**
+ * Keyword label for one user turn, or `""` when nothing matches.
+ *
+ * Kept for compatibility with older callers; session titles are no longer
+ * built by prefixing these labels in front of the user's sentence.
+ */
 export function sessionTopicFor(text: string): string {
   const lower = text.toLowerCase();
   for (const topic of SESSION_TOPICS) {
@@ -166,14 +171,86 @@ export function sessionTopicFor(text: string): string {
   return "";
 }
 
+/**
+ * Politeness shells that carry no topic, longest first so `请帮我看看` wins
+ * over `请帮我`. A prefix is only dropped when at least 4 characters survive.
+ */
+const POLITE_PREFIXES: ReadonlyArray<string> = [
+  "请帮我看看",
+  "请帮我看下",
+  "可不可以帮我",
+  "可以帮我",
+  "麻烦帮我",
+  "帮我看看",
+  "帮我看下",
+  "请帮我",
+  "麻烦你",
+  "能不能",
+  "我想让你",
+  "帮我",
+  "麻烦",
+  "请问",
+  "你好",
+  "您好",
+  "我想",
+  "请",
+];
+
+/** Drop leading politeness words, keeping the sentence when too little is left. */
+export function stripPolitePrefix(text: string): string {
+  let current = (text ?? "").trim();
+  for (let round = 0; round < 3; round += 1) {
+    const prefix = POLITE_PREFIXES.find(
+      (candidate) => current.startsWith(candidate) && current.length - candidate.length >= 4,
+    );
+    if (!prefix) {
+      break;
+    }
+    current = current.slice(prefix.length).replace(/^[\s,，:：、]+/, "").trim();
+  }
+  return current;
+}
+
+/** `true` when the whole sentence is nothing but an http(s)/www URL. */
+export function isUrlOnly(text: string): boolean {
+  const trimmed = (text ?? "").trim();
+  return /^(?:https?:\/\/|www\.)\S+$/i.test(trimmed);
+}
+
+/**
+ * Readable stand-in for a URL-only prompt:
+ * `https://huggingface.co/lj1995/GPT-SoVITS-windows-package`
+ * becomes `huggingface · GPT-SoVITS-windows-package`, never the raw scheme.
+ */
+export function urlShortTitle(url: string, max = SESSION_TITLE_MAX): string {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const labels = parsed.hostname.replace(/^www\./i, "").split(".");
+    const brand = labels.length >= 2 ? labels[labels.length - 2] : labels[0];
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const tail = segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : "";
+    const parts = [brand ?? "", tail].filter(Boolean);
+    return clipSessionTitle(parts.join(" · ") || parsed.hostname, max);
+  } catch {
+    return clipSessionTitle(trimmed, max);
+  }
+}
+
 /** One crisp sentence from a raw user turn, attachment noise removed. */
 function sessionTitleFragment(text: string, max: number): string {
   const clean = stripAttachmentNoise(text);
   if (!clean) {
     return "";
   }
+  if (isUrlOnly(clean)) {
+    return urlShortTitle(clean, max);
+  }
   const firstClause = clean.split(/[。!?！？；;\n]|\.\s/)[0]?.trim() ?? clean;
-  const source = firstClause || clean;
+  const source = stripPolitePrefix(firstClause || clean) || firstClause || clean;
   const words = source.split(/\s+/);
   // Chinese prose has no spaces: keep it whole, else keep leading words only.
   const picked = words.length > 1 ? words.slice(0, 4).join(" ") : source;
@@ -181,13 +258,12 @@ function sessionTitleFragment(text: string, max: number): string {
 }
 
 /**
- * Smart, multi-turn session title.
+ * Provisional session title until `/api/chat/summarize-title` answers.
  *
- * A session is never titled by a raw `[附件] - IMG_0044.JPG ...` block: the
- * attachment noise is stripped first, the intent keywords of EVERY user turn
- * are combined (`修复`, `测试`, `样式` ...), and only then is the first crisp
- * fragment of the session used as the subject. The result stays at or under
- * `SESSION_TITLE_MAX` characters.
+ * The title is the user's own first sentence — attachment noise removed,
+ * politeness shells stripped, URL-only prompts turned into a host + last path
+ * segment. Intent keywords are never glued in front of it: no more
+ * `测试 · 界面 · 11`. The result stays at or under `SESSION_TITLE_MAX`.
  */
 export function summarizeSessionTitle(
   turns: ReadonlyArray<{ user?: string }> | undefined,
@@ -200,32 +276,14 @@ export function summarizeSessionTitle(
       questions.push(clean);
     }
   }
-  const topics: string[] = [];
-  for (const question of questions) {
-    const topic = sessionTopicFor(question);
-    if (topic && !topics.includes(topic)) {
-      topics.push(topic);
-    }
-  }
   const fallback = clipSessionTitle(stripAttachmentNoise(fallbackTitle));
   if (questions.length === 0) {
     return fallback || "未命名对话";
   }
   const subject = sessionTitleFragment(questions[0], SESSION_TITLE_MAX);
-  if (topics.length === 0) {
-    if (questions.length > 1 && subject) {
-      const extra = sessionTitleFragment(questions[questions.length - 1], 12);
-      const combined = extra && extra !== subject ? `${subject} · ${extra}` : subject;
-      return clipSessionTitle(combined) || fallback;
-    }
-    return subject || fallback || "未命名对话";
-  }
-  const head = topics.slice(0, 2).join(" · ");
-  if (!subject || topics.some((topic) => subject.includes(topic))) {
-    return clipSessionTitle(head);
-  }
-  return clipSessionTitle(`${head} · ${subject}`);
+  return subject || fallback || "未命名对话";
 }
+
 
 /** Live progress line for the hover-expanded session card. */
 export function sessionProgressLabel(

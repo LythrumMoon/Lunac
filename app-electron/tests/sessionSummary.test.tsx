@@ -62,22 +62,22 @@ describe("whole-session title summarisation", () => {
   it("re-titles the session as turns are added instead of freezing turn one", () => {
     const session = { id: "s1", title: "新对话" };
 
+    // Batch 2：会话标题就是用户首句，不再叠「样式 ·」这类关键词前缀。
     const first = summarizeWholeSession(session, [turn({ id: "t1", user: "帮我修一个样式问题" })]);
-    expect(first).toContain("样式");
+    expect(first).toBe("修一个样式问题");
     expect(first).not.toContain("新对话");
+    expect(first).not.toContain("·");
 
     const second = summarizeWholeSession(session, [
       turn({ id: "t1", user: "帮我修一个样式问题" }),
       turn({ id: "t2", user: "再补一下会话测试" }),
     ]);
-    // The second turn contributes, so the title is no longer turn one's copy.
-    expect(second).toContain("测试");
-    expect(second).not.toBe(first);
+    // 追加回合不再把第二句的关键词拼进标题：标题仍是首句的自然片段。
+    expect(second).toBe(first);
+    expect(second).not.toContain("·");
     expect(second.length).toBeLessThanOrEqual(SESSION_GLOBAL_TITLE_MAX);
 
     const third = summarizeWholeSession(session, [
-      turn({ id: "t1", user: "帮我修一个样式问题" }),
-      turn({ id: "t2", user: "再补一下会话测试" }),
       turn({ id: "t3", user: "然后重构日志模块" }),
     ]);
     expect(third).toContain("重构");
@@ -297,9 +297,11 @@ describe("SessionTreeView 3-level tree", () => {
     expect(s1.querySelector(".lunac-session-tree__count")?.textContent).toBe("2 个文件");
 
     // Level 2: one row per turn of the OPEN session only.
-    expect(screen.getByText("先改样式")).toBeTruthy();
-    expect(screen.getByText("再补测试")).toBeTruthy();
-    expect(screen.queryByText("另一个会话的轮次")).toBeNull();
+    // 会话标题现在就是用户首句，和轮次副标题字面相同 ⇒ 断言限定在轮次行内。
+    expect(document.querySelector('[data-turn-id="t1"]')?.textContent).toContain("先改样式");
+    expect(document.querySelector('[data-turn-id="t2"]')?.textContent).toContain("再补测试");
+    // s2 的会话标题本身就是它首句 ⇒ 用轮次行的存在性判断「没展开」。
+    expect(document.querySelector('[data-turn-id="t9"]')).toBeNull();
 
     // Level 3 is closed until the turn row is opened.
     expect(document.querySelectorAll(".lunac-session-tree__file")).toHaveLength(0);
@@ -332,12 +334,12 @@ describe("SessionTreeView 3-level tree", () => {
 
     // Collapsing the session hides level 2 without touching the turn state.
     fireEvent.click(sessionTwisty());
-    expect(screen.queryByText("先改样式")).toBeNull();
+    expect(document.querySelector('[data-turn-id="t1"]')).toBeNull();
     expect(document.querySelector('[data-session-id="s1"]')?.getAttribute("data-open")).toBe("false");
 
     // Re-opening it brings the turn rows back, still expanded.
     fireEvent.click(sessionTwisty());
-    expect(screen.getByText("先改样式")).toBeTruthy();
+    expect(document.querySelector('[data-turn-id="t1"]')?.textContent).toContain("先改样式");
     expect(document.querySelectorAll(".lunac-session-tree__file")).toHaveLength(2);
   });
 
@@ -353,7 +355,9 @@ describe("SessionTreeView 3-level tree", () => {
     expect(onSelectSession).toHaveBeenCalledWith("s2");
     expect(document.querySelector('[data-session-id="s2"]')?.getAttribute("data-open")).toBe("true");
     // Its own turn is now on screen.
-    expect(screen.getByText("另一个会话的轮次")).toBeTruthy();
+    expect(document.querySelector('[data-turn-id="t9"]')?.textContent).toContain(
+      "另一个会话的轮次",
+    );
   });
 
   it("fires the file callback with path, session and turn", () => {

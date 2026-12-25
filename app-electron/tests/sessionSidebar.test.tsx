@@ -383,23 +383,40 @@ describe("SessionSidebar smart titles", () => {
     expect(shown?.textContent).toContain("看看这张图");
   });
 
-  it("combines keywords across several turns instead of copying turn one", () => {
+  it("titles the session with the user's own sentence, never a keyword prefix", () => {
     const turns = [
       { user: "[附件]\n- IMG_0044.JPG (D:\\Pictures\\IMG_0044.JPG)\n\n这个样式不太对" },
       { user: "顺便把会话侧边栏的测试也补上" },
     ];
     const title = summarizeSessionTitle(turns, "旧标题");
-    expect(title).toContain("样式");
-    expect(title).toContain("测试");
+    // Batch 2：不再把「测试」「样式」这类关键词拼到原句前面。
+    expect(title).toBe("这个样式不太对");
+    expect(title).not.toContain("·");
     expect(title).not.toContain("[附件]");
     expect(title.length).toBeLessThanOrEqual(SESSION_TITLE_MAX);
-    // Two turns without topics still merge into one crisp line.
+
+    // 多个回合也只取首句，绝不拼成「样式 · 测试」。
     const merged = summarizeSessionTitle(
       [{ user: "先读一下 daemon 代码" }, { user: "再改路由" }],
       "",
     );
-    expect(merged).toContain("·");
+    expect(merged).toBe("先读一下 daemon 代码");
+    expect(merged).not.toContain("·");
     expect(clipSessionTitle("x".repeat(60))?.length).toBe(SESSION_TITLE_MAX);
+  });
+
+  it("strips politeness shells and shortens a URL-only prompt", () => {
+    expect(summarizeSessionTitle([{ user: "请帮我看看这个样式问题" }], "")).toBe(
+      "这个样式问题",
+    );
+    // 去掉礼貌前缀后不足 4 字 ⇒ 原句保留。
+    expect(summarizeSessionTitle([{ user: "帮我看看" }], "")).toBe("帮我看看");
+
+    const url = "https://huggingface.co/lj1995/GPT-SoVITS-windows-package";
+    const titled = summarizeSessionTitle([{ user: url }], "");
+    expect(titled.startsWith("https://")).toBe(false);
+    expect(titled).toContain("huggingface");
+    expect(titled.length).toBeLessThanOrEqual(SESSION_TITLE_MAX);
   });
 });
 

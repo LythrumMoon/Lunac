@@ -19,7 +19,7 @@
  */
 
 import type { ChatTurn } from "./ChatStream";
-import { sessionTopicFor, summarizeSessionTitle } from "./SessionSidebar";
+import { summarizeSessionTitle } from "./SessionSidebar";
 
 /** Longest session-level title. Matches `SESSION_TITLE_MAX`. */
 export const SESSION_GLOBAL_TITLE_MAX = 24;
@@ -196,62 +196,14 @@ export function sessionModifiedFileCount(turns: readonly SummaryTurnInput[]): nu
 }
 
 /**
- * Topic-weighted title across the WHOLE session.
- *
- * `summarizeSessionTitle` combines topics in discovery order and keeps the
- * first two, so a 20-turn conversation stalled on the topic of turns 1-2 and
- * never moved again. Two things change here:
- *
- * 1. Every turn votes for its topic; the most-mentioned topic is the constant
- *    part of the title, so the head reflects the session as a whole.
- * 2. The newest distinct topic always takes a slot. A session that drifts from
- *    styling into a refactor re-titles itself on the turn that drifts — which
- *    is exactly what "updates whenever a new turn completes" means.
- *
- * Falls back to the shared summariser when no topic keyword appears at all.
- */
-function sessionWideTitle(turns: ReadonlyArray<{ user?: string }>): string {
-  const counts = new Map<string, number>();
-  let newest = "";
-  for (const turn of turns ?? []) {
-    const topic = sessionTopicFor(turn.user ?? "");
-    if (!topic) {
-      continue;
-    }
-    counts.set(topic, (counts.get(topic) ?? 0) + 1);
-    newest = topic;
-  }
-  if (counts.size === 0) {
-    return summarizeSessionTitle(turns, "");
-  }
-  // Most-mentioned first; `Map` keeps discovery order and `sort` is stable, so
-  // ties always resolve the same way for the same transcript.
-  const ranked = [...counts.entries()]
-    .sort((left, right) => right[1] - left[1])
-    .map(([topic]) => topic);
-  const head = [newest, ...ranked.filter((topic) => topic !== newest)].slice(0, 2);
-  const headText = head.join(" · ");
-  const first = (turns ?? []).find((turn) => (turn.user ?? "").trim());
-  const subject = first
-    ? summarizeTurnSubtitle(
-        { id: "", user: first.user ?? "", answer: "", files: [] },
-        0,
-        12,
-      )
-    : "";
-  if (!subject || subject === UNTITLED_TURN || head.some((topic) => subject.includes(topic))) {
-    return clip(headText, SESSION_GLOBAL_TITLE_MAX) || headText;
-  }
-  return clip(`${headText} · ${subject}`, SESSION_GLOBAL_TITLE_MAX) || headText;
-}
-
-/**
  * The session-wide summary title.
  *
- * `summarizeSessionTitle` already merges the intent keywords of every user
- * turn; the title is pushed one step further here by folding in what the
- * assistant turns actually produced, so a session that only says `继续` three
- * times is still titled by the work (`修复 · 测试`), not by `继续`.
+ * Batch 2: the title is the user's own first sentence, cleaned — attachment
+ * noise removed, politeness shells stripped, URL-only prompts shortened to a
+ * readable `host · last-segment` label. Intent keywords (`测试`, `界面`, `修复`
+ * ...) are NO LONGER glued in front of it, so the rail never shows a stiff
+ * `测试 · 界面 · 11`; the real semantic title arrives from
+ * `/api/chat/summarize-title` and overwrites this provisional one.
  *
  * A locked session returns its stored title untouched — that is the entire
  * point of the lock.
@@ -265,6 +217,7 @@ export function summarizeWholeSession(
   if (session.titleLocked) {
     return stored || UNTITLED_SESSION;
   }
+  // 非锁定会话继续由当前轮次重新推导标题；`titleLocked` 才是用户手写的硬锁。
   const safeTurns = (turns ?? []).filter(Boolean);
   if (safeTurns.length === 0) {
     return stored || UNTITLED_SESSION;
@@ -273,10 +226,10 @@ export function summarizeWholeSession(
   const forTitle = safeTurns.map((turn) => ({
     user: (turn.user ?? "").trim() || (turn.answer ?? "").trim(),
   }));
-  const merged = sessionWideTitle(forTitle);
+  const merged = summarizeSessionTitle(forTitle, stored);
   // The first turn is a `继续`-style nudge and the merge produced nothing
-  // usable: fall back to the first turn that did say something.
-  if (!merged || merged === "未命名对话") {
+  // usable: fall back to the stored title.
+  if (!merged || merged === UNTITLED_SESSION) {
     return stored || UNTITLED_SESSION;
   }
   return clip(merged, max) || stored || UNTITLED_SESSION;
