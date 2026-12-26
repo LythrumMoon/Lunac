@@ -5423,5 +5423,164 @@ function startConsole() {
 
 // 显示窗才需要握手；控制台由 `startConsole` 走自己的消息。
 if (!IS_CONSOLE) post({ type: 'ready' });
+
+// ── Batch R3: 桌宠 5 大创意交互原型（纯线性 SVG、零 Emoji、失焦低功耗） ──
+(function initLunacPetV3() {
+  if (IS_CONSOLE) return;
+  var style = document.createElement('style');
+  style.textContent = [
+    '.lp3-subtitle{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);max-width:86%;padding:6px 12px;border-radius:12px;background:rgba(16,17,22,0.52);backdrop-filter:blur(10px);color:#f3f2ee;font-size:13px;line-height:1.45;text-align:center;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer;opacity:0;pointer-events:none;transition:opacity 260ms ease,transform 260ms ease;z-index:42;border:1px solid rgba(255,255,255,0.12);}',
+    '.lp3-subtitle.show{opacity:1;pointer-events:auto;}',
+    '.lp3-subtitle.expanded{-webkit-line-clamp:unset;max-height:220px;overflow-y:auto;text-align:left;padding:10px 14px;background:rgba(16,17,22,0.82);}',
+    '.lp3-capsule{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);display:none;gap:6px;z-index:44;}',
+    '.lp3-capsule.show{display:inline-flex;}',
+    '.lp3-capsule button{padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,0.18);background:rgba(20,22,28,0.82);color:#f3f2ee;font-size:11.5px;cursor:pointer;backdrop-filter:blur(10px);}',
+    '.lp3-capsule button:hover{border-color:#7ea8ff;background:rgba(36,42,56,0.92);}',
+    '.lp3-radial{position:fixed;width:168px;height:168px;margin:-84px 0 0 -84px;pointer-events:none;opacity:0;transform:scale(0.86);transition:opacity 180ms ease,transform 180ms ease;z-index:48;}',
+    '.lp3-radial.open{opacity:1;transform:scale(1);pointer-events:auto;}',
+    '.lp3-radial-btn{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;border:1px solid rgba(255,255,255,0.2);background:rgba(18,20,26,0.86);color:#f3f2ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:9.5px;cursor:pointer;backdrop-filter:blur(12px);transition:transform 140ms ease,border-color 140ms ease;}',
+    '.lp3-radial-btn:hover{transform:scale(1.1);border-color:#7ea8ff;}',
+    '.lp3-filament{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:41;}',
+    '.lp3-aura{position:fixed;left:50%;bottom:10px;width:120px;height:12px;margin-left:-60px;border-radius:999px;pointer-events:none;opacity:0;transition:opacity 300ms ease;z-index:5;background:radial-gradient(ellipse at center,rgba(126,168,255,0.45),transparent 72%);}',
+    '.lp3-aura[data-mode="music"],.lp3-aura[data-mode="thinking"],.lp3-aura[data-mode="done"]{opacity:1;animation:lp3Pulse 2.4s ease-in-out infinite;}',
+    '@keyframes lp3Pulse{0%,100%{transform:scaleX(0.92);opacity:0.55;}50%{transform:scaleX(1.12);opacity:1;}}',
+    'body[data-lp3-peek="true"] #stage{transform:translateX(62%);opacity:0.78;transition:transform 260ms ease,opacity 260ms ease;}',
+    'body[data-lp3-peek="true"]:hover #stage{transform:translateX(0);opacity:1;}'
+  ].join('');
+  document.head.appendChild(style);
+
+  // 原型 1：视线光丝 SVG 层 + 行动胶囊
+  var filamentSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  filamentSvg.setAttribute('class', 'lp3-filament');
+  document.body.appendChild(filamentSvg);
+
+  var capsule = document.createElement('div');
+  capsule.className = 'lp3-capsule';
+  capsule.innerHTML = '<button type="button" data-act="analyze">帮我分析</button><button type="button" data-act="dismiss">知道了</button>';
+  document.body.appendChild(capsule);
+  capsule.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+    if (!btn) return;
+    capsule.classList.remove('show');
+    if (btn.getAttribute('data-act') === 'analyze') {
+      post({ type: 'chat-open', prompt: '请分析刚才屏幕上的高亮区域' });
+    }
+  });
+
+  // 原型 2：无框呼吸字幕 <-> 毛玻璃气泡双态
+  var subtitle = document.createElement('div');
+  subtitle.className = 'lp3-subtitle';
+  subtitle.setAttribute('role', 'status');
+  document.body.appendChild(subtitle);
+  var subTimer = null;
+  subtitle.addEventListener('click', function () {
+    subtitle.classList.toggle('expanded');
+    if (subTimer) { clearTimeout(subTimer); subTimer = null; }
+  });
+
+  window.__lunacPetSubtitle = function (text, ttlMs) {
+    var msg = String(text || '').trim();
+    if (!msg) { subtitle.classList.remove('show', 'expanded'); return; }
+    subtitle.textContent = msg;
+    subtitle.classList.remove('expanded');
+    subtitle.classList.add('show');
+    if (subTimer) clearTimeout(subTimer);
+    subTimer = setTimeout(function () {
+      if (!subtitle.classList.contains('expanded')) subtitle.classList.remove('show');
+    }, ttlMs || 5200);
+  };
+
+  window.__lunacPetPointAt = function (tx, ty, label) {
+    var cx = window.innerWidth * 0.5;
+    var cy = window.innerHeight * 0.48;
+    var dx = Math.max(-1, Math.min(1, (tx - cx) / Math.max(120, window.innerWidth * 0.5)));
+    var dy = Math.max(-1, Math.min(1, (cy - ty) / Math.max(120, window.innerHeight * 0.5)));
+    if (typeof window.__lunacSetParam === 'function') {
+      try {
+        window.__lunacSetParam('ParamEyeBallX', dx);
+        window.__lunacSetParam('ParamEyeBallY', dy);
+        window.__lunacSetParam('ParamAngleX', dx * 18);
+        window.__lunacSetParam('ParamAngleY', dy * 14);
+      } catch (e) {}
+    }
+    var mx = (cx + tx) * 0.5;
+    var my = Math.min(cy, ty) - 36;
+    filamentSvg.innerHTML = '<path d="M ' + cx + ' ' + cy + ' Q ' + mx + ' ' + my + ' ' + tx + ' ' + ty + '" fill="none" stroke="rgba(126,168,255,0.85)" stroke-width="1.6" stroke-dasharray="5 5" stroke-linecap="round"/>';
+    if (label) window.__lunacPetSubtitle(label, 6000);
+    capsule.classList.add('show');
+    setTimeout(function () { filamentSvg.innerHTML = ''; }, 1300);
+  };
+
+  // 原型 3：屏幕边缘磁吸探头模式
+  window.__lunacPetTogglePeek = function (force) {
+    var cur = document.body.getAttribute('data-lp3-peek') === 'true';
+    var next = typeof force === 'boolean' ? force : !cur;
+    document.body.setAttribute('data-lp3-peek', next ? 'true' : 'false');
+    window.__lunacPetSubtitle(next ? '已贴边待命，鼠标移近即可探头' : '已回到桌面工作台', 2600);
+  };
+
+  // 原型 4：纯线性 SVG 5 键环状轮盘
+  var radial = document.createElement('div');
+  radial.className = 'lp3-radial';
+  var radialItems = [
+    { id: 'chat', label: '对话', svg: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' },
+    { id: 'vision', label: '看屏幕', svg: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>' },
+    { id: 'mute', label: '静音', svg: '<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/>' },
+    { id: 'peek', label: '贴边', svg: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>' },
+    { id: 'console', label: '控制台', svg: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3"/>' }
+  ];
+  radialItems.forEach(function (item, idx) {
+    var angle = (-Math.PI / 2) + (idx * 2 * Math.PI / radialItems.length);
+    var rx = 84 + Math.cos(angle) * 62;
+    var ry = 84 + Math.sin(angle) * 62;
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'lp3-radial-btn';
+    b.style.left = rx + 'px';
+    b.style.top = ry + 'px';
+    b.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' + item.svg + '</svg><span>' + item.label + '</span>';
+    b.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      radial.classList.remove('open');
+      if (item.id === 'chat') post({ type: 'chat-open' });
+      else if (item.id === 'vision') {
+        window.__lunacPetSubtitle('正在查看当前屏幕窗口…', 3000);
+        post({ type: 'skydive-look-screen' });
+      } else if (item.id === 'mute') {
+        post({ type: 'voice-mute-toggle' });
+        window.__lunacPetSubtitle('已切换语音静音状态', 2200);
+      } else if (item.id === 'peek') window.__lunacPetTogglePeek();
+      else if (item.id === 'console') post({ type: 'open-console' });
+    });
+    radial.appendChild(b);
+  });
+  document.body.appendChild(radial);
+
+  window.__lunacPetOpenRadial = function (x, y) {
+    var px = Math.max(92, Math.min(window.innerWidth - 92, x || window.innerWidth * 0.5));
+    var py = Math.max(92, Math.min(window.innerHeight - 92, y || window.innerHeight * 0.5));
+    radial.style.left = px + 'px';
+    radial.style.top = py + 'px';
+    radial.classList.toggle('open');
+  };
+  document.addEventListener('dblclick', function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial,.lp3-subtitle,.lp3-capsule')) return;
+    window.__lunacPetOpenRadial(ev.clientX, ev.clientY);
+  });
+  document.addEventListener('click', function (ev) {
+    if (radial.classList.contains('open') && (!ev.target || !ev.target.closest || !ev.target.closest('.lp3-radial'))) {
+      radial.classList.remove('open');
+    }
+  });
+
+  // 原型 5：桌面生态氛围联动（呼吸声纹/思考光带）
+  var aura = document.createElement('div');
+  aura.className = 'lp3-aura';
+  aura.setAttribute('data-mode', 'idle');
+  document.body.appendChild(aura);
+  window.__lunacPetSetAmbiance = function (mode) {
+    aura.setAttribute('data-mode', mode || 'idle');
+  };
+})();
 </script>
 </body></html>

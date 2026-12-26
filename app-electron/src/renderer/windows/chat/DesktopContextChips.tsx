@@ -117,6 +117,43 @@ export function DesktopContextChips({
     }
   }, [flash, onAttachFile, onInsertContext]);
 
+  const injectActiveWindow = useCallback(async () => {
+    setBusy("window");
+    try {
+      const cap = await fetchDaemonJson<{
+        ok?: boolean;
+        path?: string;
+        title?: string;
+        app?: string;
+        visionConfigured?: boolean;
+      }>("/api/screenshot/active-window");
+      if (cap?.path && onAttachFile) {
+        onAttachFile(cap.path);
+        const label = cap.title || cap.app || "当前活跃窗口";
+        onInsertContext(`\n[当前窗口截图] ${label}\n请结合截图内容为我分析：\n`);
+        flash(
+          cap.visionConfigured === false
+            ? "已截取窗口（可在 AI 设置 → 模型路由配置视觉模型）"
+            : `已截取 ${label}`,
+        );
+        return;
+      }
+      const sessions = await fetchDaemonJson<{ sessions?: Array<{ title?: string; url?: string }> }>(
+        "/api/computer-use/sessions",
+      );
+      const active = sessions?.sessions?.[0];
+      if (active) {
+        onInsertContext(`\n[当前活跃会话] ${active.title || active.url || "桌面窗口"}\n`);
+        flash("已注入当前窗口上下文");
+      } else {
+        onInsertContext("\n[请查看当前屏幕窗口并结合视觉模型为我分析]\n");
+        flash("已插入 @当前窗口 视觉指令");
+      }
+    } finally {
+      setBusy(null);
+    }
+  }, [flash, onAttachFile, onInsertContext]);
+
   const injectNowPlaying = useCallback(async () => {
     setBusy("music");
     try {
@@ -173,6 +210,21 @@ export function DesktopContextChips({
           <path d="M5 20h14" />
         </svg>
         <span>@最近下载</span>
+      </button>
+
+      <button
+        type="button"
+        className="lunac-desktop-chips__btn"
+        disabled={busy !== null}
+        title="截取当前活跃窗口并路由至视觉模型分析（Skydive）"
+        onClick={() => void injectActiveWindow()}
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="14" rx="2" />
+          <path d="M8 21h8" />
+          <path d="M12 17v4" />
+        </svg>
+        <span>@当前窗口</span>
       </button>
 
       <button

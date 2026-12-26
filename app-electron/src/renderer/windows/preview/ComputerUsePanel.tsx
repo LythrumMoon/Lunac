@@ -615,6 +615,33 @@ export function ComputerUsePanel({
         </div>
       ) : null}
 
+      {active ? (
+        <div
+          className="lunac-computer-use__skydive-bar"
+          data-testid="skydive-status-bar"
+          data-mode={takeover ? "takeover" : active.paused ? "paused" : "auto"}
+          role="status"
+        >
+          <span className="lunac-computer-use__skydive-dot" aria-hidden="true" />
+          <span className="lunac-computer-use__skydive-label">
+            {takeover
+              ? "人工接管中 · 键鼠直达窗口"
+              : active.paused
+                ? "AI 操作已暂停"
+                : "AI 自主操作中"}
+          </span>
+          <button
+            type="button"
+            className="lunac-computer-use__skydive-stop"
+            title="立即暂停 AI 自主操作（Esc 急停）"
+            disabled={busy || !source?.control}
+            onClick={() => void sendControl({ type: "pause" })}
+          >
+            Esc 急停
+          </button>
+        </div>
+      ) : null}
+
       <div
         className="lunac-computer-use__nav"
         data-testid="computer-use-nav"
