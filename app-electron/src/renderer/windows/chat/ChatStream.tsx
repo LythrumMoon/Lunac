@@ -38,6 +38,7 @@ import {
 import { isFatalChatError, type ClassifiedChatError } from "./errorClassification";
 import { type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
+import { exportAnswerHtml, exportAnswerMarkdown } from "./answerExport";
 import type { TurnUsage } from "./usageTelemetry";
 import {
   sortTimelineSteps,
@@ -3551,6 +3552,26 @@ function TurnView({
               </svg>
               <span>分支</span>
             </button>
+          ) : null}
+          {turn.answer.trim() ? (
+            <>
+              <button
+                type="button"
+                className="lunac-export-btn"
+                title="导出为 Markdown (.md)"
+                onClick={() => exportAnswerMarkdown(turn.user.slice(0, 32), turn.user, turn.answer)}
+              >
+                <span>.md</span>
+              </button>
+              <button
+                type="button"
+                className="lunac-export-btn"
+                title="导出为排版文档 (.html / 可打印 PDF)"
+                onClick={() => exportAnswerHtml(turn.user.slice(0, 32), turn.user, turn.answer)}
+              >
+                <span>导出</span>
+              </button>
+            </>
           ) : null}
           {tokenText ? (
             <span className="lunac-chat-turn__stat" data-testid="turn-stat-tokens">

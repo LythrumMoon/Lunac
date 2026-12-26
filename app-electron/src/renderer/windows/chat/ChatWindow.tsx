@@ -51,6 +51,9 @@ import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
 import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter";
 import { WindowHeader } from "../../components/WindowHeader";
 import { ArenaComparePanel } from "./ArenaComparePanel";
+import { MemoryBadge } from "./MemoryBadge";
+import { KnowledgeSpaceDrawer } from "./KnowledgeSpaceDrawer";
+import { DynamicWelcomeStrip } from "./DynamicWelcomeStrip";
 
 export const CHAT_SPLIT_MS = 200;
 
@@ -340,6 +343,7 @@ export function ChatWindow({
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
   const [arenaOpen, setArenaOpen] = useState(false);
+  const [kbOpen, setKbOpen] = useState(false);
   /** Batch 5 / UI-3：预览区占工作区的比例（拖拽分割线可调，持久化恢复）。 */
   const [splitRatio, setSplitRatio] = useState<number>(() => readPreviewSplitRatio());
   const [splitDragging, setSplitDragging] = useState(false);
@@ -744,14 +748,19 @@ export function ChatWindow({
           title={title === "AI 助手" ? "" : title}
           leading={headerLeading}
           actions={
-            (inputProps?.models?.length ?? 0) > 0 ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <MemoryBadge
+                onCorrectMemory={(prompt) => {
+                  onChange(prompt);
+                }}
+              />
               <button
                 type="button"
                 className="lunac-arena-toggle-btn"
-                data-active={arenaOpen ? "true" : "false"}
-                aria-pressed={arenaOpen}
-                title="双模型同题对照（Arena Split Mode）"
-                onClick={() => setArenaOpen((current) => !current)}
+                data-active={kbOpen ? "true" : "false"}
+                aria-pressed={kbOpen}
+                title="本地知识空间（拖入 PDF / 文档离线挂载）"
+                onClick={() => setKbOpen((v) => !v)}
               >
                 <svg
                   width="13"
@@ -764,12 +773,38 @@ export function ChatWindow({
                   strokeLinejoin="round"
                   aria-hidden="true"
                 >
-                  <rect x="3" y="4" width="7" height="16" rx="1.5" />
-                  <rect x="14" y="4" width="7" height="16" rx="1.5" />
+                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
                 </svg>
-                <span>对照</span>
+                <span>知识空间</span>
               </button>
-            ) : null
+              {(inputProps?.models?.length ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  className="lunac-arena-toggle-btn"
+                  data-active={arenaOpen ? "true" : "false"}
+                  aria-pressed={arenaOpen}
+                  title="双模型同题对照（Arena Split Mode）"
+                  onClick={() => setArenaOpen((current) => !current)}
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <rect x="3" y="4" width="7" height="16" rx="1.5" />
+                    <rect x="14" y="4" width="7" height="16" rx="1.5" />
+                  </svg>
+                  <span>对照</span>
+                </button>
+              ) : null}
+            </div>
           }
           pinned={pinActive}
           onTogglePin={togglePin}
@@ -938,6 +973,15 @@ export function ChatWindow({
                     />
                   </div>
                 ) : null}
+                <KnowledgeSpaceDrawer
+                  open={kbOpen}
+                  onClose={() => setKbOpen(false)}
+                  onInjectDocs={(docs) => {
+                    const list = docs.map((d) => `- ${d.name} (${d.path})`).join("\n");
+                    const prefix = `[挂载本地知识空间]\n${list}\n\n`;
+                    onChange(value ? `${prefix}${value}` : prefix);
+                  }}
+                />
                 {empty ? (
                   <div className="lunac-chat-window__welcome" data-testid="chat-welcome">
                     <div className="lunac-chat-window__welcome-title">今天想让我做点什么？</div>
@@ -962,6 +1006,24 @@ export function ChatWindow({
                         </button>
                       ))}
                     </div>
+                    <DynamicWelcomeStrip
+                      workspaceName={
+                        sessions.find((s) => s.id === activeSessionId)?.workspace
+                          ? sessions
+                              .find((s) => s.id === activeSessionId)!
+                              .workspace.split(/[\\/]/)
+                              .filter(Boolean)
+                              .pop()
+                          : undefined
+                      }
+                      onSelectPrompt={(prompt) => {
+                        if (onSelectPrompt) {
+                          onSelectPrompt(prompt);
+                        } else {
+                          onChange(prompt);
+                        }
+                      }}
+                    />
                     <div className="lunac-chat-window__welcome-hints">
                       <span>Ctrl+F 查找对话</span>
                       <span>·</span>

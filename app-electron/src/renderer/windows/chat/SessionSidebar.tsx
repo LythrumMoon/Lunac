@@ -23,6 +23,17 @@ import {
 import { BranchMiniMap } from "./BranchMiniMap";
 
 const RAIL_WIDTH = 250;
+const PINNED_SESSIONS_KEY = "lunac.pinnedSessions.v1";
+
+function readPinnedSessionIds(): string[] {
+  try {
+    const raw = window.localStorage.getItem(PINNED_SESSIONS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as string[]) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 export interface SessionSidebarProps {
   sessions: ChatSessionMeta[];
@@ -490,6 +501,18 @@ export function SessionSidebar({
   /** Session waiting for the delete confirmation; `null` = no modal. */
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => readPinnedSessionIds());
+  const togglePinSession = (id: string) => {
+    setPinnedIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((item) => item !== id) : [id, ...prev];
+      try {
+        window.localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors.
+      }
+      return next;
+    });
+  };
   if (collapsed || shouldAutoCollapse(viewport, previewOpen)) {
     return null;
   }
@@ -677,7 +700,10 @@ export function SessionSidebar({
                   </button>
                   {expanded ? (
                     <div className="lunac-session-rail__list" role="list" aria-label={group.label}>
-                      {group.sessions.map((session) => {
+                      {[...group.sessions]
+                        .sort((a, b) => Number(pinnedIds.includes(b.id)) - Number(pinnedIds.includes(a.id)))
+                        .map((session) => {
+                        const isPinned = pinnedIds.includes(session.id);
                         const status: SessionStatus =
                           runningSessionIds.includes(session.id) &&
                           session.status !== "waiting_approval"
@@ -715,6 +741,32 @@ export function SessionSidebar({
                               <span className="lunac-session-rail__title" title={displayTitle}>
                                 {displayTitle}
                               </span>
+                              <button
+                                type="button"
+                                className="lunac-session-rail__star"
+                                data-pinned={isPinned ? "true" : "false"}
+                                aria-label={isPinned ? `取消置顶 ${displayTitle}` : `置顶会话 ${displayTitle}`}
+                                title={isPinned ? "取消置顶" : "星标置顶"}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  event.preventDefault();
+                                  togglePinSession(session.id);
+                                }}
+                              >
+                                <svg
+                                  width="11"
+                                  height="11"
+                                  viewBox="0 0 24 24"
+                                  fill={isPinned ? "currentColor" : "none"}
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                                </svg>
+                              </button>
                               <button
                                 type="button"
                                 className="lunac-session-rail__delete"
