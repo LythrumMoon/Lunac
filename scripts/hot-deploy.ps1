@@ -168,6 +168,7 @@ function Get-WorktreeFingerprint {
     if ($arrow -ge 0) {
       $candidate = $candidate.Substring($arrow + 4).Trim()
     }
+    $candidate = $candidate.Trim('"')
     if ($candidate) { $paths.Add($candidate) }
   }
   $paths.Sort([System.StringComparer]::Ordinal)
