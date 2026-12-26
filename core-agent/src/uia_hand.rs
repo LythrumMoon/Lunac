@@ -729,35 +729,51 @@ mod tests {
         assert!(focus_window(-5).is_err());
     }
 
-    /// `DesktopUi` 属于 `DesktopFull`，绝不进入 `CodingCore`（核心工具上限 20 件，
-    /// M2 的 3 件代码符号工具加入后从 17 提高）。
+    /// Slice U1-B：统一的 12 颗原语顶层面 —— `DesktopUi` 永不在顶层（只能经
+    /// `ToolGateway(op="search" | "help" | "call")` 按需到达），而且这三档一致。
     #[test]
     fn coding_core_excludes_desktop_ui_desktop_full_includes_it() {
-        use crate::harness::{ToolProfile, CORE_TOOL_NAMES};
+        use crate::harness::{ToolProfile, UNIFIED_CORE_TOOL_NAMES};
 
-        assert!(
-            CORE_TOOL_NAMES.len() <= 20,
-            "CodingCore 核心工具必须 <= 20 件"
+        assert_eq!(
+            UNIFIED_CORE_TOOL_NAMES.len(),
+            12,
+            "顶层必须恰好是 12 颗统一原语"
         );
-        assert!(!ToolProfile::CodingCore.allows("DesktopUi"));
-        assert!(ToolProfile::DesktopFull.allows("DesktopUi"));
+        for profile in [
+            ToolProfile::CodingCore,
+            ToolProfile::CleanCore,
+            ToolProfile::GuidedCore,
+            ToolProfile::DesktopFull,
+        ] {
+            assert!(
+                !profile.allows("DesktopUi"),
+                "{profile:?} 不得把 DesktopUi 放上顶层"
+            );
+        }
 
         let all = crate::tools::defs(&[]);
         assert!(
             crate::tools::names(&all).iter().any(|n| n == "DesktopUi"),
-            "DesktopUi 必须注册进内置工具表"
+            "DesktopUi 必须注册进内置工具表（ToolGateway 才能找到它）"
+        );
+        assert!(
+            crate::tools::tool_gateway_help("DesktopUi").is_some(),
+            "DesktopUi 必须能通过 ToolGateway(op=help) 读到 schema"
         );
 
-        let mut filtered = all;
-        ToolProfile::CodingCore.retain(&mut filtered);
-        let names = crate::tools::names(&filtered);
-        assert!(
-            !names.iter().any(|n| n == "DesktopUi"),
-            "CodingCore 不得暴露 DesktopUi"
-        );
-        assert!(
-            names.iter().all(|n| CORE_TOOL_NAMES.contains(&n.as_str())),
-            "CodingCore 过滤后只能剩核心工具：{names:?}"
-        );
+        for profile in [ToolProfile::CleanCore, ToolProfile::GuidedCore, ToolProfile::DesktopFull] {
+            let mut filtered = all.clone();
+            profile.retain(&mut filtered);
+            let names = crate::tools::names(&filtered);
+            assert!(
+                !names.iter().any(|n| n == "DesktopUi"),
+                "{profile:?} 不得暴露 DesktopUi"
+            );
+            assert!(
+                names.iter().all(|n| UNIFIED_CORE_TOOL_NAMES.contains(&n.as_str())),
+                "{profile:?} 过滤后只能剩 12 颗核心原语：{names:?}"
+            );
+        }
     }
 }
