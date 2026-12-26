@@ -144,6 +144,7 @@ mod uia_hand;
 // LSP 诊断工具（A13 剩余能力，2026-10-23）：起本机语言服务器、取**一个文件**的诊断。
 // 只读 / 本地 / 免审批 / 失败 fail-open（见 `lsp.rs` 文件头）；不碰固定前缀，工具描述随请求体走。
 mod lsp;
+mod lsp_live;
 pub mod mcp;
 mod mcp_oauth;
 // 多文件 Codex 补丁（CMD-040，2026-12-29）：`ApplyPatch` 的解析与两阶段原子落盘。
@@ -291,6 +292,11 @@ mod prompt;
 mod guards;
 // Split Batch 12：瞬时失败重试 + 上下文预算 / 记忆与成长注入（自本文件机械搬出，零行为变更）。
 mod context_budget;
+// Batch 2B：末尾任务锚定 / 严格死循环熔断 / 编辑后验证底线 / Shell 输出头尾保留。
+mod turn_anchor;
+mod loop_breaker;
+mod edit_verify;
+mod shell_output;
 
 // Split Batch 13：思考开关 / 提示缓存断点 / 运行配置（自本文件机械搬出，零行为变更）。
 mod thinking_config;
@@ -1732,7 +1738,7 @@ where
 
     // Wave 2 P-CLEAN-1：三档确定性工具面。`DesktopFull`（默认 / `LUNAC_TOOL_PROFILE`
     // 未设 / `full` / `desktop_full`）逐字节保留现有工具；`GuidedCore`（`guided*` /
-    // 旧 `coding*`）只留 12 件结构化工具；`CleanCore`（`clean*`）只留 7 颗原语。
+    // 旧 `coding*`）只留 12 件结构化工具；`CleanCore`（`clean*`）只留 8 颗原语。
     // 放在所有条件注册之后：`Skill` / MCP / 资源库 / 插件工具也一并按白名单收口。
     // `tool_profile` 已在构建系统提示词之前读过（两者必须同源）。
     //
@@ -2728,7 +2734,7 @@ fn run_query(
 
     // 「先解释后执行」闸（2026-11-05）：逐轮判定，不写全局状态、不新增事件；
     // 下一轮用户确认后自然解除（新的 prompt 重新计算）。
-    let explain_first = explain_first_requested(prompt);
+    let explain_first = explain_first_requested(prompt) && explain_first_enabled();
     // 回合状态机：每轮从 Idle 起步，再进「只读计划轮（先解释）」或「正常执行轮」。
     let mut turn_phase = TurnPhase::Idle;
     set_turn_phase(
@@ -2886,6 +2892,13 @@ fn run_query(
     let mut fail_streak: Option<(String, usize)> = None;
     let mut fail_hint_sent = false;
     let mut fail_force_handback_sent = false;
+    // Batch 2B：默认只保留两条静默底线（严格死循环熔断 + 改代码后验证提醒）；
+    // 旧教官式提醒默认关闭，`LUNAC_LEGACY_COACHING=1` 显式回退。
+    let legacy_coach = legacy_coaching_enabled();
+    let no_edit_converge_on = no_edit_converge_enabled();
+    let mut loop_breaker_state = loop_breaker::LoopBreaker::new();
+    let mut edit_verify = edit_verify::EditVerifyGate::new();
+    let mut verify_reminder_sent = false;
     // ── 提示缓存断点。026-11-15）──────────────────────────────────
     // 端点若明确拒。`cache_control`。00），这里会被。false 并在本次提问内保。—。
     // 避免每轮都拿同一。400 再试一次。新提问重新按开关取值。
@@ -3053,6 +3066,7 @@ fn run_query(
         // 才刷新 `history[0]` 的长期记忆快照。纯 `Elide`（中后段瘦身 1–2 个 tool_result）
         // 绝不能原地改写 `history[0]`，否则会把前 200+ 条消息的 KV 前缀缓存打成 0%。
         let mut prefix_reset_this_round = false;
+        let midturn_elide = midturn_elide_enabled();
         if measured > 0 {
             let ratio = measured as f64 / budget as f64;
             let grew_enough =
@@ -3060,10 +3074,20 @@ fn run_query(
             // 2026-12-06：高水位线（>= 0.90）突破滞回闸，防「上次微瘦身把 last_compact 钉在 0.83
             // 导致 0.83+0.15=0.98 之前一直被滞回挡住、直接撞 400」的死锁。
             let urgent_waterline = ratio >= HIGH_WATERLINE_RATIO;
-            if ratio > ELIDE_RATIO && !grew_enough && !urgent_waterline {
+            if midturn_elide && ratio > ELIDE_RATIO && !grew_enough && !urgent_waterline {
                 harness.record_water_hold("hysteresis", ratio);
             }
-            if (ratio > ELIDE_RATIO && grew_enough) || urgent_waterline {
+            // 默认严格 Append-Only：0.82 高水位前绝不中途改写历史；到水位直接做一次
+            // 干净的 Summarize 摘要压缩，开启下一段冻结前缀。`LUNAC_MIDTURN_ELIDE=1`
+            // 可回退旧的 Elide / ElideCold 行为。
+            let compact_trigger = if midturn_elide {
+                (ratio > ELIDE_RATIO && grew_enough) || urgent_waterline
+            } else {
+                ratio >= MIDTURN_SUMMARIZE_WATERLINE && (grew_enough || urgent_waterline)
+            };
+            if compact_trigger {
+                let mut after = measured;
+                if midturn_elide {
                 // ① **无损瘦身优先**（0.72 水位）：只把可重现的大块 tool_result 换成占位符，
                 //    不删消息、不动对话结构，也不额外调模型。瘦下来就够用时**绝不**再压一层。
                 //
@@ -3107,6 +3131,8 @@ fn run_query(
                     cfg.last_compact.set(compaction_estimate(measured, out.freed));
                 }
                 compacted_this_round = out.elided + out.dropped > 0;
+                after = compaction_estimate(measured, out.freed);
+                }
 
                 // ② **瘦身之后**仍高于摘要水位（0.85）才允许花一次调用做摘要压缩。
                 //    ⚠️ 顺序不能反（CMD-064）：先摘要会让「瘦一点就够」的轮次白付 20s
@@ -3120,15 +3146,22 @@ fn run_query(
                 //    （命中率 7.4% → 2.3%）。`grew_enough` 在外层已经把关。
                 //    真正的 400 兜底仍在（下面「上下文超限」那条强制 `Compact::Force`）——
                 //    那是**按端点实际报错**触发，比「按我们猜的水位反复压」可靠得多。
-                let after = compaction_estimate(measured, out.freed);
                 let ratio_after = after as f64 / budget as f64;
-                if ratio_after > SUMMARY_RATIO {
+                let summary_due = if midturn_elide {
+                    ratio_after > SUMMARY_RATIO
+                } else {
+                    ratio_after >= MIDTURN_SUMMARIZE_WATERLINE
+                };
+                if summary_due {
                     // CMD-069：**缓存守卫**。先只读预检这次到底能丢多少 —— 只丢 2 条、
                     // 摘要还回退 0 字时，摘要压缩省不了 token，却把 98%+ 的前缀缓存整段
                     // 作废（`agent-2026-12-02.log` 06:32:43Z 实测）。不值得就直接跳过，
                     // 等水位到紧急线（DROP_RATIO）或下轮长够 15% 再评估。
+                    // 默认 Append-Only 档在 0.82 高水位才触发一次干净摘要，不再二次挑剔。
                     let (droppable, droppable_chars) = droppable_summary_window(history);
-                    if !summary_compaction_worthwhile(droppable, droppable_chars, ratio_after) {
+                    let guard_ok = !midturn_elide
+                        || summary_compaction_worthwhile(droppable, droppable_chars, ratio_after);
+                    if !guard_ok {
                         // 水位观测（2026-12-05）：第二处「过了线也不动」的闸门。
                         harness.record_water_hold("guard", ratio_after);
                         log::info(format!(
@@ -3201,7 +3234,7 @@ fn run_query(
                         prefix_reset_this_round |= sum_out.dropped > 0;
                     }
                 }
-            } else if cache_cold {
+            } else if cache_cold && midturn_elide {
                 // ── 冷缓存微清理（2026-10-01，用户要求的「每轮微清理」）──────
                 // 缓存已过期 ⇒ **不看水位、不看滞回、不算成本模型**（Δ 的代价是 0，
                 // 判据恒成立，算了也白算）。这正是 Claude Code `microCompact` 的
@@ -3340,8 +3373,15 @@ fn run_query(
             //   · 本轮轮首已经压过 ⇒ 直接算「压动过」。
             // 不压缩时续命依然成立（`roomy`）—— 这正是把「续命」与「压缩」解耦的地方。
             let measured_now = cfg.last_input.get();
+            // 默认 Append-Only：0.82 高水位以下不做 Force 压缩，预算续命照常放行；
+            // 高水位 / 400 兜底才允许改写历史。
+            let roomy_ratio = if midturn_elide {
+                BUDGET_EXTEND_ROOMY_RATIO
+            } else {
+                MIDTURN_SUMMARIZE_WATERLINE
+            };
             let roomy = measured_now > 0
-                && (measured_now as f64) < (budget as f64) * BUDGET_EXTEND_ROOMY_RATIO;
+                && (measured_now as f64) < (budget as f64) * roomy_ratio;
             let rounds_since_last = rounds.saturating_sub(last_budget_compact_round);
             let compressed = if compacted_this_round {
                 true
@@ -3552,12 +3592,18 @@ fn run_query(
         let resp = loop {
             // 按轮覆盖优先（2026-10-09）：桌宠轮 = `Disabled`，与全局开关无关。
             let plan = thinking_override.unwrap_or_else(|| cfg.thinking.get());
+            // 任务锚定只在请求体里附一个临时副本，绝不改 `history`。
+            let anchored_messages = turn_anchor::request_messages_with_anchor(history);
+            let request_messages = anchored_messages
+                .as_ref()
+                .map(Vec::as_slice)
+                .unwrap_or(history.as_slice());
             let mut body = json!({
                 "model": cfg.model,
                 "max_tokens": request_max_tokens(&cfg.model, &cfg.endpoint, plan),
                 "stream": true,
                 "system": system_value(system_prompt, cache_markers),
-                "messages": history,
+                "messages": request_messages,
             });
             if !tool_defs.is_empty() {
                 body["tools"] = tools_value(tool_defs, cache_markers);
@@ -3654,7 +3700,7 @@ fn run_query(
             // Batch 24·M1#1：滚动折叠——比尾部更旧的大块 `tool_result` 换成一行指针。
             // 只改正文、保留 `tool_use_id` 与消息条数 ⇒ 配对不破。历史没超过尾部保留
             // 条数时整段跳过，小对话与改造前逐字节一致。
-            if history.len() > FOLD_KEEP_RECENT_MSGS {
+            if midturn_elide && history.len() > FOLD_KEEP_RECENT_MSGS {
                 let folded = fold_stale_tool_results(
                     history,
                     FOLD_KEEP_RECENT_MSGS,
@@ -3756,7 +3802,7 @@ fn run_query(
                     harness.end_turn("error");
                     return finish_error(history, base, &why, started, turns);
                 }
-                // 网络层瞬时故障（连接失败 / 重置 / 超时）→ 退避重试。
+                // 网络层瞬时故障（连接失败 / 重置 / 超时 / EOF / TLS / DNS）→ 退避重试。
                 SendOutcome::Failed(e) => {
                     if dump_on {
                         log::dump_api(
@@ -3768,7 +3814,7 @@ fn run_query(
                             &Value::Null,
                         );
                     }
-                    if transient_attempt < MAX_API_RETRIES {
+                    if is_transient_error(&e) && transient_attempt < MAX_API_RETRIES {
                         transient_attempt += 1;
                         let delay = retry_delay_ms(transient_attempt, None);
                         emit_api_retry(transient_attempt, None, delay, &e);
@@ -4830,6 +4876,27 @@ fn run_query(
                     continue;
                 }
             }
+            // 默认 Append-Only 档先给一次验证提醒；之后正常收尾。
+            if !paused_now && !turn_cancelled() && !verify_reminder_sent {
+                if edit_verify.needs_verify() {
+                    if let Some(reminder) = edit_verify.reminder() {
+                        verify_reminder_sent = true;
+                        edit_verify.mark_reminded();
+                        emit(json!({
+                            "type": "system",
+                            "subtype": "verify_reminder",
+                        }));
+                        log::info(
+                            "改代码后验证底线：最后一次写入后未成功编译/类型检查，收尾前轻提醒",
+                        );
+                        history.push(json!({
+                            "role": "user",
+                            "content": reminder,
+                        }));
+                        continue;
+                    }
+                }
+            }
             // CMD-107（S-4）：`max_tokens` 把输出截断在「只说了开场白、工具一个都没发」的
             // 位置时，旧实现直接按 `success` 收口 —— 用户看到半句话，任务静默丢失。
             // 这里同 `tool_json_recovery` 一样先自愈、只兜底 `MAX_TRUNCATED_TOOL_RECOVERIES`
@@ -5404,6 +5471,7 @@ fn run_query(
                     .unwrap_or("");
                 if let Ok(parsed) = apply_patch::parse(raw) {
                     for p in parsed.paths() {
+                        edit_verify.note_write(&p);
                         record_turn_modified(&mut turn_modified_files, &tctx.cwd, &p);
                     }
                 }
@@ -5415,7 +5483,23 @@ fn run_query(
                     .or_else(|| effective_input.get("notebook_path"))
                     .and_then(Value::as_str)
                 {
+                    edit_verify.note_write(p);
                     record_turn_modified(&mut turn_modified_files, &tctx.cwd, p);
+                }
+            }
+            // Shell 命令结果：成功的编译 / 类型检查会清除待验证状态。
+            if matches!(
+                name.as_str(),
+                "Bash" | "PowerShell" | "Shell" | "Cmd" | "SandboxExec"
+            ) {
+                let cmd = effective_input
+                    .get("command")
+                    .or_else(|| effective_input.get("script"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !cmd.is_empty() {
+                    let succeeded = edit_verify::command_succeeded(&text, is_error);
+                    edit_verify.note_command(cmd, succeeded);
                 }
             }
             // `check:ui-gate` 是否在本回合内跑过（Bash / 后台命令都算）。
@@ -5477,22 +5561,27 @@ fn run_query(
             }
         }
         // ── 卡住检测 · 第 1 步：更新窗口并判定（2026-10-01）──────────
-        // 窗口只收**单工具轮**：一轮里模型肯并行调多个工具，说明它还在推进，
-        // 不可能是「原地打转」。指纹用刚落座的这批结果文本（判据见 `STUCK_ROUNDS`）。
-        let fp_texts: Vec<String> = results
-            .iter()
-            .filter_map(|b| b.get("content").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        let stuck_now = if calls.len() == 1 {
-            stuck_window.push_back((calls[0].1.to_string(), result_fingerprint(&fp_texts)));
-            while stuck_window.len() > STUCK_ROUNDS {
-                stuck_window.pop_front();
+        // 旧滚动卡住检测默认关闭（`LUNAC_LEGACY_COACHING=1` 回退）；默认由严格的
+        // 「完全相同工具 + 参数 + 报错连续 ≥ 4 次」熔断接管。
+        let stuck_now = if legacy_coach {
+            let fp_texts: Vec<String> = results
+                .iter()
+                .filter_map(|b| b.get("content").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            if calls.len() == 1 {
+                stuck_window.push_back((calls[0].1.to_string(), result_fingerprint(&fp_texts)));
+                while stuck_window.len() > STUCK_ROUNDS {
+                    stuck_window.pop_front();
+                }
+                !stuck_hint_sent && is_stuck(&stuck_window)
+            } else {
+                stuck_window.clear();
+                false
             }
-            !stuck_hint_sent && is_stuck(&stuck_window)
         } else {
-            stuck_window.clear();
             false
         };
+        let loop_breaker_fired = loop_breaker_state.observe_round(&calls, &results);
 
         let tool_msg = json!({ "role": "user", "content": results });
         let tool_event = json!({ "type": "user", "message": tool_msg.clone() });
@@ -5501,22 +5590,37 @@ fn run_query(
         emit(tool_event);
         history.push(tool_msg);
 
+        // ── 严格死循环熔断（静默底线 1）──────────────────────────────
+        if loop_breaker_fired
+            && append_hint_to_last_tool_result(history, loop_breaker::LOOP_BREAKER_HINT)
+        {
+            emit(json!({
+                "type": "system",
+                "subtype": "loop_guard",
+                "rounds": loop_breaker::LOOP_BREAKER_THRESHOLD,
+                "tool": calls[0].1,
+            }));
+            log::warn(format!(
+                "严格循环熔断：`{}` 相同参数 + 相同报错连续 {} 次，已轻提示 1 句",
+                calls[0].1,
+                loop_breaker::LOOP_BREAKER_THRESHOLD
+            ));
+        }
+
         // ── Todo 里程碑折叠（CMD-129B）────────────────────────────────
         // 位置：`history.push` 之后 ⇒ 这批结果已落座、**还没发出去过**，改它不废任何
         // 缓存；`todo_span_start` 之前是更早的待办段与冻结前缀，一律不动。
         // 判据：`in_progress -> completed` 且后面还有活，且本段累计可折叠字符过阈值。
-        if harness.heuristics.todo_span_folding {
-            if let Some((_, _, input)) = calls
-                .iter()
-                .find(|(_, n, _)| *n == "TodoWrite")
-            {
-                if let Some(next) = TodoPlanState::parse(input) {
+        if let Some((_, _, input)) = calls.iter().find(|(_, n, _)| *n == "TodoWrite") {
+            if let Some(next) = TodoPlanState::parse(input) {
+                // 严格 Append-Only 默认关闭里程碑折叠（会改写已发送过的旧前缀）；
+                // `LUNAC_MIDTURN_ELIDE=1` 时兼容回退。
+                if harness.heuristics.todo_span_folding && midturn_elide {
                     let completed = todo_plan
                         .as_ref()
                         .and_then(|prev| completed_todo_transition(prev, &next));
                     if let Some(completed) = completed {
-                        let pending_chars =
-                            foldable_chars_since(history, todo_span_start);
+                        let pending_chars = foldable_chars_since(history, todo_span_start);
                         if pending_chars >= TODO_FOLD_MIN_CHARS {
                             let span_end = history.len();
                             let outcome = fold_completed_todo_span(
@@ -5541,18 +5645,17 @@ fn run_query(
                             todo_span_start = history.len();
                         }
                     }
-                    // CMD-129D：把最新一份计划的规模记进遥测（`todo_total` /
-                    // `todo_completed`）。放在这里而不是折叠成功之后 —— 遥测要的是
-                    // 「计划长什么样」，与这一跳有没有折叠无关。
-                    let total = next.items.len() as u64;
-                    let completed = next
-                        .items
-                        .iter()
-                        .filter(|(_, status)| status == "completed")
-                        .count() as u64;
-                    harness.record_todo_plan(total, completed);
-                    todo_plan = Some(next);
                 }
+                // CMD-129D：把最新一份计划的规模记进遥测（`todo_total` /
+                // `todo_completed`）。与「这一跳有没有折叠」无关。
+                let total = next.items.len() as u64;
+                let completed = next
+                    .items
+                    .iter()
+                    .filter(|(_, status)| status == "completed")
+                    .count() as u64;
+                harness.record_todo_plan(total, completed);
+                todo_plan = Some(next);
             }
         }
 
@@ -5561,7 +5664,7 @@ fn run_query(
         // 前缀里，改它一个字都不废（见 `TOOL_BUDGET_HINT` 上方那条「零代价落点」）。
         // 只提示一次（`stuck_hint_sent`）：之后若仍无进展，交给预算 / 轮次闸门收口 ——
         // 反复提示只会往上下文里灌噪音，还白花钱。
-        if stuck_now && append_hint_to_last_tool_result(history, STUCK_HINT) {
+        if legacy_coach && stuck_now && append_hint_to_last_tool_result(history, STUCK_HINT) {
             stuck_hint_sent = true;
             stuck_window.clear();
             emit(json!({
@@ -5594,83 +5697,84 @@ fn run_query(
             .any(|(_, name, input)| is_ext_dep_probe(name.as_str(), input));
 
         // ── 进展闸门：没有新证据才收口（2026-12-01）────────────────────
-        // 不用「总轮数」：大型项目读 30 个新文件是正常进展。只有**同一组证据参数**
-        // 反复出现（例如反复 Read 同一文件/同一 Grep）才累计；3 轮提示，8 轮收口。
-        if round_edited {
-            evidence_seen.clear();
-            no_progress_rounds = 0;
-            no_progress_hint_sent = false;
-        } else if let Some((new_evidence, repeated)) =
-            progress_round(&mut evidence_seen, &calls, false)
-        {
-            if new_evidence > 0 {
+        // 旧教官式提醒默认关闭（`LUNAC_LEGACY_COACHING=1` 回退）。
+        if legacy_coach {
+            if round_edited {
+                evidence_seen.clear();
                 no_progress_rounds = 0;
                 no_progress_hint_sent = false;
-            } else if repeated > 0 {
-                no_progress_rounds += 1;
+            } else if let Some((new_evidence, repeated)) =
+                progress_round(&mut evidence_seen, &calls, false)
+            {
+                if new_evidence > 0 {
+                    no_progress_rounds = 0;
+                    no_progress_hint_sent = false;
+                } else if repeated > 0 {
+                    no_progress_rounds += 1;
+                }
+            } else {
+                // 本轮没有读/搜证据调用（或参数形态变化）：不能沿用上一轮的「无进展」计数。
+                no_progress_rounds = 0;
+                no_progress_hint_sent = false;
             }
-        } else {
-            // 本轮没有读/搜证据调用（或参数形态变化）：不能沿用上一轮的「无进展」计数。
-            no_progress_rounds = 0;
-            no_progress_hint_sent = false;
-        }
-        // 不以 `!stuck_now` 为前提：`is_stuck` 恰好也在第 4 轮命中「同工具 + 同结果」，
-        // 若在这里让路，重复同一组读取的**目标场景**永远发不出 `no_progress_drift`。
-        // 两条提示可以落在同一个 tool_result 上，各管各的：stuck 管「换方法」，
-        // no_progress 管「无新证据」的连续轮数。
-        if no_progress_rounds >= NO_PROGRESS_HINT_ROUNDS
-            && !no_progress_hint_sent
-            && !interrupted
-            && append_hint_to_last_tool_result(history, NO_PROGRESS_HINT)
-        {
-            no_progress_hint_sent = true;
-            emit(json!({
-                "type": "system",
-                "subtype": "no_progress_drift",
-                "rounds": no_progress_rounds,
-            }));
-            log::warn(format!(
-                "进展闸门：连续 {} 轮没有新证据，已提示换方法",
-                no_progress_rounds
-            ));
-        }
-        if no_progress_rounds >= NO_PROGRESS_STOP_ROUNDS && !interrupted && !round_edited {
-            append_hard_stop(
-                &mut final_text,
-                &format!(
-                    "本轮已停止：连续 {no_progress_rounds} 轮没有新证据（一直在重复同一组读取）。\
-                     已完成的检查与结论都保留；请基于现有证据继续，或明确要我换哪个方向。",
-                ),
-            );
-            emit(json!({
-                "type": "system",
-                "subtype": "no_progress_hard_stop",
-                "rounds": no_progress_rounds,
-            }));
-            append_hint_to_last_tool_result(history, CUT_OFF_NOTE);
-            log::warn(format!(
-                "进展闸门：连续 {} 轮没有新证据，硬收口",
-                no_progress_rounds
-            ));
-            save_checkpoint(
-                checkpointing,
-                question_seq,
-                task_budget.used,
-                approval,
-                history.as_slice(),
-            );
-            set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
-            break;
+            if no_progress_rounds >= NO_PROGRESS_HINT_ROUNDS
+                && !no_progress_hint_sent
+                && !interrupted
+                && append_hint_to_last_tool_result(history, NO_PROGRESS_HINT)
+            {
+                no_progress_hint_sent = true;
+                emit(json!({
+                    "type": "system",
+                    "subtype": "no_progress_drift",
+                    "rounds": no_progress_rounds,
+                }));
+                log::warn(format!(
+                    "进展闸门：连续 {} 轮没有新证据，已提示换方法",
+                    no_progress_rounds
+                ));
+            }
+            if no_progress_rounds >= NO_PROGRESS_STOP_ROUNDS && !interrupted && !round_edited {
+                append_hard_stop(
+                    &mut final_text,
+                    &format!(
+                        "本轮已停止：连续 {no_progress_rounds} 轮没有新证据（一直在重复同一组读取）。\
+                         已完成的检查与结论都保留；请基于现有证据继续，或明确要我换哪个方向。",
+                    ),
+                );
+                emit(json!({
+                    "type": "system",
+                    "subtype": "no_progress_hard_stop",
+                    "rounds": no_progress_rounds,
+                }));
+                append_hint_to_last_tool_result(history, CUT_OFF_NOTE);
+                log::warn(format!(
+                    "进展闸门：连续 {} 轮没有新证据，硬收口",
+                    no_progress_rounds
+                ));
+                save_checkpoint(
+                    checkpointing,
+                    question_seq,
+                    task_budget.used,
+                    approval,
+                    history.as_slice(),
+                );
+                set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
+                break;
+            }
         }
 
-        let (next_streak, next_hint, no_edit_action) =
-            no_edit_progress(no_edit_streak, no_edit_hint_sent, round_edited);
+        let (next_streak, next_hint, no_edit_action) = if no_edit_converge_on {
+            no_edit_progress(no_edit_streak, no_edit_hint_sent, round_edited)
+        } else {
+            (0, false, NoEditAction::None)
+        };
         no_edit_streak = next_streak;
         no_edit_hint_sent = next_hint;
         // ── Batch 5：模糊需求先收敛（比 `no_edit_drift` 第 6 轮更早一次）──────
         // 只在用户提示本身没有落点时启用，整回合**最多 1 次**；`no_edit_streak`
         // 跨过第 3 轮后不再重复（`intent_converge_sent` 是硬幂等）。
-        if ambiguous_prompt
+        if legacy_coach
+            && ambiguous_prompt
             && !intent_converge_sent
             && no_edit_streak >= INTENT_CONVERGE_ROUNDS
             && !stuck_now
@@ -5739,6 +5843,8 @@ fn run_query(
             NoEditAction::None => {}
         }
 
+        // ── 旧教官式提醒（默认关闭，仅 `LUNAC_LEGACY_COACHING=1` 回退）──────
+        if legacy_coach {
         // ── 外部依赖缓存空转：3 轮软提示、6 轮强提醒、10 轮起每 6 轮交还控制权
         //    （CMD-112 → CMD-117 Option C）──────────────────────────────────
         // 与「只读漂移」互补：那边只数「有没有写文件」，这边辨「读的是不是工作区」。
@@ -5968,6 +6074,7 @@ fn run_query(
             set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
             break;
         }
+        } // end if legacy_coach
 
         // S2 检查点（2026-10-22，中间态）：这一批工具结果已经完整写进 history
         // ⇒ 立刻落一份。进程随后被杀 / 崩溃时，续跑能看到这批结果、**不会重跑**
@@ -7063,6 +7170,13 @@ mod tests {
         assert!(!explain_first_requested("不用先解释，直接改"));
         // 普通提问不触发
         assert!(!explain_first_requested("帮我看看这个报错"));
+        // 反引号 / 引号 / 书名号里的代码引用文本不算指令（避免误锁只读模式）
+        assert!(!explain_first_requested("把 `先解释` 这个注释名改成 explainFirst"));
+        assert!(!explain_first_requested("删除 \"before you continue\" 这段提示"));
+        assert!(!explain_first_requested("把《先解释》章节的标题改一下"));
+        assert!(!explain_first_requested("修一下 '先解释' 这个字段名"));
+        // 引号外仍是正常顺序词时照常触发
+        assert!(explain_first_requested("先解释一下，再把 `直接改` 这段注释删掉"));
 
         let empty = json!({});
         for name in [
@@ -9585,6 +9699,27 @@ mod tests {
     }
 
     #[test]
+    fn is_transient_error_covers_network_eof_tls_dns_timeout_and_http_5xx() {
+        for msg in [
+            "Network connection lost",
+            "connection reset by peer",
+            "unexpected eof while reading",
+            "tls handshake failed",
+            "dns error: failed to lookup address",
+            "operation timed out",
+            "HTTP 429 Too Many Requests",
+            "HTTP 500 Internal Server Error",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+        ] {
+            assert!(is_transient_error(msg), "{msg} 应判为可重试瞬时错误");
+        }
+        assert!(!is_transient_error("HTTP 401 Unauthorized"));
+        assert!(!is_transient_error("invalid request parameter"));
+    }
+
+    #[test]
     fn retries_only_transient_statuses() {
         // 限流与服务端故障才重试（529 是部分兼容端点表示「过载」的写法）
         for code in [429u16, 500, 502, 503, 504, 529, 599] {
@@ -9598,24 +9733,16 @@ mod tests {
 
     #[test]
     fn backoff_schedule_is_capped_and_honours_retry_after() {
-        // A6：500ms → 1s → 2s → 4s（带抖动），之后封顶 4s。
-        for (index, base) in [500u64, 1_000, 2_000, 4_000].iter().enumerate() {
-            let got = retry_delay_ms(index + 1, None);
-            let slack = base / 8 + 1;
-            assert!(
-                got >= base - slack && got <= base + slack,
-                "第 {} 次退避应在 {base}ms 附近，实际 {got}",
-                index + 1
-            );
-        }
-        assert_eq!(MAX_API_RETRIES, 7, "重试次数保持不变");
+        // Batch 2B：2s → 5s → 10s（最多 3 次原地退避重试）。
+        assert_eq!(MAX_API_RETRIES, 3, "最多退避重试 3 次");
+        assert_eq!(retry_delay_ms(1, None), 2_000);
+        assert_eq!(retry_delay_ms(2, None), 5_000);
+        assert_eq!(retry_delay_ms(3, None), 10_000);
+        assert_eq!(retry_delay_ms(64, None), 10_000, "超过 3 次也不超过 10s");
 
         // 端点给的 Retry-After 优先，且被上限夹住。
         assert_eq!(retry_delay_ms(1, Some(7)), 7_000);
         assert_eq!(retry_delay_ms(1, Some(9_999)), RETRY_MAX_MS);
-
-        // 很大的 attempt 不会溢出、也不会超过 4s 量级。
-        assert!(retry_delay_ms(64, None) <= 4_500);
     }
 
     /// 人造错误链：用来验证 `format_error_chain` 的拼接规则（不依赖真实网络）。

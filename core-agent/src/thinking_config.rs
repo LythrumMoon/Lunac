@@ -313,14 +313,13 @@ pub(crate) fn retryable_status(code: u16) -> bool {
     code == 429 || code == 529 || (500..=599).contains(&code)
 }
 
-/// 退避时长（毫秒）：优先采用端点给的 `Retry-After`，否则走 A6 的指数退避
-/// `500ms → 1s → 2s → 4s`（带可复现抖动，4s 封顶）。上限 12s 只用于夹住
-/// `Retry-After`，避免界面长时间无响应。
+/// 退避时长（毫秒）：2s → 5s → 10s；端点给的 `Retry-After` 优先但夹在上限内。
 pub(crate) fn retry_delay_ms(attempt: usize, retry_after_secs: Option<u64>) -> u64 {
     if let Some(secs) = retry_after_secs {
         return secs.saturating_mul(1000).min(RETRY_MAX_MS);
     }
-    crate::http::backoff_delay_ms(attempt).min(RETRY_MAX_MS)
+    let index = attempt.saturating_sub(1).min(TRANSIENT_RETRY_DELAYS_MS.len() - 1);
+    TRANSIENT_RETRY_DELAYS_MS[index].min(RETRY_MAX_MS)
 }
 
 /// 上报一次「瞬时失败 → 退避重试」：前端据此显示状态文案（`system/api_retry`），

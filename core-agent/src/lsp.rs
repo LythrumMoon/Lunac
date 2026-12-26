@@ -22,12 +22,10 @@
 //!   · `no-server` 时返回 `servers` 候选名，便于模型 / 用户知道该装什么。
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 默认等待预算（毫秒）。冷启动的 rust-analyzer 在中等项目上常要 10–20 s。
@@ -42,11 +40,8 @@ const MAX_MESSAGE_CHARS: usize = 300;
 const STDERR_TAIL_CHARS: usize = 600;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-/// M11：`Write` / `Edit` / `ApplyPatch` 落盘后等待增量诊断的硬上限（roadmap §11.2）。
-pub const LIVE_DIAG_BUDGET_MS: u64 = 500;
-/// 异步诊断缓存的有效期（超时降级时把上一次结果交给下一次读取）。
-const LIVE_DIAG_CACHE_TTL: Duration = Duration::from_secs(120);
-const LIVE_DIAG_BLOCK_LIMIT: usize = 20;
+/// M11：`Write` / `Edit` / `ApplyPatch` 落盘后等待增量诊断的硬上限（≤300ms）。
+pub const LIVE_DIAG_BUDGET_MS: u64 = 300;
 
 /// 一个候选语言服务器：可执行名 + 启动参数。
 struct ServerCmd {
@@ -250,6 +245,11 @@ pub fn run(ctx: &crate::tools::Ctx, input: &Value) -> Result<String, String> {
     let stderr_tail = client.stderr_tail();
     match outcome {
         Ok(session) => {
+            if session.got_any {
+                // 让同一 workspace 保留一个常驻 LSP 客户端，后续 Write/Edit/ApplyPatch
+                // 落盘后可在 ≤300ms 内顺手查询 Error 诊断（不冷启动、零阻塞）。
+                crate::lsp_live::warm_client(&root, &path);
+            }
             let (converted, total) = convert(&session.diagnostics, limit);
             let (reason, error) = if session.got_any {
                 ("ok", None)
@@ -300,69 +300,20 @@ pub fn run(ctx: &crate::tools::Ctx, input: &Value) -> Result<String, String> {
     }
 }
 
-/// M11：落盘后的**非阻塞**增量诊断（≤500 ms）。
+/// M11：落盘后的**非阻塞**增量诊断（≤300 ms）。
 ///
-/// 在后台线程跑一次最短 LSP 会话；调用方最多等 `budget_ms`，超时立刻返回 `None`
-/// —— 编辑结果先回给模型，诊断结果写进进程内缓存，供下一次读取（不阻塞写路径）。
-/// 没装服务器 / 扩展名不认识 / 服务器失败一律 `None`（fail-open，零报错）。
+/// 只查询当前 workspace **已经在运行的 LSP 客户端**；没有活跃客户端时直接
+/// 返回 `None`（绝不冷启动服务器、不阻塞写路径）。
 pub fn live_diagnostics_block(
     ctx: &crate::tools::Ctx,
     raw_path: &str,
     budget_ms: u64,
 ) -> Option<String> {
-    let path = crate::tools::resolve_read_path(ctx, raw_path).ok()?;
-    let root = crate::tools::lsp_root(ctx);
-    let budget = Duration::from_millis(budget_ms.clamp(1, LIVE_DIAG_BUDGET_MS));
-    // 同一个文件已有后台诊断在跑：不重复 spawn，直接等这一轮的缓存。
-    {
-        let mut inflight = live_inflight().lock().ok()?;
-        if !inflight.insert(path.clone()) {
-            return cached_diagnostics(&path);
-        }
-    }
-    let worker_path = path.clone();
-    let (tx, rx) = mpsc::channel::<Option<String>>();
-    std::thread::spawn(move || {
-        let block = diagnose_block(&worker_path, &root, budget);
-        if let Some(block) = &block {
-            cache_diagnostics(&worker_path, block.clone());
-        }
-        if let Ok(mut inflight) = live_inflight().lock() {
-            inflight.remove(&worker_path);
-        }
-        let _ = tx.send(block);
-    });
-    match rx.recv_timeout(budget) {
-        Ok(block) => block,
-        // 超预算：非阻塞降级，编辑结果先走；诊断缓存留给下一次读取。
-        Err(_) => cached_diagnostics(&path),
-    }
+    crate::lsp_live::live_diagnostics_block(ctx, raw_path, budget_ms)
 }
 
-fn live_inflight() -> &'static Mutex<HashSet<PathBuf>> {
-    static INFLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn live_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, String)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_diagnostics(path: &Path, block: String) {
-    if let Ok(mut cache) = live_cache().lock() {
-        cache.insert(path.to_path_buf(), (Instant::now(), block));
-    }
-}
-
-fn cached_diagnostics(path: &Path) -> Option<String> {
-    let cache = live_cache().lock().ok()?;
-    let (at, block) = cache.get(path)?;
-    (at.elapsed() <= LIVE_DIAG_CACHE_TTL).then(|| block.clone())
-}
-
-/// 后台线程里真正跑的一次会话；只回 Error / Warning，组装成 `<live_diagnostics>`。
-fn diagnose_block(path: &Path, root: &Path, budget: Duration) -> Option<String> {
+/// 供 `lsp_live` 复用：扩展名 → 服务器启动信息（program / args / languageId）。
+pub(crate) fn launch_for_path(path: &Path) -> Option<(String, Vec<String>, &'static str)> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -370,39 +321,17 @@ fn diagnose_block(path: &Path, root: &Path, budget: Duration) -> Option<String> 
         .to_ascii_lowercase();
     let spec = lang_for(&ext)?;
     let (program, args) = find_server(&spec)?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut client = ProcClient::spawn(&program, &args, root).ok()?;
-    let root_uri = to_file_uri(root);
-    let uri = to_file_uri(path);
-    let session = run_session(
-        &mut client,
-        &root_uri,
-        &uri,
-        spec.language_id,
-        &text,
-        budget,
-    )
-    .ok()?;
-    let (converted, _total) = convert(&session.diagnostics, LIVE_DIAG_BLOCK_LIMIT);
-    let picked: Vec<Value> = converted
-        .into_iter()
-        .filter(|diag| matches!(diag.get("severity").and_then(Value::as_str), Some("error" | "warning")))
-        .collect();
-    if picked.is_empty() {
-        return None;
-    }
-    let mut out = String::from("<live_diagnostics>\n");
-    for diag in picked {
-        out.push_str(&format!(
-            "- {}:{}: {}: {}\n",
-            diag.get("line").and_then(Value::as_u64).unwrap_or(0),
-            diag.get("column").and_then(Value::as_u64).unwrap_or(0),
-            diag.get("severity").and_then(Value::as_str).unwrap_or("error"),
-            diag.get("message").and_then(Value::as_str).unwrap_or(""),
-        ));
-    }
-    out.push_str("</live_diagnostics>");
-    Some(out)
+    Some((program, args, spec.language_id))
+}
+
+/// 供 `lsp_live` 复用：路径 → file:// URI。
+pub(crate) fn path_to_uri(path: &Path) -> String {
+    to_file_uri(path)
+}
+
+/// 供 `lsp_live` 复用：应答服务端发起的 JSON-RPC 请求（configuration 等）。
+pub(crate) fn answer_server_request(client: &mut ProcClient, msg: &Value) {
+    let _ = respond(client, msg);
 }
 
 /// 失败详情 + stderr 尾巴（stderr 为空就原样返回详情）。
@@ -739,7 +668,7 @@ fn respond<T: Transport>(t: &mut T, msg: &Value) -> std::io::Result<()> {
 
 /// 一次调用的服务器句柄：stdout 由后台线程按帧读、经 channel 交给主线程（好做超时）；
 /// stderr 也由后台线程收着，失败时把尾巴带给调用方（说明「为什么起不来」）。
-struct ProcClient {
+pub(crate) struct ProcClient {
     child: Child,
     /// 进程树句柄（CMD-028 P1-26）。`node` 起的语言服务器**总是**带子进程
     /// （tsserver / pyright 的工作进程），只杀 `cmd` / `node` 会把它们剩在机器上。
@@ -826,6 +755,27 @@ impl ProcClient {
             .lock()
             .map(|s| truncate_chars(s.trim(), STDERR_TAIL_CHARS))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn spawn_client(
+        program: &str,
+        args: &[String],
+        root: &Path,
+    ) -> std::io::Result<Self> {
+        Self::spawn(program, args, root)
+    }
+
+    pub(crate) fn send_json(&mut self, msg: &Value) -> std::io::Result<()> {
+        Transport::send(self, msg)
+    }
+
+    /// `Ok(Some(msg))` = 收到一条；`Ok(None)` = 本次等待超时；`Err(())` = 服务器退出 / 断开。
+    pub(crate) fn recv_json(&mut self, timeout: Duration) -> Result<Option<Value>, ()> {
+        match Transport::recv(self, timeout) {
+            Incoming::Msg(v) => Ok(Some(v)),
+            Incoming::Timeout => Ok(None),
+            Incoming::Closed => Err(()),
+        }
     }
 }
 
@@ -939,7 +889,7 @@ fn to_file_uri(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::io::Cursor;
@@ -1256,7 +1206,7 @@ mod tests {
     }
 
     /// 最小 `Ctx`（与 `tools::tests::test_ctx` 同形；只给 LSP 用到的字段赋值）。
-    fn test_ctx(cwd: &Path) -> crate::tools::Ctx {
+    pub(crate) fn test_ctx(cwd: &Path) -> crate::tools::Ctx {
         use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
         crate::tools::Ctx {

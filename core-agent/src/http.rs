@@ -496,6 +496,8 @@ pub fn classify_error(raw: &str) -> ErrorReport {
 ///
 /// 抖动由 attempt 决定（同一进程内可复现），避免多个并发重试在同一毫秒撞车，
 /// 也让单测不必依赖随机数。
+/// Batch 2B：主循环改用 2s → 5s → 10s 的固定瞬时退避表；本函数保留作通用退避原语与单测覆盖。
+#[allow(dead_code)]
 pub fn backoff_delay_ms(attempt: usize) -> u64 {
     const BASE_MS: u64 = 500;
     const MAX_MS: u64 = 4_000;

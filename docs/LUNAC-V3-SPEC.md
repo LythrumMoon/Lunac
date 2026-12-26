@@ -104,3 +104,38 @@ Always pipe `"" |` to close stdin with EOF in non-TTY PowerShell, and pass `--st
 2. **Tuning Engine Phase 2 DSP** (`tuning-engine` + `lunac-core`): implemented and shipping — Stereo Balance & L/R Damping, fractional Stereo Delay, Jan Meier / Chu Moy Crossfeed, Mid-Side Stereo Width, live Peak/RMS meter, Auto Preamp limiter, Equalizer APO / AutoEQ `.txt` import/export. Remaining item:
    - Multi-device automatic profile switching (WASAPI / APO)
 3. **Unified Mind & Hands Evolution**: See [`unified-mind-architecture.md`](./unified-mind-architecture.md) for Stage 1-5 milestones.
+4. **Agent 统一内核与防空转重构**（AI 插件打磨优先）：
+   - 合并 `CleanCore` / `HeavyCore` 为单一 12 工具 Frozen Prefix 核心 + `ToolGateway(op="search")` 按需延迟加载，删除左上角 `.lunac-core-mode-pill` 模式切换胶囊。
+   - 用 **65% 高水位线批量压缩** 替代 `FOLD_KEEP_RECENT_MSGS = 24` 滚动折叠，修复 KV-Cache 1:1 击穿。
+   - 落地 **2 级硬性只读防空转闸门** 与 `Grep` 按文件命中分布汇总表，遏制百步级只读空转。
+5. **桌宠模型显示窗前端创意升级**（排在 AI 插件打磨之后；先全量原型实测前端观感后再做取舍，严格零 Emoji、纯线性 SVG）：
+   - **视线牵引 + 弧形光丝指认**：Live2D `ParamEyeBallX/Y` + `ParamAngleX/Y` 转向屏幕目标，联动 `collabOverlay.ts` 绘制 ~1.2s 虚线光丝与一键动作胶囊。
+   - **无框呼吸字幕 ↔ 毛玻璃对话卡片双态切换**：日常低侵入字幕提示，交互时平滑展开为毛玻璃卡片。
+   - **屏幕边缘磁吸潜行（Peek Mode）**：闲置时半身（~40px）贴边潜伏，悬停或触发主动反应时探身。
+   - **环绕角色的线性 SVG 微交互轮盘（Radial Wheel）+ 呼吸声波状态光带**：环绕触发高频操作，光带实时反馈倾听/思考/播报状态。
+   - **全桌面生态氛围共鸣**：零额外模型开销，联动音乐频谱节拍、AI 长任务/下载完成通知与深夜提醒。
+6. **Telegram 插件后端接入**（复用现有 552 行 `TelegramWindow.tsx` 骨架，保留 `noforwards` 硬边界、系统代理与全局下载中心/音乐插件联动）：
+   - **路线 A — Bot API（`@BotFather`，免 `api_id/api_hash`）**：手机远程指令控 Lunac、任务通知推送、转发文件/音频给 Bot 自动归档下载。
+   - **路线 B — 独立隔离 `<webview>` 封装 Telegram Web K/A（免 `api_id/api_hash`）**：直接登录 `web.telegram.org/k/`，天然复用 Lunac 代理与 `will-download` 统一下载中心。
+   - **路线 C — Rust `grammers` MTProto（需个人 `api_id/api_hash`）**：待凭据就绪后补全全频道检索、后台静默拉取与音视频直连音乐插件。
+
+---
+
+## 6. Vibe Coding 经验路线与工程沉淀
+
+### 六条核心经验
+1. **先拆巨石再派发**：超长单文件（如数千行 HTML/TSX）极易让轻量执行模型顾此失彼；模块边界越清晰，独立一次成功率越高。
+2. **静态通过 ≠ 运行正常**：`typecheck` / `vitest` 只能兜底编译与局部逻辑，必须配套真实 Electron/daemon 冒烟自检（热包加载、接口实测、无进程崩溃）。
+3. **大脑控架构，力工跑闭环**：方案权衡、契约边界与验收标准由强推理模型定死，再按小批次明确验收条件派发执行，避免反复返工消耗精力。
+4. **Agent 性能优先治本**：优先保证 Prompt 前缀冻结（保缓存命中）、硬性只读步数闸门与精准工具输出，远比堆砌工具数量更有效。
+5. **交互创意先做实机原型再取舍**：视觉与手感难以靠文字脑补，复杂前端创意先最小原型跑起来看真实效果再裁剪。
+6. **文档即单一事实源**：踩过的坑、硬红线与待办统一归档进 `docs/`，防止跨会话遗忘和重复踩坑。
+
+### 五步闭环工作流
+`1. 澄清目标与硬边界` → `2. 切分最小可验证批次` → `3. 派发实现 + 静态/单测` → `4. 真实运行态冒烟与实机体验` → `5. 经验与待办回写 docs/`
+
+### 个人演进路线
+- **阶段 1（提效）**：用 AI 写单文件与修局部 Bug。
+- **阶段 2（工程化）**：建立文档红线、自动化测试与发布脚本，稳定交付多模块桌面应用。
+- **阶段 3（编排化）**：大脑规划 + 轻量力工分层协作，以清晰契约和自动验收换取高吞吐。
+- **阶段 4（产品化）**：聚焦个人高频场景（AI 助手 + 桌宠 + 音频 + 信息流），把底座打磨到长期自用顺手、低维护成本。

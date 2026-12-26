@@ -62,6 +62,25 @@ pub(crate) const NO_PROGRESS_HINT_ROUNDS: usize = 3;
 /// 进展闸门的保底硬收口阈值：只对「完全相同的读/搜参数反复出现」累计；
 /// 参数变化 / 读到新证据立即清零，避免分页读大文件或排查多文件时误杀。
 pub(crate) const NO_PROGRESS_STOP_ROUNDS: usize = 14;
+/// Batch 2B：只读漂移打断默认关闭（默认不在排查中途硬打断）；
+/// `LUNAC_NO_EDIT_CONVERGE=1` 显式开启。
+pub(crate) const NO_EDIT_CONVERGE_ENV: &str = "LUNAC_NO_EDIT_CONVERGE";
+
+pub(crate) fn no_edit_converge_enabled() -> bool {
+    std::env::var(NO_EDIT_CONVERGE_ENV)
+        .map(|v| crate::log::is_truthy(&v))
+        .unwrap_or(false)
+}
+
+/// Batch 2B：其余旧教官式提醒默认统一关闭，仅 `LUNAC_LEGACY_COACHING=1` 回退。
+pub(crate) const LEGACY_COACHING_ENV: &str = "LUNAC_LEGACY_COACHING";
+
+pub(crate) fn legacy_coaching_enabled() -> bool {
+    std::env::var(LEGACY_COACHING_ENV)
+        .map(|v| crate::log::is_truthy(&v))
+        .unwrap_or(false)
+}
+
 pub(crate) const FILE_EDIT_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit", "ApplyPatch"];
 
 pub(crate) const NO_EDIT_HINT: &str = "You have spent {rounds} tool rounds reading/searching without \

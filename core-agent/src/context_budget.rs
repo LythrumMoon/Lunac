@@ -15,10 +15,48 @@ use super::*;
 //   · 400 + thinking 相关 → 沿思考降级链换形态再试（已存在）
 //   · 400 + 上下文超限   → 强制压缩后再试（已存在）
 //   · 其余 4xx           → 重试也不会变（鉴权 / 参数错），直接报错
-pub(crate) const MAX_API_RETRIES: usize = 7;
+// Batch 2B：最多原地退避重试 3 次（2s → 5s → 10s），不再一次闪断就炸掉整轮。
+pub(crate) const MAX_API_RETRIES: usize = 3;
+pub(crate) const TRANSIENT_RETRY_DELAYS_MS: [u64; MAX_API_RETRIES] = [2_000, 5_000, 10_000];
 /// 退避上限（也用来夹住端点给的 `Retry-After`，免得界面长时间无响应）。
-/// 基础序列由 `http::backoff_delay_ms` 给出：500ms → 1s → 2s → 4s（带抖动）。
-pub(crate) const RETRY_MAX_MS: u64 = 12_000;
+pub(crate) const RETRY_MAX_MS: u64 = 10_000;
+
+/// 断网 / 传输层瞬时失败判据：这些错误原地退避重试有意义。
+/// 覆盖连接丢失 / 重置 / EOF / TLS / DNS / 超时以及 HTTP 429 / 5xx。
+pub(crate) fn is_transient_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "network connection lost",
+        "connection lost",
+        "connection reset",
+        "connection aborted",
+        "connection refused",
+        "connection closed",
+        "unexpected eof",
+        "eof while",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "tls",
+        "ssl",
+        "dns",
+        "failed to lookup",
+        "name or service not known",
+        "error sending request",
+        "http 429",
+        "status 429",
+        "too many requests",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    // HTTP 429 / 5xx（含 500/502/503/504 等）数字状态码；只看独立数字 token。
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|token| !token.is_empty() && token.len() <= 3)
+        .filter_map(|token| token.parse::<u16>().ok())
+        .any(|code| code == 429 || (500..=599).contains(&code))
+}
 
 // ── 上下文预算 ───────────────────────────────────────────────────
 //

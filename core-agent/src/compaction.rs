@@ -127,6 +127,23 @@ pub(crate) fn compact_append_only_enabled() -> bool {
     *ON.get_or_init(|| log::is_truthy(&std::env::var(APPEND_ONLY_ENV).unwrap_or_default()))
 }
 
+// ── 默认严格 Append-Only 冻结前缀（Batch 2B）────────────────────────
+//
+// 默认关闭中途 `Compact::Elide` / `ElideCold` / 旧滚动折叠：上下文达到真正高水位
+// （>= 0.82）之前一个字节都不动历史；到高水位或 400 超限时才做一次干净的
+// `Summarize` / `Force` 摘要压缩，开启下一段冻结前缀。
+// `LUNAC_MIDTURN_ELIDE=1` 兼容回退旧行为（老单测 / 排障）。
+pub(crate) const MIDTURN_ELIDE_ENV: &str = "LUNAC_MIDTURN_ELIDE";
+pub(crate) const MIDTURN_SUMMARIZE_WATERLINE: f64 = 0.82;
+
+pub(crate) fn midturn_elide_requested(raw: Option<&str>) -> bool {
+    raw.map(log::is_truthy).unwrap_or(false)
+}
+
+pub(crate) fn midturn_elide_enabled() -> bool {
+    midturn_elide_requested(std::env::var(MIDTURN_ELIDE_ENV).ok().as_deref())
+}
+
 /// append-only 的**回落判据**：保守折算后仍会顶到预算 ⇒ 必须丢整条（否则下一请求直接 400）。
 ///
 /// `measured_tokens == 0`（体积未知）⇒ 同样回落：宁可少省一次，也不拿 400 赌。

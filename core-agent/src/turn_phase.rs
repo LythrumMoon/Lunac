@@ -161,9 +161,65 @@ pub(crate) fn finish_bare_retry(
     }));
 }
 
+/// 默认关闭（高误报教官式打断）；`LUNAC_EXPLAIN_FIRST=1/on/true` 显式开启。
+pub(crate) fn explain_first_enabled() -> bool {
+    std::env::var("LUNAC_EXPLAIN_FIRST")
+        .map(|v| crate::log::is_truthy(&v))
+        .unwrap_or(false)
+}
+
+/// 去掉反引号 / 引号 / 书名号内的代码引用文本，避免用户指令里提到某个注释名
+/// 或代码片段时命中顺序词而被误锁进只读计划轮。
+fn strip_quoted_references(prompt: &str) -> String {
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut out = String::with_capacity(prompt.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let close = match ch {
+            '`' => Some('`'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '《' => Some('》'),
+            '〈' => Some('〉'),
+            _ => None,
+        };
+        let Some(close_ch) = close else {
+            out.push(ch);
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        let mut found = None;
+        while j < chars.len() {
+            if chars[j] == close_ch {
+                found = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        match found {
+            Some(end) => {
+                out.push(' ');
+                i = end + 1;
+            }
+            None => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// 本条用户消息是否要求「先解释、再决定是否继续」。
 pub(crate) fn explain_first_requested(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
+    let stripped = strip_quoted_references(prompt);
+    let lower = stripped.to_lowercase();
     if EXPLAIN_FIRST_NEGATIONS.iter().any(|m| lower.contains(m)) {
         return false;
     }

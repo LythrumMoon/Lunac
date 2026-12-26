@@ -240,7 +240,9 @@ impl Default for HeuristicsConfig {
     fn default() -> Self {
         Self {
             strip_interactive_pagers: true,
-            repeat_read_nudge_threshold: 3,
+            // Batch 2B：默认关闭重复读打断（正常代码阅读不该被插话）；
+            // `LUNAC_HARNESS_HEURISTICS=on` 可显式恢复 3 次阈值。
+            repeat_read_nudge_threshold: 0,
             dedup_unchanged_reads: true,
             todo_span_folding: true,
             structure_cards: true,
@@ -265,6 +267,10 @@ impl HeuristicsConfig {
                 todo_span_folding: false,
                 structure_cards: false,
             },
+            Some("on") | Some("1") | Some("true") | Some("yes") => Self {
+                repeat_read_nudge_threshold: 3,
+                ..Self::default()
+            },
             _ => Self::default(),
         }
     }
@@ -281,7 +287,7 @@ impl HeuristicsConfig {
     /// Phase-8 Wave P8-0：防碎步提醒是否下发（跟随总开关：
     /// `LUNAC_HARNESS_HEURISTICS=0` 时一并静默）。
     pub fn fragmented_edit_nudge(&self) -> bool {
-        self.repeat_read_nudge_threshold > 0
+        self.strip_interactive_pagers
     }
 }
 
@@ -496,14 +502,16 @@ pub fn subagent_depth_reached() -> bool {
 
 /// Tools kept when the host runs in `CleanCore` (frontier reasoning models).
 ///
-/// Seven frozen primitives plus `ToolGateway`. Everything else (patches, code
-/// symbols, desktop, web, subagents, tasks, bridge tools) is reached through
+/// Eight structured primitives plus `ToolGateway` (including top-level `ApplyPatch`
+/// to avoid ToolGateway friction for batched edits). Everything else (code symbols,
+/// desktop, web, subagents, tasks, bridge tools) is reached through
 /// `ToolGateway(op="help" | "call")` so the top-level `tools` array never changes
 /// mid-session and the fixed prefix keeps its >90% prompt-cache hit rate.
-pub const CLEAN_CORE_TOOL_NAMES: [&str; 8] = [
+pub const CLEAN_CORE_TOOL_NAMES: [&str; 9] = [
     "Read",
     "Write",
     "Edit",
+    "ApplyPatch",
     "Grep",
     "Glob",
     "Cmd",
@@ -2877,7 +2885,6 @@ mod tests {
             assert!(ToolProfile::GuidedCore.allows(keep), "{keep} 必须保留");
         }
         for drop in [
-            "ApplyPatch",
             "DesktopUi",
             "Screenshot",
             "ComputerUse",
@@ -2889,9 +2896,9 @@ mod tests {
             assert!(ToolProfile::DesktopFull.allows(drop));
             assert!(!ToolProfile::CleanCore.allows(drop), "{drop} 必须剔掉");
         }
-        // CleanCore 现在是 7 颗原语 + ToolGateway；Grep / Glob 属于只读原语，必须保留。
-        assert_eq!(CLEAN_CORE_TOOL_NAMES.len(), 8);
-        for keep in ["Grep", "Glob"] {
+        // CleanCore 现在是 8 颗原语（含顶层 ApplyPatch）+ ToolGateway；Grep / Glob 属于只读原语。
+        assert_eq!(CLEAN_CORE_TOOL_NAMES.len(), 9);
+        for keep in ["Grep", "Glob", "ApplyPatch"] {
             assert!(
                 ToolProfile::CleanCore.allows(keep),
                 "{keep} 必须进入 CleanCore 顶层数组"
@@ -2941,7 +2948,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, vec!["Read", "ToolGateway"]);
+        assert_eq!(names, vec!["Read", "ApplyPatch", "ToolGateway"]);
 
         // 真实的 `tools::defs()` 也必须按同一份白名单收口（防止两处名字漂移）。
         let real = crate::tools::defs(&[]);
@@ -2951,11 +2958,11 @@ mod tests {
         assert_eq!(
             clean_names,
             vec![
-                "Read", "Write", "Edit", "Cmd", "PowerShell", "Glob", "Grep"
+                "Read", "Write", "Edit", "Cmd", "PowerShell", "Glob", "Grep", "ApplyPatch"
             ],
-            "CleanCore 顶层只留 7 颗原语（ToolGateway 由宿主另加）"
+            "CleanCore 顶层只留 8 颗原语（ToolGateway 由宿主另加）"
         );
-        for drop in ["ApplyPatch", "Agent", "ComputerUse"] {
+        for drop in ["Agent", "ComputerUse"] {
             assert!(clean_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
         }
         for keep in ["Grep", "Glob"] {

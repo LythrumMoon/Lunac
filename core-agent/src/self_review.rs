@@ -83,11 +83,12 @@ pub(crate) fn self_review_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// G3-2：写前 4 行契约门禁。默认开；`LUNAC_PRE_WRITE_CONTRACT=0` 是唯一的关闸方式。
+/// G3-2：写前 4 行契约门禁。默认**关闭**（高误报教官式打断）；
+/// `LUNAC_PRE_WRITE_CONTRACT=1/on/true` 显式开启（老单测 / 排障兼容）。
 pub(crate) fn pre_write_contract_enabled() -> bool {
     std::env::var("LUNAC_PRE_WRITE_CONTRACT")
-        .map(|v| v.trim() != "0")
-        .unwrap_or(true)
+        .map(|v| crate::log::is_truthy(&v))
+        .unwrap_or(false)
 }
 
 /// 纯判据：本回合改过代码文件 + 开关开着 + **本会话还没触发过** ⇒ 触发一次。

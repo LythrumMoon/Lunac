@@ -456,7 +456,12 @@ pub fn apply_budget(name: &str, body: String) -> String {
         }
         None => "[全文落盘失败，超出部分已丢弃]".to_string(),
     };
-    preview(&body, total, lines, &note)
+    match name {
+        "Cmd" | "PowerShell" => {
+            crate::shell_output::shell_preview(&body, total, lines, &note)
+        }
+        _ => preview(&body, total, lines, &note),
+    }
 }
 
 /// 按工具名取内联预算：`Read` 用 48k（匹配 800 行窗口），其余维持 20k。
