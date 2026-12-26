@@ -57,6 +57,8 @@ import {
   pageMove,
   type LauncherResult,
 } from "./ResultList";
+import { LauncherControlDrawer, LauncherControlTrigger, useLauncherControlCenter } from "./LauncherControlCenter";
+import { CONTROL_CENTER_DRAWER_HEIGHT, CONTROL_CENTER_RESULT_IDS } from "./launcherControlCenterModel";
 
 export const LAUNCHER_WIDTH = 680;
 export const SEARCH_BAR_HEIGHT = 50;
@@ -618,6 +620,37 @@ export function LauncherWindow({
 
   const query = controlledQuery ?? internalQuery;
   const settingsOpen = controlledSettings ?? internalSettings;
+  const controlCenter = useLauncherControlCenter(settingsOpen || customLaunchOpen);
+  const preControlCenterHeightRef = useRef<number | null>(null);
+  const controlCenterResizeGuardRef = useRef(0);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const resize = (window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined)?.resizeLauncher;
+    const restore = preControlCenterHeightRef.current;
+    if (settingsOpen) {
+      preControlCenterHeightRef.current = null;
+      controlCenterResizeGuardRef.current = 0;
+      return;
+    }
+    if (!controlCenter.visible) {
+      preControlCenterHeightRef.current = null;
+      if (restore === null) { controlCenterResizeGuardRef.current = 0; return; }
+      controlCenterResizeGuardRef.current = Date.now() + 400;
+      if (typeof resize !== "function") return;
+      lastPushedLauncherSize = { width: window.innerWidth, height: restore };
+      void resize(restore, window.innerWidth);
+      return;
+    }
+    const base = restore ?? window.innerHeight;
+    preControlCenterHeightRef.current = base;
+    controlCenterResizeGuardRef.current = Number.POSITIVE_INFINITY;
+    if (typeof resize !== "function") return;
+    const max = Math.min(860, Math.max(680, (window.screen?.availHeight || 860) - 40));
+    const target = Math.min(max, base + CONTROL_CENTER_DRAWER_HEIGHT);
+    if (target === window.innerHeight) return;
+    lastPushedLauncherSize = { width: window.innerWidth, height: target };
+    void resize(target, window.innerWidth);
+  }, [controlCenter.visible, settingsOpen]);
   // 批次 1：设置了背景图时，常态结果区交给 `ThemedBackdrop` 呈现。
   const backdropSettings = useBackdropSettings();
   const hasBackdropPicture = Boolean(backdropSettings.image);
@@ -878,6 +911,7 @@ export function LauncherWindow({
       return;
     }
     const pushSize = () => {
+      if (Date.now() < controlCenterResizeGuardRef.current) return;
       // Batch A：用户手动拖过窗口之后，内容高度说的一切都不算数。
       if (userDraggedRef.current) {
         return;
@@ -977,6 +1011,15 @@ export function LauncherWindow({
    */
   const leaveLauncher = () => {
     hideLauncherWindow();
+  };
+
+  const openControlCenterWindow = (kind: string) => {
+    const resultId = CONTROL_CENTER_RESULT_IDS[kind];
+    if (onActivateResult && resultId) {
+      onActivateResult({ id: resultId, kind: "plugin", title: kind });
+      return;
+    }
+    void window.lunac?.openWindow?.(kind)?.catch?.(() => {});
   };
 
   useEffect(() => {
@@ -1414,6 +1457,7 @@ export function LauncherWindow({
                   onPaste={handlePaste}
                   onDoubleClick={() => setDetailed(!detailedSearch)}
                 />
+                <LauncherControlTrigger open={controlCenter.open} status={controlCenter.status} onToggle={controlCenter.toggle} />
                 <button
                   type="button"
                   className="lunac-launcher__settings"
@@ -1611,6 +1655,9 @@ export function LauncherWindow({
                 ) : null}
               </div>
             )}
+            {controlCenter.visible ? (
+              <LauncherControlDrawer status={controlCenter.status} onRefresh={controlCenter.refresh} onClose={controlCenter.close} onOpenWindow={openControlCenterWindow} />
+            ) : null}
           </section>
         </div>
       </div>

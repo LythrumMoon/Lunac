@@ -16,6 +16,7 @@
 @import "./task-status-commands.css";
 @import "./preview-unified-editor.css";
 @import "./slices/12-batch1-drag-and-sidebar.css";
+@import "./launcher-control-center.css";
 
 ::-webkit-scrollbar {
   width: 4px;
