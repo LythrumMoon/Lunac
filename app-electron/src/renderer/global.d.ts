@@ -336,6 +336,36 @@ declare global {
       }): Promise<{ ok: boolean; errors: Record<string, string> }>;
       platform: string;
       windowKind: string;
+      /** F4: browser-style tear-out of a preview tab into a standalone window. */
+      detachPreviewTab?(payload: {
+        path?: string;
+        title?: string;
+        kind?: string;
+        url?: string;
+        line?: number;
+        x?: number;
+        y?: number;
+      }): Promise<boolean>;
+      /** F4: hand a torn-out tab back to the main AI window and close it. */
+      reattachPreviewTab?(payload: {
+        path?: string;
+        title?: string;
+        kind?: string;
+        url?: string;
+        line?: number;
+      }): Promise<boolean>;
+      /** Main AI window: reopen a detached tab in the Preview Workspace. */
+      onReattachPreviewTab?(
+        callback: (payload: {
+          path?: string;
+          title?: string;
+          kind?: string;
+          url?: string;
+          line?: number;
+        }) => void,
+      ): () => void;
+      /** Detached window title bar: minimize / close itself. */
+      detachedWindowAction?(action: "minimize" | "close" | "hide"): Promise<boolean>;
     };
   }
 }

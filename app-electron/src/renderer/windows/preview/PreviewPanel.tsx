@@ -1353,6 +1353,26 @@ export function PreviewPanel({
   };
 
   /**
+   * F4: a detached preview window handing its tab back via「收回主窗口」.
+   * Re-opens the tab inside this Preview Workspace (file path or url tab).
+   */
+  useEffect(() => {
+    return window.lunac?.onReattachPreviewTab?.((payload) => {
+      if (payload.kind === "url" || payload.url) {
+        if (payload.url) {
+          openUrlTab(payload.url);
+        }
+        return;
+      }
+      if (payload.path) {
+        openFile(payload.path, payload.title);
+      }
+    });
+    // Only re-bind when the workspace/openers actually change identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectRoot, workspaceRoot, onOpenFile]);
+
+  /**
    * 调用工具时自动拉出预览工作区: the host asks for one surface per tool call.
    * `computer-use` focuses 计算机会话, `terminal` opens the terminal drawer and
    * `files` shows the file tree with the file the tool just wrote.

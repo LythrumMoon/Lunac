@@ -10,6 +10,7 @@ export type RoutedWindow =
   | "theme-editor"
   | "pet-console"
   | "preview"
+  | "preview-detached"
   | "music"
   | "music-queue"
   | "memo"
@@ -22,6 +23,7 @@ export type RoutedWindow =
 
 const PLUGIN_ROUTES: Record<string, RoutedWindow> = {
   preview: "preview",
+  "preview-detached": "preview-detached",
   music: "music",
   memo: "memo",
   ocr: "ocr",
@@ -44,6 +46,7 @@ export function routeWindow(kind: string): RoutedWindow | null {
     case "pet-console":
       return "pet-console";
     case "preview":
+    case "preview-detached":
     case "music":
     case "music-queue":
       return kind;

@@ -1397,7 +1397,8 @@
   font-size: 11px;
 }
 
-/* Browser-style file tabs: rounded top corners, active tab merges into the
+/* F4: tear-out hint + detached preview window styles live in ./detached-preview.css.
+   Browser-style file tabs: rounded top corners, active tab merges into the
    editor below, one hairline between neighbours. */
 .lunac-preview-tabs {
   display: flex;

@@ -196,6 +196,9 @@ const MusicQueueWindow = lazy(() =>
 const ThemeEditorWindow = lazy(() =>
   import("./settings/ThemeEditorWindow").then((m) => ({ default: m.ThemeEditorWindow })),
 );
+const DetachedPreviewWindow = lazy(() =>
+  import("./preview/DetachedPreviewWindow").then((m) => ({ default: m.DetachedPreviewWindow })),
+);
 
 /*
  * Warm-up: the chat shell toggles its preview panel and terminal host on a
@@ -3831,6 +3834,12 @@ export function WindowRouter({ kind, pluginId }: { kind: string; pluginId?: stri
       return <PetHost />;
     case "preview":
       return <PreviewHost />;
+    case "preview-detached":
+      return (
+        <Suspense fallback={<WindowLoading />}>
+          <DetachedPreviewWindow />
+        </Suspense>
+      );
     case "music":
       return (
         <Suspense fallback={<WindowLoading />}>

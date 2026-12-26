@@ -568,6 +568,48 @@ contextBridge.exposeInMainWorld("lunac", {
     ipcRenderer.invoke("lunac:screenshot-overlay-commit", payload),
   cancelScreenshotOverlay: (): Promise<boolean> =>
     ipcRenderer.invoke("lunac:screenshot-overlay-cancel"),
+  /** F4: tear a preview tab out into a standalone dark window. */
+  detachPreviewTab: (payload: {
+    path?: string;
+    title?: string;
+    kind?: string;
+    url?: string;
+    line?: number;
+    x?: number;
+    y?: number;
+  }): Promise<boolean> => ipcRenderer.invoke("preview:detach-tab", payload),
+  /** F4: hand a torn-out tab back to the main AI window and close this one. */
+  reattachPreviewTab: (payload: {
+    path?: string;
+    title?: string;
+    kind?: string;
+    url?: string;
+    line?: number;
+  }): Promise<boolean> => ipcRenderer.invoke("preview:reattach-tab", payload),
+  /** Main AI window: reopen a detached tab inside the Preview Workspace. */
+  onReattachPreviewTab: (
+    callback: (payload: {
+      path?: string;
+      title?: string;
+      kind?: string;
+      url?: string;
+      line?: number;
+    }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      payload: { path?: string; title?: string; kind?: string; url?: string; line?: number },
+    ) => {
+      if (payload && typeof payload === "object") {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on("lunac:preview-reattach", listener);
+    return () => ipcRenderer.removeListener("lunac:preview-reattach", listener);
+  },
+  /** Title-bar controls of a detached preview window (minimize / close). */
+  detachedWindowAction: (action: "minimize" | "close" | "hide"): Promise<boolean> =>
+    ipcRenderer.invoke("preview:detached-window-action", action),
   platform: process.platform,
   windowKind,
 });

@@ -7,7 +7,41 @@
  * the file in the OS file explorer.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+
+/** Pixels outside the tab strip (or window) that trigger a tear-out. */
+export const TEAR_OUT_THRESHOLD = 40;
+
+export interface TearRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/**
+ * F4: true when a dragged tab left the main window bounds or moved further
+ * than `TEAR_OUT_THRESHOLD` px beyond the tab strip into outer desktop space.
+ */
+export function isTearOutGesture(
+  point: { x: number; y: number },
+  bar: TearRect,
+  viewport: { width: number; height: number },
+): boolean {
+  if (
+    viewport.width > 0 &&
+    viewport.height > 0 &&
+    (point.x < 0 || point.y < 0 || point.x > viewport.width || point.y > viewport.height)
+  ) {
+    return true;
+  }
+  return (
+    point.x < bar.left - TEAR_OUT_THRESHOLD ||
+    point.x > bar.right + TEAR_OUT_THRESHOLD ||
+    point.y < bar.top - TEAR_OUT_THRESHOLD ||
+    point.y > bar.bottom + TEAR_OUT_THRESHOLD
+  );
+}
 
 export type PreviewTabKind =
   | "workspace"
@@ -264,6 +298,103 @@ export function TabBar({
 }: TabBarProps) {
   const dragFrom = useRef<number | null>(null);
   const [context, setContext] = useState<TabMenuState | null>(null);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
+  const pressRef = useRef<{ tab: PreviewTab; rect: TearRect; pointerId?: number } | null>(null);
+  /** Teardown of the gesture currently armed by `pointerdown` (if any). */
+  const endTearRef = useRef<(() => void) | null>(null);
+  const [tearHint, setTearHint] = useState<{ x: number; y: number; title: string } | null>(null);
+
+  /** Tear a tab out into its own window and drop it from this workspace. */
+  const tearOut = (tab: PreviewTab, x: number, y: number) => {
+    if (tab.kind === "workspace") {
+      return;
+    }
+    void window.lunac?.detachPreviewTab?.({
+      path: tab.target ?? "",
+      title: tab.title,
+      kind: tab.kind,
+      url: tab.kind === "url" ? tab.target ?? "" : "",
+      x,
+      y,
+    });
+    onClose(tab.id);
+  };
+
+  const beginTear = (event: ReactPointerEvent, tab: PreviewTab) => {
+    // jsdom / older pointer events may omit `button`: treat missing as primary.
+    if ((event.button ?? 0) !== 0 || tab.kind === "workspace") {
+      return;
+    }
+    const root = tabsRef.current;
+    if (!root) {
+      return;
+    }
+    // A second pointerdown before release (new tab / double click) must not
+    // leave the previous gesture's window listeners armed.
+    endTearRef.current?.();
+    const raw = root.getBoundingClientRect();
+    const rect: TearRect = { left: raw.left, top: raw.top, right: raw.right, bottom: raw.bottom };
+    pressRef.current = { tab, rect, pointerId: event.pointerId };
+    const samePointer = (ev: PointerEvent): boolean => {
+      const press = pressRef.current;
+      if (!press) {
+        return false;
+      }
+      if (press.pointerId === undefined || ev.pointerId === undefined) {
+        return true;
+      }
+      return ev.pointerId === press.pointerId;
+    };
+    const outside = (ev: PointerEvent) =>
+      isTearOutGesture(
+        { x: ev.clientX, y: ev.clientY },
+        rect,
+        { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+      );
+    const onMove = (ev: PointerEvent) => {
+      const press = pressRef.current;
+      if (!press || !samePointer(ev)) {
+        return;
+      }
+      setTearHint(
+        outside(ev) ? { x: ev.clientX, y: ev.clientY, title: press.tab.title } : null,
+      );
+    };
+    const finish = (ev: PointerEvent) => {
+      endTearRef.current = null;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      const press = pressRef.current;
+      const same = press ? samePointer(ev) : false;
+      pressRef.current = null;
+      setTearHint(null);
+      if (!press || !same || ev.type === "pointercancel") {
+        return;
+      }
+      if (outside(ev)) {
+        tearOut(press.tab, ev.clientX, ev.clientY);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    endTearRef.current = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  };
+
+  // Unmount mid-drag: never leave listeners or the hint behind.
+  useEffect(
+    () => () => {
+      endTearRef.current?.();
+      endTearRef.current = null;
+      pressRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!context) {
@@ -289,7 +420,7 @@ export function TabBar({
 
   return (
     <>
-      <div className="lunac-preview-tabs" role="tablist" aria-label="预览标签">
+      <div className="lunac-preview-tabs" role="tablist" aria-label="预览标签" ref={tabsRef}>
         {tabs.map((tab, index) => (
           <div
             key={tab.id}
@@ -321,6 +452,7 @@ export function TabBar({
                 onSelect(tab.id);
               }
             }}
+            onPointerDown={(event) => beginTear(event, tab)}
             onDragStart={(event) => {
               dragFrom.current = index;
               event.dataTransfer?.setData("text/plain", String(index));
@@ -522,6 +654,19 @@ export function TabBar({
             type="button"
             role="menuitem"
             className="lunac-context-menu__item"
+            disabled={contextTab.kind === "workspace"}
+            data-testid="tab-menu-detach"
+            onClick={() => {
+              tearOut(contextTab, context.x, context.y);
+              setContext(null);
+            }}
+          >
+            独立窗口打开
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
             disabled={!onOpenDirectory || !contextTab.target}
             data-testid="tab-menu-open-directory"
             onClick={() => {
@@ -543,6 +688,31 @@ export function TabBar({
           >
             在资源管理器中打开
           </button>
+        </div>
+      ) : null}
+      {tearHint ? (
+        <div
+          className="lunac-preview-tear-hint"
+          data-testid="tab-tear-hint"
+          role="status"
+          style={{ left: `${tearHint.x + 12}px`, top: `${tearHint.y + 12}px` }}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="4" width="12" height="16" rx="2" />
+            <path d="M19 8l3 4-3 4" />
+            <path d="M15 12h7" />
+          </svg>
+          <span>松开以将「{tearHint.title}」拖出为独立窗口</span>
         </div>
       ) : null}
     </>

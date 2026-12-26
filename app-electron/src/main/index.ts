@@ -69,6 +69,10 @@ import {
   type ScreenshotSavedPayload,
 } from "./screenshotOverlay";
 import {
+  DetachedPreviewWindowController,
+  type DetachedPreviewPayload,
+} from "./detachedPreviewWindow";
+import {
   checkGithubRelease,
   downloadReleaseAsset,
   isCachedInstallerPath,
@@ -291,6 +295,35 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
     });
   }
   return screenshotOverlay;
+}
+
+/** F4: lazily create the detached preview window controller. */
+let detachedPreviews: DetachedPreviewWindowController | null = null;
+function getDetachedPreviews(): DetachedPreviewWindowController {
+  if (!detachedPreviews) {
+    detachedPreviews = new DetachedPreviewWindowController({
+      preloadPath: path.join(__dirname, "../preload/index.js"),
+      icon: resolveAssetIcon(process.platform === "win32" ? "app_icon.ico" : "tray_icon.png"),
+      devServerUrl: process.env.VITE_DEV_SERVER_URL,
+      rendererEntry: activeRendererEntry,
+      // The detached window hands its tab back to whichever renderer hosts the
+      // preview workspace (the chat window); broadcasting keeps plugin re-hosts
+      // working without hard-coding a window kind.
+      notifyReattach: (payload: DetachedPreviewPayload) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (win.isDestroyed()) {
+            continue;
+          }
+          try {
+            win.webContents.send("lunac:preview-reattach", payload);
+          } catch {
+            // A window closing mid-broadcast is not an error.
+          }
+        }
+      },
+    });
+  }
+  return detachedPreviews;
 }
 
 /**
@@ -2464,6 +2497,37 @@ async function bootstrap(): Promise<void> {
     screenshotOverlay?.cancelOverlay();
     return true;
   });
+  // F4: browser-style tear-out of a preview tab into its own dark window.
+  ipcMain.handle("preview:detach-tab", (_event, payload?: unknown): boolean => {
+    return getDetachedPreviews().open(payload);
+  });
+  ipcMain.handle("preview:reattach-tab", (_event, payload?: unknown): boolean => {
+    return getDetachedPreviews().reattach(payload);
+  });
+  // The detached window's own title bar (minimize / close): no WindowPool entry
+  // exists for it, so resolve it from the sender instead of a kind lookup.
+  ipcMain.handle(
+    "preview:detached-window-action",
+    (event, action?: unknown): boolean => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || win.isDestroyed()) {
+        return false;
+      }
+      if (action === "minimize") {
+        win.minimize();
+        return true;
+      }
+      if (action === "close") {
+        win.destroy();
+        return true;
+      }
+      if (action === "hide") {
+        win.hide();
+        return true;
+      }
+      return false;
+    },
+  );
   /**
    * Batch 14: sync the four screenshot global hotkeys.
    *
@@ -2668,6 +2732,9 @@ app.on("before-quit", () => {
   // The screenshot overlay / preview popup must never outlive the app.
   screenshotOverlay?.dispose();
   screenshotOverlay = null;
+  // F4: detached preview windows go with the app too.
+  detachedPreviews?.destroyAll();
+  detachedPreviews = null;
   // Tear the collaboration overlay down first: it destroys the transparent
   // window and unregisters the Esc accelerator, leaving nothing behind.
   collabOverlay?.dispose();

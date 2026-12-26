@@ -5,6 +5,7 @@ import "./styles/tokens.css";
 import "./styles/chat-wave-a1.css";
 import "./styles/review-diff-context.css";
 import "./styles/settings-ai-module4.css";
+import "./styles/detached-preview.css";
 import { themeStore } from "./stores/themeStore";
 import { WindowRouter } from "./windows/WindowRouter";
 
