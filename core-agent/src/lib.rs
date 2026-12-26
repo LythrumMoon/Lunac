@@ -292,6 +292,8 @@ mod prompt_templates;
 mod prompt;
 // Split Batch 12：护栏 / 预算常量与纯函数（自本文件机械搬出，零行为变更）。
 mod guards;
+// Batch V4-1：信息增益护栏（取代固定 25 轮只读硬闸）。
+mod info_gain_guard;
 // Split Batch 12：瞬时失败重试 + 上下文预算 / 记忆与成长注入（自本文件机械搬出，零行为变更）。
 mod context_budget;
 // Batch 2B：末尾任务锚定 / 严格死循环熔断 / 编辑后验证底线 / Shell 输出头尾保留。
@@ -321,6 +323,8 @@ use prompt::*;
 use approval::*;
 // 同上：护栏 / 预算一族（`budget_points` / `TodoPlanState` / `usage_cost` / ...）不加前缀。
 use guards::*;
+// 同上：信息增益护栏一族（`InfoGainGuard` / `is_read_only_user_intent` / ...）不加前缀。
+use info_gain_guard::*;
 // 同上：上下文预算 / 记忆与成长注入一族（`memory_block` / `growth_block` / `context_related_error` / ...）不加前缀。
 use context_budget::*;
 // 同上：思考开关 / 提示缓存断点 / 运行配置一族（`Thinking` / `Cfg` / `prompt_cache_enabled` / ...）不加前缀。
@@ -2626,6 +2630,158 @@ impl Drop for PeerReg {
     }
 }
 
+// ── Batch V4-1：In-Turn Thinking Continuity ─────────────────────────────
+//
+// Anthropic interleaved thinking / DeepSeek reasoning_content must be replayed
+// across tool rounds *within* one user turn; completed turns drop it so long
+// multi-turn sessions do not bloat. A 400 complaining about thinking in history
+// marks the endpoint no-replay for this process and strips history on retry.
+
+static NO_THINKING_REPLAY_ENDPOINTS: OnceLock<Mutex<std::collections::HashSet<String>>> =
+    OnceLock::new();
+
+fn thinking_replay_registry() -> &'static Mutex<std::collections::HashSet<String>> {
+    NO_THINKING_REPLAY_ENDPOINTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn thinking_endpoint_key(endpoint: &str) -> String {
+    endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+pub(crate) fn endpoint_thinking_replay_allowed(endpoint: &str) -> bool {
+    thinking_replay_registry()
+        .lock()
+        .map(|set| !set.contains(&thinking_endpoint_key(endpoint)))
+        .unwrap_or(true)
+}
+
+pub(crate) fn mark_endpoint_no_thinking_replay(endpoint: &str) {
+    if let Ok(mut set) = thinking_replay_registry().lock() {
+        set.insert(thinking_endpoint_key(endpoint));
+    }
+}
+
+fn is_thinking_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    ) || block
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .is_some()
+}
+
+/// Strip `thinking` blocks and `reasoning_content` fields from assistant messages.
+pub(crate) fn strip_thinking_from_history(history: &mut [Value]) -> usize {
+    let mut stripped = 0usize;
+    for msg in history.iter_mut() {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(obj) = msg.as_object_mut() else { continue };
+        if obj.remove("reasoning_content").is_some() {
+            stripped += 1;
+        }
+        if let Some(Value::Array(blocks)) = obj.get_mut("content") {
+            let before = blocks.len();
+            blocks.retain(|b| !is_thinking_block(b));
+            stripped += before - blocks.len();
+        }
+    }
+    stripped
+}
+
+fn assistant_message_is_empty(msg: &Value) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    if msg.get("reasoning_content").is_some() {
+        return false;
+    }
+    match msg.get("content") {
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::String(s)) => s.trim().is_empty(),
+        None | Some(Value::Null) => true,
+        _ => false,
+    }
+}
+
+fn is_real_user_turn_start(msg: &Value) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    match msg.get("content") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            !matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("tool_result")
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn drop_empty_assistant_prefix(history: &mut Vec<Value>, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut prefix: Vec<Value> = history.drain(..len).collect();
+    let before = prefix.len();
+    prefix.retain(|m| !assistant_message_is_empty(m));
+    let removed = before - prefix.len();
+    prefix.append(history);
+    *history = prefix;
+    removed
+}
+
+/// Strip thinking from completed prior turns while keeping the active (last real
+/// user) turn intact.
+pub(crate) fn strip_completed_turn_thinking(history: &mut Vec<Value>) -> usize {
+    let active_start = history
+        .iter()
+        .rposition(|m| is_real_user_turn_start(m))
+        .unwrap_or(history.len());
+    let stripped = strip_thinking_from_history(&mut history[..active_start]);
+    stripped + drop_empty_assistant_prefix(history, active_start)
+}
+
+/// Strip all thinking blocks from history (used at new user turn and 400 fallback).
+pub(crate) fn strip_all_thinking_from_history(history: &mut Vec<Value>) -> usize {
+    let stripped = strip_thinking_from_history(history);
+    let before = history.len();
+    history.retain(|m| !assistant_message_is_empty(m));
+    stripped + (before - history.len())
+}
+
+pub(crate) fn history_has_thinking(history: &[Value]) -> bool {
+    history.iter().any(|msg| {
+        msg.get("role").and_then(Value::as_str) == Some("assistant")
+            && (msg
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || msg
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(is_thinking_block)))
+    })
+}
+
+pub(crate) fn thinking_replay_related_error(detail: &str) -> bool {
+    let d = detail.to_ascii_lowercase();
+    d.contains("signature")
+        || d.contains("reasoning_content")
+        || (d.contains("thinking")
+            && (d.contains("message")
+                || d.contains("history")
+                || d.contains("block")
+                || d.contains("previous")
+                || d.contains("assistant")
+                || d.contains("content")
+                || d.contains("tool")))
+}
+
 fn run_query(
     cfg: &Cfg,
     history: &mut Vec<Value>,
@@ -2766,6 +2922,18 @@ fn run_query(
         history.insert(0, cb.clone());
     }
 
+    // Batch V4-1：新用户轮开始前，清掉上一轮（已完成轮次）的 thinking /
+    // reasoning_content，防止多轮会话里思考块越长越大；当前轮内的 thinking 在
+    // 工具往返之间保留（见 hist.push 与 protocol::push_openai_message）。
+    if history_has_thinking(history) {
+        let stripped = strip_all_thinking_from_history(history);
+        if stripped > 0 {
+            log::info(format!(
+                "跨回合思考清理：从已完成轮次移除 {stripped} 个 thinking/reasoning 块"
+            ));
+        }
+    }
+
     // 回滚锚点：本轮压入的所有消息（user / assistant / tool_result）都在其后。
     // 压缩会丢掉历史开头的消息，锚点需同步左移（见 compact_history 的返回值）。
     let mut base = history.len();
@@ -2855,6 +3023,9 @@ fn run_query(
     let mut read_only_rounds: usize = 0;
     // 第 15 轮那一次收敛提醒是否已经发过（整回合硬幂等 —— 只提一次）
     let mut read_only_nudge_sent = false;
+    // Batch V4-1：信息增益护栏 + 意图自动豁免（只读 Q&A / 审查 / 解释 / 日志诊断）。
+    let read_only_intent = is_read_only_user_intent(prompt);
+    let mut info_gain = InfoGainGuard::new();
     let mut no_edit_hint_sent = false;
     // ── Batch 5：模糊需求先收敛（第 3 轮，每回合最多 1 次）──────────
     // 提示词本身没有落点时才启用（见 `quality_gates::is_ambiguous_user_prompt`）。
@@ -3878,6 +4049,18 @@ fn run_query(
                     &Value::String(detail.clone()),
                 );
             }
+            // Batch V4-1：端点拒收历史里的 thinking / signature / reasoning_content
+            // ⇒ 清掉历史中的思考块、把该端点记为 no-replay 后干净重试。
+            if status == 400 && history_has_thinking(history) && thinking_replay_related_error(&detail) {
+                let stripped = strip_all_thinking_from_history(history);
+                mark_endpoint_no_thinking_replay(&turn_cfg.endpoint);
+                log::warn(format!(
+                    "端点拒收历史 thinking/signature/reasoning_content，已清理 {stripped} 个思考块并标记 no-replay"
+                ));
+                if stripped > 0 {
+                    continue;
+                }
+            }
             if status == 400 && thinking_related_error(&detail) {
                 if let Some(next) = plan.next() {
                     elog!("[agent] 端点不接受 thinking={plan:?} → 降级为 {next:?}");
@@ -4202,11 +4385,18 @@ fn run_query(
                         ..Block::default()
                     };
                     match ty.as_str() {
-                        "thinking" => emit_stream_event(json!({
-                            "type": "content_block_start",
-                            "index": i,
-                            "content_block": { "type": "thinking" },
-                        })),
+                        "thinking" => {
+                            blk.signature = cb
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            emit_stream_event(json!({
+                                "type": "content_block_start",
+                                "index": i,
+                                "content_block": { "type": "thinking" },
+                            }))
+                        }
                         "tool_use" => {
                             sse_emitted_any = true;
                             blk.id = cb
@@ -4282,6 +4472,13 @@ fn run_query(
                                 "index": i,
                                 "delta": { "type": "thinking_delta", "thinking": thinking },
                             }));
+                        }
+                        "signature_delta" => {
+                            let sig = delta.get("signature").and_then(Value::as_str).unwrap_or("");
+                            if blocks[i].kind.is_empty() {
+                                blocks[i].kind = "thinking".into();
+                            }
+                            blocks[i].signature.push_str(sig);
                         }
                         "input_json_delta" => {
                             let partial = delta
@@ -4542,20 +4739,25 @@ fn run_query(
         }
 
         // ── 组装本轮块 ──────────────────────────────────────────
-        // display = 发给前端展示（含 thinking）；hist = 写回上下文
-        // （不含 thinking —— 端点要求 thinking 块带 signature，回灌会 400）
+        // display = 发给前端展示（含 thinking）；hist = 写回上下文。
+        // Batch V4-1：同一用户回合内的工具往返保留 thinking（含 signature /
+        // OpenAI reasoning_content），让模型不必每步重新推导；端点拒收时自动降级。
+        let replay_thinking = endpoint_thinking_replay_allowed(&turn_cfg.endpoint);
         let mut display: Vec<Value> = Vec::new();
         let mut hist: Vec<Value> = Vec::new();
         let mut calls: Vec<(String, String, Value)> = Vec::new();
 
         for b in &blocks {
             match b.kind.as_str() {
-                "thinking" if !b.text.is_empty() => {
-                    // CMD-069：**只进 display**。旧实现把 `thinking_digest()` 作为普通
-                    // `text` 块回灌 history，模型于是模仿自己上一轮的 assistant 文本，
-                    // 把 `[reasoning digest ...]` 与英文内心独白直接吐进用户可见回复。
-                    // 思考块仍要在执行区里折叠展示，但绝不进上下文。
+                "thinking" if !b.text.is_empty() || !b.signature.is_empty() => {
                     display.push(json!({ "type": "thinking", "thinking": b.text }));
+                    if replay_thinking {
+                        let mut blk = json!({ "type": "thinking", "thinking": b.text });
+                        if !b.signature.is_empty() {
+                            blk["signature"] = json!(b.signature);
+                        }
+                        hist.push(blk);
+                    }
                 }
                 "text" if !b.text.is_empty() => {
                     final_text = b.text.clone();
@@ -4983,9 +5185,32 @@ fn run_query(
             .map(|(id, name, input)| hook_tool_gate("PreToolUse", &tctx.cwd, name, id, input))
             .collect();
 
+        // Batch V4-1：信息增益护栏（取代固定 25 轮硬闸）；每轮最多一条合并提示。
+        let info_gain_exempt = tctx.read_only
+            || tctx.plan_phase.load(Ordering::Relaxed)
+            || read_only_intent;
+        let info_gain_decision = info_gain.decide_round(&calls, info_gain_exempt);
+        let info_gain_notice_idx = info_gain_decision.block.iter().position(|b| *b);
+        let mut info_gain_blocked: Vec<bool> = vec![false; calls.len()];
+        if let Some(notice) = info_gain_decision.notice.as_ref() {
+            log::warn(format!(
+                "信息增益护栏：连续 {} 轮无新证据、共 {} 轮只读，本轮拦下 {} 个重复只读调用",
+                info_gain.zero_novelty_streak(),
+                info_gain.read_rounds(),
+                info_gain_decision.blocked_count()
+            ));
+            emit(json!({
+                "type": "system",
+                "subtype": "info_gain_guard",
+                "zero_novelty_rounds": info_gain.zero_novelty_streak(),
+                "read_rounds": info_gain.read_rounds(),
+                "blocked": info_gain_decision.blocked_count(),
+                "notice": notice.clone(),
+            }));
+        }
         let mut pendings: Vec<Option<Pending>> = Vec::with_capacity(calls.len());
         let mut hook_denied: Vec<Option<String>> = Vec::with_capacity(calls.len());
-        for ((id, name, input), gate) in calls.iter().zip(hook_gates) {
+        for (idx, ((id, name, input), gate)) in calls.iter().zip(hook_gates).enumerate() {
             let mut pending = None;
             let mut denied = None;
             // 「先解释」闸：必须在 **hook 之后、审批卡之前** 判 —— 否则前端会先弹出
@@ -4997,26 +5222,23 @@ fn run_query(
             } else {
                 explain_first_denial(true, name, input, skill_list)
             };
-            // U1-A：两级只读漂移硬闸（执行前拦截）。连续只读 ≥ 25 轮 ⇒ 只拦
-            // `Read` / `Grep` / `Glob`（写类 / shell / 询问类一律放行）。
-            // **绝不能并进 `explain_denial`**：那条分支会把 `turn_phase` 翻成
-            // `AwaitingUser`，之后 `explain_first_denial` 会连写类工具一起拒 —— 那就
-            // 成了「只读也没得读、写又不让写」的死锁，与本闸「只拦继续只读」的契约相反。
-            let hard_gate_denial = if read_only_hard_gate_blocks(read_only_rounds, name.as_str())
-                && !tctx.read_only
-            {
-                log::warn(format!(
-                    "只读漂移硬闸：连续 {} 轮无文件改动，拦下 {name}",
-                    read_only_rounds
-                ));
-                Some(READ_ONLY_HARD_GATE_ERROR.to_string())
+            // Batch V4-1：信息增益护栏（执行前拦截）。仅拦重复 Read 区间 / 冗余 Grep
+            // （未见文件最多 2 次宽限读取）；**绝不能并进 `explain_denial`**：那条分支
+            // 会把 `turn_phase` 翻成 `AwaitingUser`，造成「只读没得读、写又不让写」死锁。
+            let info_gain_denial = if info_gain_decision.block.get(idx).copied().unwrap_or(false) {
+                info_gain_blocked[idx] = true;
+                if Some(idx) == info_gain_notice_idx {
+                    info_gain_decision.notice.clone()
+                } else {
+                    Some("suppressed duplicate read-only call (see the single consolidated info-gain guard notice in this round)".to_string())
+                }
             } else {
                 None
             };
             match gate {
                 HookGate::Deny(r) => denied = Some(format!("Denied by PreToolUse hook: {r}")),
-                // 硬闸：不弹卡、不执行、不改相位，只回一条错工具结果。
-                _ if hard_gate_denial.is_some() => denied = hard_gate_denial,
+                // 护栏：不弹卡、不执行、不改相位，只回一条错工具结果。
+                _ if info_gain_denial.is_some() => denied = info_gain_denial,
                 _ if explain_denial.is_some() => {
                     log::info(format!(
                         "explain-first 闸：拒绝 {name}（用户要求先解释，再决定是否继续）"
@@ -5455,8 +5677,14 @@ fn run_query(
         let mut slots_failed: Vec<bool> = vec![false; calls.len()];
         let tool_elapsed_ms = tools_started.elapsed().as_millis() as u64;
         for (idx, ((id, name, input), slot)) in calls.iter().zip(slots).enumerate() {
-            let (mut text, is_error) =
+            let (mut text, mut is_error) =
                 slot.unwrap_or_else(|| ("Error: tool was not executed".into(), true));
+            // Batch V4-1：同一轮里只保留一条合并护栏提示；其余被拦的并行调用
+            // 用非错误的短桩占位，避免 N 条相同 error 刷屏。
+            if info_gain_blocked[idx] && Some(idx) != info_gain_notice_idx {
+                text = "[suppressed duplicate read-only call: see the single info-gain guard notice earlier in this round]".into();
+                is_error = false;
+            }
             // U1-A：本轮的失败位（硬闸计数只看「成功」的写类工具）。
             if is_error {
                 slots_failed[idx] = true;
@@ -5807,9 +6035,9 @@ fn run_query(
         };
         no_edit_streak = next_streak;
         no_edit_hint_sent = next_hint;
-        // ── U1-A：两级只读漂移硬闸的计数与第 15 轮收敛提醒 ─────────────────
-        // 只看「本轮有没有**成功**写类工具」：写成功 ⇒ 清零；否则 +1。硬闸拦截在
-        // 执行工具之前（见 `read_only_hard_gate_blocks`），这里只管计数与提醒。
+        // ── 只读漂移计数与第 15 轮收敛提醒（硬闸已由 info_gain_guard 取代）─────
+        // 只看「本轮有没有**成功**写类工具」：写成功 ⇒ 清零；否则 +1。拦截在执行工具
+        // 之前（见 `info_gain.decide_round`），这里负责记账与软提醒。
         let round_wrote = calls.len() == results.len()
             && calls
                 .iter()
@@ -5817,8 +6045,30 @@ fn run_query(
                 .any(|((_id, name, _input), failed)| {
                     !*failed && is_file_edit_tool(name.as_str())
                 });
+        // Batch V4-1：信息增益护栏记账（豁免档只读 / 计划相位 / 只读意图）。
+        let info_gain_exempt = tctx.read_only
+            || tctx.plan_phase.load(Ordering::Relaxed)
+            || read_only_intent;
+        if info_gain_exempt {
+            info_gain.reset();
+        } else {
+            let read_only_round = !calls.is_empty()
+                && calls
+                    .iter()
+                    .all(|(_, name, _)| is_read_only_tool(name.as_str()));
+            let _novelty =
+                info_gain.observe_round(&calls, &slots_failed, read_only_round, round_wrote);
+            if info_gain.zero_novelty_streak() >= ZERO_NOVELTY_HARD_GATE_ROUNDS {
+                log::warn(format!(
+                    "信息增益护栏：连续 {} 轮零新证据（{} 轮只读），精确护栏已激活",
+                    info_gain.zero_novelty_streak(),
+                    info_gain.read_rounds()
+                ));
+            }
+        }
         read_only_rounds = read_only_rounds_progress(read_only_rounds, round_wrote);
         if read_only_nudge_due(read_only_rounds, read_only_nudge_sent)
+            && !info_gain_exempt
             && !stuck_now
             && !interrupted
             && append_hint_to_last_tool_result(
@@ -10916,6 +11166,129 @@ mod tests {
             );
         }
         assert!(session_search_params(&json!({ "query": "  " })).is_err(), "query 不能为空");
+    }
+
+    // ── Batch V4-1：In-Turn Thinking Continuity ─────────────────────────────────
+
+    #[test]
+    fn thinking_blocks_survive_between_tool_rounds_within_same_turn() {
+        let mut history = vec![
+            json!({"role":"user","content":[{"type":"text","text":"fix it"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan A","signature":"sig-1"},
+                {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":"ok"}
+            ]}),
+        ];
+        assert_eq!(strip_completed_turn_thinking(&mut history), 0);
+        assert!(history_has_thinking(&history));
+        assert_eq!(history[1]["content"][0]["type"], "thinking");
+        assert_eq!(history[1]["content"][0]["thinking"], "plan A");
+        assert_eq!(history[1]["content"][0]["signature"], "sig-1");
+
+        history.push(json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"plan B","signature":"sig-2"},
+            {"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"b.rs"}}
+        ]}));
+        assert_eq!(strip_completed_turn_thinking(&mut history), 0);
+        assert_eq!(history[3]["content"][0]["thinking"], "plan B");
+        assert_eq!(history[3]["content"][0]["signature"], "sig-2");
+    }
+
+    #[test]
+    fn strip_completed_turn_thinking_removes_prior_turns_only() {
+        let mut history = vec![
+            json!({"role":"user","content":[{"type":"text","text":"turn 1"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"old thought","signature":"old-sig"},
+                {"type":"text","text":"old answer"}
+            ]}),
+            json!({"role":"user","content":[{"type":"text","text":"turn 2"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"active thought","signature":"active-sig"},
+                {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":"ok"}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"active thought 2","signature":"active-sig-2"},
+                {"type":"text","text":"active answer"}
+            ]}),
+        ];
+        let stripped = strip_completed_turn_thinking(&mut history);
+        assert_eq!(stripped, 1, "只应剥离已完成轮次的 1 个 thinking 块");
+        let prior = history[1]["content"].as_array().unwrap();
+        assert!(prior.iter().all(|b| b["type"] != "thinking"));
+        assert_eq!(prior[0]["type"], "text");
+        assert_eq!(history[3]["content"][0]["type"], "thinking");
+        assert_eq!(history[3]["content"][0]["signature"], "active-sig");
+        assert_eq!(history[5]["content"][0]["thinking"], "active thought 2");
+        assert!(history_has_thinking(&history), "当前活跃轮次的 thinking 必须保留");
+    }
+
+    #[test]
+    fn strip_all_thinking_handles_reasoning_content_and_empty_assistant() {
+        let mut history = vec![
+            json!({"role":"user","content":"q"}),
+            json!({"role":"assistant","content":[{"type":"thinking","thinking":"only thinking"}]}),
+            json!({"role":"assistant","content":[{"type":"text","text":"answer"}],"reasoning_content":"r"}),
+        ];
+        let removed = strip_all_thinking_from_history(&mut history);
+        assert!(removed >= 2, "thinking 块 + reasoning_content 都要清理: {removed}");
+        assert!(!history_has_thinking(&history));
+        assert_eq!(history.len(), 2, "清理后变空的 assistant 消息要移除");
+        assert_eq!(history[1]["content"][0]["text"], "answer");
+        assert!(history[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn thinking_replay_error_detection_and_endpoint_registry() {
+        let ep = "https://thinking-replay-test.invalid/v1";
+        assert!(endpoint_thinking_replay_allowed(ep));
+        mark_endpoint_no_thinking_replay(ep);
+        assert!(!endpoint_thinking_replay_allowed(&format!("{ep}/")));
+        assert!(thinking_replay_related_error(
+            "messages.3.content: thinking blocks require signature"
+        ));
+        assert!(thinking_replay_related_error(
+            "reasoning_content is not supported in message history"
+        ));
+        assert!(!thinking_replay_related_error(
+            "thinking is not supported for this model"
+        ));
+    }
+
+    #[test]
+    fn clean_core_prompt_matches_the_unified_12_primitive_surface() {
+        assert_eq!(
+            harness::UNIFIED_CORE_TOOL_NAMES,
+            [
+                "Read", "Write", "Edit", "ApplyPatch", "Glob", "Grep", "PowerShell",
+                "WebSearch", "WebFetch", "TodoWrite", "AskUserQuestion", "ToolGateway",
+            ]
+        );
+        let prompt = build_system_prompt(harness::ToolProfile::CleanCore, "", "", "");
+        assert!(prompt.contains(
+            "Top-level tools (12 primitives): Read, Write, Edit, ApplyPatch, Glob, Grep, \
+             PowerShell, WebSearch, WebFetch, TodoWrite, AskUserQuestion, ToolGateway."
+        ));
+        assert!(prompt.contains("ToolGateway(op=\"search\", query=\"...\")"));
+        for deferred in [
+            "Cmd", "DesktopUi", "ComputerUse", "Screenshot", "OcrImage", "Cron*",
+            "Terminal*", "Worktree*", "Pet*", "MCP",
+        ] {
+            assert!(prompt.contains(deferred), "ToolGateway 检索说明缺 {deferred}");
+        }
+        for batch_rule in ["400-800", "ApplyPatch", "Edit(edits[])", "PowerShell"] {
+            assert!(prompt.contains(batch_rule), "CleanCore 批处理纪律缺 {batch_rule}");
+        }
+        assert!(
+            !prompt.contains("Top-level tools: Read, Write, Edit, ApplyPatch, Grep, Glob, Cmd"),
+            "CleanCore 不得再保留旧的 9 工具清单"
+        );
     }
 
 }

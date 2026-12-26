@@ -177,6 +177,8 @@ pub(crate) struct Block {
     pub(crate) name: String,
     /// text / thinking 的累积内容
     pub(crate) text: String,
+    /// Anthropic interleaved-thinking signature (`signature_delta`), replayed in-turn.
+    pub(crate) signature: String,
     /// tool_use 的 input_json_delta 累积
     pub(crate) json: String,
     /// 端点直接在 content_block_start 里给全量 input 时用它

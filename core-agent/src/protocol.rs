@@ -175,13 +175,40 @@ fn tool_result_content(value: Option<&Value>) -> Value {
 fn push_openai_message(msg: &Value, out: &mut Vec<Value>) {
     let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
     match msg.get("content") {
-        Some(Value::String(s)) => out.push(json!({ "role": role, "content": s })),
+        Some(Value::String(s)) => {
+            let mut m = json!({ "role": role, "content": s });
+            if role == "assistant" {
+                if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str) {
+                    if !rc.is_empty() {
+                        m["reasoning_content"] = Value::String(rc.to_string());
+                    }
+                }
+            }
+            out.push(m);
+        }
         Some(Value::Array(blocks)) => {
             if role == "assistant" {
                 let mut texts: Vec<String> = Vec::new();
                 let mut tool_calls: Vec<Value> = Vec::new();
+                let mut reasoning: Vec<String> = Vec::new();
+                if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str) {
+                    if !rc.is_empty() {
+                        reasoning.push(rc.to_string());
+                    }
+                }
                 for b in blocks {
                     match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "thinking" | "redacted_thinking" => {
+                            if let Some(t) = b
+                                .get("thinking")
+                                .or_else(|| b.get("reasoning_content"))
+                                .and_then(Value::as_str)
+                            {
+                                if !t.is_empty() {
+                                    reasoning.push(t.to_string());
+                                }
+                            }
+                        }
                         "text" => texts.push(
                             b.get("text")
                                 .and_then(Value::as_str)
@@ -202,7 +229,6 @@ fn push_openai_message(msg: &Value, out: &mut Vec<Value>) {
                                 },
                             }));
                         }
-                        // thinking 等 OpenAI 不认的块直接丢（它本来也不进 history）。
                         _ => {}
                     }
                 }
@@ -213,6 +239,10 @@ fn push_openai_message(msg: &Value, out: &mut Vec<Value>) {
                     // —— 空串会让部分端点把这一轮当成「模型说了空话」。
                     "content": if text.is_empty() { Value::Null } else { Value::String(text) },
                 });
+                if !reasoning.is_empty() {
+                    // DeepSeek V3.2/V4 & OpenAI-compat: replay reasoning_content in-turn.
+                    m["reasoning_content"] = Value::String(reasoning.join("\n"));
+                }
                 if !tool_calls.is_empty() {
                     m["tool_calls"] = Value::Array(tool_calls);
                 }
@@ -815,6 +845,7 @@ mod tests {
         // assistant：thinking 丢弃，文本保留，tool_use → tool_calls（arguments 是字符串）
         assert_eq!(msgs[2]["role"], json!("assistant"));
         assert_eq!(msgs[2]["content"], json!("我读一下"));
+        assert_eq!(msgs[2]["reasoning_content"], json!("嗯……"));
         assert_eq!(msgs[2]["tool_calls"][0]["id"], json!("toolu_1"));
         assert_eq!(msgs[2]["tool_calls"][0]["type"], json!("function"));
         assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], json!("Read"));

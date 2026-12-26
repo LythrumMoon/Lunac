@@ -431,7 +431,8 @@ pub(crate) fn build_system_prompt(
         }
         // CleanCore：静态前缀必须 < 600 tokens。人格 / 环境 / 技能清单一律不进固定前缀
         // —— 它们是外部输入且会随会话变化，进来就保不住 token 预算与 Prompt Cache。
-        // 需要环境信息时模型用 Cmd / PowerShell 现查；工具说明按需走 ToolGateway。
+        // 顶层统一 12 原语（含 PowerShell / ToolGateway）；需要环境信息时用 PowerShell 现查，
+        // 下沉工具（Cmd / DesktopUi / ComputerUse / ...）一律经 ToolGateway(op="search") 发现。
         harness::ToolProfile::CleanCore => format!(
             "{CLEAN_CORE_SYSTEM_PROMPT}{}",
             prompt_layout::ENGINEERING_LAWS

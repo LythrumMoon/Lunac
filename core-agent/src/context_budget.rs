@@ -488,6 +488,8 @@ pub(crate) fn push_steering_message(history: &mut Vec<Value>, text: &str, raw_im
     let mut content: Vec<Value> = vec![json!({ "type": "text", "text": text })];
     content.extend(image_blocks);
     history.push(json!({ "role": "user", "content": content }));
+    // Batch V4-1：插入的新用户消息开启新一轮；清掉此前已完成轮次的 thinking。
+    strip_completed_turn_thinking(history);
 }
 
 

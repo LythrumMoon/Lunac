@@ -127,28 +127,18 @@ pub(crate) fn no_edit_strong_hint(rounds: usize) -> &'static str {
 //
 //   · `READ_ONLY_NUDGE_ROUNDS`(15)：正好第 15 轮发**一次**收敛提醒（讲清已确认
 //     的事实 + 具体的改动计划），不拦任何工具；
-//   · `READ_ONLY_HARD_GATE_ROUNDS`(25)：≥ 25 轮后**在执行前**直接拦掉
-//     `Read` / `Grep` / `Glob`（`Err(...)` 工具结果），只留写类 / 询问类工具 ——
-//     模型要么立刻落盘改动，要么如实把卡点交给用户。
+//   · 旧的 25 轮固定硬闸已由 `info_gain_guard`（零新信息连续 5 轮 + 40 轮安全上限）
+//     取代；`is_hard_gate_blocked_tool` 保留为该护栏的共享工具判据。
 //
 // 计数只看「连续没有成功写文件」的轮次：写成功 / 新用户提问都立即清零。
 /// 只读漂移「收敛提醒」的轮次（只发一次，**不拦工具**）。
 pub(crate) const READ_ONLY_NUDGE_ROUNDS: usize = 15;
-/// 只读漂移硬闸轮次：≥ 该值后 `Read` / `Grep` / `Glob` 在执行前被拦。
-pub(crate) const READ_ONLY_HARD_GATE_ROUNDS: usize = 25;
-/// 被硬闸拦下时回给模型的工具结果文案（逐字钉住，见 U1-A 单测）。
-pub(crate) const READ_ONLY_HARD_GATE_ERROR: &str = "[read-only-hard-gate] Blocked after 25 consecutive read-only rounds without any file edit. Stop reading/searching — either apply your edit now (Edit/ApplyPatch/Write) or report the exact blocker to the user.";
 /// 第 15 轮那一次收敛提醒（`{rounds}` 换成真实轮数）。
 pub(crate) const READ_ONLY_NUDGE_HINT: &str = "[收敛提醒] 已连续 {rounds} 轮只读探索且尚未修改任何文件。请先在可见回复里写明「已确认的事实」，然后给出具体的改动计划（要改哪个文件、改什么），并立刻用 Edit / ApplyPatch / Write 落盘第一处改动。";
 
-/// 硬闸只拦这三件「继续只读」的工具；写类 / shell / 询问类一律放行。
+/// 只拦这三件「继续只读」的工具；写类 / shell / 询问类一律放行。
 pub(crate) fn is_hard_gate_blocked_tool(name: &str) -> bool {
     matches!(name, "Read" | "Grep" | "Glob")
-}
-
-/// 硬闸判据：连续只读轮次达到 `READ_ONLY_HARD_GATE_ROUNDS` 才拦。
-pub(crate) fn read_only_hard_gate_blocks(read_only_rounds: usize, tool: &str) -> bool {
-    read_only_rounds >= READ_ONLY_HARD_GATE_ROUNDS && is_hard_gate_blocked_tool(tool)
 }
 
 /// 连续只读轮次推进：本轮**成功写过文件** ⇒ 立即清零；否则 +1（首次触发收敛提醒
@@ -708,35 +698,37 @@ pub(crate) fn completed_todo_transition(prev: &TodoPlanState, next: &TodoPlanSta
     None
 }
 
-// ── U1-A：两级只读漂移硬闸 ────────────────────────────────────────
+// ── 只读漂移软提醒（旧的 25 轮硬闸已由 info_gain_guard 取代）─────────
 #[cfg(test)]
 mod read_only_hard_gate_tests {
     use super::*;
 
-    /// 两条阀值必须逐字钉住（U1-A 契约）。
+    /// 第 15 轮阈值与共享工具判据保持不变。
     #[test]
-    fn hard_gate_thresholds_are_the_contracted_numbers() {
+    fn nudge_threshold_and_blocked_tool_set_are_stable() {
         assert_eq!(READ_ONLY_NUDGE_ROUNDS, 15);
-        assert_eq!(READ_ONLY_HARD_GATE_ROUNDS, 25);
+        for tool in ["Read", "Grep", "Glob"] {
+            assert!(is_hard_gate_blocked_tool(tool), "必须判为只读拦截工具：{tool}");
+        }
+        for tool in ["Edit", "Write", "ApplyPatch", "PowerShell", "Cmd", "TodoWrite", "AskUserQuestion"] {
+            assert!(!is_hard_gate_blocked_tool(tool), "不得判为只读拦截工具：{tool}");
+        }
     }
 
     /// `< 15` 轮：既不提醒，也不拦任何工具。
     #[test]
-    fn below_nudge_threshold_never_nudges_or_blocks() {
+    fn below_nudge_threshold_never_nudges() {
         let mut rounds = 0usize;
         for _ in 0..(READ_ONLY_NUDGE_ROUNDS - 1) {
             rounds = read_only_rounds_progress(rounds, false);
         }
         assert_eq!(rounds, READ_ONLY_NUDGE_ROUNDS - 1);
         assert!(!read_only_nudge_due(rounds, false), "< 15 轮不得提醒");
-        for tool in ["Read", "Grep", "Glob", "Edit", "Write", "ApplyPatch"] {
-            assert!(!read_only_hard_gate_blocks(rounds, tool), "< 15 轮不得拦 {tool}");
-        }
     }
 
-    /// 正好第 15 轮：收敛提醒触发一次，但不拦任何工具；之后不重复。
+    /// 正好第 15 轮：收敛提醒触发一次；之后不重复。
     #[test]
-    fn nudge_fires_once_at_15_and_blocks_nothing() {
+    fn nudge_fires_once_at_15() {
         let mut rounds = 0usize;
         for _ in 0..READ_ONLY_NUDGE_ROUNDS {
             rounds = read_only_rounds_progress(rounds, false);
@@ -744,10 +736,6 @@ mod read_only_hard_gate_tests {
         assert_eq!(rounds, READ_ONLY_NUDGE_ROUNDS);
         assert!(read_only_nudge_due(rounds, false), "第 15 轮必须提醒");
         assert!(!read_only_nudge_due(rounds, true), "提醒只发一次");
-        for tool in ["Read", "Grep", "Glob", "Edit", "Write", "ApplyPatch"] {
-            assert!(!read_only_hard_gate_blocks(rounds, tool), "第 15 轮不得拦 {tool}");
-        }
-        // 文案占位符必须被替换干净，且写明「事实 + 计划」。
         let text = READ_ONLY_NUDGE_HINT.replace("{rounds}", "15");
         assert!(text.contains("已连续 15 轮只读探索"), "{text}");
         assert!(text.contains("事实"), "{text}");
@@ -755,50 +743,20 @@ mod read_only_hard_gate_tests {
         assert!(!text.contains("{rounds}"), "占位符必须被替换干净");
     }
 
-    /// `>= 25` 轮：`Read`/`Grep`/`Glob` 被拦，写类 / shell / 询问类一律放行。
-    #[test]
-    fn hard_gate_blocks_only_read_search_tools_at_25() {
-        let mut rounds = 0usize;
-        for _ in 0..READ_ONLY_HARD_GATE_ROUNDS {
-            rounds = read_only_rounds_progress(rounds, false);
-        }
-        assert_eq!(rounds, READ_ONLY_HARD_GATE_ROUNDS);
-        for tool in ["Read", "Grep", "Glob"] {
-            assert!(read_only_hard_gate_blocks(rounds, tool), "第 25 轮必须拦 {tool}");
-        }
-        for tool in [
-            "Edit",
-            "Write",
-            "ApplyPatch",
-            "PowerShell",
-            "Cmd",
-            "TodoWrite",
-            "AskUserQuestion",
-        ] {
-            assert!(read_only_hard_gate_blocks(rounds, tool) == false, "不得拦 {tool}");
-            assert!(!is_hard_gate_blocked_tool(tool), "不得拦 {tool}");
-        }
-        assert!(READ_ONLY_HARD_GATE_ERROR.contains("[read-only-hard-gate]"));
-        assert!(READ_ONLY_HARD_GATE_ERROR.contains("25 consecutive read-only rounds"));
-    }
-
-    /// 写成功 ⇒ 连续只读计数立即清零，硬闸随之解除。
+    /// 写成功 ⇒ 连续只读计数立即清零。
     #[test]
     fn write_success_resets_the_read_only_counter_to_zero() {
         let mut rounds = 0usize;
         for _ in 0..30 {
             rounds = read_only_rounds_progress(rounds, false);
         }
-        assert!(read_only_hard_gate_blocks(rounds, "Read"));
+        assert_eq!(rounds, 30);
         assert_eq!(read_only_rounds_progress(rounds, true), 0);
-        assert!(!read_only_hard_gate_blocks(0, "Read"), "写后必须解除硬闸");
-        // 清零后重新从 0 数：第 15 轮才提醒、第 25 轮才拦。
         let mut rounds = 0usize;
         for _ in 0..(READ_ONLY_NUDGE_ROUNDS - 1) {
             rounds = read_only_rounds_progress(rounds, false);
         }
         assert!(!read_only_nudge_due(rounds, false));
-        assert!(!read_only_hard_gate_blocks(rounds, "Grep"));
     }
 }
 
