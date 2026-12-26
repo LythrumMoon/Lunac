@@ -92,6 +92,7 @@ import {
   type FilePickerListing,
 } from "./chat/FilePickerModal";
 import { SideChatController } from "./chat/SideChatDrawer";
+import { recordForkRelation } from "./chat/BranchMiniMap";
 import {
   buildSessionTree,
   normalizeModelTitle,
@@ -2820,6 +2821,7 @@ function ChatHost() {
       client
         .forkSession(sourceId, { turn })
         .then((result) => {
+          recordForkRelation(sourceId, result.sessionId);
           // The daemon persisted the fork; refresh the sidebar first so the new
           // row exists, then switch to it and restore its transcript.
           refreshHistory();

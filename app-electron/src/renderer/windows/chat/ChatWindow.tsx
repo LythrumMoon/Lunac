@@ -50,6 +50,7 @@ import { TaskStatusBar, type RunningCommandItem } from "./TaskStatusBar";
 import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
 import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter";
 import { WindowHeader } from "../../components/WindowHeader";
+import { ArenaComparePanel } from "./ArenaComparePanel";
 
 export const CHAT_SPLIT_MS = 200;
 
@@ -338,6 +339,7 @@ export function ChatWindow({
   coreSwitchNotice,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
+  const [arenaOpen, setArenaOpen] = useState(false);
   /** Batch 5 / UI-3：预览区占工作区的比例（拖拽分割线可调，持久化恢复）。 */
   const [splitRatio, setSplitRatio] = useState<number>(() => readPreviewSplitRatio());
   const [splitDragging, setSplitDragging] = useState(false);
@@ -741,7 +743,34 @@ export function ChatWindow({
           // custom title but do not print the default twice.
           title={title === "AI 助手" ? "" : title}
           leading={headerLeading}
-          actions={null}
+          actions={
+            (inputProps?.models?.length ?? 0) > 0 ? (
+              <button
+                type="button"
+                className="lunac-arena-toggle-btn"
+                data-active={arenaOpen ? "true" : "false"}
+                aria-pressed={arenaOpen}
+                title="双模型同题对照（Arena Split Mode）"
+                onClick={() => setArenaOpen((current) => !current)}
+              >
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="4" width="7" height="16" rx="1.5" />
+                  <rect x="14" y="4" width="7" height="16" rx="1.5" />
+                </svg>
+                <span>对照</span>
+              </button>
+            ) : null
+          }
           pinned={pinActive}
           onTogglePin={togglePin}
           onMinimize={onMinimize}
@@ -887,6 +916,28 @@ export function ChatWindow({
                   onQuoteSelection={addQuote}
                   onSideChatSelection={onSideChatQuote ? quoteToSideChat : undefined}
                 />
+                {arenaOpen ? (
+                  <div className="lunac-arena-overlay" data-testid="arena-overlay">
+                    <ArenaComparePanel
+                      models={(inputProps?.models ?? []).map((m) => ({
+                        id: m.id,
+                        name: m.label,
+                        model: m.model ?? m.id,
+                        provider: m.provider,
+                      }))}
+                      defaultModelAId={inputProps?.activeModelId}
+                      initialPrompt={value}
+                      onAdopt={(payload) => {
+                        inputProps?.onSelectModel?.(payload.modelId);
+                        setArenaOpen(false);
+                        onChange(
+                          `[已采纳 ${payload.modelLabel} 的对照回答，继续深入]\n原问题：${payload.prompt}\n\n请基于以上方案继续：`,
+                        );
+                      }}
+                      onClose={() => setArenaOpen(false)}
+                    />
+                  </div>
+                ) : null}
                 {empty ? (
                   <div className="lunac-chat-window__welcome" data-testid="chat-welcome">
                     <div className="lunac-chat-window__welcome-title">今天想让我做点什么？</div>

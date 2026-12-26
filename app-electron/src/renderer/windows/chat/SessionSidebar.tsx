@@ -20,6 +20,7 @@ import {
   type SessionActivity,
   type SessionStatus,
 } from "../../stores/chatStore";
+import { BranchMiniMap } from "./BranchMiniMap";
 
 const RAIL_WIDTH = 250;
 
@@ -622,6 +623,17 @@ export function SessionSidebar({
             return <div className="lunac-session-rail__empty">没有匹配的会话</div>;
           }
           return (
+          <>
+          <BranchMiniMap
+            sessions={sessions.map((item) => ({
+              id: item.id,
+              title:
+                clipSessionTitle(stripAttachmentNoise(item.title) || item.title || "未命名对话") ||
+                "未命名对话",
+            }))}
+            activeSessionId={activeSessionId}
+            onSelectSession={onSelectSession}
+          />
           <div className="lunac-session-rail__groups">
             {groupSessions(visibleSessions, runningSessionIds).map((group) => {
               const expanded = collapsedGroups[group.key] !== true;
@@ -771,6 +783,7 @@ export function SessionSidebar({
               );
             })}
           </div>
+          </>
           );
         })()}
       </div>
