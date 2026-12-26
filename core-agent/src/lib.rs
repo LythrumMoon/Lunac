@@ -304,6 +304,8 @@ mod shell_output;
 mod thinking_config;
 // Split Batch 13：截断 tool_use 恢复 + 订阅网关附加请求头（自本文件机械搬出，零行为变更）。
 mod stream_recovery;
+// U2-A：视觉模型槽位（`LUNAC_VISION_*`）——带图的轮次才切到视觉模型。
+mod vision_route;
 
 // Keep every call site in this file unqualified (`Compact`, `compact_history`, ...).
 use compaction::*;
@@ -325,6 +327,8 @@ use context_budget::*;
 use thinking_config::*;
 // 同上：截断 tool_use 恢复 / 附加请求头一族（`resolve_extra_headers` / `model_post` / `StreamVerdict` / ...）不加前缀。
 use stream_recovery::*;
+// 同上：视觉槽位一族（`vision_turn_cfg` / `messages_contain_image` / ...）不加前缀。
+use vision_route::*;
 // Same: stdout emit / single-shot output policy family (`emit` / `output_mode` / `set_approval_policy` / ...), unprefixed.
 use stdout_emit::*;
 // Same: background runners + turn-level cancel flag family (`hand_off_to_background` / `turn_cancelled` / ...), unprefixed.
@@ -3589,6 +3593,11 @@ fn run_query(
         // 「初始值从未被读取」的 dead-assignment 警告。
         let local_est: std::cell::Cell<u64> = std::cell::Cell::new(0);
 
+        // U2-A：本轮带图且配了视觉槽位 ⇒ 整套请求（端点 / 模型 / 凭据）切到视觉槽位；
+        // 纯文本轮次照旧走主 `cfg`。整个回合只解析一次（重试环内复用同一份）。
+        let vision_cfg = vision_turn_cfg(cfg, history.as_slice());
+        let turn_cfg: &Cfg = vision_cfg.as_ref().unwrap_or(cfg);
+
         // 发送（思考形态可降级重试 / 瞬时失败退避重试）：只有「与 thinking 相关的
         // 400」才沿降级链前进一次，并把可用形态写回 cfg 缓存，后续轮次不再试错。
         // CMD-038：这个循环现在可能**被取消**（退避 sleep 切片），所以它返回
@@ -3603,8 +3612,8 @@ fn run_query(
                 .map(Vec::as_slice)
                 .unwrap_or(history.as_slice());
             let mut body = json!({
-                "model": cfg.model,
-                "max_tokens": request_max_tokens(&cfg.model, &cfg.endpoint, plan),
+                "model": turn_cfg.model,
+                "max_tokens": request_max_tokens(&turn_cfg.model, &turn_cfg.endpoint, plan),
                 "stream": true,
                 "system": system_value(system_prompt, cache_markers),
                 "messages": request_messages,
@@ -3720,7 +3729,7 @@ fn run_query(
             // Plan A · P1-A：OpenAI 兼容端点必须发 OpenAI 请求体；Anthropic 路径
             // **原样**发 `body`（`wire_body` 就是 `&body`），逐字节不变。
             let openai_body: Option<Value> =
-                if cfg.protocol == protocol::ApiProtocol::OpenAiChat {
+                if turn_cfg.protocol == protocol::ApiProtocol::OpenAiChat {
                     Some(protocol::anthropic_body_to_openai(&body))
                 } else {
                     None
@@ -3728,8 +3737,8 @@ fn run_query(
             let wire_body: &Value = openai_body.as_ref().unwrap_or(&body);
 
             let sent = send_with_header_timeout(
-                model_post(cfg)
-                    .header("authorization", format!("Bearer {}", cfg.token))
+                model_post(turn_cfg)
+                    .header("authorization", format!("Bearer {}", turn_cfg.token))
                     .header("anthropic-version", "2023-06-01")
                     .header("content-type", "application/json")
                     .header("accept", "text/event-stream")
@@ -4025,7 +4034,7 @@ fn run_query(
         {
             // Plan A · P1-A：把协议判定拍成一个 bool 再 move 进线程 —— `Cfg` 含 `Cell`
             // 不是 `Sync`，`&Cfg` 进不了这条线程；而这个 bool 就是线程需要的全部信息。
-            let openai_stream = cfg.protocol == protocol::ApiProtocol::OpenAiChat;
+            let openai_stream = turn_cfg.protocol == protocol::ApiProtocol::OpenAiChat;
             let mut reader = BufReader::new(resp);
             thread::spawn(move || {
                 let mut buf: Vec<u8> = Vec::new();

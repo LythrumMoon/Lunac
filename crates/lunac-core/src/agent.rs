@@ -35,7 +35,8 @@ const MAX_QUEUED_EVENTS: usize = 4000;
 /// CMD-078：`ai.json` 升级成多模型存储，但**顶层 `provider` / `url` / `key` /
 /// `model` / `thinkingEffort` 永远保留**（老宿主、老配置文件、外部工具都还在读
 /// 那几个键）。`savedModels` 缺失时由顶层字段合成一条，读路径 100% 兼容。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AiModelProfile {
     pub id: String,
     pub name: String,
@@ -50,7 +51,8 @@ pub struct AiModelProfile {
 }
 
 /// AI 配置（`<exe 根>/config/ai.json`，与 v1 `storage::AiConfig` 字段同名）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AiConfig {
     pub provider: String,
     pub url: String,
@@ -65,6 +67,10 @@ pub struct AiConfig {
     pub saved_models: Vec<AiModelProfile>,
     /// 当前选中的模型 id（空 = 用第一条）。
     pub active_model_id: String,
+    /// U2-A：可选「视觉槽位」模型 id（`visionModelId`）。空 / 缺失 = 不注入
+    /// `LUNAC_VISION_*`，看图请求仍走主模型（老行为逐字节不变）。
+    #[serde(default, rename = "visionModelId", skip_serializing_if = "Option::is_none")]
+    pub vision_model_id: Option<String>,
 }
 
 /// M10 分级路由落盘文件名（`<root>/config/ai/routing.json`）。
@@ -254,6 +260,26 @@ impl AiConfig {
             return explicit;
         }
         Self::infer_model_context_window(&self.model)
+    }
+
+    /// U2-A：`visionModelId` 指向的视觉槽位模型（先按 `id` 命中，再按 `model` 名）。
+    ///
+    /// 未配置 / 指向已删除的模型 / 模型缺凭据 ⇒ `None`（调用方据此**不注入**
+    /// `LUNAC_VISION_*`，看图请求回落到主模型，不产生半个坏槽位）。
+    pub fn resolve_vision_model(&self) -> Option<&AiModelProfile> {
+        let wanted = self.vision_model_id.as_deref()?.trim();
+        if wanted.is_empty() {
+            return None;
+        }
+        let hit = self
+            .saved_models
+            .iter()
+            .find(|m| m.id == wanted)
+            .or_else(|| self.saved_models.iter().find(|m| m.model == wanted))?;
+        if hit.key.trim().is_empty() || hit.model.trim().is_empty() {
+            return None;
+        }
+        Some(hit)
     }
 
     /// 当前选中的模型（`activeModelId` 命中优先，否则第一条）。
@@ -656,6 +682,8 @@ pub fn load_config(root: &Path) -> Result<(AiConfig, PathBuf), String> {
             thinking_effort: effort_field(&value),
             saved_models: parse_saved_models(&value),
             active_model_id: read("activeModelId"),
+            vision_model_id: Some(read("visionModelId"))
+                .filter(|id| !id.is_empty()),
         };
         if config.model.is_empty() {
             config.model = "deepseek-flash".to_string();
@@ -1057,6 +1085,7 @@ pub fn models_snapshot(root: &Path) -> serde_json::Value {
             .unwrap_or_default()
             .to_string()
     };
+    let vision_id = text_field(&raw, "visionModelId");
     serde_json::json!({
         "savedModels": models,
         "activeModelId": active,
@@ -1064,6 +1093,8 @@ pub fn models_snapshot(root: &Path) -> serde_json::Value {
         "provider": text_field(&raw, "provider"),
         "model": text_field(&raw, "model"),
         "url": text_field(&raw, "url"),
+        // U2-A：视觉槽位。没配时是空串（前端看到的仍是可判空的形状）。
+        "visionModelId": vision_id,
     })
 }
 
@@ -1194,6 +1225,32 @@ pub fn apply_models_patch(root: &Path, patch: &serde_json::Value) -> Result<(), 
     let effort = effort_field(&active);
     if !effort.is_empty() {
         update.insert("thinkingEffort".to_string(), serde_json::json!(effort));
+    }
+    // U2-A：`visionModelId` 三种写法 —— 字符串 ⇒ 保存；空串 / null ⇒ 清掉（= 不配
+    // 视觉槽位）；不传 ⇒ 保留盘上旧值（只改模型列表时不会被抹掉）。
+    let clear_vision = match object.get("visionModelId") {
+        None => false,
+        Some(raw) => {
+            let wanted = raw
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match wanted {
+                Some(id) => {
+                    update.insert("visionModelId".to_string(), serde_json::json!(id));
+                    false
+                }
+                None => true,
+            }
+        }
+    };
+    if clear_vision {
+        // 合并写不能删键：先把旧值从盘上抹掉，再叠本次修改。
+        let mut base = config_value(root);
+        if let Some(map) = base.as_object_mut() {
+            map.remove("visionModelId");
+        }
+        save_config(root, &base)?;
     }
     save_config(root, &serde_json::Value::Object(update))
 }
@@ -1446,6 +1503,29 @@ fn sandbox_strict_env(raw: Option<&str>) -> Option<(&'static str, String)> {
     }
 }
 
+/// U2-A：视觉槽位环境变量（`LUNAC_VISION_*`）。
+///
+/// `visionModelId` 未配 / 指向的模型已删 / 缺凭据 ⇒ `None` —— 此时**一个变量也不注入**，
+/// core-agent 的看图请求照旧走主模型（与改造前逐字节一致）。
+fn vision_slot_env(config: &AiConfig) -> Option<Vec<(&'static str, String)>> {
+    let slot = config.resolve_vision_model()?;
+    // 槽位自己有 url 就用它，否则回落主模型的 agent 端点（同供应商时省一次填写）。
+    let base_url = if slot.url.trim().is_empty() {
+        agent_endpoint(&config.url, &config.agent_url)
+    } else {
+        agent_endpoint(&slot.url, "")
+    };
+    if base_url.trim().is_empty() {
+        return None;
+    }
+    Some(vec![
+        ("LUNAC_VISION_BASE_URL", base_url),
+        ("LUNAC_VISION_MODEL", slot.model.trim().to_string()),
+        ("LUNAC_VISION_TOKEN", slot.key.clone()),
+        ("LUNAC_VISION_PROVIDER", slot.provider.to_lowercase()),
+    ])
+}
+
 /// 桌宠**当前模型目录**（CMD-035）：从 `<exe 根>\ModuleData\pet\lunac.pet.v1.json` 读
 /// `model`，取它的父目录。没有模型 / 文件缺失 / 坏 JSON ⇒ `None`（不设闸）。
 ///
@@ -1586,6 +1666,10 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     // 模型 / 思考力度 / 人格 / 审批方式：统一由 `settings_env` 注入，保证面板上的
     // 每项设置都有同一条进入 agent 的路径。
     env.extend(settings_env(root, &config, &prefs));
+    // U2-A：视觉槽位。没配 `visionModelId` 时不注入任何 `LUNAC_VISION_*` 变量。
+    if let Some(vision) = vision_slot_env(&config) {
+        env.extend(vision);
+    }
     // E8.5：严格内核沙箱是**用户显式选择**。宿主进程里设了 `LUNAC_SANDBOX_STRICT=1`
     // 就原样透传；不设 = core-agent 默认顺滑用户态 Job 限额（无内核隔离，如实上报）。
     if let Some((key, value)) =
@@ -2876,6 +2960,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// U2-A：`visionModelId` 落盘往返 + `resolve_vision_model()` 查找。
+    #[test]
+    fn vision_model_round_trip_and_resolution() {
+        let dir = temp_dir("vision_model");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let path = dir.join("config").join("ai.json");
+
+        // 老配置：没有 `visionModelId` ⇒ 反序列化干净（None）+ 不注入视觉槽位。
+        let legacy: AiConfig = serde_json::from_str(
+            r#"{"provider":"deepseek","url":"https://a.test/v1","key":"sk-a","model":"deepseek-chat"}"#,
+        )
+        .expect("config without visionModelId must deserialize");
+        assert!(legacy.vision_model_id.is_none());
+        assert!(legacy.resolve_vision_model().is_none());
+
+        // 没配 `visionModelId` 的盘上配置：`vision_model_id` = None，查找返回 None。
+        std::fs::write(
+            &path,
+            r#"{"provider":"deepseek","url":"https://a.test/v1","key":"sk-a","model":"deepseek-chat","savedModels":[{"id":"m1","provider":"deepseek","url":"https://a.test/v1","key":"sk-a","model":"deepseek-chat"}],"activeModelId":"m1"}"#,
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("legacy config must load");
+        assert!(config.vision_model_id.is_none());
+        assert!(config.resolve_vision_model().is_none());
+
+        // 配了 `visionModelId`：按 id 命中视觉模型。
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "provider": "deepseek",
+                "url": "https://a.test/v1",
+                "key": "sk-a",
+                "model": "deepseek-chat",
+                "activeModelId": "m1",
+                "visionModelId": "m2",
+                "savedModels": [
+                    { "id": "m1", "provider": "deepseek", "url": "https://a.test/v1", "key": "sk-a", "model": "deepseek-chat" },
+                    { "id": "m2", "provider": "openai", "url": "https://b.test/v1", "key": "sk-b", "model": "gpt-5-vision", "vision": true }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("vision config must load");
+        assert_eq!(config.vision_model_id.as_deref(), Some("m2"));
+        let vision = config.resolve_vision_model().expect("vision slot resolves");
+        assert_eq!(vision.id, "m2");
+        assert_eq!(vision.model, "gpt-5-vision");
+        assert_eq!(vision.key, "sk-b");
+
+        // 序列化往返：带上 `visionModelId`，没配时不输出该键。
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains("\"visionModelId\":\"m2\""));
+        let round: AiConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(round.vision_model_id.as_deref(), Some("m2"));
+        let bare = serde_json::to_string(&legacy).unwrap();
+        assert!(!bare.contains("visionModelId"));
+
+        // 按 `model` 名也能命中；指向已删除的模型 ⇒ None（不注入半个坏槽位）。
+        let mut by_name = config.clone();
+        by_name.vision_model_id = Some("gpt-5-vision".to_string());
+        assert_eq!(by_name.resolve_vision_model().map(|m| m.id.as_str()), Some("m2"));
+        let mut gone = config.clone();
+        gone.vision_model_id = Some("deleted".to_string());
+        assert!(gone.resolve_vision_model().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// CMD-078：思考力度优先取模型配置，缺省从旧 `thinking` 开关推出来。
     #[test]
     fn thinking_effort_falls_back_to_legacy_thinking_switch() {
@@ -3354,6 +3506,48 @@ mod tests {
         env.iter()
             .find(|(name, _)| *name == key)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// U2-A：`visionModelId` 命中时注入四个 `LUNAC_VISION_*`；没配则一个都不注入。
+    #[test]
+    fn vision_env_is_injected_only_when_configured() {
+        let mut config = AiConfig::default();
+        config.provider = "deepseek".to_string();
+        config.url = "https://a.test/v1".to_string();
+        config.key = "sk-main".to_string();
+        config.model = "deepseek-chat".to_string();
+        config.saved_models = vec![
+            AiModelProfile {
+                id: "m1".to_string(),
+                provider: "deepseek".to_string(),
+                url: "https://a.test/v1".to_string(),
+                key: "sk-main".to_string(),
+                model: "deepseek-chat".to_string(),
+                ..Default::default()
+            },
+            AiModelProfile {
+                id: "v1".to_string(),
+                provider: "OpenAI".to_string(),
+                url: "https://b.test/v1".to_string(),
+                key: "sk-vision".to_string(),
+                model: "gpt-5-vision".to_string(),
+                vision: true,
+                ..Default::default()
+            },
+        ];
+
+        assert!(vision_slot_env(&config).is_none(), "未配 visionModelId 不得注入");
+
+        config.vision_model_id = Some("v1".to_string());
+        let env = vision_slot_env(&config).expect("配了 visionModelId 必须注入");
+        assert_eq!(env_of(&env, "LUNAC_VISION_BASE_URL"), Some("https://b.test/anthropic"));
+        assert_eq!(env_of(&env, "LUNAC_VISION_MODEL"), Some("gpt-5-vision"));
+        assert_eq!(env_of(&env, "LUNAC_VISION_TOKEN"), Some("sk-vision"));
+        assert_eq!(env_of(&env, "LUNAC_VISION_PROVIDER"), Some("openai"));
+
+        // 槽位缺 key ⇒ 不注入（否则会往错端点发 401）。
+        config.saved_models[1].key.clear();
+        assert!(vision_slot_env(&config).is_none());
     }
 
     /// Batch 2C：槽位启动覆盖的记住 / 读取 / 全空即清除。
