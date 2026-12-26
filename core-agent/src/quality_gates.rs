@@ -768,6 +768,17 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
         });
     }
 
+    // (g) 收尾审计：仓库根目录新冒出的游离临时脚本 / 日志（`tmp_*.ps1` / `_*.py` / `*.log`）。
+    //     脚本改源码会绕过编辑台账 ⇒ 回合双快照抓不到改动，回滚 / 分支直接失效。
+    //     非阻塞（category 不在 BLOCKING_CATEGORIES），但必须在交差前提醒清理。
+    for stray in crate::scratch_audit::scan_root_stray_files(cwd) {
+        warnings.push(ClosureWarning {
+            category: "stray-temp-script",
+            file: stray.file,
+            message: stray.message,
+        });
+    }
+
     // (f) G1-1 route-consumer-closure（阻塞）：改了路由文件里声明的 `/api/...`，
     //     前端 / 主进程 / host.html 里必须至少有一处真实消费者，否则就是孤儿路由。
     //     只在 `app-electron/src` 存在时跑（独立 crate 的单测环境没有前端树，不误报）。
@@ -1261,6 +1272,43 @@ mod tests {
         }
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    // ── Batch 2：收尾审计门禁（根目录游离临时脚本/日志）──
+
+    #[test]
+    fn stray_root_scripts_are_reported_as_warnings() {
+        let dir = tmp_dir("stray_scripts");
+        write(&dir, "package.json", "{}");
+        write(&dir, "tmp_fix.ps1", "Write-Output 'hi'\n");
+        write(&dir, "patch.py", "print(1)\n");
+        write(&dir, ".scratch/gen.py", "print(2)\n");
+        let w = audit_cross_layer_closure(&[], &dir);
+        let hit: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "stray-temp-script")
+            .collect();
+        let files: Vec<&str> = hit.iter().map(|h| h.file.as_str()).collect();
+        assert_eq!(files, vec!["patch.py", "tmp_fix.ps1"], "根目录游离脚本必须告警: {w:?}");
+        assert!(
+            hit.iter().all(|h| h.message.contains("请删除后再交差")),
+            "告警文案必须明确要求清理: {hit:?}"
+        );
+        assert!(!has_blocking_warning(&w), "stray-temp-script 为告警级，不阻塞收口");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_root_has_no_stray_script_warning() {
+        let dir = tmp_dir("stray_clean");
+        write(&dir, "package.json", "{}");
+        write(&dir, "README.md", "# ok\n");
+        let w = audit_cross_layer_closure(&[], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "stray-temp-script"),
+            "干净的仓库根不该报: {w:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── Batch B：临时目录过滤只认项目内相对路径 ──

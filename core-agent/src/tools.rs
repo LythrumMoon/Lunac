@@ -3692,6 +3692,105 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Batch 2：`Edit` 批量 `edits[]` —— 全部预检通过后一次落盘；任一项未命中整批失败且
+    /// **零落盘**（文件字节与 mtime 都不变）。
+    #[test]
+    fn edit_batch_array_applies_atomically_and_rolls_back_on_miss() {
+        let dir = std::env::temp_dir().join(format!("lunac-edit-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        let original = "fn a() { one(); }\nfn b() { two(); }\nfn c() { three(); }\n";
+        fs::write(&file, original).unwrap();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+
+        // ① 三项都命中 ⇒ 一次写盘，三处全改。
+        let receipt = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "edits": [
+                    { "old_string": "one();", "new_string": "one_v2();" },
+                    { "old_string": "two();", "new_string": "two_v2();" },
+                    { "old_string": "three();", "new_string": "three_v2();" }
+                ],
+            }),
+        )
+        .expect("三项都命中应批量成功");
+        assert!(receipt.contains("3 occurrence(s) across 3 edit(s)"), "{receipt}");
+        let after_ok = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            after_ok,
+            "fn a() { one_v2(); }\nfn b() { two_v2(); }\nfn c() { three_v2(); }\n"
+        );
+
+        // ② 第 2 项未命中 ⇒ 整批失败，第 1 项的修改也不得落盘。
+        let why = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "edits": [
+                    { "old_string": "one_v2();", "new_string": "one_v3();" },
+                    { "old_string": "MISSING_HERE();", "new_string": "x();" }
+                ],
+            }),
+        )
+        .expect_err("有一项未命中整批必须失败");
+        assert!(why.contains("edits[1]"), "错误要指到具体下标：{why}");
+        assert!(why.contains("no file was written"), "要说明零落盘：{why}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            after_ok,
+            "批量失败后文件必须保持原样（零落盘）"
+        );
+
+        // ③ 歧义项（命中 2 次且没开 replace_all）同样整批失败。
+        fs::write(&file, "dup();\ndup();\n").unwrap();
+        let why = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "edits": [
+                    { "old_string": "dup();", "new_string": "one();" }
+                ],
+            }),
+        )
+        .expect_err("多处命中且未开 replace_all 必须报歧义");
+        assert!(why.contains("2 times"), "{why}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "dup();\ndup();\n");
+
+        // ④ `replace_all` 在批量项里照常生效。
+        let receipt = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "edits": [
+                    { "old_string": "dup();", "new_string": "one();", "replace_all": true }
+                ],
+            }),
+        )
+        .expect("replace_all=true 应替换每一处");
+        assert!(receipt.contains("2 occurrence(s)"), "{receipt}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one();\none();\n");
+
+        // ⑤ `edits[]` 与单点 old_string/new_string 不能混用（schema 明确禁止）。
+        let why = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "old_string": "one();",
+                "new_string": "two();",
+                "edits": [{ "old_string": "one();", "new_string": "three();" }],
+            }),
+        )
+        .expect_err("混用两种形态必须报错");
+        assert!(why.contains("cannot be combined"), "{why}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one();\none();\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ── M9：FileReadLedger 文件乐观锁 ─────────────────────────────
 
     fn ledger_dir(tag: &str) -> PathBuf {

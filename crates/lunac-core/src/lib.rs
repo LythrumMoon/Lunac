@@ -24,6 +24,8 @@ pub mod auto_start;
 pub mod capability_pack;
 pub mod change_review;
 pub mod chat_history;
+// Batch 2：删会话时对 `turn-journal` 行的级联清理（单开模块，避免 chat_history 过 1500 行）。
+pub mod chat_cascade;
 pub mod chat_settings;
 mod child_job;
 pub mod clipboard;

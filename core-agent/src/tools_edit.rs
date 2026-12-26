@@ -231,6 +231,103 @@ pub(crate) fn nearest_line_hint(text: &str, old: &str) -> Option<(usize, String)
     None
 }
 
+/// 批量 `edits[]` 里的一项。
+struct BatchEdit {
+    old_string: String,
+    new_string: String,
+    replace_all: bool,
+}
+
+/// 解析 `edits` 数组：缺失 / 空 ⇒ `None`（走原来的单点 `old_string` 路径）。
+fn parse_batch_edits(input: &Value) -> Result<Option<Vec<BatchEdit>>, String> {
+    let Some(raw) = input.get("edits") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    if input.get("old_string").is_some() || input.get("new_string").is_some() {
+        return Err(
+            "edits[] cannot be combined with old_string/new_string; pass exactly one form".into(),
+        );
+    }
+    let Some(items) = raw.as_array() else {
+        return Err("edits must be an array of { old_string, new_string, replace_all? }".into());
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let mut edits = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let old = item
+            .get("old_string")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("edits[{index}].old_string is required"))?;
+        if old.is_empty() {
+            return Err(format!("edits[{index}].old_string must not be empty"));
+        }
+        let new = item
+            .get("new_string")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("edits[{index}].new_string is required"))?;
+        let replace_all = item
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        edits.push(BatchEdit {
+            old_string: old.to_string(),
+            new_string: new.to_string(),
+            replace_all,
+        });
+    }
+    Ok(Some(edits))
+}
+
+/// 在内存里顺序应用一整批编辑；任意一项未命中 / 不唯一则**整批失败**（调用方零落盘）。
+///
+/// CRLF 兼容与单点 `Edit` 同一口径：命中 0 次时用 CRLF 形态重试一次，`new` 一并换 CRLF。
+fn apply_batch_edits(path: &Path, text: &str, edits: &[BatchEdit]) -> Result<(String, usize), String> {
+    let mut current = text.to_string();
+    let mut applied = 0usize;
+    for (index, edit) in edits.iter().enumerate() {
+        let mut old = edit.old_string.clone();
+        let mut new = edit.new_string.clone();
+        let mut count = current.matches(&old).count();
+        if count == 0 && !old.contains("\r\n") && old.contains('\n') && current.contains("\r\n") {
+            let old_crlf = old.replace('\n', "\r\n");
+            let crlf_count = current.matches(&old_crlf).count();
+            if crlf_count > 0 {
+                new = new.replace('\n', "\r\n");
+                old = old_crlf;
+                count = crlf_count;
+            }
+        }
+        if count == 0 {
+            let hint = nearest_line_hint(&current, &old)
+                .map(|(line, snippet)| format!("; closest line {line}: {snippet}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "edits[{index}]: old_string not found in {}{hint} (no file was written)",
+                path.display()
+            ));
+        }
+        if count > 1 && !edit.replace_all {
+            return Err(format!(
+                "edits[{index}]: old_string appears {count} times in {} — add more context or set \
+                 replace_all=true (no file was written)",
+                path.display()
+            ));
+        }
+        current = if edit.replace_all {
+            current.replace(&old, &new)
+        } else {
+            current.replacen(&old, &new, 1)
+        };
+        applied += count;
+    }
+    Ok((current, applied))
+}
+
 pub(crate) fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     if let Some(why) = write_blocked(ctx, "Edit") {
         return Err(why);
@@ -241,6 +338,21 @@ pub(crate) fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
     // M9：磁盘 sha 与本会话最后一次 Read 不一致 ⇒ 拒绝，绝不覆盖外部修改。
     guard_stale_write(ctx, &path)?;
+
+    // 批量形态：`edits[]` 一次性多点修改（先在内存里全量预检，全部通过才写盘）。
+    if let Some(edits) = parse_batch_edits(input)? {
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (updated, applied) = apply_batch_edits(&path, &text, &edits)?;
+        let updated = normalize_write_content(&path, &updated)?;
+        write_atomic(&path, updated.as_bytes())?;
+        invalidate_read_cache(ctx, &path);
+        refresh_read_ledger(ctx, &path);
+        return Ok(format!(
+            "Edited {}: {applied} occurrence(s) across {} edit(s)",
+            path.display(),
+            edits.len()
+        ));
+    }
 
     let old = str_arg(input, "old_string")?;
     if old.is_empty() {

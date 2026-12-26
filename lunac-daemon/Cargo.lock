@@ -1835,6 +1835,7 @@ dependencies = [
  "tokio-native-tls",
  "tract-onnx",
  "tuning-engine",
+ "turn-journal",
  "url",
  "webpki-roots 0.26.11",
  "webview2-com",

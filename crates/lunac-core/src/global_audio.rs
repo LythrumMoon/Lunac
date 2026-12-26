@@ -2869,9 +2869,11 @@ mod tests {
         );
 
         // 逐层匹配必须**只匹配**，不能提前兜底（兜底永远是最后一层）。
+        // 这段只测「精确 / 模糊」两层，用不到 `is_default`（下一段测试才用）。
         struct Fake {
             id: &'static str,
             name: &'static str,
+            #[allow(dead_code)]
             is_default: bool,
         }
         let entries = [

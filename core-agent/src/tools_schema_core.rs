@@ -38,18 +38,36 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
         json!({
             "name": "Edit",
             "description": "Replace an exact string in a file. Fails when old_string is missing \
-                or appears more than once (set replace_all to replace every occurrence). When \
-                making 2+ edits to the same file, prefer a single ApplyPatch call over repeated \
-                Edit calls — it validates every hunk before writing.",
+                or appears more than once (set replace_all to replace every occurrence). Pass \
+                `edits` (array of { old_string, new_string, replace_all? }) to apply several \
+                localized changes to the SAME file in ONE call: every entry is validated in \
+                memory first, and if any one misses or is ambiguous the whole batch fails with \
+                ZERO writes to disk. Prefer this over shelling out to a PowerShell/Python script \
+                — script writes are invisible to the edit ledger and break per-turn rollback. \
+                For 2+ edits use one Edit(edits[]) or one ApplyPatch call instead of repeated \
+                single-point Edit calls.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string" },
                     "old_string": { "type": "string" },
                     "new_string": { "type": "string" },
-                    "replace_all": { "type": "boolean", "description": "Replace every occurrence" }
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence" },
+                    "edits": {
+                        "type": "array",
+                        "description": "Batch form: several exact-string replacements applied in order in one atomic write. Cannot be combined with old_string/new_string.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
+                    }
                 },
-                "required": ["file_path", "old_string", "new_string"]
+                "required": ["file_path"]
             }
         }),
         json!({

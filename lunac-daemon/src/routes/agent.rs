@@ -1027,22 +1027,37 @@ fn session_rewind(root: &Path, id: &str, target: &str, body: &[u8]) -> Response 
         );
     };
     let dry_run = value_bool(&value, &["dryRun", "dry_run", "dryrun"]).unwrap_or(false);
+    // Batch 2 · 需求 2：缺文件快照时不再一律 404。
+    //   · `files_only` 必须有快照（没有文件基线就真的没东西可还原）⇒ 仍报 404；
+    //   · `chat_only` / `both` 允许回落到 `chat_history`（纯问答轮次、老会话本来就没有
+    //     文件快照），`chat_only` 更是连文件清单都不需要。
     let snapshot = match agent_checkpoint::latest_turn_snapshot(root, id, turn) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Response::error("404 Not Found", error),
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => {
+            if mode == RewindMode::FilesOnly {
+                return Response::error("404 Not Found", error);
+            }
+            None
+        }
     };
-    let diffs = agent_checkpoint::preview_snapshot(&snapshot);
+    let diffs = snapshot
+        .as_ref()
+        .map(agent_checkpoint::preview_snapshot)
+        .unwrap_or_default();
     let changed_files = diffs.iter().filter(|diff| diff.changed).count();
     let current = parse_chat_session(root, id);
     let current_messages = current.as_ref().map(message_count).unwrap_or(0);
-    let target_messages = snapshot
-        .chat
-        .as_ref()
-        .map(message_count)
-        .unwrap_or(current_messages);
+    let (current_turns, target_turns, history_removed) =
+        chat_history::preview_turn_rewind(root, id, turn).unwrap_or((0, turn, 0));
+    let target_messages = match snapshot.as_ref().and_then(|snapshot| snapshot.chat.as_ref()) {
+        Some(chat) => message_count(chat),
+        None => current_messages.saturating_sub(history_removed),
+    };
     let messages_removed = current_messages.saturating_sub(target_messages);
-    let (current_turns, target_turns, _) =
-        chat_history::preview_turn_rewind(root, id, turn).unwrap_or((0, turn, messages_removed));
+    let checkpoint_files = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.files.len())
+        .unwrap_or(0);
 
     let preview = json!({
         "turn": turn,
@@ -1063,7 +1078,7 @@ fn session_rewind(root: &Path, id: &str, target: &str, body: &[u8]) -> Response 
             "targetMessages": target_messages,
             "messagesRemoved": messages_removed,
         },
-        "checkpointFilesSaved": snapshot.files.len(),
+        "checkpointFilesSaved": checkpoint_files,
     });
     if dry_run {
         return Response::ok(preview);
@@ -1071,10 +1086,15 @@ fn session_rewind(root: &Path, id: &str, target: &str, body: &[u8]) -> Response 
 
     // 安全纪律：回滚任何文件 / 对话之前，先把**当前状态**另存为 pre-rewind 快照。
     let files: Vec<PathBuf> = snapshot
-        .files
-        .iter()
-        .map(|file| PathBuf::from(&file.path))
-        .collect();
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .files
+                .iter()
+                .map(|file| PathBuf::from(&file.path))
+                .collect()
+        })
+        .unwrap_or_default();
     let started = Instant::now();
     let backup = match agent_checkpoint::save_pre_rewind_snapshot(
         root,
@@ -1089,29 +1109,39 @@ fn session_rewind(root: &Path, id: &str, target: &str, body: &[u8]) -> Response 
 
     let mut files_restored = 0usize;
     if mode.includes_files() {
-        match agent_checkpoint::restore_snapshot_files(root, &snapshot) {
+        let Some(snapshot) = snapshot.as_ref() else {
+            return Response::error("404 Not Found", "这一轮没有可用的文件快照");
+        };
+        match agent_checkpoint::restore_snapshot_files(root, snapshot) {
             Ok(count) => files_restored = count,
             Err(error) => return Response::error("500 Internal Server Error", error),
         }
     }
     if mode.includes_chat() {
-        if let Some(chat) = &snapshot.chat {
-            let mut restored = chat.clone();
-            if let Some(object) = restored.as_object_mut() {
-                object.insert("id".to_string(), json!(id));
-                object.insert("updatedAt".to_string(), json!(now_millis()));
-                object.insert("status".to_string(), json!("completed"));
+        // 有快照里的对话就整份还原（含 turns / steps）；没有快照（或快照里没存对话）
+        // 就退回 `chat_history` 的截断式回滚 —— 纯问答轮次 / 老会话一样能回滚。
+        match snapshot.as_ref().and_then(|snapshot| snapshot.chat.as_ref()) {
+            Some(chat) => {
+                let mut restored = chat.clone();
+                if let Some(object) = restored.as_object_mut() {
+                    object.insert("id".to_string(), json!(id));
+                    object.insert("updatedAt".to_string(), json!(now_millis()));
+                    object.insert("status".to_string(), json!("completed"));
+                }
+                if let Err(error) = chat_history::upsert(root, &restored) {
+                    return Response::error("500 Internal Server Error", error);
+                }
             }
-            if let Err(error) = chat_history::upsert(root, &restored) {
-                return Response::error("500 Internal Server Error", error);
+            None => {
+                if let Err(error) = chat_history::rewind_to_turn(root, id, turn) {
+                    return Response::error("500 Internal Server Error", error);
+                }
             }
-        } else if let Err(error) = chat_history::rewind_to_turn(root, id, turn) {
-            return Response::error("500 Internal Server Error", error);
         }
     }
     let restore_ms = started.elapsed().as_millis() as u64;
     record_m8_metric(root, "rewind_restore_ms", restore_ms, false);
-    record_m8_metric(root, "checkpoint_files_saved", snapshot.files.len() as u64, true);
+    record_m8_metric(root, "checkpoint_files_saved", checkpoint_files as u64, true);
 
     Response::ok(json!({
         "ok": true,
@@ -1135,10 +1165,9 @@ fn session_fork(root: &Path, id: &str, body: &[u8]) -> Response {
     let Some(turn) = turn else {
         return Response::error("400 Bad Request", "turn is required");
     };
-    let snapshot = match agent_checkpoint::latest_turn_snapshot(root, id, turn) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Response::error("404 Not Found", error),
-    };
+    // Batch 2 · 需求 2：没有回合快照（历史老会话 / 纯问答轮次）时不再直接 404 ——
+    // 分支只需要 `chat_history` 里截断到目标 `turn` 的对话副本，本来就是自足的。
+    let snapshot = agent_checkpoint::latest_turn_snapshot(root, id, turn).ok();
     let requested = value
         .get("newSessionId")
         .or_else(|| value.get("new_session_id"))
@@ -1151,16 +1180,15 @@ fn session_fork(root: &Path, id: &str, body: &[u8]) -> Response {
     if new_id == id {
         return Response::error("400 Bad Request", "fork session id must differ from source");
     }
-    let forked = if let Some(chat) = &snapshot.chat {
-        match chat_history::fork_from_chat(root, id, chat, &new_id, turn) {
+    let forked = match snapshot.as_ref().and_then(|snapshot| snapshot.chat.as_ref()) {
+        Some(chat) => match chat_history::fork_from_chat(root, id, chat, &new_id, turn) {
             Ok(session) => session,
             Err(error) => return Response::error("500 Internal Server Error", error),
-        }
-    } else {
-        match chat_history::fork_to_turn(root, id, turn, &new_id) {
+        },
+        None => match chat_history::fork_to_turn(root, id, turn, &new_id) {
             Ok(session) => session,
             Err(error) => return Response::error("500 Internal Server Error", error),
-        }
+        },
     };
     let snapshots_copied = agent_checkpoint::clone_snapshots_upto(root, id, &new_id, turn)
         .unwrap_or(0);
@@ -1883,8 +1911,69 @@ pub fn history_save(root: &Path, body: &[u8]) -> Response {
         Err(error) => return Response::error("400 Bad Request", error),
     };
     match chat_history::upsert(root, &value) {
-        Ok(()) => Response::ok(json!({ "ok": true })),
+        Ok(()) => {
+            // Batch 2 · 需求 2：**真实回合**也要落双快照。以前 `record_turn_snapshot`
+            // 只有单测在调，生产里一次都没有 ⇒ 用户点「回滚」永远 404「这一轮没有可用的
+            // 快照」、点「分支」必失败。这里在每轮落盘成功后补记一次。
+            // 容错：快照写失败只打日志，绝不阻断对话保存（对话本身已经进库了）。
+            record_turn_snapshot_best_effort(root, &value);
+            Response::ok(json!({ "ok": true }))
+        }
         Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
+/// 每轮对话保存后补记该轮双快照（文件 + 对话）；任何失败只记日志。
+///
+/// `turn` 取 `chat_history::turn_count`（与「回滚到第 N 轮」同一套计数口径），
+/// 文件清单取会话 payload 里的 `modifiedFiles`（编辑工具写入时已经记进台账）。
+/// 相对路径按会话 `workspace` 解析（工具入参可能是相对工作区的路径），避免把
+/// 快照记到数据根下的同名错误路径、回滚时还原不到真正的文件。
+/// `turn < 1`（还没有任何一轮）直接跳过。
+fn snapshot_files_for_session(session: &Value) -> Vec<PathBuf> {
+    let workspace = session
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    session
+        .get("modifiedFiles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|raw| {
+                    let path = PathBuf::from(raw);
+                    if path.is_absolute() {
+                        path
+                    } else if let Some(workspace) = &workspace {
+                        workspace.join(path)
+                    } else {
+                        path
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn record_turn_snapshot_best_effort(root: &Path, session: &Value) {
+    let Some(id) = session.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let turn = chat_history::turn_count(session);
+    if turn < 1 {
+        return;
+    }
+    let files = snapshot_files_for_session(session);
+    if let Err(error) =
+        agent_checkpoint::record_turn_snapshot(root, id, turn, &files, Some(session))
+    {
+        eprintln!("[lunac-daemon] 记录第 {turn} 轮双快照失败（{id}）: {error}");
     }
 }
 
@@ -2630,6 +2719,70 @@ mod tests {
         fallback
     }
 
+    /// Batch 2 · 需求 2：真实的 `POST /api/chat/history` 落盘路径必须自己记回合双快照，
+    /// 随后 rewind 才能把文件真还原回去（不再依赖单测手动 `record_turn_snapshot`）。
+    #[test]
+    fn history_save_records_snapshot_and_rewind_restores_files() {
+        let root = m8_gate_root("history-save-rewind");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let file = workspace.join("demo.txt");
+        let session_id = "history-save-session";
+        let now = now_millis();
+        let mut messages: Vec<Value> = Vec::new();
+
+        for turn in 1u64..=2 {
+            std::fs::write(&file, format!("turn-{turn}\n")).expect("write workspace file");
+            messages.push(json!({"role": "user", "content": format!("question {turn}")}));
+            messages.push(json!({"role": "assistant", "content": format!("answer {turn}")}));
+            let session = json!({
+                "id": session_id,
+                "title": "history save snapshot",
+                "createdAt": now,
+                "updatedAt": now_millis(),
+                "workspace": workspace.to_string_lossy(),
+                "status": "completed",
+                // 相对工作区的路径也必须解析到 workspace/demo.txt，而不是数据根。
+                "modifiedFiles": ["demo.txt"],
+                "messages": messages.clone(),
+            });
+            let save = dispatch(
+                &root,
+                "POST",
+                "history",
+                "/api/chat/history",
+                session.to_string().as_bytes(),
+            );
+            assert_eq!(save.status, "200 OK", "{}", save.body);
+            let snapshot = lunac_agent::checkpoint::latest_turn_snapshot(&root, session_id, turn)
+                .expect("history_save must record the turn snapshot");
+            assert_eq!(snapshot.files.len(), 1);
+            assert!(snapshot.files[0].existed);
+            assert_eq!(
+                std::path::Path::new(&snapshot.files[0].path),
+                file.as_path(),
+                "relative modifiedFiles must resolve against session workspace"
+            );
+        }
+
+        // 外部把文件改掉，再回滚到第 1 轮：文件与对话都必须回到 turn 1。
+        std::fs::write(&file, "turn-2-follow-up-edit\n").unwrap();
+        let rest = format!("session/{session_id}/rewind");
+        let target = format!("/api/agent/{rest}");
+        let body = json!({"turn": 1, "mode": "both"}).to_string();
+        let rewind = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(rewind.status, "200 OK", "{}", rewind.body);
+        let value: Value = serde_json::from_str(&rewind.body).expect("rewind JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["filesRestored"], 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "turn-1\n");
+        let restored: Value =
+            serde_json::from_str(&chat_history::session_json(&root, session_id)).unwrap();
+        assert_eq!(chat_history::turn_count(&restored), 1);
+        assert_eq!(message_count(&restored), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// M8 gate experiment 3: three turns editing four files, dry-run preview,
     /// rewind(mode=both) to turn 1 (byte-exact + pre-rewind backup + <300 ms),
     /// then fork an independent session cloned from turn 1.
@@ -2784,6 +2937,73 @@ mod tests {
             files.len(),
             fork_value["checkpointFilesCopied"].as_u64().unwrap_or(0)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Batch 2 · 需求 2：没有回合文件快照的老会话（历史会话 / 纯问答轮次）也必须能
+    /// 回滚对话与分支，不再 404「这一轮没有可用的快照」。
+    #[test]
+    fn rewind_and_fork_work_without_turn_snapshots() {
+        let root = m8_gate_root("no-snapshot-rewind-fork");
+        let session_id = "legacy-no-snapshot";
+        // 三轮纯问答：一个文件都没改过 ⇒ `record_turn_snapshot` 从未被调用。
+        let mut messages: Vec<Value> = Vec::new();
+        for turn in 1u64..=3 {
+            messages.push(json!({"role": "user", "content": format!("问题 {turn}")}));
+            messages.push(json!({"role": "assistant", "content": format!("回答 {turn}")}));
+            // `turns` 是回合计数的另一套口径；这里显式带上让 `turn_count` 稳定。
+            let chat = json!({
+                "id": session_id,
+                "title": "legacy",
+                "createdAt": 1,
+                "updatedAt": now_millis(),
+                "messages": messages.clone(),
+                "turns": (1..=turn).map(|n| json!({"turn": n})).collect::<Vec<_>>(),
+            });
+            chat_history::upsert(&root, &chat).expect("seed legacy session");
+        }
+        assert!(
+            lunac_agent::checkpoint::latest_turn_snapshot(&root, session_id, 1).is_err(),
+            "前提：这一轮确实没有任何快照"
+        );
+
+        // ① `rewind(chat_only)` 不得被缺文件快照挡住。
+        let rest = format!("session/{session_id}/rewind");
+        let target = format!("/api/agent/{rest}");
+        let body = json!({"turn": 1, "mode": "chat_only"}).to_string();
+        let rewind = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(rewind.status, "200 OK", "{}", rewind.body);
+        let rewind_value: Value = serde_json::from_str(&rewind.body).expect("rewind JSON");
+        assert_eq!(rewind_value["ok"], true);
+        assert_eq!(rewind_value["filesRestored"], 0, "没有文件快照就没有文件可还原");
+        let after: Value =
+            serde_json::from_str(&chat_history::session_json(&root, session_id)).expect("after");
+        assert_eq!(chat_history::turn_count(&after), 1, "对话必须截断回第 1 轮");
+        assert_eq!(message_count(&after), 2);
+
+        // ② `fork` 同样不 404，基于 chat_history 截断出独立分支会话。
+        let rest = format!("session/{session_id}/fork");
+        let target = format!("/api/agent/{rest}");
+        let body = json!({"turn": 1}).to_string();
+        let fork = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(fork.status, "200 OK", "{}", fork.body);
+        let fork_value: Value = serde_json::from_str(&fork.body).expect("fork JSON");
+        let fork_id = fork_value["sessionId"].as_str().expect("fork session id");
+        assert_ne!(fork_id, session_id);
+        assert_eq!(fork_value["turns"], 1);
+        let forked: Value = serde_json::from_str(&chat_history::session_json(&root, fork_id))
+            .expect("forked chat");
+        assert_eq!(forked["forkedFrom"], session_id);
+        assert_eq!(chat_history::turn_count(&forked), 1);
+        assert_eq!(message_count(&forked), 2);
+
+        // ③ `files_only` 仍然必须 404（没有文件基线就真的没东西可还原）。
+        let rest = format!("session/{session_id}/rewind");
+        let target = format!("/api/agent/{rest}");
+        let body = json!({"turn": 1, "mode": "files_only"}).to_string();
+        let files_only = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(files_only.status, "404 Not Found", "{}", files_only.body);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

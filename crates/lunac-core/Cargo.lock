@@ -1745,6 +1745,7 @@ dependencies = [
  "tokio-native-tls",
  "tract-onnx",
  "tuning-engine",
+ "turn-journal",
  "url",
  "webpki-roots 0.26.11",
  "webview2-com",
@@ -4006,6 +4007,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "turn-journal"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

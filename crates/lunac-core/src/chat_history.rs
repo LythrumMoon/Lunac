@@ -65,6 +65,37 @@ fn open(root: &Path) -> Result<Connection, String> {
     }
 }
 
+/// 按 `root` 缓存的常驻连接（Batch 2 · 需求 4）。
+///
+/// 旧实现每次 `upsert` / `touch_status` / `session_json` 都 `Connection::open` 一次：
+/// 一轮对话里 daemon 与渲染进程各写好几遍，等于反复开关 SQLite 文件句柄（还要重跑
+/// PRAGMA + 建表 + 迁移检查）。现在按数据根复用一条连接，锁内串行执行（SQLite 单写者，
+/// 本来也要串行）。
+///
+/// 用 `HashMap<PathBuf, &'static Mutex<Connection>>` 而不是 `OnceLock` 单例：同一个进程里
+/// 可能有两个数据根（测试、`--data-dir` 预览、迁移脚本），只按单例会把 A 根的写入落到 B 根。
+/// 每个根只 leak 一个 `Mutex<Connection>`（进程内根数量是个位数，量级可忽略）。
+type ConnectionPool = Mutex<std::collections::HashMap<PathBuf, &'static Mutex<Connection>>>;
+
+fn pooled_connection(root: &Path) -> Result<std::sync::MutexGuard<'static, Connection>, String> {
+    static POOL: OnceLock<ConnectionPool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let slot = {
+        let mut guard = pool.lock().map_err(|_| "历史连接池被中毒".to_string())?;
+        match guard.get(root) {
+            Some(slot) => *slot,
+            None => {
+                // `open` 内部会处理「库损坏 ⇒ 备份重建」。
+                let conn = open(root)?;
+                let leaked: &'static Mutex<Connection> = Box::leak(Box::new(Mutex::new(conn)));
+                guard.insert(root.to_path_buf(), leaked);
+                leaked
+            }
+        }
+    };
+    slot.lock().map_err(|_| "历史连接锁被中毒".to_string())
+}
+
 fn open_once(root: &Path) -> Result<Connection, String> {
     let path = db_path(root);
     if let Some(parent) = path.parent() {
@@ -75,26 +106,162 @@ fn open_once(root: &Path) -> Result<Connection, String> {
     // 2.3-A：两个并行 slot（chat0 / chat1）会同时对同一个 chat.db 收尾写状态。
     // 没有足够长的 busy_timeout 时，后写的一方会直接拿 SQLITE_BUSY 失败 ⇒ 状态停在
     // running，前端一刷新就报「请求未完成」。WAL（读写不互斥）+ 5s 等待给足重试窗口。
+    //
+    // Batch 2：`auto_vacuum = INCREMENTAL` 必须在**首次建库之前**就对每个连接声明，
+    // 才能让删除会话后的 `PRAGMA incremental_vacuum(64)` 温和回收空间（而不是整库 VACUUM）。
+    // 已有库上这个 PRAGMA 只在下一次 `VACUUM` 时才真正生效，不改行为。
     let _ = conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+        "PRAGMA auto_vacuum=INCREMENTAL;
+         PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;",
     );
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS sessions (
-            id         TEXT PRIMARY KEY,
-            title      TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL DEFAULT 0,
-            updated_at INTEGER NOT NULL DEFAULT 0,
-            payload    TEXT NOT NULL
+            id             TEXT PRIMARY KEY,
+            title          TEXT NOT NULL DEFAULT '',
+            created_at     INTEGER NOT NULL DEFAULT 0,
+            updated_at     INTEGER NOT NULL DEFAULT 0,
+            payload        TEXT NOT NULL,
+            message_count  INTEGER NOT NULL DEFAULT 0,
+            workspace      TEXT NOT NULL DEFAULT '',
+            status         TEXT NOT NULL DEFAULT 'idle',
+            modified_files TEXT NOT NULL DEFAULT '[]'
         );
         CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         "#,
     )
     .map_err(|e| format!("初始化历史数据库失败: {e}"))?;
+    ensure_meta_columns(&conn)?;
+    backfill_meta_columns_once(&conn)?;
     import_legacy_once(&conn, root)?;
     Ok(conn)
+}
+
+/// 老库升级：`sessions` 表补上 4 个独立元数据列（Batch 2 · 需求 4）。
+///
+/// `CREATE TABLE IF NOT EXISTS` 对**已存在**的表什么都不做，所以必须逐列
+/// `ALTER TABLE ... ADD COLUMN`；列已存在时 SQLite 会报错，这里按列静默跳过。
+fn ensure_meta_columns(conn: &Connection) -> Result<(), String> {
+    let existing: std::collections::HashSet<String> = {
+        let Ok(mut stmt) = conn.prepare("PRAGMA table_info(sessions)") else {
+            return Ok(());
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+            return Ok(());
+        };
+        rows.flatten().collect()
+    };
+    for (column, decl) in [
+        ("message_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("workspace", "TEXT NOT NULL DEFAULT ''"),
+        ("status", "TEXT NOT NULL DEFAULT 'idle'"),
+        ("modified_files", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        if existing.contains(column) {
+            continue;
+        }
+        let sql = format!("ALTER TABLE sessions ADD COLUMN {column} {decl}");
+        if let Err(error) = conn.execute_batch(&sql) {
+            // 并发两个进程同时升级时可能撞列已存在：只记日志，不挡启动。
+            eprintln!("[lunac-history] 迁移列 {column} 跳过: {error}");
+        }
+    }
+    Ok(())
+}
+
+/// 一次性回填：把老行里只存在于 `payload` 的 4 个字段搬进独立列。
+///
+/// 用 `meta` 表记标记（`meta_columns_backfilled`），只跑一次 —— 否则每次开库都要
+/// 全表 `json_extract` 扫描，正好和本需求的优化目标相反。
+fn backfill_meta_columns_once(conn: &Connection) -> Result<(), String> {
+    let done: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key = 'meta_columns_backfilled'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if done > 0 {
+        return Ok(());
+    }
+    // 只回填「独立列还是默认值」的老行，避免把 `upsert` 刚写进去的准确值覆盖成旧 payload。
+    // `json_valid(payload)` 守卫：单行脏 JSON 不能让 migration 整批失败（那会被误判为库损坏
+    // 而触发备份重建）；脏行回落到默认值，列表照常可用。
+    conn.execute_batch(
+        r#"
+        UPDATE sessions SET
+            message_count = CASE
+                WHEN json_valid(payload) THEN CASE
+                    WHEN json_type(payload, '$.messages') = 'array'
+                    THEN json_array_length(payload, '$.messages')
+                    ELSE 0
+                END
+                ELSE 0
+            END,
+            workspace = CASE
+                WHEN json_valid(payload) THEN CASE json_type(payload, '$.workspace')
+                    WHEN 'text' THEN CAST(json_extract(payload, '$.workspace') AS TEXT)
+                    WHEN 'integer' THEN CAST(json_extract(payload, '$.workspace') AS TEXT)
+                    WHEN 'real' THEN CAST(json_extract(payload, '$.workspace') AS TEXT)
+                    WHEN 'true' THEN 'true'
+                    WHEN 'false' THEN 'false'
+                    ELSE ''
+                END
+                ELSE ''
+            END,
+            status = CASE
+                WHEN json_valid(payload) AND json_type(payload, '$.status') = 'text'
+                     AND COALESCE(CAST(json_extract(payload, '$.status') AS TEXT), '') <> ''
+                THEN CAST(json_extract(payload, '$.status') AS TEXT)
+                ELSE 'idle'
+            END,
+            modified_files = CASE
+                WHEN json_valid(payload) AND json_type(payload, '$.modifiedFiles') = 'array'
+                THEN CAST(json_extract(payload, '$.modifiedFiles') AS TEXT)
+                ELSE '[]'
+            END
+         WHERE message_count = 0 AND workspace = '' AND status = 'idle'
+           AND modified_files = '[]';
+        INSERT OR REPLACE INTO meta(key, value) VALUES ('meta_columns_backfilled', '1');
+        "#,
+    )
+    .map_err(|e| format!("回填会话元数据列失败: {e}"))?;
+    Ok(())
+}
+
+/// `payload` 里 4 个元数据字段的独立列取值（`upsert` / `update` 写入时用）。
+///
+/// 口径与旧的 `json_extract(...)` 读取对齐：`workspace` 的标量（数字 / 布尔）退化成
+/// 它的字符串形式，`status` 非字符串 / 空串一律记 `idle`，`modifiedFiles` 不是数组
+/// 就记 `[]`（脏 payload 不该让列表整行消失）。
+fn meta_columns_of(session: &serde_json::Value) -> (i64, String, String, String) {
+    let message_count = session
+        .get("messages")
+        .and_then(|value| value.as_array())
+        .map(|messages| messages.len() as i64)
+        .unwrap_or(0);
+    let workspace = match session.get("workspace") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Number(number)) => number.to_string(),
+        Some(serde_json::Value::Bool(flag)) => flag.to_string(),
+        _ => String::new(),
+    };
+    let status = session
+        .get("status")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("idle")
+        .to_string();
+    let modified_files = session
+        .get("modifiedFiles")
+        .and_then(|value| value.as_array())
+        .map(|files| serde_json::Value::Array(files.clone()).to_string())
+        .unwrap_or_else(|| "[]".to_string());
+    (message_count, workspace, status, modified_files)
 }
 
 /// 库文件损坏（断电 / 磁盘错误 / 手工改坏）时挪到一边重建（与 `library::rebuild_corrupt` 同口径）。
@@ -180,15 +347,34 @@ fn insert_session(conn: &Connection, session: &serde_json::Value) -> Result<(), 
     let created = session.get("createdAt").and_then(|v| v.as_u64()).unwrap_or(0);
     let updated = session.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(created);
     let payload = serde_json::to_string(session).map_err(|e| format!("序列化会话失败: {e}"))?;
+    // Batch 2 · 需求 4：4 个元数据字段同步写进独立列，`list_meta_json` 便能只读列、
+    // 不再对几 MB 的 payload 做 `json_extract` 全表扫描。
+    let (message_count, workspace, status, modified_files) = meta_columns_of(session);
     conn.execute(
-        "INSERT INTO sessions(id, title, created_at, updated_at, payload)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO sessions
+             (id, title, created_at, updated_at, payload,
+              message_count, workspace, status, modified_files)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET
              title = excluded.title,
              created_at = excluded.created_at,
              updated_at = excluded.updated_at,
-             payload = excluded.payload",
-        params![id, title, created as i64, updated as i64, payload],
+             payload = excluded.payload,
+             message_count = excluded.message_count,
+             workspace = excluded.workspace,
+             status = excluded.status,
+             modified_files = excluded.modified_files",
+        params![
+            id,
+            title,
+            created as i64,
+            updated as i64,
+            payload,
+            message_count,
+            workspace,
+            status,
+            modified_files
+        ],
     )
     .map_err(|e| format!("写会话失败: {e}"))?;
     Ok(())
@@ -236,7 +422,7 @@ pub fn upsert(root: &Path, session: &serde_json::Value) -> Result<(), String> {
     // 与 `update` 共用同一把写锁：否则「渲染进程整份覆盖」可能插在
     // 「daemon 读 → 改 → 写」中间，把刚追加的字段吃掉。
     let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
-    let conn = open(root)?;
+    let conn = pooled_connection(root)?;
     insert_session(&conn, &session)?;
     // 保留最近 100 条；按 updatedAt 降序，超过的直接删。
     conn.execute(
@@ -264,7 +450,7 @@ where
     F: FnOnce(&mut serde_json::Value),
 {
     let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
-    let conn = open(root)?;
+    let conn = pooled_connection(root)?;
     let existing: Option<String> = conn
         .query_row(
             "SELECT payload FROM sessions WHERE id = ?1",
@@ -446,13 +632,14 @@ pub fn flush_derivations(root: &Path) {
 /// 要跑好几遍，正是 daemon CPU 峰值的主因。
 pub fn touch_status(root: &Path, id: &str, status: &str) -> Result<(), String> {
     let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
-    let conn = open(root)?;
-    // `sessions` 表只有 id / title / 时间戳 / payload 四列，状态只存在 payload 里，
-    // 所以这里用 `json_set` 就地改两个键，完全不碰 `messages` / `steps`。
+    let conn = pooled_connection(root)?;
+    // `sessions` 表的状态既在 payload 里、也有独立 `status` 列（Batch 2 · 需求 4：
+    // `list_meta_json` 只读列），这里两处一起改，别让列表和 payload 各说一套。
     let now = crate::cron::now_ms();
     conn.execute(
         "UPDATE sessions SET
              updated_at = ?3,
+             status = ?2,
              payload = json_set(COALESCE(payload, '{}'), '$.status', ?2, '$.updatedAt', ?3)
          WHERE id = ?1",
         params![id, status, now as i64],
@@ -469,18 +656,20 @@ pub fn touch_status(root: &Path, id: &str, status: &str) -> Result<(), String> {
 /// 残留的 `running` 会让重启后左侧一直挂着僵尸「运行中 N」。
 pub fn interrupt_active_sessions(root: &Path) -> Result<u64, String> {
     let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
-    let conn = open(root)?;
+    let conn = pooled_connection(root)?;
     let now = crate::cron::now_ms();
     let changed = conn
         .execute(
             "UPDATE sessions SET
                  updated_at = ?1,
+                 status = 'interrupted',
                  payload = json_set(
                      COALESCE(payload, '{}'),
                      '$.status', 'interrupted',
                      '$.updatedAt', ?1
                  )
-             WHERE json_extract(payload, '$.status') IN ('running', 'waiting_approval', 'waitingApproval')",
+             WHERE json_extract(payload, '$.status') IN ('running', 'waiting_approval', 'waitingApproval')
+                OR status IN ('running', 'waiting_approval', 'waitingApproval')",
             params![now as i64],
         )
         .map_err(|e| format!("收敛活跃会话状态失败: {e}"))?;
@@ -489,34 +678,49 @@ pub fn interrupt_active_sessions(root: &Path) -> Result<u64, String> {
 
 /// 删除一条会话；不存在也算成功。
 pub fn delete(root: &Path, id: &str) -> Result<(), String> {
-    let conn = open(root)?;
+    let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
+    let conn = pooled_connection(root)?;
     let changed = conn
         .execute("DELETE FROM sessions WHERE id = ?1", params![id])
         .map_err(|e| format!("删除会话失败: {e}"))?;
-    if changed == 0 {
-        return Ok(());
+    if changed > 0 {
+        if let Err(reason) = crate::library::remove_session(root, id) {
+            eprintln!("[lunac-history] 删除会话索引失败（{id}）: {reason}");
+        }
+        // Stage 3B（CMD-089）：删会话必须干净摘除 `ep:<id>` 及其全部边（0 悬空边）。
+        if let Err(reason) = crate::mind_graph::detach_prefix(root, &format!("ep:{id}")) {
+            eprintln!("[lunac-history] 摘除会话认知快照失败（{id}）: {reason}");
+        }
     }
-    if let Err(reason) = crate::library::remove_session(root, id) {
-        eprintln!("[lunac-history] 删除会话索引失败（{id}）: {reason}");
+    // Batch 2 · 需求 3：附属残留（回合双快照 / 会话检查点文件 / tool-outputs /
+    // turn-journal 行 / subagent 镜像），陈旧的那几份不一起清就会在下次历史列表 /
+    // 恢复里诈尸。即使 DB 行已经不在了也照常清一次（幂等重试，清上次半途失败留下的残渣）。
+    // 失败只打日志（见 `chat_cascade`），不阻断主删除 —— SQLite 那行已经删掉了。
+    let (removed_paths, removed_journal_rows) = crate::chat_cascade::purge_session_artifacts(root, id);
+    if removed_paths > 0 || removed_journal_rows > 0 {
+        crate::log::info(format!(
+            "[lunac-history] 删会话 {id}: 清理残留路径 {removed_paths} 处 / journal 行 {removed_journal_rows} 条"
+        ));
     }
-    // Stage 3B（CMD-089）：删会话必须干净摘除 `ep:<id>` 及其全部边（0 悬空边）。
-    if let Err(reason) = crate::mind_graph::detach_prefix(root, &format!("ep:{id}")) {
-        eprintln!("[lunac-history] 摘除会话认知快照失败（{id}）: {reason}");
+    // 删完温和回收：只归还已释放的页（`auto_vacuum=INCREMENTAL`），不整库重建，
+    // 不会在大 chat.db 上卡主线程。
+    if let Err(error) = conn.execute_batch("PRAGMA incremental_vacuum(64);") {
+        eprintln!("[lunac-history] incremental_vacuum 失败（{id}）: {error}");
     }
     Ok(())
 }
 
 /// 历史列表用的轻量元数据（不含 `messages` / `steps`，避免首屏解析大 payload）。
+///
+/// Batch 2 · 需求 4：直接读 4 个独立列（`message_count` / `workspace` / `status` /
+/// `modified_files`），不再对每行 payload 做 `json_extract`（几 MB JSON × 100 行）。
 pub fn list_meta_json(root: &Path) -> String {
-    let Ok(conn) = open(root) else {
+    let Ok(conn) = pooled_connection(root) else {
         return "[]".to_string();
     };
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, title, created_at, updated_at,
-                COALESCE(json_array_length(json_extract(payload, '$.messages')), 0),
-                COALESCE(CAST(json_extract(payload, '$.workspace') AS TEXT), ''),
-                COALESCE(CAST(json_extract(payload, '$.status') AS TEXT), 'idle'),
-                CAST(COALESCE(json_extract(payload, '$.modifiedFiles'), '[]') AS TEXT)
+                message_count, workspace, status, modified_files
            FROM sessions ORDER BY updated_at DESC",
     ) else {
         return "[]".to_string();
@@ -546,7 +750,7 @@ pub fn list_meta_json(root: &Path) -> String {
 
 /// 按 id 取一份完整会话（点开历史行时才读 payload）；不存在 = `null`。
 pub fn session_json(root: &Path, id: &str) -> String {
-    let Ok(conn) = open(root) else {
+    let Ok(conn) = pooled_connection(root) else {
         return "null".to_string();
     };
     conn.query_row(
@@ -731,7 +935,7 @@ fn read_sessions(root: &Path) -> Vec<serde_json::Value> {
 /// 全部（或最近 N 条）会话 payload，按 `updated_at` 降序；`None` = 不限条数
 /// （SQLite 里 `LIMIT -1` 就是「不限」，一个查询路径管两种需求）。
 fn load_sessions(root: &Path, limit: Option<i64>) -> Vec<serde_json::Value> {
-    let Ok(conn) = open(root) else {
+    let Ok(conn) = pooled_connection(root) else {
         return Vec::new();
     };
     let Ok(mut stmt) = conn.prepare(
@@ -1545,8 +1749,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// CMD-097：历史列表元数据要带上工作区 / 状态 / 已改动文件，且老会话有安全默认值，
-    /// 全程不改 SQLite 表结构（只从 payload JSON 里取）。
+    /// CMD-097：历史列表元数据要带上工作区 / 状态 / 已改动文件，且老会话 / 脏数据有
+    /// 安全默认值（Batch 2 起写入独立元数据列，列表只读列，不再扫 payload JSON）。
     #[test]
     fn list_meta_exposes_workspace_status_and_modified_files() {
         let root = temp_root("meta-extra");
@@ -2102,21 +2306,33 @@ mod tests {
 
         let db = crate::library::db_path(&root);
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let pending: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM mind_proposals WHERE status = 'pending'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        // 开关关着时认知图**一次都没被打开过**（`run_derivations` 在 self_evolve 处
+        // 早退），所以 `mind_proposals` 表干脆还不存在 —— 那是「0 条待审建议」的另一种
+        // 形态，不是失败。表存在才真正数行。
+        let count_if_exists = |conn: &rusqlite::Connection, table: &str, sql: &str| -> i64 {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                return 0;
+            }
+            conn.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let pending = count_if_exists(
+            &conn,
+            "mind_proposals",
+            "SELECT COUNT(*) FROM mind_proposals WHERE status = 'pending'",
+        );
         assert_eq!(pending, 0, "开关关着时不得写待审建议");
-        let episodes: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM mind_nodes WHERE substr(id, 1, 3) = 'ep:'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let episodes = count_if_exists(
+            &conn,
+            "mind_nodes",
+            "SELECT COUNT(*) FROM mind_nodes WHERE substr(id, 1, 3) = 'ep:'",
+        );
         assert_eq!(episodes, 0, "开关关着时不做认知巩固");
 
         crate::chat_settings::save_patch(&root, &serde_json::json!({"selfEvolve": true}))
@@ -2146,6 +2362,206 @@ mod tests {
         assert_eq!(recent[1]["id"], serde_json::json!("b"));
         assert!(recent_sessions(&root, 0).is_empty(), "0 条即空");
         assert_eq!(recent_sessions(&root, 99).len(), 3, "少于上限时返回全部");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Batch 2 · 需求 4：老库（`sessions` 表只有旧 5 列）自动补独立元数据列并回填；
+    /// `list_meta_json` 此后只读独立列，脏 payload 不会拖垮迁移或列表。
+    #[test]
+    fn chat_history_migrates_legacy_schema_and_backfills_meta_columns() {
+        let root = temp_root("legacy-schema-migration");
+        let path = db_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE sessions (
+                    id         TEXT PRIMARY KEY,
+                    title      TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    payload    TEXT NOT NULL
+                );
+                CREATE INDEX sessions_updated ON sessions(updated_at DESC);
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                "#,
+            )
+            .unwrap();
+            let payload = serde_json::json!({
+                "id": "old",
+                "title": "old",
+                "createdAt": 1,
+                "updatedAt": 10,
+                "messages": [
+                    {"role": "user", "content": "q1"},
+                    {"role": "assistant", "content": "a1"},
+                    {"role": "user", "content": "q2"}
+                ],
+                "workspace": "D:\\work\\proj",
+                "status": "running",
+                "modifiedFiles": ["D:\\work\\proj\\a.rs", "D:\\work\\proj\\b.rs"]
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO sessions(id, title, created_at, updated_at, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["old", "old", 1i64, 10i64, payload],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id, title, created_at, updated_at, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["corrupt", "corrupt", 1i64, 5i64, "{not valid json"],
+            )
+            .unwrap();
+        }
+
+        let meta: serde_json::Value = serde_json::from_str(&list_meta_json(&root)).unwrap();
+        let rows = meta.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "迁移不能让整库消失: {meta}");
+        let old = rows.iter().find(|row| row["id"] == "old").unwrap();
+        assert_eq!(old["messageCount"], 3);
+        assert_eq!(old["workspace"], "D:\\work\\proj");
+        assert_eq!(old["status"], "running");
+        assert_eq!(
+            old["modifiedFiles"],
+            serde_json::json!(["D:\\work\\proj\\a.rs", "D:\\work\\proj\\b.rs"])
+        );
+        let corrupt = rows.iter().find(|row| row["id"] == "corrupt").unwrap();
+        assert_eq!(corrupt["messageCount"], 0);
+        assert_eq!(corrupt["workspace"], "");
+        assert_eq!(corrupt["status"], "idle");
+        assert_eq!(corrupt["modifiedFiles"], serde_json::json!([]));
+
+        // 独立列真的建出来了，且一次性回填标记已写入（下次开库不再全表扫描）。
+        let conn = Connection::open(&path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(sessions)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .flatten()
+            .collect();
+        for column in ["message_count", "workspace", "status", "modified_files"] {
+            assert!(columns.contains(&column.to_string()), "缺少列 {column}: {columns:?}");
+        }
+        let marker: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'meta_columns_backfilled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, 1);
+
+        // `list_meta_json` 直接读独立列：只改 payload 不改列，列表仍返回列里的值。
+        conn.execute(
+            "UPDATE sessions SET payload = json_set(payload, '$.workspace', 'CORRUPTED') WHERE id = 'old'",
+            [],
+        )
+        .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&list_meta_json(&root)).unwrap();
+        let old = meta
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "old")
+            .unwrap();
+        assert_eq!(old["workspace"], "D:\\work\\proj");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Batch 2 · 需求 4：新库开启 WAL + auto_vacuum=INCREMENTAL，并复用常驻连接。
+    #[test]
+    fn chat_history_uses_wal_incremental_vacuum_and_pooled_connection() {
+        let root = temp_root("wal-auto-vacuum-pool");
+        upsert(&root, &session("s", 10)).unwrap();
+        let db = db_path(&root);
+        let conn = Connection::open(&db).unwrap();
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2, "auto_vacuum 必须是 INCREMENTAL(2)");
+        drop(conn);
+
+        let first = {
+            let guard = pooled_connection(&root).unwrap();
+            &*guard as *const Connection
+        };
+        let second = {
+            let guard = pooled_connection(&root).unwrap();
+            &*guard as *const Connection
+        };
+        assert_eq!(first, second, "同一数据根必须复用同一条常驻连接");
+
+        delete(&root, "s").unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let still_incremental: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(still_incremental, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Batch 2 · 需求 3：`delete` 级联清理双快照 / 检查点文件 / tool-outputs /
+    /// subagent 镜像 / turn-journal 行，不误伤别的会话，并执行 incremental_vacuum。
+    #[test]
+    fn chat_history_delete_cascades_all_session_artifacts() {
+        let root = temp_root("delete-cascade");
+        let id = "sess_del";
+        upsert(&root, &session(id, 10)).unwrap();
+        upsert(&root, &session("sess_keep", 20)).unwrap();
+
+        let artifact_files = vec![
+            root.join("cache/checkpoints").join(id).join("snapshots/turn-1.json"),
+            root.join("cache/tool-outputs").join(id).join("tool.log"),
+            root.join("cache/tool-outputs/agent-main").join(id).join("tool.log"),
+            root.join("cache/subagent-sessions").join(id).join("mirror.json"),
+            root.join("plugin-data/ai/tasks/sessions").join(id).join("old.json"),
+            root.join("state/checkpoints")
+                .join(format!("1700000000000-{id}.json")),
+            root.join("state/checkpoints/agent-main")
+                .join(format!("1700000000001-{id}.json")),
+        ];
+        let keep_checkpoint = root
+            .join("state/checkpoints")
+            .join("1700000000002-sess_keep.json");
+        let keep_snapshot = root.join("cache/checkpoints/sess_keep/turn-1.json");
+        for file in artifact_files
+            .iter()
+            .chain(std::iter::once(&keep_checkpoint))
+            .chain(std::iter::once(&keep_snapshot))
+        {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+
+        let journal = turn_journal::Journal::open(&db_path(&root)).expect("open journal");
+        journal.begin_run("run-del", id, 1, "{}").unwrap();
+        journal.begin_run("run-keep", "sess_keep", 1, "{}").unwrap();
+
+        delete(&root, id).unwrap();
+
+        assert_eq!(session_json(&root, id), "null", "会话行必须删除");
+        assert_ne!(session_json(&root, "sess_keep"), "null", "别的会话不受影响");
+        for file in &artifact_files {
+            assert!(!file.exists(), "{} 应随会话删除被清理", file.display());
+        }
+        assert!(keep_checkpoint.exists(), "别的会话检查点不得误删");
+        assert!(keep_snapshot.exists(), "别的会话快照不得误删");
+        assert!(journal.run_record("run-del").unwrap().is_none());
+        assert!(journal.run_record("run-keep").unwrap().is_some());
+
+        // 幂等重试：DB 行已经不在，但残留目录仍应被清理掉。
+        let orphan = root.join("cache/checkpoints").join(id);
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("leftover.json"), "{}").unwrap();
+        delete(&root, id).unwrap();
+        assert!(!orphan.exists(), "删除不存在的 DB 行时仍应清掉残留目录");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

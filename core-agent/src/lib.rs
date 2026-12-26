@@ -270,6 +270,8 @@ pub mod prompt_layout;
 // ② 跨层改动清单自查（`audit_cross_layer_closure` / `format_closure_audit_nudge`）。
 // 全部纯函数 + 只读扫描，可单测；接线见 `run_query` 里的两处插入点。
 pub mod quality_gates;
+// Batch 2：收尾审计门禁 —— 仓库根目录游离临时脚本 / 日志告警（只读 `read_dir` 一层）。
+mod scratch_audit;
 // Plan A · P1-A（OpenAI/Anthropic 双协议适配）：把 OpenAI 兼容端点（DeepSeek /
 // OpenRouter / api.openai.com）接到同一条主循环上 —— 请求体转 OpenAI、SSE 帧翻译回
 // Anthropic 事件序列，下游解析零重复。默认路径（Anthropic `/v1/messages`）不经过这里。
@@ -4767,16 +4769,14 @@ fn run_query(
                 continue;
             }
             // ── Batch 5：跨层改动清单自查（每回合最多 1 次，绝不死循环）────────
-            // 只在「本回合确实改过文件」且「还没做过自查」时执行：把警告列表发给前端，
-            // 若有阻塞级警告（tsx-css-missing / forbidden-pattern / ipc-mismatch）就
-            // 把清单当作一条用户侧自检提示推进 history，允许模型再收口修 1 轮。
+            // 即使本回合没经过写类工具（`turn_modified_files` 为空）也要跑一次：收尾审计
+            // 还要检测仓库根目录有没有用 PowerShell / Python 临时脚本改盘后留下的残渣
+            // （`stray-temp-script`）。把警告列表发给前端；若有阻塞级警告
+            // （tsx-css-missing / forbidden-pattern / ipc-mismatch）就把清单当作一条
+            // 用户侧自检提示推进 history，允许模型再收口修 1 轮。
             // `turn_closure_audited` 先置真 ⇒ 这一轮修完无论结果如何都不会再触发第二次。
             // 用户按停 / 本回合已中断时不插手（那两条分支已经在上面 `break` 走了）。
-            if !paused_now
-                && !turn_cancelled()
-                && !turn_modified_files.is_empty()
-                && !turn_closure_audited
-            {
+            if !paused_now && !turn_cancelled() && !turn_closure_audited {
                 turn_closure_audited = true;
                 let found = quality_gates::audit_cross_layer_closure(
                     &turn_modified_files,

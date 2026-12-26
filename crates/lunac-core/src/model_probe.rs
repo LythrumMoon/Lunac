@@ -76,6 +76,108 @@ fn messages_endpoint(base: &str) -> String {
     }
 }
 
+/// 最后一个路径段是不是版本号（`v1` / `v4` / `v1beta` 之类）。
+fn ends_with_version_segment(base: &str) -> bool {
+    let last = base.rsplit('/').next().unwrap_or("");
+    let lower = last.to_ascii_lowercase();
+    let mut chars = lower.chars();
+    matches!(chars.next(), Some('v')) && chars.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// 规范化 Anthropic 的 `/v1/messages` 端点（价格表更新等内部请求共用）。
+///
+/// 先剥掉末尾已存在的 `/messages` 再拼一次 —— 裸拼 `{base}/v1/messages` 遇到
+/// `.../v1/messages` 这类 base 会拼出 `.../v1/messages/v1/messages`（上游一律 400/404）。
+pub(crate) fn anthropic_messages_endpoint(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let stripped = match trimmed.to_ascii_lowercase().strip_suffix("/messages") {
+        Some(_) => &trimmed[..trimmed.len() - "/messages".len()],
+        None => trimmed,
+    };
+    let stripped = stripped.trim_end_matches('/');
+    if stripped.to_ascii_lowercase().ends_with("/v1") {
+        format!("{stripped}/messages")
+    } else {
+        format!("{stripped}/v1/messages")
+    }
+}
+
+/// 规范化 OpenAI 兼容的 `/v1/chat/completions` 端点。
+///
+/// 已带 `/chat/completions` ⇒ 原样；已带版本段（`/v1`、`/api/paas/v4` 之类）
+/// ⇒ 只补 `/chat/completions`；裸 host ⇒ 补 `/v1/chat/completions`。
+pub(crate) fn openai_chat_endpoint(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/chat/completions") {
+        return trimmed.to_string();
+    }
+    let versioned =
+        ends_with_version_segment(trimmed) || lower.ends_with("/v1") || lower.contains("/v1/");
+    if versioned {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+/// 内部请求（价格表更新等）用的端点 + 协议判定：`(endpoint, is_anthropic)`。
+///
+/// 协议以**当前激活模型**的 `provider` / `url` 为准，`explicit_protocol` 是
+/// `ai.json` 里显式写的 `protocol`（可空）。口径与 `routes/chat.rs` 的双协议一致：
+/// `protocol == "anthropic"`、`provider` 含 `anthropic`/`claude`，或 url 含
+/// `anthropic` / `/messages`。
+pub(crate) fn pricing_endpoint(
+    config: &crate::agent::AiConfig,
+    explicit_protocol: &str,
+) -> (String, bool) {
+    let active = config
+        .saved_models
+        .iter()
+        .find(|m| !config.active_model_id.is_empty() && m.id == config.active_model_id)
+        .or_else(|| config.saved_models.first());
+    let pick = |value: &str, fallback: &str| {
+        let value = value.trim();
+        if value.is_empty() {
+            fallback.trim().to_string()
+        } else {
+            value.to_string()
+        }
+    };
+    let provider = active
+        .map(|m| pick(&m.provider, &config.provider))
+        .unwrap_or_else(|| config.provider.trim().to_string());
+    let url = active
+        .map(|m| pick(&m.url, &config.url))
+        .unwrap_or_else(|| config.url.trim().to_string());
+    let lower_url = url.to_ascii_lowercase();
+    let probe = json!({
+        "provider": provider,
+        "url": url,
+        "protocol": explicit_protocol.trim().to_ascii_lowercase(),
+    });
+    let anthropic = is_anthropic_protocol(&probe) || lower_url.contains("/messages");
+    let base = if url.is_empty() {
+        config.url.trim().to_string()
+    } else {
+        url
+    };
+    let base = base.trim();
+    if base.is_empty() {
+        return (String::new(), anthropic);
+    }
+    if anthropic {
+        (anthropic_messages_endpoint(base), true)
+    } else {
+        (openai_chat_endpoint(base), false)
+    }
+}
+
+/// 两种响应形状统一取文本：OpenAI `choices[0].message.content` 与 Anthropic `content[].text`。
+pub(crate) fn reply_text(payload: &Value) -> Option<String> {
+    extract_completion_text(payload)
+}
+
 /// 判定这只模型是否走 Anthropic `/v1/messages` 协议：`provider` 含
 /// `anthropic` / `claude`、显式 `protocol == "anthropic"`，或 `url` 含 `anthropic`。
 pub fn is_anthropic_protocol(input: &Value) -> bool {

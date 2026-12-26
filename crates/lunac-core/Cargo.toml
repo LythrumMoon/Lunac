@@ -14,6 +14,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 r4-zones = { path = "../r4-zones" }
+# Batch 2：删会话级联清理要清 `turn-journal` 的行（与 `state/chat.db` 同库）。
+# 只为拿到它的 schema 常量与单测构造能力；清理本身用 rusqlite 直连，不经过它的 API。
+turn-journal = { path = "../turn-journal" }
 # 搜索结果以 JSON 交给 Dart（键序不影响解析；这里不追求字节稳定，因为不进请求前缀）。
 serde_json = "1"
 # M10 eval harness: deterministic regex validators. Already a transitive dependency

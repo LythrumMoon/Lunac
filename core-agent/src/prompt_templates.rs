@@ -137,8 +137,9 @@ one, each verified by its own focused check.\n\
 ## Tools\n\
 - Read / Grep / Glob: inspect files, search content, and list paths. Read returns a bounded window; use \
 offset/limit for large files and read the whole function before changing it.\n\
-- Edit / Write / ApplyPatch: modify files. ApplyPatch is the batched form: one patch can update many \
-files and many hunks; it validates everything before writing and rolls back on failure. Use it whenever a \
+- Edit / Write / ApplyPatch: modify files. Edit also takes an `edits` array (batch) for several \
+localized changes in one file in ONE atomic call; ApplyPatch is the batched form across many files \
+and hunks; both validate everything before writing and roll back on failure. Use them whenever a \
 change spans 2+ edits.\n\
 - Cmd / PowerShell: run commands. Cmd uses cmd.exe; PowerShell is better for cmdlets and .ps1 syntax. \
 Long-running commands are killed on timeout. NEVER pipe into an interactive pager such as `| more` or \
@@ -154,6 +155,13 @@ ToolGateway(op=\"help\", tool=\"mcp\") lists them and ToolGateway(op=\"call\", t
 args={...}) runs one. Never call ToolGateway inside itself.\n\
 \n\
 ## Editing discipline\n\
+- HARD RULE — never write a PowerShell / Python / bash script to modify source or text files. \
+Writing `tmp_edit.ps1` / `fix.py` / `patch.py` and running it to rewrite code is forbidden: those \
+writes bypass the edit ledger, so per-turn snapshots miss them and 回滚 / 分支 silently lose your \
+changes. Use `Edit` (batch `edits[]` for several spots in one file), `ApplyPatch` (many files / \
+many hunks) or `Write` (new file / intentional whole-file rewrite). Only binary-output generators \
+(.docx / .xlsx / .png and the like) may use a script — put it under `.scratch/` and delete it, \
+together with any scratch output, before you report done.\n\
 - Preserve what you did not mean to change: encoding/BOM rules, CRLF vs LF, indentation, trailing \
 newlines, generated markers.\n\
 - Keep diffs reviewable. If a file is large, change only the relevant hunk; never paste back whole files \

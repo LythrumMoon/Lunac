@@ -787,6 +787,27 @@ fn strip_json_fences(raw: &str) -> String {
     body.trim().to_string()
 }
 
+/// 价格表更新请求体：按协议分流，**任何协议都不带多余的 `"tools": []`**。
+///
+/// · Anthropic `/v1/messages`：`content` 为 text block 数组；
+/// · OpenAI `/chat/completions`：`content` 为纯字符串，并显式 `stream: false`。
+fn pricing_request_body(model: &str, prompt: &str, anthropic: bool) -> serde_json::Value {
+    if anthropic {
+        serde_json::json!({
+            "model": model,
+            "max_tokens": 4096,
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": prompt }] }],
+        })
+    } else {
+        serde_json::json!({
+            "model": model,
+            "max_tokens": 4096,
+            "stream": false,
+            "messages": [{ "role": "user", "content": prompt }],
+        })
+    }
+}
+
 /// 静默更新定价表：**无聊天窗、无本地文件 / shell 工具**，只发一条 tool-free 请求。
 ///
 /// 返回 `{"ok":bool,"updated":N,"error":"…"}`。失败一定是干净的 JSON（前端静默处理）。
@@ -801,6 +822,49 @@ impl Drop for PricingUpdateGuard {
     fn drop(&mut self) {
         PRICING_UPDATING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// 上游 4xx 的精简错误摘要：取 `error.message`（Anthropic / OpenAI 两种形状都认）
+/// 或原始片段，压掉空白后截断到 120 字符，附在报错里方便排查。
+fn upstream_error_hint(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let detail = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|err| {
+                    err.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| err.as_str())
+                })
+                .or_else(|| value.get("message").and_then(|m| m.as_str()))
+                .or_else(|| value.get("detail").and_then(|m| m.as_str()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| raw.to_string());
+    let squashed = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squashed.is_empty() {
+        return String::new();
+    }
+    let clipped: String = squashed.chars().take(120).collect();
+    format!("（上游：{clipped}）")
+}
+
+/// 读 `config/ai.json` 里显式写的 `protocol`（可空；缺文件 / 坏 JSON 一律当空串）。
+fn read_ai_protocol(root: &Path) -> String {
+    std::fs::read_to_string(crate::paths::config_read_path(root, "ai", "ai.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("protocol")
+                .and_then(|p| p.as_str())
+                .map(|p| p.trim().to_string())
+        })
+        .unwrap_or_default()
 }
 
 pub fn silent_update_pricing_json(root: &Path) -> String {
@@ -827,9 +891,12 @@ pub fn silent_update_pricing_json(root: &Path) -> String {
     if key.is_empty() {
         return fail("AI 未配置：config/ai.json 缺少 key".to_string());
     }
-    let base = config.endpoint();
-    let base = base.trim().trim_end_matches('/');
-    if base.is_empty() {
+    // 端点按**当前激活模型**的协议规范化：Anthropic ⇒ `/v1/messages`（剥重复后缀），
+    // 其余走 OpenAI 兼容 `/v1/chat/completions`。旧实现写死 `{base}/v1/messages`，
+    // 非 Anthropic 网关一律 400。
+    let protocol = read_ai_protocol(root);
+    let (endpoint, anthropic_endpoint) = crate::model_probe::pricing_endpoint(&config, &protocol);
+    if endpoint.trim().is_empty() {
         return fail("AI 未配置：config/ai.json 缺少 url".to_string());
     }
     let mut target_models: Vec<String> = Vec::new();
@@ -863,14 +930,7 @@ pub fn silent_update_pricing_json(root: &Path) -> String {
          如某个模型不确定单价，请不要编造，也不要把它写成 0。\n\
          参考结构：\n{schema}"
     );
-    let body = serde_json::json!({
-        "model": config.model,
-        "max_tokens": 8192,
-        "stream": false,
-        // 零工具：模型手里没有任何读文件 / 跑命令的能力，提示词注入也无从下手。
-        "tools": [],
-        "messages": [{ "role": "user", "content": [{ "type": "text", "text": prompt }] }],
-    });
+    let body = pricing_request_body(&config.model, &prompt, anthropic_endpoint);
     let client = match reqwest::blocking::Client::builder()
         .timeout(PRICING_UPDATE_TIMEOUT)
         .build()
@@ -878,44 +938,39 @@ pub fn silent_update_pricing_json(root: &Path) -> String {
         Ok(client) => client,
         Err(e) => return fail(format!("初始化网络客户端失败（{e}）")),
     };
-    let endpoint = format!("{base}/v1/messages");
-    let resp = match client
+    // 鉴权沿用既有口径（`Authorization: Bearer`），Anthropic 端点额外补 `anthropic-version`；
+    // OpenAI 兼容端点不再多发这个头。
+    let request = client
         .post(&endpoint)
-        .header("authorization", format!("Bearer {key}"))
-        .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .json(&body)
-        .send()
-    {
+        .header("authorization", format!("Bearer {key}"))
+        .json(&body);
+    let request = if anthropic_endpoint {
+        request.header("anthropic-version", "2023-06-01")
+    } else {
+        request
+    };
+    let resp = match request.send() {
         Ok(resp) => resp,
         Err(_) => return fail("连不上 AI 服务，请检查网络或 AI 配置".to_string()),
     };
     let status = resp.status();
     let raw = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return fail(match status.as_u16() {
+        let base_msg = match status.as_u16() {
             401 | 403 => "AI 凭据无效，请到设置里检查".to_string(),
             404 => "AI 端点或模型名不对，请到设置里检查".to_string(),
             429 => "请求太频繁，稍后再试".to_string(),
             code if code >= 500 => "AI 服务暂时不可用，稍后再试".to_string(),
             code => format!("AI 服务返回 HTTP {code}"),
-        });
+        };
+        return fail(format!("{base_msg}{}", upstream_error_hint(&raw)));
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return fail("AI 返回的内容不是合法 JSON".to_string());
     };
-    let text = value
-        .get("content")
-        .and_then(|v| v.as_array())
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
+    // 两种响应形状都认：Anthropic `content[].text` 与 OpenAI `choices[0].message.content`。
+    let text = crate::model_probe::reply_text(&value).unwrap_or_default();
     if text.trim().is_empty() {
         return fail("AI 没有返回任何价表内容".to_string());
     }
@@ -950,6 +1005,164 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// Batch 2 · 价格更新曾经一律 400：端点被写死成 `{base}/v1/messages`。这里锁死
+    /// 双协议规范化（绝不拼出 `/v1/v1/messages` 或重复 `/chat/completions`）与响应解析。
+    #[test]
+    fn pricing_endpoints_are_normalized_for_both_protocols() {
+        use crate::model_probe::{anthropic_messages_endpoint, openai_chat_endpoint, reply_text};
+
+        // Anthropic：剥离已存在的 `/messages`，不重复补 `/v1`。
+        assert_eq!(
+            anthropic_messages_endpoint("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://api.anthropic.com/v1/messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://gw.example/anthropic/v1/messages/"),
+            "https://gw.example/anthropic/v1/messages"
+        );
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/v1/messages",
+        ] {
+            let endpoint = anthropic_messages_endpoint(base);
+            assert!(
+                !endpoint.contains("/v1/v1/") && !endpoint.contains("/messages/v1"),
+                "bad anthropic endpoint: {endpoint}"
+            );
+        }
+
+        // OpenAI 兼容：不重复拼 `/chat/completions`，裸 host 自动补 `/v1`。
+        assert_eq!(
+            openai_chat_endpoint("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat_endpoint("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat_endpoint("https://api.deepseek.com/v1/chat/completions"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat_endpoint("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+
+        // 响应解析：两种形状都认（Anthropic `content[].text` / OpenAI `choices[].message.content`）。
+        let anthropic_reply = serde_json::json!({
+            "content": [{ "type": "text", "text": "{\"updated_at\":\"2026-01-01\"}" }]
+        });
+        assert_eq!(
+            reply_text(&anthropic_reply).unwrap_or_default(),
+            "{\"updated_at\":\"2026-01-01\"}"
+        );
+        let openai_reply = serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": "{\"models\":{}}" } }]
+        });
+        assert_eq!(
+            reply_text(&openai_reply).unwrap_or_default(),
+            "{\"models\":{}}"
+        );
+    }
+
+    /// 价格更新按激活模型的协议自动选端点（OpenAI /chat/completions ↔ Anthropic /v1/messages）。
+    #[test]
+    fn pricing_endpoint_follows_active_model_protocol() {
+        use crate::agent::{AiConfig, AiModelProfile};
+        use crate::model_probe::pricing_endpoint;
+
+        let profile = |id: &str, provider: &str, url: &str| AiModelProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            provider: provider.to_string(),
+            url: url.to_string(),
+            key: String::new(),
+            model: format!("model-{id}"),
+            thinking_effort: String::new(),
+            vision: false,
+            context_window: None,
+        };
+
+        let mut config = AiConfig {
+            provider: "deepseek".to_string(),
+            url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            saved_models: vec![
+                profile("openai", "deepseek", "https://api.deepseek.com"),
+                profile(
+                    "claude",
+                    "anthropic",
+                    "https://api.anthropic.com/v1/messages",
+                ),
+            ],
+            active_model_id: "openai".to_string(),
+            ..Default::default()
+        };
+
+        let (endpoint, anthropic) = pricing_endpoint(&config, "");
+        assert_eq!(endpoint, "https://api.deepseek.com/v1/chat/completions");
+        assert!(!anthropic, "DeepSeek 激活时必须走 OpenAI chat/completions");
+
+        config.active_model_id = "claude".to_string();
+        let (endpoint, anthropic) = pricing_endpoint(&config, "");
+        assert_eq!(endpoint, "https://api.anthropic.com/v1/messages");
+        assert!(anthropic, "Claude 激活时必须走 Anthropic /v1/messages");
+        assert!(!endpoint.contains("/v1/v1/"), "{endpoint}");
+
+        // 显式 protocol=anthropic（自定义网关）也走 /v1/messages。
+        config.active_model_id = "openai".to_string();
+        config.saved_models[0].provider = "custom".to_string();
+        config.saved_models[0].url = "https://gateway.example/v1".to_string();
+        let (endpoint, anthropic) = pricing_endpoint(&config, "anthropic");
+        assert_eq!(endpoint, "https://gateway.example/v1/messages");
+        assert!(anthropic);
+
+        // 缺少 url 时返回空端点，让调用方报「缺少 url」而不是拼出 /v1/messages。
+        config.saved_models[0].url.clear();
+        config.url.clear();
+        let (endpoint, _) = pricing_endpoint(&config, "");
+        assert!(endpoint.is_empty(), "empty url must stay empty, got {endpoint:?}");
+    }
+
+    /// 两种协议的请求体都不带多余 `tools: []`，且 content 形状各自正确。
+    #[test]
+    fn pricing_request_body_omits_tools_for_both_protocols() {
+        let anthropic = pricing_request_body("claude-sonnet-4", "hello", true);
+        assert!(anthropic.get("tools").is_none(), "Anthropic 不得带 tools: []");
+        assert_eq!(anthropic["max_tokens"], 4096);
+        assert!(anthropic["messages"][0]["content"].is_array());
+
+        let openai = pricing_request_body("deepseek-chat", "hello", false);
+        assert!(openai.get("tools").is_none(), "OpenAI 不得带 tools: []");
+        assert_eq!(openai["stream"], false);
+        assert_eq!(openai["messages"][0]["content"], "hello");
+    }
+
+    /// 上游 4xx 的错误摘要：取 `error.message`、去掉多余空白、截断到 120 字符。
+    #[test]
+    fn upstream_error_hint_is_compact_and_truncated() {
+        let raw = serde_json::json!({
+            "error": { "message": "messages:  text content blocks must be non-empty   (request id req_123)" }
+        })
+        .to_string();
+        let hint = upstream_error_hint(&raw);
+        assert!(hint.contains("text content blocks must be non-empty"), "{hint}");
+        let long = upstream_error_hint(&"x".repeat(400));
+        assert!(long.contains(&"x".repeat(120)));
+        assert!(!long.contains(&"x".repeat(121)));
+        assert_eq!(upstream_error_hint("   "), "");
     }
 
     #[test]
