@@ -118,6 +118,14 @@ Always pipe `"" |` to close stdin with EOF in non-TTY PowerShell, and pass `--st
    - **路线 A — Bot API（`@BotFather`，免 `api_id/api_hash`）**：手机远程指令控 Lunac、任务通知推送、转发文件/音频给 Bot 自动归档下载。
    - **路线 B — 独立隔离 `<webview>` 封装 Telegram Web K/A（免 `api_id/api_hash`）**：直接登录 `web.telegram.org/k/`，天然复用 Lunac 代理与 `will-download` 统一下载中心。
    - **路线 C — Rust `grammers` MTProto（需个人 `api_id/api_hash`）**：待凭据就绪后补全全频道检索、后台静默拉取与音视频直连音乐插件。
+7. **AI 插件体验与全生态创新波次（Arena → R1 → R2 → R3 → 生态中枢）**：
+   - **双模型同题对照（Arena Split Mode）+ 可视化分支时间线（Branch Mini-Map）**：同一提问并发双模型流式左右对照、点选胜出侧继续聊；侧栏/会话支持父子分支树指示器。
+   - **批次 R1（对话流高对比重构 + 现代终端卡片 + PowerShell UTF-8 防乱码）**：清除残留 `HeavyCore` 徽章与空占位 `v`；正文提至 `14.5px / 1.72` 高对比暖白与壁纸磨砂护盾；命令输出默认纯文本/ANSI 不乱套代码高亮；Rust 侧强制 PowerShell UTF-8 消除 `鉁?` 乱码。
+   - **批次 R2（语音 8 线程高速下载 + 16 GiB 解压 + Edge TTS + 桌宠控制台三分页重构）**：`POST /api/pet/voice/download` 接入 `download_hub` 8 线程分段断点续传与直连/镜像切换，放宽解压上限至 `16 GiB`，支持本地 zip 导入与 Edge TTS 零下载直通；重构「主动」「语音」「人格」三分页并把热键持久化归位「热键」页。
+   - **批次 R3（桌宠 5 点创意原型 + Skydive 直接可用闭环）**：落地视线牵引+光丝指认、无框呼吸字幕双态、边缘磁吸潜行、线性 SVG 环绕轮盘+声波光带、桌面生态氛围共鸣；打通 `@当前窗口` / 轮盘「看屏幕」→ `visionModelId` 视觉模型槽位 → 光丝圈选与 `ComputerUse` 运行态条。
+   - **跨插件自然语言编排 + 语音对讲 + `/命令` 工作流编排器**：统一网关原生调用音乐/调音/桌宠/下载中心；输入框线性麦克风按住说话；`/` 命令面板支持自定义参数槽位与一键沉淀。
+   - **长期记忆与主动感知**：对话内「引用记忆」可悬停/修正/遗忘微徽章、私人本地资料库（Drop-to-Index 知识空间抽屉）、低功耗主动巡检与每日简报（Watchers & Digest）。
+   - **日常高频质感**：动态桌面欢迎台（感知剪贴板/最近下载/活跃工作区）、侧栏全文搜索与星标置顶、回答一键导出（`.md` / `.html` / `.doc` / 打印 PDF / 精美长图）。
 
 ---
 
