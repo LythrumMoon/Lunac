@@ -21,6 +21,8 @@ import {
   type UIEvent,
 } from "react";
 
+import { ChatFindBar } from "./ChatFindBar";
+import "../../styles/action-guard-notice.css";
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
   QuoteRefIcon,
@@ -366,6 +368,66 @@ export interface ActionStreamProps {
   onOpenCard?: (target: CardTarget) => void;
 }
 
+/** Backend marker for the read-only anti-spin gate (`[read-only-hard-gate]`). */
+export const READ_ONLY_HARD_GATE_TAG = "[read-only-hard-gate]";
+/** Calm one-line wording shown in place of the raw gate message. */
+export const READ_ONLY_HARD_GATE_SUMMARY = "已触发只读防空转闸门，引导模型立即动手或汇报";
+
+/** True when a tool output is the backend's read-only guard message. */
+export function isReadOnlyHardGateOutput(output?: string): boolean {
+  return (output ?? "").includes(READ_ONLY_HARD_GATE_TAG);
+}
+
+/**
+ * Neutral system-guard notice. The gate is an expected steering nudge, not a
+ * failure, so it renders as a soft muted row instead of the red error block
+ * the generic action output would give it.
+ */
+function ActionGuardNotice({ action, detail }: { action: ChatAction; detail: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div
+      className="lunac-action-guard"
+      data-testid={`action-guard-${action.id}`}
+      role="status"
+    >
+      <span className="lunac-action-guard__icon" aria-hidden="true">
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          focusable="false"
+        >
+          <path d="M12 3l7 3v6c0 4-3 7-7 9c-4-2-7-5-7-9V6z" />
+          <path d="M9.5 12.2l1.8 1.8l3.4-3.6" />
+        </svg>
+      </span>
+      <span className="lunac-action-guard__text">{READ_ONLY_HARD_GATE_SUMMARY}</span>
+      {detail ? (
+        <button
+          type="button"
+          className="lunac-action-guard__toggle"
+          aria-expanded={open}
+          aria-label={open ? "收起闸门详情" : "展开闸门详情"}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {open ? "收起" : "详情"}
+        </button>
+      ) : null}
+      {open && detail ? (
+        <pre className="lunac-action-guard__detail" data-testid={`action-guard-detail-${action.id}`}>
+          {detail}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
 /** Antigravity-style compact action stream: one line per action, click to expand. */
 export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamProps) {
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -395,6 +457,11 @@ export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamPr
           return <AnsweredQuestionCard key={action.id} action={action} />;
         }
         const open = openIds.has(action.id);
+        // 只读防空转闸门：后端的中性引导，不是失败，渲染成柔和的系统提示条。
+        if (isReadOnlyHardGateOutput(action.output)) {
+          const detail = (action.output ?? "").replace(READ_ONLY_HARD_GATE_TAG, "").trim();
+          return <ActionGuardNotice key={action.id} action={action} detail={detail} />;
+        }
         // A run row always expands to the real command + its tool_result.
         const body = open
           ? action.kind === "run"
@@ -1171,13 +1238,6 @@ export interface InStreamThinkingProps {
 }
 
 /**
- * 模块 5：思考折叠栏头部的极小模式角标（`CleanCore` / `HeavyCore`）。
- */
-function coreBadgeLabel(profile: CoreModeEffective | undefined): string {
-  return profile ? coreModeLabel(profile) : "";
-}
-
-/**
  * 模块 5：本轮生效内核与上一轮不同时，在对话流顶部渲染的紧凑切换提示条。
  */
 export function ModeSwitchNotice({
@@ -1210,7 +1270,6 @@ export function ModeSwitchNotice({
 export function InStreamThinking({
   thinking,
   completed,
-  toolProfile,
   startedAt,
   elapsedMs,
 }: InStreamThinkingProps) {
@@ -1244,7 +1303,6 @@ export function InStreamThinking({
     liveMs !== undefined && Number.isFinite(liveMs) && liveMs > 0
       ? `${(liveMs / 1000).toFixed(1)}s`
       : "";
-  const badge = coreBadgeLabel(toolProfile);
   return (
     <div
       className="lunac-turn-thinking"
@@ -1265,15 +1323,6 @@ export function InStreamThinking({
         {elapsedLabel ? (
           <span className="lunac-turn-thinking__elapsed" data-testid="turn-thinking-elapsed">
             {elapsedLabel}
-          </span>
-        ) : null}
-        {badge ? (
-          <span
-            className="lunac-turn-thinking__core"
-            data-testid="turn-thinking-core"
-            data-core={toolProfile === "clean_core" ? "clean" : "heavy"}
-          >
-            {badge}
           </span>
         ) : null}
         {text && !open ? (
@@ -2062,7 +2111,13 @@ export function ChatTimeline({
                   >
                     <span className="lunac-chat-timeline__group-title">
                       {group.kind === "think"
-                        ? group.title
+                        ? // A `think` group holds exactly one thinking pill whose own
+                          // header already reads `思考过程` / `思考了 Xs`, so the
+                          // group head stays a bare collapsible toggle instead of
+                          // printing a nested double `思考过程`.
+                          group.steps.length === 1 && group.steps[0].kind === "thinking"
+                          ? ""
+                          : group.title
                         : `${group.title} (${group.steps.length})`}
                     </span>
                     {group.failedCount > 0 ? (
@@ -3775,6 +3830,7 @@ export function ChatStream({
 
   return (
     <div className="lunac-chat-stream-host">
+      <ChatFindBar containerRef={streamRef} />
       <div
         className="lunac-chat-stream"
         data-session-id={sessionId}

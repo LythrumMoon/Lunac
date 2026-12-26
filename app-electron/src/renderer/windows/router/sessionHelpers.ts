@@ -89,6 +89,30 @@ export function upsertSessionMeta(
 }
 
 /**
+ * Merges a `/api/agent/slots` poll's live ids into the renderer's running set.
+ *
+ * A finished turn stays in the daemon's slot registry for a moment while the
+ * process tears down, so a poll landing right after `result` / `turn_end` used
+ * to re-add the session and leave the composer stuck on `运行中` with the red
+ * 停止 button. Any session whose turn ended within `graceMs` is therefore
+ * dropped from the live set — a genuinely new turn clears that stamp, so the
+ * only thing ignored is teardown noise.
+ */
+export function mergeLiveRunningIds(
+  current: readonly string[],
+  live: readonly string[],
+  endedAtMs: ReadonlyMap<string, number>,
+  now: number,
+  graceMs = 4000,
+): string[] {
+  const liveIds = live.filter((id) => {
+    const endedAt = endedAtMs.get(id);
+    return endedAt === undefined || now - endedAt > graceMs;
+  });
+  return [...current, ...liveIds.filter((id) => !current.includes(id))];
+}
+
+/**
  * Status a stored session may claim.
  *
  * `chat.db` keeps `status: "running"` when the app died mid-turn, and the

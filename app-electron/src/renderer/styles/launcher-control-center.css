@@ -201,12 +201,22 @@
   50% { opacity: 1; }
 }
 
-.lunac-cc-downloads {
-  display: flex; flex-direction: column; gap: 3px; max-height: 96px;
-  margin: 2px 0 0; padding: 0; list-style: none; overflow-y: auto;
-  scrollbar-width: thin; scrollbar-color: rgba(var(--lunac-accent-rgb), 0.25) transparent;
+/*
+ * Slice F1：统一下载中心浮层。
+ * 复用 `.lunac-download-center__panel` 的视觉规范（360px 浮窗 + 暗色玻璃），
+ * 这里只把它覆盖在控制中心抽屉之上，不再挤进 2 列 Bento 卡片。
+ */
+.lunac-cc-drawer { position: relative; }
+.lunac-cc-download-popover {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  top: 44px;
+  left: 12px;
+  width: auto;
+  max-height: none;
+  z-index: 6;
 }
-.lunac-cc-downloads__empty { padding: 4px 2px; color: var(--lunac-text-muted); font-size: 11.5px; }
 .lunac-cc-download {
   display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 5px;
   border: 1px solid var(--lunac-border); border-radius: 6px;

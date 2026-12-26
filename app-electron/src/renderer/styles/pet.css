@@ -10,6 +10,8 @@
 .lunac-pet-console {
   display: flex;
   flex-direction: column;
+  /* Slice F1：统一下载中心的浮窗按钮锚定在控制台右下角。 */
+  position: relative;
   height: 100vh;
   min-height: 0;
   overflow: hidden;

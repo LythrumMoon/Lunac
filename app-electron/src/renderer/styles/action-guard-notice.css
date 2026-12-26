@@ -1,0 +1,62 @@
+/* Slice F1：只读防空转闸门的中性提示条（系统引导，不是错误）。 */
+
+.lunac-action-guard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 4px 20px;
+  padding: 7px 10px;
+  border: 1px solid var(--lunac-border, rgba(255, 255, 255, 0.1));
+  border-left: 2px solid var(--lunac-accent, #5eaeff);
+  border-radius: 8px;
+  background: var(--lunac-surface-sunken, rgba(255, 255, 255, 0.03));
+  color: var(--lunac-text-secondary, rgba(232, 234, 238, 0.74));
+  font-size: 12px;
+}
+
+.lunac-action-guard__icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--lunac-accent, #5eaeff);
+  opacity: 0.85;
+}
+
+.lunac-action-guard__text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.lunac-action-guard__toggle {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--lunac-border, rgba(255, 255, 255, 0.1));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted, rgba(232, 234, 238, 0.6));
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lunac-action-guard__toggle:hover {
+  background: var(--lunac-surface-hover, rgba(255, 255, 255, 0.06));
+  color: var(--lunac-text-primary, #e8eaee);
+}
+
+.lunac-action-guard__detail {
+  flex-basis: 100%;
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.22);
+  color: var(--lunac-text-muted, rgba(232, 234, 238, 0.66));
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

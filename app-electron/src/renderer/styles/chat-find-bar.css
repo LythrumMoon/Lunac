@@ -1,0 +1,98 @@
+/* Slice F1：对话流内 Ctrl+F 浮动查找条（与下载中心浮窗同一套视觉语言）。 */
+
+.lunac-chat-find {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 24;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 6px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--lunac-border-strong, rgba(255, 255, 255, 0.14));
+  background: var(--lunac-surface-raised, rgba(22, 24, 28, 0.94));
+  box-shadow: var(--lunac-shadow-floating, 0 10px 28px rgba(0, 0, 0, 0.45));
+  backdrop-filter: blur(14px);
+  color: var(--lunac-text-primary, #e8eaee);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.lunac-chat-find__input {
+  width: 190px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.lunac-chat-find__input::placeholder {
+  color: var(--lunac-text-muted, rgba(232, 234, 238, 0.42));
+}
+
+.lunac-chat-find__counter {
+  min-width: 52px;
+  padding: 0 4px;
+  color: var(--lunac-text-secondary, rgba(232, 234, 238, 0.72));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-chat-find__counter[data-empty="true"] {
+  color: var(--lunac-danger, #e06c6c);
+}
+
+.lunac-chat-find__toggle,
+.lunac-chat-find__tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--lunac-text-secondary, rgba(232, 234, 238, 0.72));
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.lunac-chat-find__toggle:hover,
+.lunac-chat-find__tool:hover:not(:disabled) {
+  background: var(--lunac-surface-hover, rgba(255, 255, 255, 0.08));
+  color: var(--lunac-text-primary, #e8eaee);
+}
+
+.lunac-chat-find__toggle[data-on="true"] {
+  border-color: var(--lunac-accent-border, rgba(94, 174, 255, 0.55));
+  background: var(--lunac-accent-soft, rgba(94, 174, 255, 0.16));
+  color: var(--lunac-accent, #5eaeff);
+}
+
+.lunac-chat-find__tool:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/*
+ * 命中高亮：CSS Custom Highlight API 绘制的 `Range`，不改写对话流 DOM
+ * （所以 React 持有的文本节点始终有效，流式答案不会被高亮冻住）。
+ * `::highlight()` 只接受一小撮属性，这里只用 background-color / color。
+ */
+::highlight(lunac-chat-find) {
+  background-color: rgba(255, 206, 84, 0.22);
+}
+
+::highlight(lunac-chat-find-active) {
+  background-color: rgba(255, 176, 32, 0.62);
+  color: #14171b;
+}

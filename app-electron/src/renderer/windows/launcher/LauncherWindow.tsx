@@ -24,6 +24,17 @@ import "../../styles/launcher-polish.css";
 import { themeStore, LAUNCHER_HEIGHT_DEFAULT } from "../../stores/themeStore";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
+import {
+  flushLauncherResizeNow,
+  launcherWindowWasManuallyResized,
+  recordLauncherSize,
+  requestLauncherResize,
+  resetLauncherWindowSizeMemory,
+} from "./launcherWindowResize";
+// 既有的 `launcherWindow.test.tsx` / `launcherControlCenter.test.tsx` 从本模块
+// 读这两个尺寸记忆助手；实现已经搬到单调度源 `launcherWindowResize.ts`，这里
+// 原样再导出，保持既有导入路径不变。
+export { launcherWindowWasManuallyResized, resetLauncherWindowSizeMemory };
 import { buildSmartActions, isMemoResult, memoResultRows } from "./smartActions";
 import {
   loadMemoEntries,
@@ -110,35 +121,12 @@ type ShellIconResolver = (path: string) => Promise<string | null>;
 
 let daemonIconEndpoint: Promise<{ base: string; token: string } | null> | null = null;
 
-/**
- * Batch 27：记住我们最后一次通过 `resizeLauncher` 推给主进程的视口尺寸。
- * 用户的 OS 窗口边框一旦被拖动，`window.innerWidth/innerHeight` 就和这个值
- * 对不上——组件据此判断「窗口是用户手动改大的」，不再把窗口弹回默认高度。
- */
-let lastPushedLauncherSize: { width: number; height: number } | null = null;
-
 /** 附件抽屉展开时给窗口额外留出的宽度，渲染与推尺寸共用同一个常量。 */
 const DRAWER_WIDTH = 240;
-
-/** 测试用：清掉手动尺寸的记忆，回到「按内容测量」的初始状态。 */
-export function resetLauncherWindowSizeMemory(): void {
-  lastPushedLauncherSize = null;
-}
 
 function currentViewportHeight(): number {
   const value = typeof window === "undefined" ? 0 : window.innerHeight;
   return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-/** 视口比「我们推过去的尺寸」高（或宽度变过）＝ 用户手动动过窗口边框。 */
-export function launcherWindowWasManuallyResized(viewport: { width: number; height: number }): boolean {
-  if (!lastPushedLauncherSize) {
-    return false;
-  }
-  const heightDiff = Math.abs(viewport.height - lastPushedLauncherSize.height);
-  const widthDiff = Math.abs(viewport.width - lastPushedLauncherSize.width);
-  // 1px 容差吸收 DPI 取整，避免把正常 push 误判成手动 resize。
-  return heightDiff > 1 || widthDiff > 1;
 }
 
 /** Batch 27：容器高度换算成「能完整显示几行结果」，最少保留紧凑的五行。 */
@@ -625,7 +613,6 @@ export function LauncherWindow({
   const controlCenterResizeGuardRef = useRef(0);
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const resize = (window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined)?.resizeLauncher;
     const restore = preControlCenterHeightRef.current;
     if (settingsOpen) {
       preControlCenterHeightRef.current = null;
@@ -636,20 +623,16 @@ export function LauncherWindow({
       preControlCenterHeightRef.current = null;
       if (restore === null) { controlCenterResizeGuardRef.current = 0; return; }
       controlCenterResizeGuardRef.current = Date.now() + 400;
-      if (typeof resize !== "function") return;
-      lastPushedLauncherSize = { width: window.innerWidth, height: restore };
-      void resize(restore, window.innerWidth);
+      void requestLauncherResize(restore, window.innerWidth);
       return;
     }
     const base = restore ?? window.innerHeight;
     preControlCenterHeightRef.current = base;
     controlCenterResizeGuardRef.current = Number.POSITIVE_INFINITY;
-    if (typeof resize !== "function") return;
     const max = Math.min(860, Math.max(680, (window.screen?.availHeight || 860) - 40));
     const target = Math.min(max, base + CONTROL_CENTER_DRAWER_HEIGHT);
     if (target === window.innerHeight) return;
-    lastPushedLauncherSize = { width: window.innerWidth, height: target };
-    void resize(target, window.innerWidth);
+    void requestLauncherResize(target, window.innerWidth);
   }, [controlCenter.visible, settingsOpen]);
   // 批次 1：设置了背景图时，常态结果区交给 `ThemedBackdrop` 呈现。
   const backdropSettings = useBackdropSettings();
@@ -764,7 +747,7 @@ export function LauncherWindow({
         const width = window.innerWidth;
         const height = window.innerHeight;
         // 先登记：刚保存的尺寸就是用户拖出来的尺寸，后续 pushSize 不能把它弹回去。
-        lastPushedLauncherSize = { width, height };
+        recordLauncherSize(width, height);
         // Batch A：保存之前先立两道护栏——跳过这一次由保存动作带出来的 push，
         // 并永久记住「用户手动拖过」，之后绝不按内容高度反过来改窗口尺寸。
         skipNextPushRef.current = true;
@@ -845,15 +828,11 @@ export function LauncherWindow({
     }
     const restore = preSettingsSizeRef.current;
     preSettingsSizeRef.current = null;
-    const resize = (
-      window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined
-    )?.resizeLauncher;
-    if (!restore || !resize) {
+    if (!restore) {
       return;
     }
     // 先登记再推：这次推尺寸是我们自己发起的，不能被当成手动拖动。
-    lastPushedLauncherSize = { width: restore.width, height: restore.height };
-    void resize(restore.height, restore.width);
+    void requestLauncherResize(restore.height, restore.width);
   }, [settingsOpen]);
 
   // 手动拖过窗口边框后 `pushSize()` 会提前返回，附件抽屉的开合就没人管宽度了。
@@ -870,28 +849,15 @@ export function LauncherWindow({
     if (settingsOpen) {
       return;
     }
-    const resize = (
-      window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined
-    )?.resizeLauncher;
-    if (typeof resize !== "function") {
-      return;
-    }
     const height = window.innerHeight;
     const nextWidth = hasDrawer
       ? Math.max(totalWidth, window.innerWidth + DRAWER_WIDTH)
       : Math.max(launcherWidth, window.innerWidth - DRAWER_WIDTH);
     // 先登记再推：这次推尺寸是我们自己发起的，不能被当成手动拖动。
-    lastPushedLauncherSize = { width: nextWidth, height };
-    void resize(height, nextWidth);
+    void requestLauncherResize(height, nextWidth);
   }, [hasDrawer, settingsOpen, totalWidth, launcherWidth]);
 
   useEffect(() => {
-    const resize = (
-      window.lunac as { resizeLauncher?: (h: number, w?: number) => Promise<boolean> } | undefined
-    )?.resizeLauncher;
-    if (!resize) {
-      return;
-    }
     // Batch A：这一次 effect 是被「保存拖拽尺寸」带出来的，吞掉它——
     // 否则刚拖到 1120 × 620 的窗口会被立刻反向推回旧尺寸。
     if (skipNextPushRef.current) {
@@ -902,8 +868,7 @@ export function LauncherWindow({
     if (settingsOpen) {
       const targetW = Math.max(launcherWidth, settingsWidth);
       const targetH = settingsHeight;
-      lastPushedLauncherSize = { width: targetW, height: targetH };
-      void resize(targetH, targetW);
+      void requestLauncherResize(targetH, targetW);
       return;
     }
     const node = stageRef.current ?? rootRef.current;
@@ -932,8 +897,7 @@ export function LauncherWindow({
       // Batch 6（Launcher-1）：「界面大小」里保存的高度直接决定窗口高度；
       // 还停在默认值时保持原来的「按内容测量」行为，紧凑列表不会被硬拉高。
       const height = launcherHeight === LAUNCHER_HEIGHT_DEFAULT ? h + 4 : launcherHeight;
-      lastPushedLauncherSize = { width: totalWidth, height };
-      void resize(height, totalWidth);
+      void requestLauncherResize(height, totalWidth);
     };
     pushSize();
     const observer = new ResizeObserver(pushSize);
@@ -949,6 +913,15 @@ export function LauncherWindow({
     settingsWidth,
     settingsHeight,
   ]);
+
+  /**
+   * 单调度源：上面所有 effect（控制中心抽屉、设置进出、附件抽屉、内容测量）
+   * 都只往调度队列里提请求，真正调 `resizeLauncher` 的只有这一个出口。
+   * 它声明在所有请求之后，所以同一次提交里多次请求只会推出最后一笔尺寸。
+   */
+  useEffect(() => {
+    flushLauncherResizeNow();
+  });
 
   const setQuery = (value: string) => {
     if (controlledQuery === undefined) {
@@ -978,6 +951,11 @@ export function LauncherWindow({
 
   const setDetailed = (active: boolean, scope: LauncherDetailScope = detailScope) => {
     setDetailedSearch(active);
+    // Slice F1：进入详细搜索时自动收起控制中心——两者同时展开会把
+    // 搜索栏 + 详细条 + 抽屉压进同一个视口，搜索输入框被挤扁。
+    if (active) {
+      controlCenter.close();
+    }
     onDetailedSearchChange?.(active, scope);
   };
 

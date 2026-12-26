@@ -266,10 +266,13 @@ describe("LauncherControlDrawer Bento tiles", () => {
     fireEvent.click(screen.getByTestId("control-center-proxy-open"));
     expect(onOpenWindow).toHaveBeenCalledWith("plugin:proxy");
 
-    // Downloads: expand inline list and wire pause / cancel / reveal to Batch 3 actions
+    // Downloads: open the unified download-center overlay (Slice F1 no longer
+    // squishes an inline list into the 2-column Bento tile) and wire
+    // pause / cancel / reveal to the Batch 3 actions.
     fireEvent.click(screen.getByTestId("control-center-downloads-toggle"));
-    const list = screen.getByTestId("control-center-downloads-list");
-    expect(list.textContent).toContain("archive.zip");
+    const overlay = screen.getByTestId("control-center-downloads-popover");
+    expect(overlay.className).toContain("lunac-download-center__panel");
+    expect(overlay.textContent).toContain("archive.zip");
     await waitFor(() => expect(screen.getByTestId("control-center-download-pause-dl-1")).toBeTruthy());
     fireEvent.click(screen.getByTestId("control-center-download-pause-dl-1"));
     await waitFor(() => expect(downloadsAction).toHaveBeenCalledWith({ id: "dl-1", action: "pause" }));
@@ -345,5 +348,64 @@ describe("Launcher Control Center keyboard + launcher lifecycle", () => {
     unmount();
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(fetchMock.mock.calls.length).toBe(callsBeforeUnmount);
+  });
+});
+
+describe("Slice F1 launcher layout + unified download center", () => {
+  it("opens the download center as an overlay (FloatingDownloadCenter panel) and closes it again", () => {
+    (window as unknown as { lunac?: unknown }).lunac = {
+      getDaemon: vi.fn().mockResolvedValue(null),
+    };
+    render(
+      <LauncherControlDrawer
+        status={activeSnapshot}
+        onRefresh={vi.fn()}
+        onClose={vi.fn()}
+        onOpenWindow={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("control-center-downloads-popover")).toBeNull();
+    fireEvent.click(screen.getByTestId("control-center-downloads-toggle"));
+    const overlay = screen.getByTestId("control-center-downloads-popover");
+    expect(overlay.className).toContain("lunac-download-center__panel");
+    expect(overlay.textContent).toContain("下载中心");
+    expect(overlay.textContent).toContain("1 个进行中");
+    fireEvent.click(screen.getByTestId("control-center-downloads-close"));
+    expect(screen.queryByTestId("control-center-downloads-popover")).toBeNull();
+  });
+
+  it("shows the shared empty state inside the download overlay", () => {
+    (window as unknown as { lunac?: unknown }).lunac = {
+      getDaemon: vi.fn().mockResolvedValue(null),
+    };
+    render(
+      <LauncherControlDrawer
+        status={{ ...activeSnapshot, downloads: summarizeDownloads([]) }}
+        onRefresh={vi.fn()}
+        onClose={vi.fn()}
+        onOpenWindow={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("control-center-downloads-toggle"));
+    expect(screen.getByTestId("control-center-downloads-popover").textContent).toContain(
+      "暂无下载任务",
+    );
+  });
+
+  it("collapses the control center when the launcher enters detailed search", () => {
+    (window as unknown as { lunac?: unknown }).lunac = {
+      getDaemon: vi.fn().mockResolvedValue(null),
+    };
+    render(<LauncherWindow results={[]} onClose={vi.fn()} />);
+
+    // 打开控制中心 → 抽屉可见。
+    fireEvent.keyDown(window, { key: ".", ctrlKey: true });
+    expect(screen.getByTestId("launcher-control-center-drawer")).toBeTruthy();
+
+    // 双击搜索框进入详细搜索 → 控制中心自动收起（不再与详细搜索条争抢高度）。
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    fireEvent.doubleClick(input);
+    expect(screen.getByTestId("launcher-detail-bar")).toBeTruthy();
+    expect(screen.queryByTestId("launcher-control-center-drawer")).toBeNull();
   });
 });

@@ -222,7 +222,7 @@ describe("Batch 3A composer usage bar", () => {
     expect(active.textContent).toContain("12.5k");
   });
 
-  it("parses usage events and keeps the largest observed context", () => {
+  it("parses usage events and tracks the latest request's context occupancy", () => {
     expect(contextUsagePercent({ used: 0, limit: 100 })).toBe(0);
     expect(formatTokenCount(999)).toBe("999");
     expect(tokenUsageFromEvent({}, IDLE_TOKEN_USAGE)).toBe(IDLE_TOKEN_USAGE);
@@ -237,11 +237,23 @@ describe("Batch 3A composer usage bar", () => {
       },
       IDLE_TOKEN_USAGE,
     );
-    expect(next).toEqual({ used: 1200, limit: 10_000 });
+    // 上下文占用 = 提示词侧 (input + cache_read + cache_create)，不含输出。
+    expect(next).toEqual({ used: 1100, limit: 10_000 });
+    // 最新一次请求覆盖上一次，绝不累加；没有提示词侧的帧保留上一次的值。
     expect(tokenUsageFromEvent({ usage: { input_tokens: 10, output_tokens: 1 } }, next)).toEqual({
-      used: 1200,
+      used: 10,
       limit: 10_000,
     });
+    expect(
+      tokenUsageFromEvent({ usage: { output_tokens: 999 } }, next),
+    ).toEqual({ used: 1100, limit: 10_000 });
+    // 超过窗口一律夹到窗口上限，不会出现 `6.9m / 1.0m`。
+    expect(
+      tokenUsageFromEvent(
+        { usage: { input_tokens: 6_900_000, context_window: 1_000_000 } },
+        IDLE_TOKEN_USAGE,
+      ),
+    ).toEqual({ used: 1_000_000, limit: 1_000_000 });
   });
 });
 

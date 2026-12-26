@@ -1482,6 +1482,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  /* Slice F1：详细搜索条固定高度，展开控制中心时不再被压扁。 */
+  flex-shrink: 0;
+  min-height: 34px;
   padding: 6px 12px;
   border-top: var(--lunac-border-width) solid var(--lunac-border);
   border-bottom: var(--lunac-border-width) solid var(--lunac-border);

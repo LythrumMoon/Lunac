@@ -71,10 +71,11 @@ describe("对话流切换提醒", () => {
     );
   });
 
-  it("shows the core badge on the thinking collapse header", () => {
+  it("no longer renders a core badge on the thinking collapse header", () => {
+    // Slice F1：内核统一后，思考折叠栏头部的 `CleanCore` / `HeavyCore` 角标已移除。
     render(<InStreamThinking thinking="先看日志" completed toolProfile="clean_core" />);
-    const badge = screen.getByTestId("turn-thinking-core");
-    expect(badge.textContent).toBe("CleanCore");
+    expect(screen.queryByTestId("turn-thinking-core")).toBeNull();
+    expect(screen.getByTestId("turn-thinking")).toBeTruthy();
   });
 
   it("renders the clean-core notice variant", () => {

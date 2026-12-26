@@ -381,13 +381,33 @@
   outline-offset: 1px;
 }
 
-/* 桌宠控制台：头部下方的极简下载中心入口（复用同一组件）。 */
+/*
+ * 桌宠控制台：与 AI 插件一致的右下角浮窗锚点。
+ * 桌面控制台本身 `position: relative`，这里只把浮窗钉到右下角，
+ * 不再占一行空头部空间（旧版 inline 变体在头部留下一条空条）。
+ */
 .lunac-pet-download-bar {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 28;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   flex: 0 0 auto;
-  padding: 4px 14px 6px;
-  border-bottom: 1px solid var(--lunac-pet-border);
-  background: var(--lunac-pet-surface);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  pointer-events: none;
+}
+
+.lunac-pet-download-bar > * {
+  pointer-events: auto;
+}
+
+/* 面板向上向左弹出，永不被窗口边缘裁掉。 */
+.lunac-pet-download-bar .lunac-download-center__panel {
+  right: 0;
+  left: auto;
+  bottom: calc(100% + 8px);
+  top: auto;
 }

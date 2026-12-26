@@ -16,6 +16,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  /* Slice F1：详细搜索条 / 控制中心抽屉展开时绝不压缩搜索栏。 */
+  flex-shrink: 0;
+  min-height: 56px;
   padding: 0 10px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 12px;

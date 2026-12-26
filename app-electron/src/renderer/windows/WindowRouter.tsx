@@ -131,6 +131,7 @@ import {
 import {
   allocateNextChatSlot,
   BENCHMARK_SESSION_ID,
+  mergeLiveRunningIds,
   parsePersonas,
   readCoreModePref,
   sessionsFromHistoryList,
@@ -232,6 +233,11 @@ type SessionSync = (
  */
 const RESTORE_LANES = 2;
 const RESTORE_STAGGER_MS = 120;
+/**
+ * Grace window after a turn's terminal frame during which the daemon's slot
+ * poll may not resurrect the session as running (process teardown lag).
+ */
+const RECENTLY_ENDED_MS = 4000;
 
 // G4-2（P2）切片：`LauncherHost` 已无损迁出到 `./router/LauncherHost.tsx`；
 // 外部测试仍从本文件导入 `filterBriefSearchResults` —— 兼容性由上方来自
@@ -486,6 +492,17 @@ function ChatHost() {
    * catches up on the next render.
    */
   const stoppedSessionIdsRef = useRef<Set<string>>(new Set());
+  /**
+   * Wall-clock time each session's turn reached a terminal frame.
+   *
+   * The daemon's `/api/agent/*` slot poll can still report a slot as `running`
+   * for a moment after `result` / `turn_end` (process teardown). Merging that
+   * stale answer back into `runningSessionIds` is what left the composer stuck
+   * on `运行中` with a red 停止 button after the answer had already finished, so
+   * a session that ended within `RECENTLY_ENDED_MS` is not resurrected unless a
+   * new turn really starts.
+   */
+  const recentlyEndedRef = useRef<Map<string, number>>(new Map());
 
   /**
    * Flips a session's `运行中` flag.
@@ -497,6 +514,12 @@ function ChatHost() {
    * and wrote a finished conversation back to `chat.db` as `运行中`.
    */
   const setSessionRunning = useCallback((id: string, next: boolean) => {
+    if (next) {
+      // A real new turn clears any terminal stamp.
+      recentlyEndedRef.current.delete(id);
+    } else {
+      recentlyEndedRef.current.set(id, Date.now());
+    }
     const current = runningSessionIdsRef.current;
     if (current.includes(id) === next) {
       return;
@@ -2159,14 +2182,22 @@ function ChatHost() {
         if (cancelled || !Array.isArray(res.sessions)) {
           return;
         }
+        // A slot the daemon still reports as live right after a terminal frame
+        // is teardown noise, not a running turn (see `mergeLiveRunningIds`).
         const liveIds = res.sessions
           .filter((item) => runningSlots.has(String(item.slot ?? "")))
           .map((item, index) => String(item.id ?? `session-${index}`));
-        if (liveIds.length > 0) {
-          const merged = [
-            ...runningSessionIdsRef.current,
-            ...liveIds.filter((id) => !runningSessionIdsRef.current.includes(id)),
-          ];
+        const merged = mergeLiveRunningIds(
+          runningSessionIdsRef.current,
+          liveIds,
+          recentlyEndedRef.current,
+          Date.now(),
+          RECENTLY_ENDED_MS,
+        );
+        const changed =
+          merged.length !== runningSessionIdsRef.current.length ||
+          merged.some((id, index) => id !== runningSessionIdsRef.current[index]);
+        if (changed) {
           runningSessionIdsRef.current = merged;
           setRunningSessionIds(merged);
         }
