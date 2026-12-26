@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::ast_skeleton;
+
+/// Batch V4-2: multi-target `Read(targets[])` cap.
+pub(crate) const MAX_READ_TARGETS: usize = 6;
 
 use crate::tools::{
     clip_line, current_model_name, current_model_supports_vision, decode_utf16,
@@ -94,8 +98,15 @@ pub(crate) fn canonical_cache_path(path: &Path) -> PathBuf {
 /// 与 `read` 共用同一份 `read_cache`、同一套 `(canonical_path, offset, limit)` 键与
 /// `(mtime_nanos, len)` 签名，避免两层去重各写一套判据。
 pub fn unchanged_read_stub(ctx: &Ctx, input: &Value) -> Option<String> {
+    if input.get("targets").is_some() || input.get("symbol").is_some() {
+        return None;
+    }
     let raw = input.get("file_path").and_then(Value::as_str)?;
     let path = resolve(ctx, raw);
+    let has_window = input.get("offset").is_some() || input.get("limit").is_some();
+    if !has_window && ast_skeleton::is_code_path(&path) {
+        return None;
+    }
     let meta = fs::metadata(&path).ok()?;
     let (offset, limit) = read_cache_window(input);
     let canonical = canonical_cache_path(&path);
@@ -259,6 +270,162 @@ pub(crate) fn guard_stale_write(ctx: &Ctx, path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    if let Some(targets) = input.get("targets") {
+        return read_targets(ctx, targets);
+    }
+    read_one(ctx, input)
+}
+
+/// Batch V4-2: execute up to [`MAX_READ_TARGETS`] Read targets concurrently in
+/// one LLM round and return clearly delimited per-target sections.
+fn read_targets(ctx: &Ctx, targets: &Value) -> Result<String, String> {
+    let arr = targets
+        .as_array()
+        .ok_or_else(|| "`targets` must be an array of { file_path, offset?, limit?, symbol? } objects".to_string())?;
+    if arr.is_empty() {
+        return Err("`targets` must contain at least 1 target".into());
+    }
+    if arr.len() > MAX_READ_TARGETS {
+        return Err(format!(
+            "too many Read targets ({}); at most {MAX_READ_TARGETS} per call",
+            arr.len()
+        ));
+    }
+    let mut items: Vec<(String, Value)> = Vec::with_capacity(arr.len());
+    for (idx, target) in arr.iter().enumerate() {
+        let obj = target.as_object().ok_or_else(|| {
+            format!("targets[{idx}] must be an object with `file_path`")
+        })?;
+        let label = obj
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("targets[{idx}] is missing `file_path`"))?
+            .to_string();
+        items.push((label, target.clone()));
+    }
+    let total = items.len();
+    let results: Vec<(String, Result<String, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .iter()
+            .map(|(label, value)| {
+                let label = label.clone();
+                scope.spawn(move || {
+                    let result = read_one(ctx, value);
+                    (label, result)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    ("<worker panicked>".to_string(), Err("Read worker panicked".into()))
+                })
+            })
+            .collect()
+    });
+    let mut out = String::new();
+    for (idx, (label, result)) in results.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!(
+            "===== Read target {}/{}: {} =====\n",
+            idx + 1,
+            total,
+            label
+        ));
+        match result {
+            Ok(text) => out.push_str(&text),
+            Err(err) => out.push_str(&format!("Error: {err}")),
+        }
+    }
+    Ok(out)
+}
+
+fn read_symbol_view(
+    path: &Path,
+    lines: &[&str],
+    text: &str,
+    symbol: &str,
+) -> Result<String, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let Some((start_line, end_line)) = ast_skeleton::find_symbol_range(path, symbol)
+    else {
+        let available: Vec<String> = ast_skeleton::extract_symbols(text, ext)
+            .into_iter()
+            .take(12)
+            .map(|s| format!("{} (L{}-L{})", s.name, s.start_line, s.end_line))
+            .collect();
+        let hint = if available.is_empty() {
+            "no top-level symbols detected".to_string()
+        } else {
+            format!("available: {}", available.join(", "))
+        };
+        return Err(format!(
+            "symbol `{symbol}` not found in {}; {hint}",
+            path.display()
+        ));
+    };
+    let ctx_lines = ast_skeleton::SYMBOL_CONTEXT_LINES;
+    let from = (start_line - 1).saturating_sub(ctx_lines);
+    let to = (end_line + ctx_lines).min(lines.len());
+    let mut out = format!(
+        "# {} — symbol `{symbol}` [L{start_line}-L{end_line}] (context L{}-L{})\n",
+        path.display(),
+        from + 1,
+        to.max(from)
+    );
+    for (offset, line) in lines[from..to].iter().enumerate() {
+        out.push_str(&format!(
+            "{}\t{}\n",
+            from + offset + 1,
+            clip_line(line, MAX_LINE_CHARS)
+        ));
+    }
+    Ok(out)
+}
+
+fn skeleton_first_view(path: &Path, text: &str, lines: &[&str]) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let symbols = ast_skeleton::extract_symbols(text, ext);
+    let mut out = format!(
+        "# {} — {} lines; skeleton-first (> {} lines)\n",
+        path.display(),
+        lines.len(),
+        ast_skeleton::SKELETON_LINE_THRESHOLD
+    );
+    if symbols.is_empty() {
+        out.push_str("(no top-level symbols detected)\n");
+    } else {
+        for sym in &symbols {
+            out.push_str(&format!(
+                "{} {} [L{}-L{}]\n",
+                sym.kind, sym.name, sym.start_line, sym.end_line
+            ));
+        }
+    }
+    let header = ast_skeleton::SKELETON_HEADER_LINES.min(lines.len());
+    out.push_str(&format!("# first {header} lines:\n"));
+    for (idx, line) in lines.iter().take(header).enumerate() {
+        out.push_str(&format!(
+            "{}\t{}\n",
+            idx + 1,
+            clip_line(line, MAX_LINE_CHARS)
+        ));
+    }
+    out.push_str(&format!(
+        "[skeleton-first] Call Read(file_path=\"{}\", symbol=\"<name>\") or \
+         Read(file_path=\"{}\", offset=1, limit=400) for a detailed window.\n",
+        path.display(),
+        path.display()
+    ));
+    out
+}
+
+fn read_one(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
     guard_read_for_tool(ctx, &path)?;
 
@@ -277,6 +444,15 @@ pub(crate) fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
         ));
     }
 
+    let symbol_arg = input
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_window = input.get("offset").is_some() || input.get("limit").is_some();
+    let code_path = ast_skeleton::is_code_path(&path);
+    let use_cache = symbol_arg.is_none() && !(!has_window && code_path);
+
     // BE-1 P1-5：同一个 `(canonical_path, offset, limit)` 已经读过、且文件签名没变
     // ⇒ 只回一条短桩。`bypass_read_cache: true` 供确实需要原文的调用显式绕开。
     let (offset, limit) = read_cache_window(input);
@@ -291,7 +467,7 @@ pub(crate) fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .get("bypass_read_cache")
         .and_then(Value::as_bool)
         == Some(true);
-    if !bypass {
+    if use_cache && !bypass {
         let cached = ctx
             .read_cache
             .lock()
@@ -359,6 +535,13 @@ pub(crate) fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     };
     let lines: Vec<&str> = text.lines().collect();
 
+    if let Some(symbol) = symbol_arg {
+        return read_symbol_view(&path, &lines, &text, symbol);
+    }
+    if code_path && !has_window && lines.len() > ast_skeleton::SKELETON_LINE_THRESHOLD {
+        return Ok(skeleton_first_view(&path, &text, &lines));
+    }
+
     let (start, end) = read_window(input, lines.len());
 
     let mut out = String::new();
@@ -374,18 +557,72 @@ pub(crate) fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     }
     // 只记录**这次实际返回的行数**：短桩里的 `<lines>` 就是它，重放时不需要再读文件。
     let returned_lines = end.saturating_sub(start);
-    if let Ok(mut cache) = ctx.read_cache.lock() {
-        cache.insert(
-            key,
-            ReadCacheEntry {
-                mtime_nanos,
-                len,
-                lines: returned_lines,
-                seq: next_read_cache_seq(ctx),
-            },
-        );
+    if use_cache {
+        if let Ok(mut cache) = ctx.read_cache.lock() {
+            cache.insert(
+                key,
+                ReadCacheEntry {
+                    mtime_nanos,
+                    len,
+                    lines: returned_lines,
+                    seq: next_read_cache_seq(ctx),
+                },
+            );
+        }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn read_batch_v42_supports_symbols_targets_and_skeleton_first() {
+        let root = std::env::temp_dir().join(format!("lunac-v42-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let a = root.join("a.rs");
+        fs::write(&a, "pub fn alpha() {\n    let x = 1;\n}\n\npub struct Beta {\n    n: i32,\n}\n").unwrap();
+        let b = root.join("b.txt");
+        fs::write(&b, "one\ntwo\nthree\n").unwrap();
+
+        let single = read(
+            &ctx,
+            &serde_json::json!({"file_path": a.display().to_string(), "symbol": "alpha"}),
+        )
+        .unwrap();
+        assert!(single.contains("symbol `alpha` [L1-L3]"), "{single}");
+        assert!(single.contains("1\tpub fn alpha()"), "{single}");
+
+        let multi = read(
+            &ctx,
+            &serde_json::json!({"targets": [
+                {"file_path": a.display().to_string(), "symbol": "Beta"},
+                {"file_path": b.display().to_string(), "offset": 2, "limit": 2}
+            ]}),
+        )
+        .unwrap();
+        assert!(multi.contains("Read target 1/2:"), "{multi}");
+        assert!(multi.contains("Read target 2/2:"), "{multi}");
+        assert!(multi.contains("struct Beta") && multi.contains("2\ttwo"), "{multi}");
+        assert!(read(&ctx, &serde_json::json!({"targets": []})).is_err());
+
+        let big = root.join("big.rs");
+        let mut body = String::from("pub fn top() {\n    let _ = 1;\n}\n");
+        for i in 0..520 {
+            body.push_str(&format!("// filler line {i}\n"));
+        }
+        let big_lines = body.lines().count();
+        fs::write(&big, &body).unwrap();
+        let skeleton = read(&ctx, &serde_json::json!({"file_path": big.display().to_string()})).unwrap();
+        assert!(skeleton.contains("skeleton-first"), "{skeleton}");
+        assert!(skeleton.contains("function top [L1-L3]"), "{skeleton}");
+        assert!(skeleton.contains("# first 40 lines:"), "{skeleton}");
+        assert!(skeleton.contains("Read(file_path=") && skeleton.contains("symbol="), "{skeleton}");
+        assert!(!skeleton.contains(&format!("{}\t// filler", big_lines)), "large file body must stay out of skeleton view");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 // ── M2 代码符号工具（2026-12-08）────────────────────────────────────

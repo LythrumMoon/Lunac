@@ -342,6 +342,20 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    let compact = input
+        .get("compact")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let files_only = input
+        .get("files_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_per_file_arg = input
+        .get("max_per_file")
+        .and_then(Value::as_u64)
+        .map(|n| n.max(1) as usize);
+    let compact_mode = compact || max_per_file_arg.is_some();
+    let max_per_file = max_per_file_arg.or_else(|| compact.then_some(5));
 
     let re = regex::RegexBuilder::new(&pattern)
         .case_insensitive(ignore_case)
@@ -361,9 +375,10 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // 重复扫描复用（§待办 1-17 第 6 条）：key 只由「参数 + 基目录」决定；
     // 是否仍然有效由 `ScanStamp` 用目录 / 文件 mtime 判定（见文件头的注释）。
     let cache_key = format!(
-        "grep\u{1f}{pattern}\u{1f}{}\u{1f}{}\u{1f}{ignore_case}",
+        "grep\u{1f}{pattern}\u{1f}{}\u{1f}{}\u{1f}{ignore_case}\u{1f}compact={compact_mode}\u{1f}files_only={files_only}\u{1f}max={}",
         base.display(),
-        filter.as_deref().unwrap_or("")
+        filter.as_deref().unwrap_or(""),
+        max_per_file.map(|n| n.to_string()).unwrap_or_default()
     );
     if let Some(out) = scan_cache_get(&cache_key) {
         crate::log::info(format!(
@@ -391,6 +406,9 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
     }
 
     let mut hits: Vec<String> = Vec::new();
+    let mut grouped: Vec<(String, Vec<String>, usize)> = Vec::new();
+    let mut matched_files: Vec<String> = Vec::new();
+    let mut emitted = 0usize;
     // 截断要**说出来**（CMD-028 P1-28）：原来的 `break 'files` 之后什么都不说，
     // 模型会以为「就这么多命中」。凡是封顶的路径，输出里必须有痕迹。
     let mut truncated = false;
@@ -409,6 +427,53 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
+        if files_only {
+            for line in text.lines() {
+                if re.is_match(line) {
+                    if emitted >= MAX_ENTRIES {
+                        truncated = true;
+                        break 'files;
+                    }
+                    matched_files.push(file.display().to_string());
+                    emitted += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if compact_mode {
+            let cap = max_per_file.unwrap_or(5);
+            let mut lines: Vec<String> = Vec::new();
+            let mut total = 0usize;
+            for (i, line) in text.lines().enumerate() {
+                if re.is_match(line) {
+                    total += 1;
+                    if lines.len() < cap {
+                        lines.push(format!(
+                            "{}: {}",
+                            i + 1,
+                            clip_line(line.trim_end(), MAX_GREP_LINE_CHARS)
+                        ));
+                    }
+                }
+            }
+            if total > 0 {
+                let room = MAX_ENTRIES.saturating_sub(emitted);
+                if lines.len() > room {
+                    lines.truncate(room);
+                    truncated = true;
+                }
+                if !lines.is_empty() {
+                    emitted += lines.len();
+                    grouped.push((file.display().to_string(), lines, total));
+                }
+                if emitted >= MAX_ENTRIES {
+                    truncated = true;
+                    break 'files;
+                }
+            }
+            continue;
+        }
         for (i, line) in text.lines().enumerate() {
             if re.is_match(line) {
                 if hits.len() >= MAX_ENTRIES {
@@ -425,7 +490,44 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
         }
     }
 
-    let out = if hits.is_empty() {
+    let out = if files_only {
+        if matched_files.is_empty() {
+            format!("No matches for {pattern}")
+        } else {
+            let mut s = matched_files.join("\n");
+            if truncated {
+                s.push_str(&format!(
+                    "\n... (truncated at {MAX_ENTRIES} matches; narrow the pattern or add a glob filter)"
+                ));
+            }
+            s
+        }
+    } else if compact_mode {
+        if grouped.is_empty() {
+            format!("No matches for {pattern}")
+        } else {
+            let mut out_lines: Vec<String> = Vec::new();
+            for (path, lines, total) in &grouped {
+                out_lines.push(format!("{path} ({total} matches):"));
+                for line in lines {
+                    out_lines.push(format!("  {line}"));
+                }
+                if *total > lines.len() {
+                    out_lines.push(format!(
+                        "  ... (+{} more matches in this file)",
+                        total - lines.len()
+                    ));
+                }
+            }
+            let mut s = out_lines.join("\n");
+            if truncated {
+                s.push_str(&format!(
+                    "\n... (truncated at {MAX_ENTRIES} matches; narrow the pattern or add a glob filter)"
+                ));
+            }
+            s
+        }
+    } else if hits.is_empty() {
         format!("No matches for {pattern}")
     } else {
         let mut s = hits.join("\n");
@@ -438,5 +540,45 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
     };
     scan_cache_put(cache_key, &out, ScanStamp::capture(&dirs, &files));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_v42_compact_mode_caps_per_file_and_files_only_lists_paths() {
+        let root = std::env::temp_dir().join(format!("lunac-v42-grep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        fs::write(&a, (0..8).map(|i| format!("needle {i}\n")).collect::<String>()).unwrap();
+        let b = root.join("b.txt");
+        fs::write(&b, "needle b\n").unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let base = serde_json::json!({"pattern": "needle", "path": root.display().to_string()});
+        let legacy = grep(&ctx, &base).unwrap();
+        assert!(legacy.contains(":1:needle 0") && legacy.contains(":8:needle 7"), "{legacy}");
+
+        let mut compact_in = base.clone();
+        compact_in["compact"] = serde_json::json!(true);
+        let compact = grep(&ctx, &compact_in).unwrap();
+        assert!(compact.contains("a.txt (8 matches):"), "{compact}");
+        assert!(compact.contains("  ... (+3 more matches in this file)"), "{compact}");
+        assert!(!compact.contains("needle 5"), "default max_per_file=5 must cap: {compact}");
+
+        let mut capped = base.clone();
+        capped["max_per_file"] = serde_json::json!(2);
+        let capped_out = grep(&ctx, &capped).unwrap();
+        assert!(capped_out.contains("  ... (+6 more matches in this file)"), "{capped_out}");
+        assert!(!capped_out.contains("needle 2"), "{capped_out}");
+
+        let mut files_only = base.clone();
+        files_only["files_only"] = serde_json::json!(true);
+        let only = grep(&ctx, &files_only).unwrap();
+        assert!(only.contains("a.txt") && only.contains("b.txt"), "{only}");
+        assert!(!only.contains("needle"), "files_only must not include content: {only}");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 

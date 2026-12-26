@@ -300,6 +300,8 @@ mod context_budget;
 mod turn_anchor;
 mod loop_breaker;
 mod edit_verify;
+mod ast_skeleton;
+mod handoff_reset;
 mod shell_output;
 
 // Split Batch 13：思考开关 / 提示缓存断点 / 运行配置（自本文件机械搬出，零行为变更）。
@@ -651,9 +653,8 @@ speculatively.
 - When you did save something, reply with ONE short line naming what you saved. Nobody reads \
 this reply except the log — never paste the conversation back into it.";
 
-/// 同一批只读工具的最大并发数。本地读取是毫秒级，4 够用；再加高只会先撞上
-/// 端点/搜索源的限流与磁盘争用（见 `plan_tool_batches`）。
-const TOOL_PARALLELISM: usize = 4;
+/// 同一批只读工具的最大并发数（Batch V4-2：4 → 6）。
+const TOOL_PARALLELISM: usize = 6;
 /// 同一批**子代理**（`Agent` / fork 技能）的最大并发数（A14，2026-09-20）。
 ///
 /// 与 `TOOL_PARALLELISM` **刻意不同值**，理由完全不同：只读批受限于本地 IO，
@@ -3248,6 +3249,14 @@ fn run_query(
         let midturn_elide = midturn_elide_enabled();
         if measured > 0 {
             let ratio = measured as f64 / budget as f64;
+            // Batch V4-2：65% 高水位先钉一张确定性 `<structured-handoff>` 事实卡
+            // （只插一次；真正压缩时 `restore_after_compaction` 会刷新为最新事实）。
+            if handoff_reset_due(ratio) {
+                let before_len = history.len();
+                if maybe_handoff_reset(history, ratio) {
+                    base += history.len().saturating_sub(before_len);
+                }
+            }
             let grew_enough =
                 measured > cfg.last_compact.get() + (budget as f64 * COMPACT_MIN_GROWTH) as u64;
             // 2026-12-06：高水位线（>= 0.90）突破滞回闸，防「上次微瘦身把 last_compact 钉在 0.83

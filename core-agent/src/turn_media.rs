@@ -267,14 +267,10 @@ pub(crate) fn run_tool(
     // 必须在这里做 —— 只有这一层同时拿到工具名与未经裁剪的完整输出。
     let result = dispatch_tool(tctx, mcp_bridge, skill_list, name, input).map(|out| {
         let mut out = tools::apply_budget(name, out);
-        // M11：落盘后把「本次新引入的精准报错」附在工具结果里（≤500 ms，超时非阻塞降级）。
-        if let Some(target) = live_diag_target(name, input) {
-            if let Some(block) =
-                lsp::live_diagnostics_block(tctx, &target, lsp::LIVE_DIAG_BUDGET_MS)
-            {
-                out.push_str("\n\n");
-                out.push_str(&block);
-            }
+        // Batch V4-2：落盘后的本地语法传感器 + 已有常驻 LSP 错误（干净时 0 字节）。
+        if let Some(block) = crate::edit_verify::post_edit_sensor_block(tctx, name, input) {
+            out.push_str("\n\n");
+            out.push_str(&block);
         }
         out
     });

@@ -246,6 +246,13 @@ pub(crate) const SUMMARY_MIN_DROP_FLOOR_MSGS: usize = 4;
 pub(crate) const SUMMARY_MIN_DROP_FLOOR_CHARS: usize = 1_500;
 /// 高水位线：到这个水位就不再挑三拣四（`SUMMARY_RATIO` 是 0.85，`DROP_RATIO` 是 0.95）。
 pub(crate) const HIGH_WATERLINE_RATIO: f64 = 0.90;
+/// Batch V4-2：结构化 handoff 复位水位（65%）。到达后先钉一张确定性事实卡，
+/// 让后续真正的摘要/丢弃压缩有一个清晰的交接边界。
+pub(crate) const HANDOFF_HIGH_WATER_RATIO: f64 = 0.65;
+
+pub(crate) fn handoff_reset_due(ratio: f64) -> bool {
+    ratio >= HANDOFF_HIGH_WATER_RATIO
+}
 /// 至少丢掉这么多条消息才值得做摘要（与上面的字符阈值同时满足）。
 pub(crate) const SUMMARY_MIN_DROPPED_MSGS: usize = 4;
 /// CMD-069：**自动摘要压缩**（轮首 0.85 水位）的最少可丢条数。
@@ -2470,6 +2477,12 @@ pub(crate) fn restore_after_compaction(
         turn,
         session_id: session_id(),
     };
+    let handoff_card: Option<String> = if dropped.is_empty() {
+        None
+    } else {
+        let snapshot = handoff_snapshot_from_slices(&[dropped, history.as_slice()]);
+        (!snapshot.is_empty()).then(|| crate::handoff_reset::render_handoff_card(&snapshot))
+    };
     let mut entries: Vec<conclusions::Conclusion> = Vec::new();
     let mut summary_text: Option<String> = None;
     if !dropped.is_empty() {
@@ -2569,6 +2582,16 @@ pub(crate) fn restore_after_compaction(
             }
         }
     }
+    if let Some(card) = handoff_card {
+        if let Some(idx) = handoff_message_index(history) {
+            replace_handoff_in_message(&mut history[idx], &card);
+        } else {
+            let at = (1 + added).min(history.len());
+            history.insert(at, synthetic_user_message(&card));
+            added += 1;
+            added_volume.push(&card);
+        }
+    }
     CompactionRestore {
         added,
         added_volume,
@@ -2576,6 +2599,284 @@ pub(crate) fn restore_after_compaction(
         conclusions: entries.iter().map(|e| e.conclusion.clone()).collect(),
         pointers_count,
     }
+}
+
+// ── Batch V4-2：结构化 65% handoff 复位 ─────────────────────────────
+
+fn push_unique(out: &mut Vec<String>, item: &str) {
+    let trimmed = item.trim();
+    if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn public_text(msg: &Value) -> Option<String> {
+    match msg.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(blocks)) => {
+            let mut out = String::new();
+            for b in blocks {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn handoff_objective(slices: &[&[Value]]) -> String {
+    for slice in slices.iter().rev() {
+        for msg in slice.iter().rev() {
+            if msg.get("role").and_then(Value::as_str) != Some("user") || is_tool_result_msg(msg) {
+                continue;
+            }
+            let Some(text) = public_text(msg) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('[')
+                || trimmed.starts_with('#')
+                || trimmed.starts_with(crate::handoff_reset::HANDOFF_CARD_START)
+            {
+                continue;
+            }
+            return trimmed.chars().take(500).collect();
+        }
+    }
+    String::new()
+}
+
+fn patch_paths(patch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in patch.lines() {
+        let line = line.trim();
+        if let Some(p) = line
+            .strip_prefix("*** Update File:")
+            .or_else(|| line.strip_prefix("*** Add File:"))
+            .or_else(|| line.strip_prefix("*** Move to:"))
+        {
+            push_unique(&mut out, p);
+        }
+    }
+    out
+}
+
+/// Build a deterministic [`crate::handoff_reset::HandoffSnapshot`] from one or
+/// more history slices (older slices first, latest wins for objective / todos).
+pub(crate) fn handoff_snapshot_from_slices(slices: &[&[Value]]) -> crate::handoff_reset::HandoffSnapshot {
+    use crate::handoff_reset::HandoffSnapshot;
+    let mut results: std::collections::HashMap<String, (bool, String)> =
+        std::collections::HashMap::new();
+    for slice in slices {
+        for msg in *slice {
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let ok = !block
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let text = match block.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(parts)) => parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                results.insert(id.to_string(), (ok, text));
+            }
+        }
+    }
+    let mut modified_files = Vec::new();
+    let mut verified_commands = Vec::new();
+    let mut read_files = Vec::new();
+    let mut pending_todos = Vec::new();
+    for slice in slices {
+        for msg in *slice {
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = block.get("input").cloned().unwrap_or(Value::Null);
+                let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                let succeeded = results.get(id).map(|(ok, _)| *ok).unwrap_or(true);
+                match name {
+                    "Edit" | "Write" | "NotebookEdit" => {
+                        if succeeded {
+                            if let Some(p) = input
+                                .get("file_path")
+                                .or_else(|| input.get("path"))
+                                .or_else(|| input.get("notebook_path"))
+                                .and_then(Value::as_str)
+                            {
+                                push_unique(&mut modified_files, p);
+                            }
+                        }
+                    }
+                    "ApplyPatch" => {
+                        if succeeded {
+                            if let Some(patch) = input.get("patch").and_then(Value::as_str) {
+                                for p in patch_paths(patch) {
+                                    push_unique(&mut modified_files, &p);
+                                }
+                            }
+                        }
+                    }
+                    "Read" | "ReadSymbol" => {
+                        if succeeded {
+                            if let Some(p) = input
+                                .get("file_path")
+                                .or_else(|| input.get("path"))
+                                .and_then(Value::as_str)
+                            {
+                                push_unique(&mut read_files, p);
+                            }
+                        }
+                    }
+                    "Cmd" | "PowerShell" | "Bash" | "Shell" | "SandboxExec" => {
+                        let verified = results.get(id).map(|(ok, output)| {
+                            crate::edit_verify::command_succeeded(output, !*ok)
+                        }).unwrap_or(false);
+                        if verified {
+                            if let Some(cmd) = input
+                                .get("command")
+                                .or_else(|| input.get("script"))
+                                .and_then(Value::as_str)
+                            {
+                                push_unique(&mut verified_commands, cmd);
+                            }
+                        }
+                    }
+                    "TodoWrite" => {
+                        if let Some(todos) =
+                            input.get("todos").and_then(Value::as_array)
+                        {
+                            let mut next = Vec::new();
+                            for t in todos {
+                                let status = t
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("pending");
+                                if status == "completed" {
+                                    continue;
+                                }
+                                if let Some(content) =
+                                    t.get("content").and_then(Value::as_str)
+                                {
+                                    push_unique(&mut next, content);
+                                }
+                            }
+                            pending_todos = next;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    HandoffSnapshot {
+        objective: handoff_objective(slices),
+        modified_files,
+        verified_commands,
+        read_files,
+        pending_todos,
+    }
+}
+
+pub(crate) fn handoff_snapshot_from_history(history: &[Value]) -> crate::handoff_reset::HandoffSnapshot {
+    handoff_snapshot_from_slices(&[history])
+}
+
+fn handoff_message_index(history: &[Value]) -> Option<usize> {
+    history.iter().position(|m| {
+        public_text(m)
+            .map(|t| t.contains(crate::handoff_reset::HANDOFF_CARD_START))
+            .unwrap_or(false)
+    })
+}
+
+fn replace_handoff_text(text: &mut String, card: &str) -> bool {
+    let Some(start) = text.find(crate::handoff_reset::HANDOFF_CARD_START) else {
+        return false;
+    };
+    let rest = &text[start..];
+    let end = rest
+        .find(crate::handoff_reset::HANDOFF_CARD_END)
+        .map(|e| start + e + crate::handoff_reset::HANDOFF_CARD_END.len())
+        .unwrap_or(text.len());
+    if text[start..end] == *card {
+        return false;
+    }
+    text.replace_range(start..end, card);
+    true
+}
+
+fn replace_handoff_in_message(msg: &mut Value, card: &str) -> bool {
+    if let Some(Value::String(s)) = msg.get_mut("content") {
+        return replace_handoff_text(s, card);
+    }
+    let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for block in blocks {
+        if let Some(Value::String(s)) = block.get_mut("text") {
+            if replace_handoff_text(s, card) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Insert (or optionally refresh) the structured handoff card without touching
+/// the fixed prefix block at index 0.
+pub(crate) fn upsert_handoff_card(
+    history: &mut Vec<Value>,
+    card: &str,
+    replace_existing: bool,
+) -> bool {
+    if let Some(idx) = handoff_message_index(history) {
+        if replace_existing {
+            let mut msg = std::mem::take(&mut history[idx]);
+            let changed = replace_handoff_in_message(&mut msg, card);
+            history[idx] = msg;
+            return changed;
+        }
+        return false;
+    }
+    let idx = leading_fixed_blocks(history.as_slice());
+    matches!(pin_insert(history, idx, card), PinTarget::Inserted | PinTarget::Merged)
+}
+
+/// 65% high-water hook: pin the structured handoff card once when the context
+/// ratio reaches the handoff waterline. Returns true if the card was inserted.
+pub(crate) fn maybe_handoff_reset(history: &mut Vec<Value>, ratio: f64) -> bool {
+    if !handoff_reset_due(ratio) {
+        return false;
+    }
+    let snapshot = handoff_snapshot_from_history(history);
+    if snapshot.is_empty() {
+        return false;
+    }
+    let card = crate::handoff_reset::render_handoff_card(&snapshot);
+    upsert_handoff_card(history, &card, false)
 }
 
 /// 从被丢弃的消息里收集**可重跑**的调用，供 `ptrblock` 渲染。
@@ -3248,6 +3549,98 @@ mod tests {
             SUMMARY_MIN_DROP_FLOOR_CHARS,
             HIGH_WATERLINE_RATIO
         ));
+    }
+
+    /// Batch V4-2：65% 高水位触发结构化 handoff 卡，且重复调用不刷屏。
+    #[test]
+    fn handoff_reset_pins_structured_card_at_65_percent() {
+        assert!(!handoff_reset_due(0.649));
+        assert!(handoff_reset_due(0.65));
+        let history = vec![
+            json!({"role":"user","content":[{"type":"text","text":"修好 Read 工具并跑单测"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"src/lib.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r1","content":"fn main() {}"}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"src/lib.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"e1","content":"ok"}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"c1","name":"PowerShell","input":{"command":"cargo test -j 1"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c1","content":"exit code: 0\nok"}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"t1","name":"TodoWrite","input":{"todos":[
+                    {"content":"补回归测试","status":"in_progress"},
+                    {"content":"已完成项","status":"completed"}
+                ]}}
+            ]}),
+        ];
+        let mut history = history;
+        assert!(maybe_handoff_reset(&mut history, 0.65));
+        let card = history
+            .iter()
+            .filter_map(public_text)
+            .find(|t| t.contains("<structured-handoff>"))
+            .expect("65% 高水位必须钉回结构化 handoff 卡");
+        for needle in [
+            "objective: 修好 Read 工具并跑单测",
+            "- src/lib.rs",
+            "- cargo test -j 1",
+            "- 补回归测试",
+            "<structured-handoff>",
+        ] {
+            assert!(card.contains(needle), "handoff 卡缺少 {needle:?}:\n{card}");
+        }
+        assert!(!card.contains("已完成项"), "completed todo 不该进 pending_todos");
+        assert!(!maybe_handoff_reset(&mut history, 0.70), "已钉回后重复调用不再插");
+    }
+
+    /// Batch V4-2：压缩恢复后边界带结构化 handoff 卡（保留被丢区间里的事实）。
+    #[test]
+    fn restore_pins_structured_handoff_card_on_drop() {
+        let cfg = cfg_for_tests();
+        let dir = std::env::temp_dir().join(format!("lunac-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut history = vec![
+            json!({"role":"user","content":[{"type":"text","text":"修复 grep 紧凑模式"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"src/search.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"e1","content":"ok"}
+            ]}),
+        ];
+        for i in 0..COMPACT_KEEP_TAIL * 2 {
+            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("m{i}")}]}));
+        }
+        let out = compact_history(&mut history, Compact::Force, 0);
+        assert!(out.dropped > 0);
+        let _ = restore_after_compaction(
+            &cfg,
+            &mut history,
+            &out.dropped_msgs,
+            &out.elided_msgs,
+            tools::MemoryScope::Global,
+            1,
+            &dir,
+            None,
+        );
+        let card = history
+            .iter()
+            .filter_map(public_text)
+            .find(|t| t.contains("<structured-handoff>"))
+            .expect("压缩边界必须带结构化 handoff 卡");
+        assert!(card.contains("objective: 修复 grep 紧凑模式"), "{card}");
+        assert!(card.contains("- src/search.rs"), "{card}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CMD-069：预检必须与 `compact_history` 的丢弃边界同口径 —— 只数可丢窗口，

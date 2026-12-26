@@ -12,15 +12,35 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
             "name": "Read",
             "description": "Read a UTF-8 text file from the local filesystem. Returns the \
                 content with 1-based line numbers. Reads up to 800 lines by default; use \
-                offset/limit for larger files.",
+                offset/limit for larger files. Optional `symbol` jumps to a top-level \
+                function/struct/class/interface/impl/const by exact name (with surrounding \
+                context). Optional `targets` reads up to 6 files/slices concurrently in one \
+                call. Large code files (> 500 lines) read without offset/limit/symbol return a \
+                compact top-level skeleton first.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string", "description": "Absolute or workspace-relative path" },
                     "offset": { "type": "integer", "description": "First line to return (1-based)" },
-                    "limit": { "type": "integer", "description": "Maximum number of lines" }
+                    "limit": { "type": "integer", "description": "Maximum number of lines" },
+                    "symbol": { "type": "string", "description": "Top-level symbol name to jump to (returns its exact line range with surrounding context)" },
+                    "targets": {
+                        "type": "array",
+                        "maxItems": 6,
+                        "description": "Read up to 6 targets concurrently in one round; each entry has file_path plus optional offset/limit/symbol",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file_path": { "type": "string" },
+                                "offset": { "type": "integer" },
+                                "limit": { "type": "integer" },
+                                "symbol": { "type": "string" }
+                            },
+                            "required": ["file_path"]
+                        }
+                    }
                 },
-                "required": ["file_path"]
+                "required": []
             }
         }),
         json!({
@@ -148,14 +168,19 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
         json!({
             "name": "Grep",
             "description": "Search file contents with a Rust regular expression. Returns \
-                path:line:content for every match.",
+                path:line:content for every match. Use compact=true (or max_per_file) to \
+                cap per-file hits and group them by file without spilling 30KB logs; use \
+                files_only=true to list only matching file paths.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string", "description": "Regular expression" },
                     "path": { "type": "string", "description": "File or directory (defaults to the working directory)" },
                     "glob": { "type": "string", "description": "Only search files matching this pattern, e.g. \"*.ts\"" },
-                    "ignore_case": { "type": "boolean" }
+                    "ignore_case": { "type": "boolean" },
+                    "compact": { "type": "boolean", "description": "Group hits per file and cap at max_per_file (default 5)" },
+                    "max_per_file": { "type": "integer", "description": "Maximum matches returned per file (compact default 5)" },
+                    "files_only": { "type": "boolean", "description": "Return only paths of files with at least one match" }
                 },
                 "required": ["pattern"]
             }

@@ -1,5 +1,11 @@
 //! 改代码后的验证底线：记录本轮修改过 `.rs` / `.ts` / `.tsx` 后，
 //! 必须在最后一次写入之后至少成功跑过一次编译 / 类型检查命令。
+//! Batch V4-2：落盘后的零阻塞本地语法传感器 + `[post-edit-sensor]` 诊断页脚。
+
+use serde_json::Value;
+
+pub(crate) const POST_EDIT_SENSOR_HEADER: &str = "[post-edit-sensor]";
+pub(crate) const POST_EDIT_SENSOR_MAX_LINES: usize = 5;
 
 pub(crate) const VERIFY_REMINDER: &str =
     "[verify-reminder] 本轮修改过 .rs/.ts/.tsx 代码，但自最后一次写入后还没有成功跑过编译或类型检查；收尾前请运行一次验证命令（如 cargo check / tsc --noEmit）。";
@@ -111,6 +117,290 @@ fn parse_exit_code(output: &str) -> Option<i32> {
     None
 }
 
+// ── Batch V4-2：零字节干净 / 毫秒级落盘后本地传感器 ──────────────────
+
+fn sensor_ext(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"').trim_matches('\'');
+    trimmed
+        .rsplit(['/', '\\', '.'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn rust_char_start(chars: &[char], i: usize) -> bool {
+    chars.get(i + 1).copied() == Some('\\')
+        || (chars.get(i + 2).copied() == Some('\'')
+            && chars.get(i + 1).map(|c| *c != '\n').unwrap_or(false))
+}
+
+fn balance_sensor_errors(text: &str, ext: &str) -> Vec<String> {
+    let rust = ext == "rs";
+    let jslike = matches!(ext, "ts" | "tsx" | "js" | "jsx");
+    let css = ext == "css";
+    let allow_line_comment = !css;
+    let chars: Vec<char> = text.chars().collect();
+    let mut errors = Vec::new();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut line_comment = false;
+    let mut block_depth = 0usize;
+    let mut in_str: Option<(char, usize, bool)> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let this_line = line;
+        if c == '\n' {
+            line += 1;
+        }
+        if line_comment {
+            if c == '\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if c == '/' && next == Some('*') {
+                block_depth += 1;
+                i += 2;
+            } else if c == '*' && next == Some('/') {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((delim, start_line, allow_nl)) = in_str {
+            if c == '\\' && i + 1 < chars.len() {
+                if chars[i + 1] == '\n' {
+                    line += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if c == delim {
+                in_str = None;
+                i += 1;
+                continue;
+            }
+            if c == '\n' && !allow_nl {
+                errors.push(format!("unclosed string starting at line {start_line}"));
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if rust && c == '\'' && !rust_char_start(&chars, i) {
+            i += 1;
+            continue;
+        }
+        if allow_line_comment && c == '/' && next == Some('/') {
+            line_comment = true;
+            i += 2;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if c == '"' || c == '\'' || (c == '`' && jslike) {
+            let allow_nl = (rust && c == '"') || (jslike && c == '`');
+            in_str = Some((c, this_line, allow_nl));
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => stack.push((c, this_line)),
+            ')' | ']' | '}' => {
+                let want = match c {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                match stack.last().copied() {
+                    Some((open, _)) if open == want => {
+                        stack.pop();
+                    }
+                    Some((open, _)) => {
+                        errors.push(format!(
+                            "mismatched '{c}' at line {this_line} (expected closing for '{open}')"
+                        ));
+                    }
+                    None => errors.push(format!("unmatched '{c}' at line {this_line}")),
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some((_, start_line, _)) = in_str {
+        errors.push(format!("unclosed string starting at line {start_line}"));
+    }
+    for (open, start_line) in stack.into_iter().rev() {
+        errors.push(format!("unclosed '{open}' opened at line {start_line}"));
+        if errors.len() >= 8 {
+            break;
+        }
+    }
+    errors
+}
+
+/// Pure local syntax check for the post-edit sensor. Empty vec = clean.
+pub(crate) fn local_sensor_errors(path: &str, text: &str) -> Vec<String> {
+    let ext = sensor_ext(path);
+    let mut errors = Vec::new();
+    let has_bom = text.starts_with('\u{feff}');
+    if has_bom {
+        errors.push("UTF-8 BOM present (strip it)".to_string());
+    }
+    if ext == "json" {
+        if let Err(err) = serde_json::from_str::<Value>(text) {
+            let line = err.line();
+            let col = err.column();
+            if !(has_bom && line <= 1 && col <= 1) {
+                let raw = err.to_string();
+                let msg = raw.split(" at line ").next().unwrap_or(&raw).trim();
+                errors.push(format!("JSON syntax error at line {line}, column {col}: {msg}"));
+            }
+        }
+        return errors;
+    }
+    if matches!(ext.as_str(), "rs" | "ts" | "tsx" | "js" | "jsx" | "css") {
+        errors.extend(balance_sensor_errors(text, &ext));
+    }
+    errors
+}
+
+/// Render a concise footer (header + at most 4 details = ≤5 lines).
+/// Returns `None` when there are zero diagnostics so clean edits add 0 bytes.
+pub(crate) fn render_sensor_footer(details: &[String]) -> Option<String> {
+    let lines: Vec<&str> = details
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(POST_EDIT_SENSOR_MAX_LINES - 1)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = String::from(POST_EDIT_SENSOR_HEADER);
+    for line in lines {
+        out.push('\n');
+        out.push_str(line);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn post_edit_sensor_footer(path: &str, text: &str) -> Option<String> {
+    let errors = local_sensor_errors(path, text);
+    if errors.is_empty() {
+        return None;
+    }
+    let details: Vec<String> = errors
+        .into_iter()
+        .map(|e| format!("{path}: {e}"))
+        .collect();
+    render_sensor_footer(&details)
+}
+
+fn push_sensor_target(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !out.iter().any(|p| p == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+pub(crate) fn post_edit_sensor_targets(name: &str, input: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    match name {
+        "Write" | "Edit" => {
+            if let Some(p) = input
+                .get("file_path")
+                .or_else(|| input.get("path"))
+                .and_then(Value::as_str)
+            {
+                push_sensor_target(&mut out, p);
+            }
+        }
+        "ApplyPatch" => {
+            if let Some(patch) = input.get("patch").and_then(Value::as_str) {
+                if let Ok(parsed) = crate::apply_patch::parse(patch) {
+                    for p in parsed.paths() {
+                        push_sensor_target(&mut out, &p);
+                    }
+                }
+                if out.is_empty() {
+                    for line in patch.lines() {
+                        let line = line.trim();
+                        if let Some(p) = line
+                            .strip_prefix("*** Update File:")
+                            .or_else(|| line.strip_prefix("*** Add File:"))
+                            .or_else(|| line.strip_prefix("*** Move to:"))
+                        {
+                            push_sensor_target(&mut out, p);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Run local checks (+ non-blocking live LSP errors when a client is warm)
+/// for every file touched by Edit / ApplyPatch / Write. Clean ⇒ `None`.
+pub(crate) fn post_edit_sensor_block(
+    ctx: &crate::tools::Ctx,
+    name: &str,
+    input: &Value,
+) -> Option<String> {
+    if !matches!(name, "Write" | "Edit" | "ApplyPatch") {
+        return None;
+    }
+    let targets = post_edit_sensor_targets(name, input);
+    if targets.is_empty() {
+        return None;
+    }
+    let mut details: Vec<String> = Vec::new();
+    for raw in targets.iter().take(6) {
+        let path = crate::tools::resolve(ctx, raw);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for err in local_sensor_errors(raw, &text) {
+            details.push(format!("{raw}: {err}"));
+            if details.len() >= POST_EDIT_SENSOR_MAX_LINES - 1 {
+                break;
+            }
+        }
+        if details.len() >= POST_EDIT_SENSOR_MAX_LINES - 1 {
+            break;
+        }
+    }
+    if details.len() < POST_EDIT_SENSOR_MAX_LINES - 1 {
+        if let Some(target) = crate::turn_media::live_diag_target(name, input) {
+            if let Some(block) =
+                crate::lsp::live_diagnostics_block(ctx, &target, crate::lsp::LIVE_DIAG_BUDGET_MS)
+            {
+                for line in block.lines() {
+                    details.push(line.to_string());
+                    if details.len() >= POST_EDIT_SENSOR_MAX_LINES - 1 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    render_sensor_footer(&details)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +433,45 @@ mod tests {
         assert!(!command_succeeded("exit code: 101\nerror", false));
         assert!(!command_succeeded("exit code: 0", true));
         assert!(command_succeeded("[sandbox: token | mode=workspace-write | exit=0]\nok", false));
+    }
+
+    #[test]
+    fn edit_verify_json_sensor_validates_strict_json_and_rejects_bom() {
+        assert!(local_sensor_errors("config.json", "{\"a\": [1, 2]}").is_empty());
+        assert!(post_edit_sensor_footer("ok.json", "{\"a\": 1}").is_none());
+        let bad = local_sensor_errors("config.json", "{\"a\": }");
+        assert!(
+            bad.iter().any(|e| e.contains("JSON syntax error at line 1")),
+            "{bad:?}"
+        );
+        let bom = local_sensor_errors("config.json", "\u{feff}{\"a\": 1}");
+        assert!(bom.iter().any(|e| e.contains("UTF-8 BOM")), "{bom:?}");
+    }
+
+    #[test]
+    fn edit_verify_code_sensor_flags_unbalanced_delimiters_and_strings() {
+        assert!(local_sensor_errors("a.rs", "fn ok() {\n    let s = \"}\";\n}\n").is_empty());
+        assert!(local_sensor_errors("a.ts", "function ok() { return 1; }").is_empty());
+        let brace = local_sensor_errors("a.rs", "fn broken() {\n    let x = 1;\n");
+        assert!(brace.iter().any(|e| e.contains("unclosed '{'")), "{brace:?}");
+        let string = local_sensor_errors("a.ts", "const s = \"oops;\nconst y = 1;\n");
+        assert!(string.iter().any(|e| e.contains("unclosed string")), "{string:?}");
+        let bom = local_sensor_errors("a.css", "\u{feff}body { color: red; }");
+        assert!(bom.iter().any(|e| e.contains("UTF-8 BOM")), "{bom:?}");
+        assert!(local_sensor_errors("a.css", "body { color: red; }").is_empty());
+    }
+
+    #[test]
+    fn edit_verify_footer_is_compact_and_clean_mode_is_none() {
+        assert!(render_sensor_footer(&[]).is_none());
+        let details: Vec<String> = (0..10).map(|i| format!("err {i}")).collect();
+        let footer = render_sensor_footer(&details).expect("footer");
+        assert!(footer.starts_with(POST_EDIT_SENSOR_HEADER));
+        assert!(footer.lines().count() <= POST_EDIT_SENSOR_MAX_LINES);
+        let targets = post_edit_sensor_targets(
+            "ApplyPatch",
+            &serde_json::json!({"patch": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n*** End Patch"}),
+        );
+        assert_eq!(targets, vec!["src/a.rs".to_string()]);
     }
 }
