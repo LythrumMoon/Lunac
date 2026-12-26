@@ -2847,6 +2847,11 @@ fn run_query(
     // 连续「没有调用 Write/Edit/NotebookEdit/ApplyPatch」的工具轮数；第 6 轮提示一次，
     // **不按轮数硬停**（大型项目几十轮只读是正常的）。见 `NO_EDIT_HINT_ROUNDS`。
     let mut no_edit_streak: usize = 0;
+    // U1-A：连续「没有成功写文件」的轮数（硬闸依据）。新用户回合从 0 起算；
+    // 任何写类工具成功 ⇒ 立即清零（见 `read_only_rounds_progress`）。
+    let mut read_only_rounds: usize = 0;
+    // 第 15 轮那一次收敛提醒是否已经发过（整回合硬幂等 —— 只提一次）
+    let mut read_only_nudge_sent = false;
     let mut no_edit_hint_sent = false;
     // ── Batch 5：模糊需求先收敛（第 3 轮，每回合最多 1 次）──────────
     // 提示词本身没有落点时才启用（见 `quality_gates::is_ambiguous_user_prompt`）。
@@ -4984,8 +4989,26 @@ fn run_query(
             } else {
                 explain_first_denial(true, name, input, skill_list)
             };
+            // U1-A：两级只读漂移硬闸（执行前拦截）。连续只读 ≥ 25 轮 ⇒ 只拦
+            // `Read` / `Grep` / `Glob`（写类 / shell / 询问类一律放行）。
+            // **绝不能并进 `explain_denial`**：那条分支会把 `turn_phase` 翻成
+            // `AwaitingUser`，之后 `explain_first_denial` 会连写类工具一起拒 —— 那就
+            // 成了「只读也没得读、写又不让写」的死锁，与本闸「只拦继续只读」的契约相反。
+            let hard_gate_denial = if read_only_hard_gate_blocks(read_only_rounds, name.as_str())
+                && !tctx.read_only
+            {
+                log::warn(format!(
+                    "只读漂移硬闸：连续 {} 轮无文件改动，拦下 {name}",
+                    read_only_rounds
+                ));
+                Some(READ_ONLY_HARD_GATE_ERROR.to_string())
+            } else {
+                None
+            };
             match gate {
                 HookGate::Deny(r) => denied = Some(format!("Denied by PreToolUse hook: {r}")),
+                // 硬闸：不弹卡、不执行、不改相位，只回一条错工具结果。
+                _ if hard_gate_denial.is_some() => denied = hard_gate_denial,
                 _ if explain_denial.is_some() => {
                     log::info(format!(
                         "explain-first 闸：拒绝 {name}（用户要求先解释，再决定是否继续）"
@@ -5420,10 +5443,16 @@ fn run_query(
         }
 
         let mut results: Vec<Value> = Vec::with_capacity(calls.len());
+        // U1-A：与 `results` 同下标的「这条工具结果是不是错误」（不是错误 = 成功）。
+        let mut slots_failed: Vec<bool> = vec![false; calls.len()];
         let tool_elapsed_ms = tools_started.elapsed().as_millis() as u64;
         for (idx, ((id, name, input), slot)) in calls.iter().zip(slots).enumerate() {
             let (mut text, is_error) =
                 slot.unwrap_or_else(|| ("Error: tool was not executed".into(), true));
+            // U1-A：本轮的失败位（硬闸计数只看「成功」的写类工具）。
+            if is_error {
+                slots_failed[idx] = true;
+            }
             // CMD-083：工具完成即记账（重复读取检测依赖稳定的 target_key）。
             let target = harness::target_key(name, input);
             harness.record_tool_call(name, &target, !is_error, tool_elapsed_ms);
@@ -5770,6 +5799,36 @@ fn run_query(
         };
         no_edit_streak = next_streak;
         no_edit_hint_sent = next_hint;
+        // ── U1-A：两级只读漂移硬闸的计数与第 15 轮收敛提醒 ─────────────────
+        // 只看「本轮有没有**成功**写类工具」：写成功 ⇒ 清零；否则 +1。硬闸拦截在
+        // 执行工具之前（见 `read_only_hard_gate_blocks`），这里只管计数与提醒。
+        let round_wrote = calls.len() == results.len()
+            && calls
+                .iter()
+                .zip(slots_failed.iter())
+                .any(|((_id, name, _input), failed)| {
+                    !*failed && is_file_edit_tool(name.as_str())
+                });
+        read_only_rounds = read_only_rounds_progress(read_only_rounds, round_wrote);
+        if read_only_nudge_due(read_only_rounds, read_only_nudge_sent)
+            && !stuck_now
+            && !interrupted
+            && append_hint_to_last_tool_result(
+                history,
+                &READ_ONLY_NUDGE_HINT.replace("{rounds}", &read_only_rounds.to_string()),
+            )
+        {
+            read_only_nudge_sent = true;
+            emit(json!({
+                "type": "system",
+                "subtype": "read_only_convergence_nudge",
+                "rounds": read_only_rounds,
+            }));
+            log::warn(format!(
+                "只读漂移：连续 {} 轮没有写文件，已发收敛提醒（15 轮）",
+                read_only_rounds
+            ));
+        }
         // ── Batch 5：模糊需求先收敛（比 `no_edit_drift` 第 6 轮更早一次）──────
         // 只在用户提示本身没有落点时启用，整回合**最多 1 次**；`no_edit_streak`
         // 跨过第 3 轮后不再重复（`intent_converge_sent` 是硬幂等）。

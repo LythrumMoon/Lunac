@@ -5323,8 +5323,92 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    // ── U1-A：Grep 溢出按文件命中分布表 ──────────────────────────────
+    /// Windows 盘符路径：`D:\cc\a.rs:10:foo` 的 drive 冒号不得被当成路径／行号分隔。
+    #[test]
+    fn grep_file_distribution_handles_windows_drive_letters() {
+        let raw = "D:\\cc\\a.rs:10:foo\nD:\\cc\\a.rs:22:bar\nD:\\cc\\b.rs:7:baz\n";
+        let sum = summarize_grep_file_hits(raw, 15).expect("至少一个文件");
+        assert!(sum.starts_with("[Grep file distribution — 2 total files, top 15 by hits]"), "{sum}");
+        assert!(sum.contains("\n- D:\\cc\\a.rs: 2 hits"), "{sum}");
+        assert!(sum.contains("\n- D:\\cc\\b.rs: 1 hits"), "{sum}");
+        // 降序：2 hits 必须在 1 hits 之前。
+        let a = sum.find("a.rs").unwrap();
+        let b = sum.find("b.rs").unwrap();
+        assert!(a < b, "命中多的文件必须排前面: {sum}");
+    }
+
+    /// 相对路径（`src/foo.rs:12:...`）同样能统计。
+    #[test]
+    fn grep_file_distribution_handles_relative_paths() {
+        let raw = "src/foo.rs:12:alpha\nsrc/foo.rs:34:beta\nsrc/bar.rs:1:gamma\n";
+        let sum = summarize_grep_file_hits(raw, 15).expect("至少一个文件");
+        assert!(sum.contains("- src/foo.rs: 2 hits"), "{sum}");
+        assert!(sum.contains("- src/bar.rs: 1 hits"), "{sum}");
+        // 非命中行（无 `:line:` 形态）不得被当成文件。
+        assert_eq!(summarize_grep_file_hits("No matches for foo", 15), None);
+        assert_eq!(summarize_grep_file_hits("", 15), None);
+    }
+
+    /// 降序 + 同数按路径字典序（稳定、可重现）。
+    #[test]
+    fn grep_file_distribution_sorts_desc_then_alphabetically() {
+        let raw = "z.rs:1:x\na.rs:1:x\nc.rs:1:x\nc.rs:2:x\nb.rs:1:x\nb.rs:2:x\nb.rs:3:x\n";
+        let sum = summarize_grep_file_hits(raw, 15).expect("至少一个文件");
+        let lines: Vec<&str> = sum.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "- b.rs: 3 hits",
+                "- c.rs: 2 hits",
+                "- a.rs: 1 hits",
+                "- z.rs: 1 hits",
+            ],
+            "必须命中降序、同数按字典序"
+        );
+    }
+
+    /// Top-15 封顶：20 个文件时只列前 15，头部仍报「20 total files」。
+    #[test]
+    fn grep_file_distribution_caps_at_top_15() {
+        let mut raw = String::new();
+        for i in 0..20usize {
+            // 文件名 f00..f19；命中数 = i + 1 ⇒ 降序就是 f19 在前。
+            for _ in 0..=i {
+                raw.push_str(&format!("src/f{i:02}.rs:1:hit\n"));
+            }
+        }
+        let sum = summarize_grep_file_hits(&raw, 15).expect("至少一个文件");
+        assert!(
+            sum.starts_with("[Grep file distribution — 20 total files, top 15 by hits]"),
+            "{sum}"
+        );
+        let listed = sum.lines().skip(1).count();
+        assert_eq!(listed, 15, "必须严格封顶 15 条: {sum}");
+        assert!(sum.contains("- src/f19.rs: 20 hits"), "{sum}");
+        assert!(!sum.contains("src/f00.rs"), "被截掉的不该出现: {sum}");
+    }
+
+    /// 溢出的 `Grep` 结果必须把分布表摆在截断预览**正上方**。
+    #[test]
+    fn overflowing_grep_output_is_prepended_with_the_distribution_table() {
+        let mut body = String::new();
+        while body.chars().count() <= SPILL_THRESHOLD {
+            body.push_str("src/heavy.rs:12:some matched line here\n");
+            body.push_str("src/light.rs:13:another match\n");
+        }
+        let out = apply_budget("Grep", body);
+        assert!(
+            out.starts_with("[Grep file distribution — 2 total files, top 15 by hits]"),
+            "分布表必须顶在最前"
+        );
+        assert!(out.contains("- src/heavy.rs:"), "{out}");
+        // 非 Grep 工具不得被塞分布表。
+        let other = apply_budget("Read", "src/x.rs:1:y\n".repeat(SPILL_THRESHOLD));
+        assert!(!other.contains("Grep file distribution"), "只有 Grep 才加");
+    }
+
     /// 兜底源**真机联网**验证 —— 手动跑：`cargo test -- --ignored --nocapture`
-    ///
     /// 为什么不进常规 `cargo test`：依赖外网 + 对方页面结构，离线 / CI 必挂，跑一次还要
     /// 几秒（进程内 1.1s 节流）。但它**必须可一键重跑**：Bing / 百度都没有公开免费的
     /// SERP API，兜底全是抓结果页，**对方一改版就会静默退化成 0 条** —— 只有真跑才看得见。

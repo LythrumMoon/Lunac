@@ -34,6 +34,8 @@ pub(crate) const READ_SPILL_THRESHOLD: usize = 48_000;
 pub(crate) const INLINE_HEAD_CHARS: usize = 8_000;
 /// 预览保留的尾部字符数（构建/报错的结论通常压在末尾，尾部比中部值钱）
 pub(crate) const INLINE_TAIL_CHARS: usize = 2_000;
+/// U1-A：`Grep` 溢出入盘时「按文件命中分布」表最多列几个文件。
+pub(crate) const GREP_FILE_DISTRIBUTION_TOP_N: usize = 15;
 /// 落盘输出的保留天数（与落盘日志同口径）
 pub(crate) const KEEP_DAYS: u64 = 7;
 /// 落盘正文的字节上限 —— **必须低于 Read / Grep 的 `MAX_TEXT_BYTES`(2MB) 文件门槛**，
@@ -460,6 +462,12 @@ pub fn apply_budget(name: &str, body: String) -> String {
         "Cmd" | "PowerShell" => {
             crate::shell_output::shell_preview(&body, total, lines, &note)
         }
+        // U1-A：`Grep` 溢出入盘时，先摆一张「按文件命中分布」表 —— 否则模型
+        // 只看得到头尾 8000/2000 字，命中集中在哪个文件里完全看不出来。
+        "Grep" => match summarize_grep_file_hits(&body, GREP_FILE_DISTRIBUTION_TOP_N) {
+            Some(dist) => format!("{dist}\n\n{}", preview(&body, total, lines, &note)),
+            None => preview(&body, total, lines, &note),
+        },
         _ => preview(&body, total, lines, &note),
     }
 }
@@ -483,6 +491,87 @@ pub(crate) fn capped_body(body: &str) -> (&str, bool) {
         end -= 1;
     }
     (&body[..end], true)
+}
+
+/// U1-A：`Grep` 超预算落盘时的**按文件命中分布表**（纯函数，可单测）。
+///
+/// 为什么要它：一次全仓库 `Grep` 溢出入盘后，模型只看到 8000 字头 + 2000 字尾 ——
+/// 命中到底集中在哪几个文件里完全看不出来，于是它只能猜着再发一轮 `Grep`（白烧轮次）。
+/// 这里把完整输出里的 `path:line:内容` 逐行折叠成 `path → hits`，按命中数降序
+/// （同数按路径字典序）取前 `top_n` 个文件，直接顶在预览前面。
+///
+/// 路径解析要经得起 Windows 盘符：`D:\cc\a.rs:10:foo` 里的 drive 冒号**不是**
+/// 「路径 / 行号」分隔符 —— 先吃掉 `X:` 前缀再找分隔符。
+/// 一个文件都认不出来时返回 `None`（例如非 `Grep` 的日志类溢出）。
+pub(crate) fn summarize_grep_file_hits(full_output: &str, top_n: usize) -> Option<String> {
+    if top_n == 0 {
+        return None;
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for line in full_output.lines() {
+        let Some((path, _line_no)) = split_grep_hit_path(line) else {
+            continue;
+        };
+        *counts.entry(path).or_insert(0) += 1;
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let total_files = counts.len();
+    let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+    // 命中数降序；同数按路径字典序（稳定、可重现）。
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked.truncate(top_n);
+    let mut out = format!(
+        "[Grep file distribution — {total_files} total files, top {top_n} by hits]"
+    );
+    for (path, hits) in ranked {
+        out.push_str(&format!("\n- {path}: {hits} hits"));
+    }
+    Some(out)
+}
+
+/// 把一行 `Grep` 输出拆成 `(路径, 行号)`：`path:line:...`。
+///
+/// Windows 盘符（`D:\` / `D:/`）开头的路径先跳过那两个字符，再从剩下的部分
+/// 找 `:<数字>:` 分隔符 —— 否则 drive 冒号会被误当成路径／行号的边界。
+fn split_grep_hit_path(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return None;
+    }
+    // 搜索起点：跳过可选的 Windows 盘符前缀（`D:` / `d:`）。
+    let start = if line.len() >= 2 {
+        let b = line.as_bytes();
+        if b[0].is_ascii_alphabetic() && b[1] == b':' {
+            2
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    // 从 `start` 起找第一个 `:<数字>:`（路径本身不能含这个形态）。
+    let bytes = line.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let digits_start = i + 1;
+            let mut j = digits_start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && j < bytes.len() && bytes[j] == b':' {
+                let path = &line[..i];
+                if path.is_empty() {
+                    return None;
+                }
+                return Some((path, &line[digits_start..j]));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// 预览文本（纯函数，便于单测）：头 `INLINE_HEAD_CHARS` + 省略提示 + 尾 `INLINE_TAIL_CHARS` + 说明。
