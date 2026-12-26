@@ -1,0 +1,105 @@
+/* Batch R1: Chat stream readable typography, single-layer thinking, and modern terminal cards */
+
+.lunac-chat-stream .lunac-md,
+.lunac-chat-stream .lunac-chat-turn__answer {
+  font-size: 14.5px;
+  line-height: 1.72;
+  color: var(--lunac-text-primary);
+  letter-spacing: 0.008em;
+}
+
+.lunac-chat-stream .lunac-chat-timeline__summary-status,
+.lunac-chat-stream .lunac-chat-timeline__summary-meta,
+.lunac-chat-stream .lunac-chat-timeline__group-title {
+  font-size: 13px;
+  color: var(--lunac-text-secondary);
+}
+
+.lunac-chat-stream .lunac-chat-timeline__group[data-flat="true"] {
+  margin-top: 2px;
+  padding-left: 0;
+}
+
+.lunac-chat-stream .lunac-chat-timeline__group[data-flat="true"] > .lunac-chat-timeline__group-body {
+  padding-left: 0;
+  border-left: none;
+}
+
+.lunac-term-card {
+  display: flex;
+  flex-direction: column;
+  margin-top: 6px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 9px;
+  background: var(--lunac-surface-2);
+  overflow: hidden;
+}
+
+.lunac-term-card[data-error="true"] {
+  border-color: var(--lunac-danger);
+}
+
+.lunac-term-card__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-1);
+}
+
+.lunac-term-card__label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--lunac-text-secondary);
+}
+
+.lunac-term-card__badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--lunac-border);
+  color: var(--lunac-text-secondary);
+}
+
+.lunac-term-card__badge[data-status="ok"] {
+  color: var(--lunac-success);
+  border-color: var(--lunac-success);
+}
+
+.lunac-term-card__badge[data-status="error"] {
+  color: var(--lunac-danger);
+  border-color: var(--lunac-danger);
+}
+
+.lunac-term-card__copy {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-term-card__copy:hover {
+  color: var(--lunac-text-primary);
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-term-card__plain {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--lunac-font-mono);
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--lunac-text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  max-height: 360px;
+  overflow-y: auto;
+  background: transparent;
+  border: none;
+}

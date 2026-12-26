@@ -571,7 +571,8 @@ export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamPr
                 testId={`action-output-${action.id}`}
                 ariaLabel="执行输出"
                 dataError={Boolean(action.isError)}
-                lang="powershell"
+                lang="text"
+                isOutput
               />
             ) : null}
             {body ? (
@@ -668,8 +669,10 @@ export interface CommandLineProps {
   testId?: string;
   ariaLabel?: string;
   dataError?: boolean;
-  /** Source language drive the tokenizer (`ts`, `rs`, `json`, …). */
+  /** Source language drive the tokenizer (`ts`, `rs`, `json`, `text`, …). */
   lang?: string;
+  /** Marks terminal stdout/stderr so it renders as plain text with status + copy bar. */
+  isOutput?: boolean;
 }
 
 /** Hard cap on preview lines: a 5 000-line dump must not stall the stream. */
@@ -737,7 +740,9 @@ export function CommandLine({
   ariaLabel,
   dataError,
   lang,
+  isOutput = false,
 }: CommandLineProps) {
+  const [copied, setCopied] = useState(false);
   const boxClass = className
     ? `lunac-chat-action__cmd ${className}`
     : "lunac-chat-action__cmd";
@@ -746,11 +751,69 @@ export function CommandLine({
     "data-error": dataError ? "true" : undefined,
     "aria-label": ariaLabel,
   };
+  const copyText = () => {
+    try {
+      void navigator.clipboard?.writeText(command);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+    } catch {
+      // Clipboard may be unavailable in headless tests.
+    }
+  };
+
+  // Shell stdout/stderr (`lang === "text"` or `isOutput`): render plain readable
+  // monospace text inside a modern terminal card — never run JS/PS syntax
+  // highlighting over plain prose/tables.
+  if (isOutput || lang === "text") {
+    const rawLines = command.split(/\r?\n/);
+    const visibleText =
+      rawLines.length > CODE_VIEW_MAX_LINES
+        ? `${rawLines.slice(0, CODE_VIEW_MAX_LINES).join("\n")}\n… 其余 ${rawLines.length - CODE_VIEW_MAX_LINES} 行已折叠`
+        : command;
+    return (
+      <div className="lunac-term-card" data-error={dataError ? "true" : "false"}>
+        <div className="lunac-term-card__head">
+          <span className="lunac-term-card__label">{ariaLabel || "执行输出"}</span>
+          <span
+            className="lunac-term-card__badge"
+            data-status={dataError ? "error" : "ok"}
+          >
+            {dataError ? "失败" : "完成"}
+          </span>
+          <button
+            type="button"
+            className="lunac-term-card__copy"
+            onClick={copyText}
+            title="复制输出"
+          >
+            {copied ? "已复制" : "复制"}
+          </button>
+        </div>
+        <pre className={`${boxClass} lunac-term-card__plain`} {...meta}>
+          {visibleText}
+        </pre>
+      </div>
+    );
+  }
+
   if (prefersCodeView(command)) {
     return (
-      <pre className={boxClass} {...meta}>
-        <CodeView raw={command} lang={lang} />
-      </pre>
+      <div className="lunac-term-card" data-error={dataError ? "true" : "false"}>
+        <div className="lunac-term-card__head">
+          <span className="lunac-term-card__label">{ariaLabel || "完整命令"}</span>
+          <button
+            type="button"
+            className="lunac-term-card__copy"
+            onClick={copyText}
+            title="复制命令"
+          >
+            {copied ? "已复制" : "复制"}
+          </button>
+        </div>
+        <pre className={boxClass} {...meta}>
+          <CodeView raw={command} lang={lang} />
+        </pre>
+      </div>
     );
   }
   const parts = splitCommandPaths(command);
@@ -1829,15 +1892,19 @@ export const TimelineActionRow = memo(function TimelineActionRow({
                 testId={`timeline-output-${action.id}`}
                 ariaLabel="执行输出"
                 dataError={Boolean(action.isError)}
-                lang="powershell"
+                lang="text"
+                isOutput
               />
             ) : !action.command && action.output ? (
-              <pre
+              <CommandLine
+                command={action.output}
                 className="lunac-chat-timeline__raw lunac-chat-timeline__output"
-                data-testid={`timeline-output-${action.id}`}
-              >
-                <CodeView raw={action.output} />
-              </pre>
+                testId={`timeline-output-${action.id}`}
+                ariaLabel="执行输出"
+                dataError={Boolean(action.isError)}
+                lang="text"
+                isOutput
+              />
             ) : null}
             {!action.command && !action.output && action.raw ? (
               <pre
@@ -2077,15 +2144,6 @@ export function ChatTimeline({
         >
           <span className="lunac-chat-timeline__summary-dot" aria-hidden="true" />
           <span className="lunac-chat-timeline__summary-status">{summaryLabel}</span>
-          {toolProfile ? (
-            <span
-              className="lunac-turn-thinking__core"
-              data-testid="timeline-core-badge"
-              data-core={toolProfile === "clean_core" ? "clean" : "heavy"}
-            >
-              {coreModeLabel(toolProfile)}
-            </span>
-          ) : null}
           {showDuration ? (
             <span className="lunac-chat-timeline__summary-duration">{elapsed}</span>
           ) : null}
@@ -2107,10 +2165,16 @@ export function ChatTimeline({
         </button>
         {showBody ? (
           <div className="lunac-chat-timeline__body">
-            {groups.map((group, groupIndex) => {
+            {groups
+              .filter((group) => group.steps.length > 0)
+              .map((group, groupIndex) => {
+              const isSingleThinking =
+                group.kind === "think" &&
+                group.steps.length === 1 &&
+                group.steps[0].kind === "thinking";
               const defaultOpen =
-                !collapsible || !running || groupIndex === groups.length - 1;
-              const groupOpen = groupToggles[group.id] ?? defaultOpen;
+                isSingleThinking || !collapsible || !running || groupIndex === groups.length - 1;
+              const groupOpen = isSingleThinking ? true : (groupToggles[group.id] ?? defaultOpen);
               /**
                * 修复 2.1-A：过程内「修改文件 (N)」当 `N >= 2` 时折叠为紧凑子
                * 卡片（单行 `图标 + 文件名 + +A/-D`），不再铺开 N 张卡片。
@@ -2127,7 +2191,9 @@ export function ChatTimeline({
                   className="lunac-chat-timeline__group"
                   data-kind={group.kind}
                   data-open={groupOpen ? "true" : "false"}
+                  data-flat={isSingleThinking ? "true" : "false"}
                 >
+                  {isSingleThinking ? null : (
                   <button
                     type="button"
                     className="lunac-chat-timeline__group-head"
@@ -2141,13 +2207,7 @@ export function ChatTimeline({
                   >
                     <span className="lunac-chat-timeline__group-title">
                       {group.kind === "think"
-                        ? // A `think` group holds exactly one thinking pill whose own
-                          // header already reads `思考过程` / `思考了 Xs`, so the
-                          // group head stays a bare collapsible toggle instead of
-                          // printing a nested double `思考过程`.
-                          group.steps.length === 1 && group.steps[0].kind === "thinking"
-                          ? ""
-                          : group.title
+                        ? group.title
                         : `${group.title} (${group.steps.length})`}
                     </span>
                     {group.failedCount > 0 ? (
@@ -2170,6 +2230,7 @@ export function ChatTimeline({
                       <path d="M9 6l6 6l-6 6" />
                     </svg>
                   </button>
+                  )}
                   {groupOpen ? (
                     <div className="lunac-chat-timeline__group-body">
                       {compactFiles ? (

@@ -306,7 +306,7 @@ pub(crate) fn run_powershell_legacy(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(format!(
-            "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{}{command}",
+            "$ProgressPreference='SilentlyContinue';$PSDefaultParameterValues['Get-Content:Encoding']='utf8';[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Console]::OutputEncoding;{}{command}",
             // 与沙箱那条 `-EncodedCommand` 同源：`current_dir()` 落不下去时（容器 / 受限令牌
             // 对父级目录没有 traverse 权限）工作目录会漂到 `C:\`，这里再切一次兜住。
             powershell_set_location_prefix(&effective_cwd(ctx))
@@ -320,7 +320,7 @@ pub(crate) fn run_powershell_legacy(
 pub(crate) fn powershell_encoded_command(command: &str, cwd: &Path) -> String {
     use base64::Engine as _;
     let script = format!(
-        "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{}{command}",
+        "$ProgressPreference='SilentlyContinue';$PSDefaultParameterValues['Get-Content:Encoding']='utf8';[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Console]::OutputEncoding;{}{command}",
         powershell_set_location_prefix(cwd)
     );
     let bytes: Vec<u8> = script

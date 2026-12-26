@@ -20,6 +20,7 @@
 @import "./desktop-context-chips.css";
 @import "./live-artifact-card.css";
 @import "./arena-compare.css";
+@import "./chat-stream-r1.css";
 
 /* Batch P2: hidden / minimized windows pause every CSS animation globally. */
 html[data-window-hidden="true"],
