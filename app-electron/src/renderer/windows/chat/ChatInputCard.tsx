@@ -21,6 +21,7 @@ import {
 } from "react";
 import { daemonPostJson } from "../../api/daemonBridge";
 import { anchorRectOf, fixedPopoverStyle } from "./inlineRefAnchor";
+import { DesktopContextChips } from "./DesktopContextChips";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -2312,6 +2313,18 @@ export function ChatInputCard({
             {attachNotice}
           </span>
         ) : null}
+        <DesktopContextChips
+          compact={compactSide}
+          onInsertContext={(snippet) => {
+            const next = value ? `${value}${snippet}` : snippet.trimStart();
+            onChange(next);
+          }}
+          onAttachFile={
+            onAttachFiles
+              ? (filePath) => onAttachFiles([filePath])
+              : undefined
+          }
+        />
         <span className="lunac-input-card__spacer" />
         {compactSide ? null : (
         <div className="lunac-input-card__menu-wrap">

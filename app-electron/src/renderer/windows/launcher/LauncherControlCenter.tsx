@@ -394,7 +394,7 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
 
         <Tile id="tuning" icon={<IconSliders />} title="音频调音" state={tuningActive ? "已开启" : "未开启"} active={tuningActive} available={tuning?.available === true} onHead={() => onOpenWindow("plugin:tuning")} headLabel="打开音频调音插件">
           <div className="lunac-cc-tile__body">
-            <span className="lunac-cc-tile__primary" title={tuning?.deviceName || ""}>{tuningActive ? tuning?.deviceName || (tuning?.globalEnabled ? "全局输出" : "内置输出") : "未开启"}</span>
+            <span className="lunac-cc-tile__primary" title={tuning?.deviceName || ""}>{tuning?.deviceName || (tuning?.globalEnabled ? "全局输出" : "系统默认设备")}</span>
             <span className="lunac-cc-tile__meta">{tuning?.globalEnabled ? "全局路由" : tuning?.enabled ? "DSP 已开启" : "DSP 已关闭"}</span>
             <span className="lunac-cc-tile__actions">
               <Switch checked={tuningActive} label="切换 DSP 调音" testId="control-center-tuning-toggle" onClick={() => void run("tuning", () => controlCenterRequest("/api/tuning/enabled", "POST", { enabled: !(tuning?.enabled ?? false) }))} />

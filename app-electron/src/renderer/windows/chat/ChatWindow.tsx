@@ -911,6 +911,13 @@ export function ChatWindow({
                         </button>
                       ))}
                     </div>
+                    <div className="lunac-chat-window__welcome-hints">
+                      <span>Ctrl+F 查找对话</span>
+                      <span>·</span>
+                      <span>点击 @剪贴板 / @最近下载 快速注入上下文</span>
+                      <span>·</span>
+                      <span>预览标签页可拖出独立窗</span>
+                    </div>
                   </div>
                 ) : null}
               </div>

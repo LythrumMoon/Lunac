@@ -488,6 +488,7 @@ export function SessionSidebar({
   >({});
   /** Session waiting for the delete confirmation; `null` = no modal. */
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   if (collapsed || shouldAutoCollapse(viewport, previewOpen)) {
     return null;
   }
@@ -567,12 +568,62 @@ export function SessionSidebar({
 
       <div className="lunac-session-rail__divider" />
 
+      {sessions.length > 0 ? (
+        <div className="lunac-session-rail__search">
+          <svg
+            className="lunac-session-rail__search-icon"
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="M16.5 16.5L21 21" />
+          </svg>
+          <input
+            type="text"
+            className="lunac-session-rail__search-input"
+            aria-label="搜索历史会话"
+            placeholder="搜索会话…"
+            spellCheck={false}
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              className="lunac-session-rail__search-clear"
+              aria-label="清空搜索"
+              onClick={() => setSearchQuery("")}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="lunac-session-rail__scroll">
         {sessions.length === 0 ? (
           <div className="lunac-session-rail__empty">暂无历史会话</div>
-        ) : (
+        ) : (() => {
+          const needle = searchQuery.trim().toLowerCase();
+          const visibleSessions = needle
+            ? sessions.filter((item) => {
+                const title = (item.title ?? "").toLowerCase();
+                const ws = (item.workspace ?? "").toLowerCase();
+                return title.includes(needle) || ws.includes(needle);
+              })
+            : sessions;
+          if (visibleSessions.length === 0) {
+            return <div className="lunac-session-rail__empty">没有匹配的会话</div>;
+          }
+          return (
           <div className="lunac-session-rail__groups">
-            {groupSessions(sessions, runningSessionIds).map((group) => {
+            {groupSessions(visibleSessions, runningSessionIds).map((group) => {
               const expanded = collapsedGroups[group.key] !== true;
               return (
                 <section
@@ -720,7 +771,8 @@ export function SessionSidebar({
               );
             })}
           </div>
-        )}
+          );
+        })()}
       </div>
 
       <footer className="lunac-session-rail__actions" aria-label="会话操作">

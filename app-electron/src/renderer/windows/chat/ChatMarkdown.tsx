@@ -12,6 +12,7 @@ import { Fragment, useMemo, type ReactNode } from "react";
 
 import { canonicalPath } from "../../api/canonicalPath";
 import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
+import { isLiveArtifactBlock, LiveArtifactCard } from "./LiveArtifactCard";
 
 export type InlineKind = "text" | "bold" | "italic" | "code" | "path" | "filePath" | "url";
 
@@ -634,6 +635,15 @@ export function ChatMarkdown({ text, onOpenFile, onOpenUrl }: ChatMarkdownProps)
               </div>
             );
           case "code":
+            if (isLiveArtifactBlock(block.language, block.text)) {
+              return (
+                <LiveArtifactCard
+                  key={index}
+                  language={block.language}
+                  code={block.text}
+                />
+              );
+            }
             return (
               <pre key={index} className="lunac-md__pre" data-language={block.language}>
                 <code>{block.text}</code>

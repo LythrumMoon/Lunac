@@ -1,0 +1,92 @@
+/* Interactive Live Artifact Sandbox Card inside chat stream. */
+
+.lunac-artifact {
+  margin: 8px 0;
+  border: 1px solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface);
+  overflow: hidden;
+}
+
+.lunac-artifact__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--lunac-divider);
+  background: rgba(var(--lunac-white-rgb), 0.03);
+}
+
+.lunac-artifact__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.lunac-artifact__title svg {
+  color: var(--lunac-accent);
+}
+
+.lunac-artifact__spacer {
+  flex: 1;
+}
+
+.lunac-artifact__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.lunac-artifact__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: var(--lunac-font-ui);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.lunac-artifact__btn:hover {
+  background: rgba(var(--lunac-white-rgb), 0.06);
+  color: var(--lunac-text);
+}
+
+.lunac-artifact__btn[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
+.lunac-artifact__frame {
+  display: block;
+  width: 100%;
+  height: 280px;
+  border: 0;
+  background: var(--lunac-background);
+  transition: height 180ms ease;
+}
+
+.lunac-artifact__frame[data-expanded="true"] {
+  height: 480px;
+}
+
+.lunac-artifact__code {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}

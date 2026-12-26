@@ -236,3 +236,17 @@
 .lunac-context-tab__more[open] > summary {
   border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
 }
+
+/* 防止窄分屏下 上下文卡片的 原始 / 压缩 / 导出 按钮文字竖排折行。 */
+.lunac-context-tab__actions {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-context-tab__actions button {
+  flex: none;
+  white-space: nowrap;
+}

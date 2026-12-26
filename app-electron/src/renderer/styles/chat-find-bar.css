@@ -9,6 +9,8 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  max-width: calc(100% - 20px);
+  box-sizing: border-box;
   height: 34px;
   padding: 0 6px 0 10px;
   border-radius: 999px;
@@ -22,7 +24,9 @@
 }
 
 .lunac-chat-find__input {
-  width: 190px;
+  flex: 1 1 auto;
+  min-width: 72px;
+  width: clamp(96px, 24vw, 190px);
   height: 24px;
   padding: 0 6px;
   border: 0;
@@ -37,7 +41,8 @@
 }
 
 .lunac-chat-find__counter {
-  min-width: 52px;
+  flex: none;
+  min-width: 44px;
   padding: 0 4px;
   color: var(--lunac-text-secondary, rgba(232, 234, 238, 0.72));
   font-variant-numeric: tabular-nums;
@@ -51,6 +56,7 @@
 .lunac-chat-find__toggle,
 .lunac-chat-find__tool {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   min-width: 24px;

@@ -1,0 +1,108 @@
+/* Desktop Context Chips: `@剪贴板` / `@最近下载` / `@正在播放` in composer top row. */
+
+.lunac-desktop-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lunac-desktop-chips__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+  color: var(--lunac-text-muted);
+  font-family: var(--lunac-font-ui);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.lunac-desktop-chips__btn:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-desktop-chips__btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lunac-desktop-chips__notice {
+  color: var(--lunac-accent);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* Sidebar instant session search */
+.lunac-session-rail__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 10px 4px;
+  padding: 0 8px;
+  height: 28px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 7px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+  transition: border-color 120ms ease;
+}
+
+.lunac-session-rail__search:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+}
+
+.lunac-session-rail__search-icon {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-session-rail__search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+}
+
+.lunac-session-rail__search-input::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-session-rail__search-clear {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.lunac-session-rail__search-clear:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-chat-window__welcome-hints {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  opacity: 0.78;
+}

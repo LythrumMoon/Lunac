@@ -2152,7 +2152,8 @@ export function PreviewPanel({
           </div>
 
           <div className="lunac-preview-panel__editor">
-            <FloatingWorkspaceDrawer
+            {activeTab.kind !== "context" && activeTab.kind !== "review" ? (
+              <FloatingWorkspaceDrawer
               projects={projects}
               projectRoot={projectRoot}
               workspaceRoot={workspaceRoot}
@@ -2184,6 +2185,7 @@ export function PreviewPanel({
               open={sidebarVisible}
               onOpenChange={setSidebarVisible}
             />
+            ) : null}
             <div
               className="lunac-preview-panel__content"
               data-side-chat={sideChatOpen && sideChat ? "true" : "false"}
