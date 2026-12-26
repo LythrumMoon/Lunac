@@ -1,0 +1,101 @@
+
+/* Batch R2: PetConsole Proactive Bento, Voice Download Card, and Persona Quick Cards */
+.lunac-pet-bento {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.lunac-pet-scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-pet-scene-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-2);
+}
+
+.lunac-pet-scene-row__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lunac-pet-scene-row__title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--lunac-text-primary);
+}
+
+.lunac-pet-scene-row__desc {
+  font-size: 11.5px;
+  color: var(--lunac-text-secondary);
+}
+
+.lunac-pet-voice-dl__actions {
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.lunac-pet-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--lunac-border);
+}
+
+.lunac-pet-persona-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.lunac-pet-persona-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-pet-persona-card:hover,
+.lunac-pet-persona-card[data-active="true"] {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-pet-persona-card__title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-pet-persona-card__desc {
+  font-size: 11.5px;
+  color: var(--lunac-text-secondary);
+  line-height: 1.4;
+}
+
+.lunac-pet-field--spaced {
+  gap: 14px;
+  margin-top: 4px;
+}

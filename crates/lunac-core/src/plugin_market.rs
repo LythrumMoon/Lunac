@@ -49,13 +49,13 @@ pub const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 192 * 1024 * 1024;
 /// 包内条目数上限。
 pub const MAX_ENTRIES: usize = 4000;
-/// 单文件依赖体积上限（流式落盘，不进内存）。
-pub const MAX_DEP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 单文件依赖体积上限（流式落盘，不进内存；8 GiB 覆盖 GPT-SoVITS 等大型模型包）。
+pub const MAX_DEP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// 依赖条数上限。
 pub const MAX_DEP_ENTRIES: usize = 32;
-/// `archive` 依赖**解压后**总量上限（1 GiB）。比插件包那档（192 MB）宽：
-/// 这条走的是「引擎 + 模型」，按 192 MB 卡会让它永远装不上（v1 同值）。
-pub const MAX_DEP_EXTRACT_BYTES: u64 = 1024 * 1024 * 1024;
+/// `archive` 依赖**解压后**总量上限（16 GiB）。GPT-SoVITS (GSV.CPP) 压缩包即 3.16 GB、
+/// 解压后超 4 GB，旧 1 GiB 上限会导致每次解压必败。
+pub const MAX_DEP_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// `archive` 依赖的条目数上限（模型目录动辄上千个小文件，比插件包那档放宽）。
 pub const MAX_DEP_EXTRACT_ENTRIES: usize = 20000;
 /// 声明的宿主能力条数上限（只做提示，不认识的名字不拒装）。

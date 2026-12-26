@@ -148,9 +148,11 @@ impl Default for PetVoiceConfig {
 
 impl PetVoiceConfig {
     fn normalize(mut self) -> Self {
-        // 只有一个引擎：`zipvoice` 之类的历史值一律归一成 GPT-SoVITS，
-        // 免得界面上留一个点了没反应、状态里还写着「缺资产」的死选项。
-        self.engine = ENGINE_GSV.to_string();
+        // 保留 `edge-tts` 免下载轻语音引擎，其余（含历史 `zipvoice`）归一为 `gpt_sovits`。
+        self.engine = match self.engine.trim().to_ascii_lowercase().as_str() {
+            "edge-tts" | "edge_tts" | "edge" => "edge-tts".to_string(),
+            _ => ENGINE_GSV.to_string(),
+        };
         self.server_url = self.server_url.trim().trim_end_matches('/').to_string();
         if self.server_url.is_empty() {
             self.server_url = default_server_url();
@@ -754,6 +756,28 @@ pub fn speak_json(root: &Path, text: &str) -> String {
     }
     if text.is_empty() {
         return serde_json::json!({ "ok": false, "error": "没有要朗读的文本" }).to_string();
+    }
+    if config.engine == "edge-tts" {
+        let spoken = text.to_string();
+        let rate = ((config.speed - 1.0) * 6.0).round().clamp(-6.0, 6.0) as i32;
+        let volume = (config.volume * 100.0).round().clamp(0.0, 100.0) as i32;
+        std::thread::spawn(move || {
+            let safe = spoken.replace('\'', "''");
+            let script = format!(
+                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = {rate}; $s.Volume = {volume}; $s.Speak('{safe}'); $s.Dispose()"
+            );
+            let status = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match status {
+                Ok(s) if s.success() => crate::pet::tts_done(true, ""),
+                Ok(s) => crate::pet::tts_done(false, &format!("Edge/系统语音退出码 {}", s)),
+                Err(e) => crate::pet::tts_done(false, &format!("无法调用系统语音：{e}")),
+            }
+        });
+        return serde_json::json!({ "ok": true, "queued": true, "engine": "edge-tts" }).to_string();
     }
     if config.reference_audio.is_empty() || !Path::new(&config.reference_audio).is_file() {
         return serde_json::json!({ "ok": false, "error": "参考音频未导入或文件不存在" })

@@ -1008,6 +1008,98 @@ fn voice_post(root: &Path, body: &[u8]) -> Response {
     }))
 }
 
+/// `POST /api/pet/voice/download` — 8 线程并发下载 GPT-SoVITS (GSV.CPP) 一体包，
+/// 直接进入统一下载中心（支持 HuggingFace 直连 / hf-mirror 镜像 + 系统代理）。
+fn voice_download(root: &Path, body: &[u8]) -> Response {
+    let payload = match request_object(body) {
+        Ok(map) => Value::Object(map),
+        Err(response) => return response,
+    };
+    let mirror = payload
+        .get("mirror")
+        .and_then(Value::as_str)
+        .unwrap_or("hf")
+        .trim();
+    let custom_url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url = if let Some(u) = custom_url {
+        u.to_string()
+    } else if mirror == "hf-mirror" {
+        "https://hf-mirror.com/KakaruHayate/GSV.CPP/resolve/main/windows/GSV.CPP-win64-0.1.0.zip"
+            .to_string()
+    } else {
+        "https://huggingface.co/KakaruHayate/GSV.CPP/resolve/main/windows/GSV.CPP-win64-0.1.0.zip"
+            .to_string()
+    };
+    let gsv_dir = root.join("extensions").join("market").join("pet").join("gsv");
+    let dir_str = gsv_dir.to_string_lossy().to_string();
+    match lunac_core::download_hub::start_download(
+        root,
+        &url,
+        Some("GSV.CPP-win64-0.1.0.zip"),
+        Some(&dir_str),
+        "pet",
+    ) {
+        Ok(id) => Response::ok(json!({
+            "ok": true,
+            "id": id,
+            "url": url,
+            "saveDir": dir_str,
+        })),
+        Err(err) => Response::ok(json!({ "ok": false, "error": err })),
+    }
+}
+
+/// `POST /api/pet/voice/import-zip` — 解压用户本地已下载的 GPT-SoVITS 压缩包到 gsv 目录。
+fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
+    let payload = match request_object(body) {
+        Ok(map) => Value::Object(map),
+        Err(response) => return response,
+    };
+    let zip_path_str = payload
+        .get("zipPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if zip_path_str.is_empty() {
+        return Response::ok(json!({ "ok": false, "error": "请先选择本地压缩包（.zip）" }));
+    }
+    let zip_path = Path::new(zip_path_str);
+    if !zip_path.is_file() {
+        return Response::ok(json!({ "ok": false, "error": "所选压缩包文件不存在" }));
+    }
+    let gsv_dir = root.join("extensions").join("market").join("pet").join("gsv");
+    if let Err(err) = std::fs::create_dir_all(&gsv_dir) {
+        return Response::ok(json!({ "ok": false, "error": format!("创建目标目录失败：{err}") }));
+    }
+    let src_escaped = zip_path_str.replace('\'', "''");
+    let dst_escaped = gsv_dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Expand-Archive -LiteralPath '{src_escaped}' -DestinationPath '{dst_escaped}' -Force"
+    );
+    match std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+    {
+        Ok(status) if status.success() => Response::ok(json!({
+            "ok": true,
+            "saveDir": gsv_dir.to_string_lossy(),
+            "status": voice_status(root),
+        })),
+        Ok(status) => Response::ok(json!({
+            "ok": false,
+            "error": format!("解压失败（退出码 {status}），请确认压缩包完整"),
+        })),
+        Err(err) => Response::ok(json!({
+            "ok": false,
+            "error": format!("无法启动解压进程：{err}"),
+        })),
+    }
+}
+
 fn personas(root: &Path) -> Response {
     let path = paths::config_read_path(root, "ai", "personas.json");
     let presets = std::fs::read_to_string(path)
@@ -1285,6 +1377,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "voice") => voice_get(root),
         ("POST", "voice") => voice_post(root, body),
         ("POST", "voice/service") => voice_service(root, body),
+        ("POST", "voice/download") => voice_download(root, body),
+        ("POST", "voice/import-zip") => voice_import_zip(root, body),
         ("GET", "persona") => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))
