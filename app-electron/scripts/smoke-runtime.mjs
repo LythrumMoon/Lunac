@@ -12,7 +12,7 @@
 //
 // Zero third-party dependencies: Node built-ins only.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -27,6 +27,8 @@ const DEFAULT_TARGET_DIR = "D:\\Lunac";
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const HTTP_TIMEOUT_MS = 10_000;
 const MIN_ASAR_BYTES = 1024 * 1024; // 1 MB
+const IDLE_SETTLE_MS = 2_000;
+const IDLE_RSS_LIMIT_MB = 60;
 
 const results = [];
 
@@ -340,6 +342,57 @@ function waitForHandshake(child) {
   });
 }
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/// Sample a live process's working set (RSS) in bytes. Windows uses PowerShell
+/// + Win32 `Get-Process`; other platforms fall back to `ps -o rss=`.
+function sampleWorkingSetBytes(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new Error(`无效 pid: ${String(pid)}`);
+  }
+  if (process.platform === "win32") {
+    const result = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-Process -Id ${pid} -ErrorAction Stop).WorkingSet64`,
+      ],
+      { encoding: "utf8", timeout: 5_000, windowsHide: true },
+    );
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      const detail = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
+      throw new Error(detail || `powershell exit ${result.status}`);
+    }
+    const lines = String(result.stdout ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const value = Number(lines.at(-1));
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`无法解析 WorkingSet64: ${String(result.stdout ?? "").trim().slice(0, 120)}`);
+    }
+    return value;
+  }
+  const result = spawnSync("ps", ["-o", "rss=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(String(result.stderr ?? "").trim() || `ps exit ${result.status}`);
+  }
+  const kb = Number(String(result.stdout ?? "").trim());
+  if (!Number.isFinite(kb) || kb <= 0) {
+    throw new Error(`无法解析 ps rss: ${String(result.stdout ?? "").trim().slice(0, 120)}`);
+  }
+  return kb * 1024;
+}
+
 async function requestJson({ port, token }, method, route, body) {
   // The daemon authenticates via `Authorization: Bearer <token>` (see
   // lunac-daemon/src/auth.rs::bearer_token). `x-lunac-token` is kept as well so
@@ -422,6 +475,33 @@ async function checkDaemon(exePath, dataDir) {
       "POST /api/pet/proactive/drain → 200 && events.length >= 1",
       `status=${drained.status} events=${events.length}`,
     );
+
+    // ── D. 空闲资源与零 I/O 冒烟 ─────────────────────────────────────
+    console.log("\n── D. 空闲资源与零 I/O 冒烟 ──");
+    await delay(IDLE_SETTLE_MS);
+    try {
+      const bytes = sampleWorkingSetBytes(child.pid);
+      const rssMb = bytes / (1024 * 1024);
+      record(
+        rssMb < IDLE_RSS_LIMIT_MB,
+        `空闲 2s 后 daemon RSS < ${IDLE_RSS_LIMIT_MB} MB`,
+        `RSS=${rssMb.toFixed(1)} MB`,
+      );
+    } catch (error) {
+      record(false, "空闲 2s 后 daemon RSS 采样", String(error?.message ?? error));
+    }
+    try {
+      // The daemon exposes its health probe at `/health` (the `/api/health`
+      // equivalent; `/api/*` is the plugin route table).
+      const health = await requestJson(endpoint, "GET", "/health");
+      record(
+        health.status === 200 && health.json?.status === "idle",
+        "空闲 2s 后 GET /health → 200 && status===idle",
+        `status=${health.status} status=${health.json?.status}`,
+      );
+    } catch (error) {
+      record(false, "空闲 2s 后 GET /health 健康探针", String(error?.message ?? error));
+    }
   } catch (error) {
     record(false, "隔离端口 daemon HTTP 冒烟", String(error?.message ?? error));
   } finally {

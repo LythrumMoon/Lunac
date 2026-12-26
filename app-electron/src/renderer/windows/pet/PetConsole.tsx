@@ -12,6 +12,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import "../../styles/pet.css";
 
 import { daemonGetJson, daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
+import { useWindowActive } from "../../hooks/useWindowActive";
 import {
   MarketDownloadRing,
   useMarketInstallProgress,
@@ -875,6 +876,7 @@ export function PetConsole({
   onPickModel,
   onPickImage,
 }: PetConsoleProps) {
+  const windowActive = useWindowActive();
   const [tab, setTab] = useState<PetTab>(initialTab);
   const controlled =
     externalConfig !== undefined ||
@@ -919,7 +921,7 @@ export function PetConsole({
   const voiceSawProgress = useRef(false);
   // 用户自己点了取消：收尾时不能再把「仍然没就绪」当成失败摆在脸上。
   const voiceCancelledByUser = useRef(false);
-  const live = useMarketInstallProgress(daemon);
+  const live = useMarketInstallProgress(daemon && windowActive);
   const [params, setParams] = useState<ParamRow[]>(() =>
     FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })),
   );
@@ -1850,7 +1852,7 @@ export function PetConsole({
 
   // Playback tick: drives both progress bars while something is running.
   useEffect(() => {
-    if (!playingMotion && !playingChain) {
+    if (!windowActive || (!playingMotion && !playingChain)) {
       return;
     }
     const total = playingMotion ? (activeMotion?.duration ?? 4) : activeChainTotal;
@@ -1899,6 +1901,7 @@ export function PetConsole({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    windowActive,
     playingMotion,
     playingChain,
     activeMotion?.duration,

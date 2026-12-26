@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
+import { useWindowActive } from "../../hooks/useWindowActive";
 import {
   CONTROL_CENTER_POLL_COLLAPSED_MS,
   CONTROL_CENTER_POLL_EXPANDED_MS,
@@ -46,6 +47,7 @@ const IconCancel = ({ size = 13 }: IconProps) => (<Icon size={size}><path d="M6 
 
 /** Visibility-aware polling: 5s collapsed, 2.5s expanded; stops on unmount/hidden. */
 export function useControlCenterStatus(expanded: boolean) {
+  const windowActive = useWindowActive();
   const [status, setStatus] = useState<ControlCenterSnapshot | null>(null);
   const statusRef = useRef<ControlCenterSnapshot | null>(null);
   const expandedRef = useRef(expanded);
@@ -58,31 +60,28 @@ export function useControlCenterStatus(expanded: boolean) {
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
-    let visible = typeof document === "undefined" || document.visibilityState !== "hidden";
     const clear = () => { if (timer !== null) { window.clearTimeout(timer); timer = null; } };
     const run = async () => {
-      if (cancelled || !visible) return;
+      if (cancelled || !windowActive) return;
       try {
         const next = await fetchControlCenterSnapshot(statusRef.current, { probeProxyLatency: expanded });
-        if (!cancelled) { statusRef.current = next; setStatus(next); }
+        if (!cancelled && windowActive) { statusRef.current = next; setStatus(next); }
       } catch { /* keep last known snapshot; daemon may be restarting */ }
     };
     const schedule = () => {
       clear();
-      if (cancelled || !visible) return;
+      if (cancelled || !windowActive) return;
       timer = window.setTimeout(() => {
         timer = null;
-        void run().finally(() => { if (!cancelled) schedule(); });
+        void run().finally(() => { if (!cancelled && windowActive) schedule(); });
       }, expanded ? CONTROL_CENTER_POLL_EXPANDED_MS : CONTROL_CENTER_POLL_COLLAPSED_MS);
     };
-    void run();
-    schedule();
+    if (windowActive) {
+      void run();
+      schedule();
+    }
     const offWindow = window.lunac?.onWindowVisibility?.((payload) => {
-      if (payload?.kind === "launcher") {
-        const next = payload.visible !== false;
-        if (next && !visible) { visible = true; void run(); schedule(); }
-        else if (!next) { visible = false; clear(); }
-      } else if (payload?.kind === "pet") {
+      if (payload?.kind === "pet") {
         const next = payload.visible !== false;
         setStatus((current) => (current ? { ...current, pet: { ...current.pet, visible: next, available: true } } : current));
       }
@@ -91,21 +90,13 @@ export function useControlCenterStatus(expanded: boolean) {
       const downloads = summarizeDownloads(entries);
       setStatus((current) => (current ? { ...current, downloads } : current));
     });
-    const onVisibility = () => {
-      const next = document.visibilityState !== "hidden";
-      if (next === visible) return;
-      visible = next;
-      if (next) { void run(); schedule(); } else clear();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       clear();
-      document.removeEventListener("visibilitychange", onVisibility);
       offWindow?.();
       offDownloads?.();
     };
-  }, [expanded]);
+  }, [expanded, windowActive]);
   return { status, refresh };
 }
 

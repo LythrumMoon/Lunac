@@ -34,6 +34,7 @@ import {
   type FrFileSummary,
 } from "../../api/tuningClient";
 import { loadDaemonPickerEntries } from "../../api/daemonBridge";
+import { useWindowActive } from "../../hooks/useWindowActive";
 import {
   audioStudioApi,
   type AudioStudioApi,
@@ -2436,6 +2437,9 @@ export function TuningWindow({
   onPickFrFile,
   studioApi,
 }: TuningWindowProps) {
+  const windowActive = useWindowActive();
+  const windowActiveRef = useRef(windowActive);
+  windowActiveRef.current = windowActive;
   const automaticApi = useTuningApi(autoConnect && api === undefined);
   const activeApi = api === undefined ? automaticApi : api;
   const firstApi = api === undefined ? null : api;
@@ -2669,14 +2673,13 @@ export function TuningWindow({
   useEffect(() => {
     const client = activeApi;
     const readMeter = client?.getMeter;
-    if (!meterPolling || !client || !readMeter) {
+    if (!meterPolling || !client || !readMeter || !windowActive) {
       return;
     }
     let cancelled = false;
     const tick = () => {
-      // 窗口最小化 / 切到后台时，电平表没人看：跳过本次请求与状态更新，
-      // 省掉每 250ms 一次的 IPC 与整窗重绘。
-      if (typeof document !== "undefined" && document.hidden) {
+      // 窗口隐藏 / 最小化时电平表没人看：不建定时器、不发请求。
+      if (!windowActiveRef.current) {
         return;
       }
       readMeter.call(client)
@@ -2693,7 +2696,7 @@ export function TuningWindow({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [meterPolling, activeApi]);
+  }, [meterPolling, activeApi, windowActive]);
 
   const flushCommit = (next: TuningState) => {
     const client = apiRef.current;
@@ -2948,6 +2951,9 @@ export function TuningWindow({
     const client = audioApiRef.current;
     stopDownloadPolling();
     downloadPoll.current = window.setInterval(() => {
+      if (!windowActiveRef.current) {
+        return;
+      }
       client
         ?.getVbCableProgress?.()
         .then((progress) => {

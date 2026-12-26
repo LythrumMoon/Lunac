@@ -813,6 +813,16 @@ function createPool(): WindowPool {
         pool?.hide("music-queue");
       }
     },
+    // Batch P2: L1 idle auto-reclaim guard. Chat must never lose its renderer
+    // while an agent turn is still streaming; the pool retries after another
+    // TTL. Music playback & auto-advance live in the Rust daemon, so its
+    // hidden renderer can be reclaimed safely.
+    canDestroy: (kind: WindowKind) => {
+      if (kind === "chat") {
+        return agentBusy().then((busy) => !busy);
+      }
+      return true;
+    },
     createWindow: (kind: WindowKind): WindowLike => {
       const opts = windowOptions(kind, preload);
       if (kind === "chat") {
@@ -848,6 +858,10 @@ function createPool(): WindowPool {
       const contentsId = window.webContents.id;
       windowKinds.set(contentsId, kind);
       window.on("closed", () => windowKinds.delete(contentsId));
+      // Batch P2: minimize / restore are visibility transitions too; push them
+      // so renderer polling and CSS animations pause/resume immediately.
+      window.on("minimize", () => pool?.notifyVisibility(kind, false));
+      window.on("restore", () => pool?.notifyVisibility(kind, true));
       // Item 3: focusing another application dismisses the launcher into the
       // tray. Plugin / app / file launches hide it explicitly from the renderer.
       if (kind === "launcher") {
@@ -1897,8 +1911,7 @@ async function bootstrap(): Promise<void> {
       }
       const chat = pool?.get("chat");
       if (chat && !chat.isDestroyed()) {
-        chat.show();
-        chat.focus();
+        pool?.open("chat");
         chat.webContents.send("lunac:open-preview-external", { path: dir });
         return true;
       }

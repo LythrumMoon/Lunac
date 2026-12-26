@@ -30,6 +30,7 @@ import {
 import vinylCenterUrl from "../../assets/music-vinyl-center.webp";
 import { useTuningApi } from "../../api/tuningClient";
 import { WindowHeader } from "../../components/WindowHeader";
+import { useWindowActive } from "../../hooks/useWindowActive";
 import "../../styles/music.css";
 import { miniPlayerSize } from "../../../shared/musicLayout";
 import { themeStore } from "../../stores/themeStore";
@@ -854,6 +855,7 @@ export function MusicWindow({
   onMinimize,
   onClose,
 }: MusicWindowProps) {
+  const windowActive = useWindowActive();
   const stored = useMemo(() => {
     if (initialState) {
       return initialState;
@@ -930,14 +932,6 @@ export function MusicWindow({
   const libraryRef = useRef<MusicTrack[]>([]);
   /** 连续多次看到后端 active=false 才认定歌单自然结束（给 Rust 自动切歌留窗口）。 */
   const inactivePollsRef = useRef(0);
-  const [documentHidden, setDocumentHidden] = useState(
-    () => typeof document !== "undefined" && document.hidden,
-  );
-  useEffect(() => {
-    const onVisibility = () => setDocumentHidden(document.hidden);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
   /** Folder awaiting the append / new-playlist / replace decision. */
   const [pendingAddFolder, setPendingAddFolder] = useState("");
   const [addFolderModeOpen, setAddFolderModeOpen] = useState(false);
@@ -1102,7 +1096,7 @@ export function MusicWindow({
       }
     };
     // 隐藏 / 最小化期间不周期性落盘；可见时的用户动作与 beforeunload 才写。
-    if (!documentHidden) {
+    if (windowActive) {
       flush();
     }
     window.addEventListener("beforeunload", flush);
@@ -1110,7 +1104,7 @@ export function MusicWindow({
   }, [
     activeQueue,
     covers,
-    documentHidden,
+    windowActive,
     playNext,
     playbackState.mode,
     playbackState.path,
@@ -1129,7 +1123,7 @@ export function MusicWindow({
    * 窗口隐藏 / 最小化时整个定时器停掉（零后台写盘）。
    */
   useEffect(() => {
-    if (!storageKey || !playbackState.playing || documentHidden) {
+    if (!storageKey || !playbackState.playing || !windowActive) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -1144,7 +1138,7 @@ export function MusicWindow({
       }
     }, POSITION_PERSIST_MS);
     return () => window.clearInterval(timer);
-  }, [documentHidden, playbackState.playing, storageKey]);
+  }, [windowActive, playbackState.playing, storageKey]);
 
   /**
    * 重新打开音乐插件时对齐 daemon 的真实播放状态。
@@ -1161,7 +1155,7 @@ export function MusicWindow({
    * 受控窗口（`onPlaybackChange` 由宿主提供）不动，状态由宿主负责。
    */
   useEffect(() => {
-    if (onPlaybackChange || documentHidden) {
+    if (onPlaybackChange || !windowActive) {
       return;
     }
     let cancelled = false;
@@ -1223,7 +1217,7 @@ export function MusicWindow({
     };
     // 挂载与每次恢复可见各探一次；之后的轮询由播放状态自己驱动。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documentHidden, onPlaybackChange]);
+  }, [windowActive, onPlaybackChange]);
 
   /**
    * 音乐插件被真正隐藏/关闭（关闭按钮 / toggle / OS close）时让 daemon 停播。
@@ -1414,7 +1408,7 @@ export function MusicWindow({
    * 00:01` came from guessing the length out of the lyrics, not from the file.
    */
   useEffect(() => {
-    if (onPlaybackChange || documentHidden || !playbackState.playing || !playbackState.path) {
+    if (onPlaybackChange || !windowActive || !playbackState.playing || !playbackState.path) {
       return;
     }
     const currentPath = playbackState.path;
@@ -1498,7 +1492,7 @@ export function MusicWindow({
     // Only the playing path / visibility re-arms the poll; the callback reads
     // latest library tracks through `libraryRef`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documentHidden, onPlaybackChange, playbackState.path, playbackState.playing]);
+  }, [windowActive, onPlaybackChange, playbackState.path, playbackState.playing]);
 
   const selectedTrackPath = filtered.some((track) => track.path === selectedPath)
     ? selectedPath
@@ -2601,8 +2595,8 @@ export function MusicWindow({
       className="lunac-music"
       aria-label="音乐"
       data-mini={miniPlayer ? "true" : "false"}
-      data-hidden={documentHidden ? "true" : "false"}
-      data-window-hidden={documentHidden ? "true" : "false"}
+      data-hidden={windowActive ? "false" : "true"}
+      data-window-hidden={windowActive ? "false" : "true"}
       onPointerDown={spawnRipple}
     >
       <div
