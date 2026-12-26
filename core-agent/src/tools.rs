@@ -641,6 +641,8 @@ pub use crate::tools_schema_bridge::{
     list_prompts_tool, get_prompt_tool, plugin_storage_tool, plugin_toolchain_tool,
     pet_model_config_tool, tool_gateway_def, tool_gateway_help,
 };
+/// `tool_gateway_search` 定义在本文件下方（`pub fn`），`tool_dispatch` 走
+/// `tools::tool_gateway_search` 调用，无需再导出。
 /// `BRIDGE_TOOLS` 的 crate 内引用都走 `tools_schema_bridge` 自己，这里保留同名再导出
 /// 只是让 `crate::tools::BRIDGE_TOOLS` 这条旧路径继续可用（故显式允许未使用导入）。
 #[allow(unused_imports)]
@@ -656,6 +658,11 @@ fn tool_gateway(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    // Slice U1-B：`op="search"` —— 按关键词找延迟工具，不需要 `tool` 名。
+    // 内置注册表全量传入（不是顶层 `tools`），MCP 目录由 `tool_dispatch` 追加。
+    if op == "search" {
+        return Ok(tool_gateway_search(input, &[]));
+    }
     let tool = input
         .get("tool")
         .and_then(Value::as_str)
@@ -687,9 +694,31 @@ fn tool_gateway(ctx: &Ctx, input: &Value) -> Result<String, String> {
             run(ctx, tool, &args)
         }
         other => Err(format!(
-            "Unknown ToolGateway op \"{other}\"; expected \"help\" or \"call\"."
+            "Unknown ToolGateway op \"{other}\"; expected \"search\", \"help\" or \"call\"."
         )),
     }
+}
+
+/// `ToolGateway(op="search", query="…")` 的收口：在内置注册表（+ 调用方给的 MCP 目录）
+/// 里检索延迟工具。**绝不触碰顶层 `tools` 数组**。
+pub fn tool_gateway_search(input: &Value, mcp_catalog: &[(String, String)]) -> String {
+    let query = input
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if query.is_empty() {
+        return "ToolGateway(op=\"search\") requires a non-empty \"query\" (a tool name, a \
+                purpose, or a Chinese/English alias such as 截图 / browser / cron / terminal)."
+            .to_string();
+    }
+    let defs_all = defs(&[]);
+    crate::gateway_search::search_text(
+        query,
+        &defs_all,
+        mcp_catalog,
+        crate::gateway_search::parse_limit(input),
+    )
 }
 
 
@@ -1848,10 +1877,39 @@ mod tests {
         let def = tool_gateway_def();
         assert_eq!(def["name"], "ToolGateway");
         let props = &def["input_schema"]["properties"];
-        assert_eq!(props["op"]["enum"], json!(["help", "call"]));
+        // Slice U1-B：`op` 新增 `search`（延迟工具检索）。
+        assert_eq!(props["op"]["enum"], json!(["search", "help", "call"]));
         assert_eq!(props["tool"]["type"], "string");
+        assert_eq!(props["query"]["type"], "string");
         assert_eq!(props["args"]["type"], "object");
-        assert_eq!(def["input_schema"]["required"], json!(["op", "tool"]));
+        assert_eq!(def["input_schema"]["required"], json!(["op"]));
+    }
+
+    /// Slice U1-B：`op="search"` 必须能按关键词找到延迟工具，且带参数名。
+    #[test]
+    fn tool_gateway_search_finds_deferred_tools() {
+        let ctx = test_ctx();
+        let shots = run(&ctx, "ToolGateway", &json!({ "op": "search", "query": "截图" }))
+            .expect("search must succeed");
+        assert!(shots.contains("Screenshot"), "{shots}");
+        assert!(
+            shots.contains("ToolGateway(op=\"call\""),
+            "必须告诉模型怎么接着调：{shots}"
+        );
+        assert!(shots.contains("params:"), "必须带顶层参数名：{shots}");
+
+        let cron = run(&ctx, "ToolGateway", &json!({ "op": "search", "query": "cron" }))
+            .expect("search must succeed");
+        assert!(cron.contains("CronCreate"), "{cron}");
+
+        // 空 query 是可纠正的错误文本（不是 panic / 空串）。
+        let empty = run(&ctx, "ToolGateway", &json!({ "op": "search" }))
+            .expect("empty query must be a readable note");
+        assert!(empty.contains("requires a non-empty"), "{empty}");
+        // 未知 op 的文案提一下 search。
+        let bad = run(&ctx, "ToolGateway", &json!({ "op": "bogus", "tool": "Read" }))
+            .expect_err("unknown op must fail");
+        assert!(bad.contains("search"), "{bad}");
     }
 
     #[test]

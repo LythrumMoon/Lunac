@@ -102,7 +102,7 @@ pub(crate) fn gateway_mcp(
             bridge.gateway_call(target, &args)
         }
         other => Err(format!(
-            "Unknown ToolGateway op \"{other}\"; expected \"help\" or \"call\"."
+            "Unknown ToolGateway op \"{other}\"; expected \"search\", \"help\" or \"call\"."
         )),
     }
 }
@@ -463,6 +463,20 @@ pub(crate) fn dispatch_tool(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
+        // Slice U1-B：`op="search"` 同时检索内置延迟工具 + MCP 目录。
+        if op == "search" {
+            let catalog: Vec<(String, String)> = mcp_bridge
+                .as_ref()
+                .map(|b| {
+                    mcp::McpCatalog::from_set(b)
+                        .entries()
+                        .iter()
+                        .map(|e| (e.gateway_name.clone(), e.description.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(tools::tool_gateway_search(input, &catalog));
+        }
         let tool = input
             .get("tool")
             .and_then(Value::as_str)

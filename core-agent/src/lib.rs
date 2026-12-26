@@ -211,6 +211,8 @@ mod tools_web_scrape;
 mod tools_schema_core;
 mod tools_schema_ext;
 mod tools_schema_bridge;
+// Slice U1-B：`ToolGateway(op="search")` 的延迟工具检索索引（纯打分，无 I/O）。
+mod gateway_search;
 // Batch 7（从 `tools.rs` 纯机械拆出，零行为变更）：RepoMap ＋ 输出内联预算 / 落盘 ＋
 // 输出与 worktree 目录（`tools_repomap`）、定时任务 CronCreate / CronDelete / CronList（`tools_cron`）、
 // 通用后台任务队列 TaskEnqueue / TaskList / TaskCancel（`tools_tasks`）。
@@ -1736,26 +1738,20 @@ where
         }
     }
 
-    // Wave 2 P-CLEAN-1：三档确定性工具面。`DesktopFull`（默认 / `LUNAC_TOOL_PROFILE`
-    // 未设 / `full` / `desktop_full`）逐字节保留现有工具；`GuidedCore`（`guided*` /
-    // 旧 `coding*`）只留 12 件结构化工具；`CleanCore`（`clean*`）只留 8 颗原语。
-    // 放在所有条件注册之后：`Skill` / MCP / 资源库 / 插件工具也一并按白名单收口。
-    // `tool_profile` 已在构建系统提示词之前读过（两者必须同源）。
-    //
-    // `ToolGateway` 只挂在 CleanCore / GuidedCore 顶层：DesktopFull 保持逐字节兼容，
-    // 不新增任何工具。网关自身不改变 `tools` 数组，会话中途零变更。
-    if tool_profile != harness::ToolProfile::DesktopFull {
+    // Slice U1-B：**统一 12 颗核心原语**。三档共用同一张顶层表白名单（
+    // `harness::UNIFIED_CORE_TOOL_NAMES`）；其余 40+ 件内置工具与全部 MCP 工具
+    // 都只在注册表里，一律经 `ToolGateway(op="search" | "help" | "call")` 按需抵达。
+    // 放在所有条件注册之后：`Skill` / 资源库 / 插件工具也一并按白名单收口 ⇒
+    // 顶层 `tools` 数组跨轮次、跨重启逐字节不变。
+    {
         let before = tool_defs.len();
         tool_profile.retain(&mut tool_defs);
-        if tool_profile.includes_tool_gateway()
-            && !cli.disallowed.iter().any(|d| d == "ToolGateway")
-        {
+        if !cli.disallowed.iter().any(|d| d == "ToolGateway") {
             tool_defs.push(tools::tool_gateway_def());
         }
         tool_names = tools::names(&tool_defs);
         log::info(format!(
-            "工具面：LUNAC_TOOL_PROFILE={}（{}），{before} → {} 件",
-            tool_profile.as_str(),
+            "工具面：LUNAC_TOOL_PROFILE={}，12 颗统一原语，{before} → {} 件",
             tool_profile.as_str(),
             tool_defs.len()
         ));
@@ -2147,20 +2143,23 @@ where
                 // 单发模式跳过：信任门要弹卡等回包，而无头单发没有回包通道（见 unattended_deny_reason）。
                 if !single_shot && !project_trust_done {
                     project_trust_done = true;
-                    // Wave 2 P-CLEAN-1：CleanCore / GuidedCore 的顶层 `tools` 数组必须
-                    // 逐字节冻结；项目 MCP 工具只能按需走 ToolGateway，不能在这里追加。
-                    if tool_profile == harness::ToolProfile::DesktopFull {
-                        connect_project_servers(
-                            &tools_ctx.cwd,
-                            &project_servers,
-                            &mut mcp_trust,
-                            &mut mcp_bridge,
-                            &mut tool_defs,
-                            &mut tool_names,
-                            &cli.disallowed,
-                            tools_ctx.read_only,
-                        );
-                    }
+                    // Slice U1-B：三档顶层都是统一的 **12 颗核心原语**，全部项目一把炮死
+                    // —— 项目 MCP 工具同样只按需走 ToolGateway，不能在这里追进 `tools` 数组
+                    // （否则固定前缀跨轮次改变，Prompt Cache 全量作废）。
+                    // 桥本身仍然要接上（`mcp_bridge` 一出，`op="search"/"help"/"call"` 与
+                    // `SessionSearch` 才能看到这些工具）；空切片 = 不往顶层数组里追任何东西。
+                    let mut no_top_level_defs: Vec<Value> = Vec::new();
+                    let mut no_top_level_names: Vec<String> = Vec::new();
+                    connect_project_servers(
+                        &tools_ctx.cwd,
+                        &project_servers,
+                        &mut mcp_trust,
+                        &mut mcp_bridge,
+                        &mut no_top_level_defs,
+                        &mut no_top_level_names,
+                        &cli.disallowed,
+                        tools_ctx.read_only,
+                    );
                 }
                 // ── UserPromptSubmit hook（A9）──
                 // 能拦下**整轮提问**：提问不进历史、不烧 token。拦下的原因必须让用户看见

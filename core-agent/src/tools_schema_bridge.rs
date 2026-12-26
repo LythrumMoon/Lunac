@@ -11,34 +11,41 @@ use serde_json::{json, Value};
 // `op="call"` 解包后直接复用 [`run`] —— Wave 1 的 R4 预检 / `permissions.json` /
 // OS 沙箱因此 100% 同源，不存在第二条绕过路径。
 
-/// `ToolGateway` 的 schema：`{ op: help | call, tool: string, args?: object }`。
+/// `ToolGateway` 的 schema：`{ op: search | help | call, tool?: string, query?: string, args?: object }`。
 pub fn tool_gateway_def() -> Value {
     json!({
         "name": "ToolGateway",
         "description": "Frozen-prefix tool gateway. The top-level tools array never changes \
-            mid-session; use op=\"help\" with a tool name to read that tool's schema, then \
-            op=\"call\" with tool + args to execute it through the same R4 policy and OS sandbox \
-            kernel as a direct call. External MCP tools live behind the \"mcp:\" namespace: \
-            op=\"help\", tool=\"mcp\" lists the compact catalog; op=\"help\", tool=\"mcp:<name>\" \
-            returns that tool's full JSON schema. Never call ToolGateway recursively.",
+            mid-session and holds only the 12 core primitives; every other built-in tool and \
+            every external MCP tool is reached from here. op=\"search\" + query finds deferred \
+            tools by keyword (bilingual aliases included) and returns name + one-line \
+            description + top-level parameters; op=\"help\" + tool reads a tool's full schema; \
+            op=\"call\" + tool + args runs it through the same R4 policy and OS sandbox kernel as \
+            a direct call. External MCP tools live behind the \"mcp:\" namespace: op=\"help\", \
+            tool=\"mcp\" lists the compact catalog; op=\"help\", tool=\"mcp:<name>\" returns that \
+            tool's full JSON schema. Never call ToolGateway recursively.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "op": {
                     "type": "string",
-                    "enum": ["help", "call"],
-                    "description": "help = read a tool schema; call = execute a tool"
+                    "enum": ["search", "help", "call"],
+                    "description": "search = find a deferred tool by keyword; help = read a tool schema; call = execute a tool"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Keywords for op=search (tool name, purpose, or Chinese/English alias such as 截图 / browser / cron)"
                 },
                 "tool": {
                     "type": "string",
-                    "description": "Registry tool name (e.g. Glob, Grep, ApplyPatch, Screenshot)"
+                    "description": "Registry tool name (e.g. Glob, Grep, ApplyPatch, Screenshot) — required for op=help and op=call"
                 },
                 "args": {
                     "type": "object",
                     "description": "Arguments object for the target tool (op=call only)"
                 }
             },
-            "required": ["op", "tool"]
+            "required": ["op"]
         }
     })
 }

@@ -500,54 +500,46 @@ pub fn subagent_depth_reached() -> bool {
         .unwrap_or(false)
 }
 
-/// Tools kept when the host runs in `CleanCore` (frontier reasoning models).
+/// Slice U1-B：**统一 12 颗核心原语**——所有档位共用的顶层 `tools` 面。
 ///
-/// Eight structured primitives plus `ToolGateway` (including top-level `ApplyPatch`
-/// to avoid ToolGateway friction for batched edits). Everything else (code symbols,
-/// desktop, web, subagents, tasks, bridge tools) is reached through
-/// `ToolGateway(op="help" | "call")` so the top-level `tools` array never changes
-/// mid-session and the fixed prefix keeps its >90% prompt-cache hit rate.
-pub const CLEAN_CORE_TOOL_NAMES: [&str; 9] = [
-    "Read",
-    "Write",
-    "Edit",
-    "ApplyPatch",
-    "Grep",
-    "Glob",
-    "Cmd",
-    "PowerShell",
-    "ToolGateway",
-];
-
-/// Tools kept when the host runs in `GuidedCore` (mid/low-end and local models).
+/// 一次收口掉「三档各留一套工具名单」的历史：顶层永远只有这 12 件，
+/// 因此 `tools` 数组在整个会话里逐字节不变（固定前缀 ⇒ Prompt Cache 命中率）。
+/// 其余 40+ 件内置工具（`Cmd` / `DesktopUi` / `ComputerUse` / `Screenshot` /
+/// `OcrImage` / `Cron*` / `Task*` / `Terminal*` / `Worktree*` / `Pet*` /
+/// `ResourceHub*` / `MemorySearch` / `SessionSearch` / `Skill` / 代码符号工具 …）
+/// 与全部外部 MCP 工具都**在册但不在顶层**，一律经
+/// `ToolGateway(op="search" | "help" | "call", …)` 按需抵达。
 ///
-/// Twelve structured tools: enough shape for weaker models to work without
-/// drowning in 35+ heavy schemas, without raw PowerShell escaping guesswork.
-/// Anything else is available through `ToolGateway`.
-pub const GUIDED_CORE_TOOL_NAMES: [&str; 12] = [
+/// 为什么 `Cmd` 下沉：Windows 上 `PowerShell` 是主 shell 原语，`Cmd` 只在需要
+/// cmd.exe 特有语法（`dir` / `copy` / `.bat`）时才按需经网关调用 —— 少一件重复
+/// shell 原语，固定前缀就少一份永久成本。
+pub const UNIFIED_CORE_TOOL_NAMES: [&str; 12] = [
     "Read",
     "Write",
     "Edit",
     "ApplyPatch",
     "Glob",
     "Grep",
-    "Cmd",
     "PowerShell",
-    "CodeOutline",
-    "FindSymbol",
-    "ReadSymbol",
+    "WebSearch",
+    "WebFetch",
+    "TodoWrite",
+    "AskUserQuestion",
     "ToolGateway",
 ];
 
-/// Backwards-compatible alias for the pre-Wave-2 `CodingCore` name. The old
-/// 20-tool list has been narrowed to the 12-tool guided surface.
-pub const CORE_TOOL_NAMES: [&str; 12] = GUIDED_CORE_TOOL_NAMES;
+/// `CleanCore` 的顶层工具面 = 统一 12 颗原语（保留旧名，调用方不炸）。
+pub const CLEAN_CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
 
-/// Deterministic host-side tool surface. Routing is decided by the host (never
-/// by the model):
-///   · `CleanCore`    — frontier reasoning model + code/text task: 5 primitives + gateway;
-///   · `GuidedCore`   — mid/low-end / local model + coding task: 12 structured tools + gateway;
-///   · `DesktopFull`  — explicit desktop GUI/plugin intent: the full legacy surface.
+/// `GuidedCore` 的顶层工具面 = 统一 12 颗原语（保留旧名，调用方不炸）。
+pub const GUIDED_CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
+
+/// Backwards-compatible alias for the pre-Wave-2 `CodingCore` name.
+pub const CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
+
+/// Deterministic host-side tool surface. Slice U1-B 起三档**共用同一张 12 颗原语的
+/// 顶层表**（[`UNIFIED_CORE_TOOL_NAMES`]），档位之间只剩系统提示词形态的差别；
+/// 枚举值本身保留，这样既有配置 / CLI 旗标 / `LUNAC_TOOL_PROFILE` 字符串永不报错。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
     CleanCore,
@@ -628,12 +620,14 @@ impl ToolProfile {
         }
     }
 
-    /// Pure parser.
+    /// Pure parser. Slice U1-B 起**所有已知与未知档位字符串都落到统一 12 原语面**
+    /// （[`UNIFIED_CORE_TOOL_NAMES`]），因此这里只需把合法的档位名收进对应枚举值即可 ——
+    /// 老配置里的 `clean` / `guided` / `heavy` / `desktop` / `unified` 全部照常工作，绝不报错。
     ///   · `clean_core` / `clean` → `CleanCore`;
-    ///   · `guided_core` / `guided` / `coding_core` / `coding-core` / `coding` / `core`
+    ///   · `guided_core` / `guided` / `coding_core` / `coding-core` / `coding` / `core` / `heavy`
     ///     → `GuidedCore` (the legacy `CodingCore` spelling keeps working);
-    ///   · `desktop_full` / `desktop-full` / `full` / `desktop` / `default`, unset and
-    ///     unknown values → `DesktopFull`.
+    ///   · `desktop_full` / `desktop-full` / `full` / `desktop` / `default` / `unified` /
+    ///     `unified_core`, unset and unknown values → `DesktopFull`.
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("clean_core") | Some("clean") => ToolProfile::CleanCore,
@@ -642,33 +636,32 @@ impl ToolProfile {
             | Some("coding_core")
             | Some("coding-core")
             | Some("coding")
-            | Some("core") => ToolProfile::GuidedCore,
+            | Some("core")
+            | Some("heavy") => ToolProfile::GuidedCore,
             Some("desktop_full") | Some("desktop-full") | Some("full") | Some("desktop")
-            | Some("default") => ToolProfile::DesktopFull,
+            | Some("default") | Some("unified") | Some("unified_core") => {
+                ToolProfile::DesktopFull
+            }
             _ => ToolProfile::DesktopFull,
         }
     }
 
-    /// Whether this profile exposes `ToolGateway` as a top-level tool.
+    /// 顶层是否暴露 `ToolGateway`。Slice U1-B 起**三档都是 true** —— 统一 12 原语面里
+    /// 网关是必留的一件（其余工具全靠它按需抵达）。
     pub fn includes_tool_gateway(self) -> bool {
-        !matches!(self, ToolProfile::DesktopFull)
+        true
     }
 
-    /// Whether a tool is exposed in this profile.
+    /// Whether a tool is exposed at the top level. 所有档位共用同一张 12 颗原语表。
     pub fn allows(self, name: &str) -> bool {
-        match self {
-            ToolProfile::DesktopFull => true,
-            ToolProfile::GuidedCore => GUIDED_CORE_TOOL_NAMES.contains(&name),
-            ToolProfile::CleanCore => CLEAN_CORE_TOOL_NAMES.contains(&name),
-        }
+        let _ = self;
+        UNIFIED_CORE_TOOL_NAMES.contains(&name)
     }
 
-    /// Filter a schema list in place. `DesktopFull` is a no-op so the desktop path
-    /// stays byte-for-byte identical to the pre-Wave-2 tool list.
+    /// Filter a schema list in place down to the unified 12-primitive surface.
+    /// 三档同一张表 ⇒ 逐字节可复现的固定前缀。
     pub fn retain(self, defs: &mut Vec<Value>) {
-        if self == ToolProfile::DesktopFull {
-            return;
-        }
+        let _ = self;
         defs.retain(|def| {
             def.get("name")
                 .and_then(Value::as_str)
@@ -2847,10 +2840,11 @@ mod tests {
         assert!(fallback_a.starts_with("Mystery:#"));
     }
 
-    /// Wave 2 P-CLEAN-1：三档确定性宿主路由（CleanCore / GuidedCore / DesktopFull）。
+    /// Slice U1-B：**统一 12 颗原语**。三档共享同一张顶层表白名单，历史档位字符串
+    /// （`clean` / `guided` / `heavy` / `desktop` / `unified`）照旧解析成功，绝不报错。
     #[test]
     fn tool_profiles_route_clean_guided_and_desktop() {
-        // ── parsing ──────────────────────────────────────────────────────────
+        // ── parsing（旧字符串全部兼容）───────────────────────────────────
         assert_eq!(ToolProfile::parse(None), ToolProfile::DesktopFull);
         assert_eq!(ToolProfile::parse(Some("")), ToolProfile::DesktopFull);
         assert_eq!(ToolProfile::parse(Some("full")), ToolProfile::DesktopFull);
@@ -2858,7 +2852,15 @@ mod tests {
             ToolProfile::parse(Some("desktop_full")),
             ToolProfile::DesktopFull
         );
+        assert_eq!(ToolProfile::parse(Some("desktop")), ToolProfile::DesktopFull);
         assert_eq!(ToolProfile::parse(Some("turbo")), ToolProfile::DesktopFull);
+        for unified in ["unified", " UNIFIED_CORE "] {
+            assert_eq!(
+                ToolProfile::parse(Some(unified)),
+                ToolProfile::DesktopFull,
+                "{unified} 必须照旧解析（统一 12 原语面）"
+            );
+        }
         assert_eq!(ToolProfile::parse(Some("clean")), ToolProfile::CleanCore);
         assert_eq!(
             ToolProfile::parse(Some(" CLEAN_CORE ")),
@@ -2868,7 +2870,15 @@ mod tests {
             ToolProfile::parse(Some("guided")),
             ToolProfile::GuidedCore
         );
-        for legacy in ["coding", " CODING ", "coding_core", "CODING-CORE", "core"] {
+        for legacy in [
+            "coding",
+            " CODING ",
+            "coding_core",
+            "CODING-CORE",
+            "core",
+            "heavy",
+            " HEAVY ",
+        ] {
             assert_eq!(
                 ToolProfile::parse(Some(legacy)),
                 ToolProfile::GuidedCore,
@@ -2877,61 +2887,64 @@ mod tests {
         }
         assert_eq!(ToolProfile::CodingCore, ToolProfile::GuidedCore);
 
-        // ── allows ──────────────────────────────────────────────────────────
-        for keep in CLEAN_CORE_TOOL_NAMES {
-            assert!(ToolProfile::CleanCore.allows(keep), "{keep} 必须保留");
-        }
-        for keep in GUIDED_CORE_TOOL_NAMES {
-            assert!(ToolProfile::GuidedCore.allows(keep), "{keep} 必须保留");
-        }
-        for drop in [
-            "DesktopUi",
-            "Screenshot",
-            "ComputerUse",
-            "WebBrowser",
-            "Agent",
-            "TodoWrite",
-            "Skill",
+        // ── 顶层表：三档同一张，21 字面上恰好 12 颗原语 ───────────────────
+        assert_eq!(UNIFIED_CORE_TOOL_NAMES.len(), 12, "顶层只能留 12 颗核心原语");
+        for profile in [
+            ToolProfile::CleanCore,
+            ToolProfile::GuidedCore,
+            ToolProfile::DesktopFull,
         ] {
-            assert!(ToolProfile::DesktopFull.allows(drop));
-            assert!(!ToolProfile::CleanCore.allows(drop), "{drop} 必须剔掉");
+            assert!(
+                profile.includes_tool_gateway(),
+                "{profile:?} 必须把 ToolGateway 留在顶层"
+            );
+            for keep in UNIFIED_CORE_TOOL_NAMES {
+                assert!(
+                    profile.allows(keep),
+                    "{keep} 必须保留在 {profile:?} 的顶层数组"
+                );
+            }
+            // 延迟工具（其余 40+ 件）三档一律不在顶层。
+            for drop in [
+                "Cmd",
+                "DesktopUi",
+                "Screenshot",
+                "ComputerUse",
+                "WebBrowser",
+                "OcrImage",
+                "CronCreate",
+                "TaskEnqueue",
+                "TerminalStart",
+                "PetControl",
+                "Skill",
+                "Agent",
+                "SessionSearch",
+                "MemorySearch",
+                "CodeOutline",
+                "FindSymbol",
+                "ReadSymbol",
+                "EnterPlanMode",
+                "ExitPlanMode",
+                "EnterWorktree",
+                "SetWorkspace",
+                "Preview",
+                "NotebookEdit",
+                "SandboxExec",
+            ] {
+                assert!(
+                    !profile.allows(drop),
+                    "{drop} 必须下沉到 ToolGateway（{profile:?}）"
+                );
+            }
         }
-        // CleanCore 现在是 8 颗原语（含顶层 ApplyPatch）+ ToolGateway；Grep / Glob 属于只读原语。
-        assert_eq!(CLEAN_CORE_TOOL_NAMES.len(), 9);
-        for keep in ["Grep", "Glob", "ApplyPatch"] {
+        for keep in ["Grep", "Glob", "ApplyPatch", "PowerShell"] {
             assert!(
                 ToolProfile::CleanCore.allows(keep),
                 "{keep} 必须进入 CleanCore 顶层数组"
             );
         }
-        for drop in [
-            "Preview",
-            "PetControl",
-            "ComputerUse",
-            "DesktopUi",
-            "WebBrowser",
-            "CronCreate",
-            "TaskEnqueue",
-            "Screenshot",
-            "SendUserFile",
-            "EnterPlanMode",
-            "ExitPlanMode",
-            "EnterWorktree",
-            "ListPeers",
-            "SendMessage",
-            "SetWorkspace",
-            "NotebookEdit",
-            "SandboxExec",
-            "SessionSearch",
-            "MemorySearch",
-            "Agent",
-            "TodoWrite",
-        ] {
-            assert!(ToolProfile::DesktopFull.allows(drop));
-            assert!(!ToolProfile::GuidedCore.allows(drop), "{drop} 必须剔掉");
-        }
 
-        // ── retain ──────────────────────────────────────────────────────────
+        // ── retain ──────────────────────────────────────────────────────
         let mut defs = vec![
             json!({ "name": "Read" }),
             json!({ "name": "Preview" }),
@@ -2940,9 +2953,6 @@ mod tests {
             json!({ "name": "ToolGateway" }),
             json!({ "name": "ComputerUse" }),
         ];
-        let before = defs.clone();
-        ToolProfile::DesktopFull.retain(&mut defs);
-        assert_eq!(defs, before, "DesktopFull 必须逐字节不变");
         ToolProfile::CleanCore.retain(&mut defs);
         let names: Vec<&str> = defs
             .iter()
@@ -2952,65 +2962,61 @@ mod tests {
 
         // 真实的 `tools::defs()` 也必须按同一份白名单收口（防止两处名字漂移）。
         let real = crate::tools::defs(&[]);
+        assert!(
+            real.len() > 20,
+            "内置注册表本身必须仍然含全部延迟工具，实得 {}",
+            real.len()
+        );
         let mut clean = real.clone();
         ToolProfile::CleanCore.retain(&mut clean);
         let clean_names = crate::tools::names(&clean);
         assert_eq!(
             clean_names,
             vec![
-                "Read", "Write", "Edit", "Cmd", "PowerShell", "Glob", "Grep", "ApplyPatch"
+                "Read", "Write", "Edit", "PowerShell", "Glob", "Grep", "WebSearch",
+                "WebFetch", "AskUserQuestion", "TodoWrite", "ApplyPatch"
             ],
-            "CleanCore 顶层只留 8 颗原语（ToolGateway 由宿主另加）"
+            "顶层只留 11 件内置原语（ToolGateway 由宿主另加）"
         );
-        for drop in ["Agent", "ComputerUse"] {
-            assert!(clean_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
+        for drop in ["Agent", "ComputerUse", "Cmd"] {
+            assert!(
+                clean_names.iter().all(|n| n != drop),
+                "{drop} 必须剔掉（下沉到 ToolGateway）"
+            );
         }
         for keep in ["Grep", "Glob"] {
             assert!(
                 clean_names.iter().any(|n| n == keep),
-                "{keep} 必须是 CleanCore 的顶层原语"
+                "{keep} 必须是顶层的原语"
             );
         }
 
+        // GuidedCore / DesktopFull 共享同一张表（逐字节同形）。
         let mut guided = real.clone();
         ToolProfile::GuidedCore.retain(&mut guided);
-        let guided_names = crate::tools::names(&guided);
-        assert!(
-            guided.len() <= 12,
-            "GuidedCore 工具数必须 <= 12，实得 {}",
-            guided.len()
+        assert_eq!(
+            crate::tools::names(&guided),
+            clean_names,
+            "三档必须共用同一张 12 原语表"
         );
-        assert!(guided.len() < real.len(), "GuidedCore 必须真的缩小工具数组");
-        for keep in [
-            "Read",
-            "Write",
-            "Edit",
-            "ApplyPatch",
-            "Glob",
-            "Grep",
-            "Cmd",
-            "PowerShell",
-        ] {
-            assert!(guided_names.iter().any(|n| n == keep), "{keep} 必须保留");
-        }
-        // 三件代码符号工具在 `LUNAC_CODE_SYMBOLS=off` 时不注册，断言要跳过。
-        if crate::tools::code_symbols_on() {
-            for keep in ["CodeOutline", "FindSymbol", "ReadSymbol"] {
-                assert!(guided_names.iter().any(|n| n == keep), "{keep} 必须保留");
-            }
-        }
-        for drop in [
-            "Preview",
-            "PetControl",
-            "ComputerUse",
-            "DesktopUi",
-            "WebBrowser",
-            "CronCreate",
-            "Agent",
-            "TodoWrite",
-        ] {
-            assert!(guided_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
-        }
+        let mut desktop = real.clone();
+        ToolProfile::DesktopFull.retain(&mut desktop);
+        assert_eq!(
+            crate::tools::names(&desktop),
+            clean_names,
+            "DesktopFull 也不得再回退到全量 50+ 件工具"
+        );
+        assert!(
+            guided.len() < real.len(),
+            "顶层数组必须真的比全量注册表小得多"
+        );
+        // schema 体积：12 原语面必须显著小于全量注册表（固定前缀 / Prompt Cache）。
+        let full_chars = serde_json::to_string(&real).unwrap_or_default().chars().count();
+        let core_chars = serde_json::to_string(&desktop).unwrap_or_default().chars().count();
+        assert!(
+            core_chars * 4 < full_chars,
+            "12 原语 schema 必须远小于全量：{core_chars} vs {full_chars}"
+        );
     }
 
     /// Dogfood-5: direct `agent.exe --agent --print` (no daemon, hence no
@@ -3031,7 +3037,12 @@ mod tests {
         assert_eq!(clean, ToolProfile::CleanCore);
         assert!(clean.includes_tool_gateway());
         assert!(clean.allows("Read"));
+        // U1-B：统一 12 原语面 —— 桌面工具仍然不在顶层（只能经 ToolGateway）
         assert!(!clean.allows("ComputerUse"), "CleanCore 不得暴露桌面工具");
+        assert!(!clean.allows("Cmd"), "Cmd 属于延迟工具");
+        assert!(clean.allows("PowerShell"), "PowerShell 是唯一的顶层 shell 原语");
+        assert!(ToolProfile::DesktopFull.includes_tool_gateway(), "三档都带网关");
+        assert!(!ToolProfile::DesktopFull.allows("ComputerUse"), "DesktopFull 也只剩 12 原语");
 
         // Unset/blank values are the same as "not set by the daemon".
         for blank in [None, Some(""), Some("   ")] {
