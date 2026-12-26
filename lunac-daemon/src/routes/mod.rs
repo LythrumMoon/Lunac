@@ -9,6 +9,7 @@ pub mod chat;
 pub mod computer;
 pub mod core;
 pub mod downloads;
+pub mod ecosystem;
 pub mod market;
 pub mod mind;
 pub mod music;
@@ -230,6 +231,9 @@ fn dispatch_scoped(
     }
     if path == "/api/downloads" || path.starts_with("/api/downloads/") {
         return downloads::dispatch(root, method, path, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/ecosystem/") {
+        return ecosystem::dispatch(root, method, rest, body);
     }
     let query = query_param(target, "q").unwrap_or_default();
     let kind = query_param(target, "kind").unwrap_or_default();

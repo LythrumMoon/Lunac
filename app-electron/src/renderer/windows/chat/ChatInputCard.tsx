@@ -22,6 +22,8 @@ import {
 import { daemonPostJson } from "../../api/daemonBridge";
 import { anchorRectOf, fixedPopoverStyle } from "./inlineRefAnchor";
 import { DesktopContextChips } from "./DesktopContextChips";
+import { WalkieTalkieButton } from "./WalkieTalkieButton";
+import { SlashWorkflowChip } from "./SlashWorkflowChip";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -2325,6 +2327,21 @@ export function ChatInputCard({
               : undefined
           }
         />
+        {compactSide ? null : (
+          <>
+            <WalkieTalkieButton
+              disabled={running}
+              onTranscript={(text) => {
+                const next = value ? `${value} ${text}` : text;
+                onChange(next);
+              }}
+            />
+            <SlashWorkflowChip
+              currentText={value}
+              onApply={(template) => onChange(template)}
+            />
+          </>
+        )}
         <span className="lunac-input-card__spacer" />
         {compactSide ? null : (
         <div className="lunac-input-card__menu-wrap">
