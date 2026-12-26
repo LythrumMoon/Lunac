@@ -1,13 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  CORE_MODES,
-  CoreModePill,
   attachmentsFromPaths,
   coreModeFromToolProfile,
-  coreModeTitle,
   coreSwitchNotice,
 } from "../src/renderer/windows/chat/ChatInputCard";
 import {
@@ -30,12 +27,6 @@ describe("CleanCore / HeavyCore 内核档位映射", () => {
     expect(coreModeFromToolProfile(undefined)).toBeUndefined();
   });
 
-  it("titles the pill with the tool count and the core flavour", () => {
-    expect(coreModeTitle("clean_core", 8)).toBe("CleanCore · 8 个核心工具");
-    expect(coreModeTitle("heavy_core", 24)).toBe("HeavyCore · 24 个全量工具");
-    expect(coreModeTitle("clean_core")).toBe("CleanCore · 8 个核心工具");
-  });
-
   it("words the switch notice for both cores", () => {
     expect(coreSwitchNotice("heavy_core", 24)).toBe(
       "已切换至 HeavyCore · 启用完整工具与增强护栏（24 个工具）",
@@ -43,50 +34,6 @@ describe("CleanCore / HeavyCore 内核档位映射", () => {
     expect(coreSwitchNotice("clean_core", 8)).toBe(
       "已切换至 CleanCore · 极简原生核心模式（8 个工具）",
     );
-  });
-});
-
-describe("独立内核胶囊", () => {
-  it("shows the effective core on the top header pill", () => {
-    render(
-      <CoreModePill
-        effectiveCoreMode="heavy_core"
-        coreToolCount={24}
-      />,
-    );
-    const pill = screen.getByRole("button", { name: "内核 HeavyCore" });
-    expect(pill.className).toContain("lunac-core-mode-pill");
-    expect(pill.getAttribute("title")).toBe("HeavyCore · 24 个全量工具");
-    expect(pill.getAttribute("data-core")).toBe("heavy");
-    expect(pill.textContent).toContain("HeavyCore");
-  });
-
-  it("offers the three tiers with the difference spelled out", () => {
-    const onCoreModeChange = vi.fn();
-    render(
-      <CoreModePill
-        coreMode="auto"
-        effectiveCoreMode="clean_core"
-        onCoreModeChange={onCoreModeChange}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "内核 CleanCore" }));
-    expect(screen.getByTestId("core-mode-popover")).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: "自动选路" })).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: "CleanCore" })).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: "HeavyCore" })).toBeTruthy();
-    expect(CORE_MODES).toHaveLength(3);
-    expect(screen.getByText(/Prompt Cache 命中率最高/)).toBeTruthy();
-    expect(screen.getByText(/桌面操控 \/ OCR \/ MCP/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("menuitem", { name: "HeavyCore" }));
-    expect(onCoreModeChange).toHaveBeenCalledWith("heavy_core");
-  });
-
-  it("pulses the pill once the core switched", () => {
-    render(<CoreModePill effectiveCoreMode="clean_core" coreSwitched />);
-    expect(
-      screen.getByRole("button", { name: "内核 CleanCore" }).getAttribute("data-switched"),
-    ).toBe("true");
   });
 });
 

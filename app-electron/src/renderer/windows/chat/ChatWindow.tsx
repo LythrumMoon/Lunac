@@ -32,7 +32,6 @@ import { AdvisoryHeaderPill } from "./AdvisoryHeaderPill";
 import { ApprovalDock, type ApprovalRequest } from "./ApprovalDock";
 import {
   ChatInputCard,
-  CoreModePill,
   insertInlineReferenceAtCaret,
   inlineReferenceToken,
   type ChatInputCardProps,
@@ -256,10 +255,9 @@ export interface ChatWindowProps {
   settingsView?: ReactNode;
   /**
    * 模块 5：内核切换提醒。`coreSwitchNotice` 是顶部 2.5s 自动消失的轻提示文案，
-   * `coreSwitched` 让独立胶囊在 1.5s 内柔和脉冲高亮。
+   * 配合对话流内的切换提示条一起展示。
    */
   coreSwitchNotice?: string;
-  coreSwitched?: boolean;
 }
 
 export function ChatWindow({
@@ -337,7 +335,6 @@ export function ChatWindow({
   visible = true,
   settingsView,
   coreSwitchNotice,
-  coreSwitched = false,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
   /** Batch 5 / UI-3：预览区占工作区的比例（拖拽分割线可调，持久化恢复）。 */
@@ -725,14 +722,6 @@ export function ChatWindow({
       ) : (
         <span className="lunac-chat-window__ai-label">AI 助手</span>
       )}
-      {/* 批次 1：内核胶囊从输入卡工具栏迁到顶栏左侧，紧挨 `AI 助手`。 */}
-      <CoreModePill
-        coreMode={inputProps?.coreMode}
-        onCoreModeChange={inputProps?.onCoreModeChange}
-        effectiveCoreMode={inputProps?.effectiveCoreMode ?? "clean_core"}
-        coreToolCount={inputProps?.coreToolCount}
-        coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
-      />
     </div>
   );
 
@@ -962,7 +951,6 @@ export function ChatWindow({
                       quotes={quotes}
                       onRemoveQuote={removeQuote}
                       onJumpToQuote={jumpToQuote}
-                      coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
                     />
                   </>
                 )}

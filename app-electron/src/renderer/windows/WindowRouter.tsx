@@ -135,7 +135,6 @@ import {
   readCoreModePref,
   sessionsFromHistoryList,
   upsertSessionMeta,
-  writeCoreModePref,
 } from "./router/sessionHelpers";
 import { useDaemonConnection, WindowLoading } from "./router/hostShared";
 import { LauncherHost } from "./router/LauncherHost";
@@ -401,11 +400,10 @@ function ChatHost() {
    * 模块 5：内核档位偏好（持久化到 localStorage；`AI 配置`不落这里，见 §禁用 4.47，
    * 这里只是界面偏好）。实际生效内核永远以 `system:init` 的 `tool_profile` 为准。
    */
-  const [coreMode, setCoreMode] = useState<CoreMode>(() => readCoreModePref());
+  const [coreMode] = useState<CoreMode>(() => readCoreModePref());
   const coreModeRef = useRef<CoreMode>(coreMode);
   coreModeRef.current = coreMode;
-  /** 切换提醒：胶囊 1.5s 脉冲 + 顶部 2.5s 轻提示。 */
-  const [coreSwitched, setCoreSwitched] = useState(false);
+  /** 切换提醒：顶部 2.5s 轻提示。 */
   const [coreSwitchNotice, setCoreSwitchNotice] = useState("");
   const coreSwitchTimerRef = useRef<number | null>(null);
   /**
@@ -1943,12 +1941,6 @@ function ChatHost() {
     [saveChatSetting],
   );
 
-  /** 模块 5：内核档位偏好只落 localStorage（界面偏好，不是 AI 配置）。 */
-  const handleCoreMode = useCallback((mode: CoreMode) => {
-    setCoreMode(mode);
-    writeCoreModePref(mode);
-  }, []);
-
   useEffect(
     () => () => {
       if (coreSwitchTimerRef.current !== null) {
@@ -2510,18 +2502,16 @@ function ChatHost() {
   );
 
   /**
-   * 模块 5：切换提醒——独立胶囊 1.5s 柔和脉冲 + 顶部 2.5s 自动消失轻提示。
+   * 模块 5：切换提醒——顶部 2.5s 自动消失轻提示。
    * 计时器集中在这里，连续两轮切档时后一次提醒会重置前一次。
    */
   const flashCoreSwitch = useCallback(
     (effective: CoreModeEffective, toolCount?: number) => {
-      setCoreSwitched(true);
       setCoreSwitchNotice(coreSwitchNoticeText(effective, toolCount));
       if (coreSwitchTimerRef.current !== null) {
         window.clearTimeout(coreSwitchTimerRef.current);
       }
       coreSwitchTimerRef.current = window.setTimeout(() => {
-        setCoreSwitched(false);
         setCoreSwitchNotice("");
         coreSwitchTimerRef.current = null;
       }, CORE_SWITCH_NOTICE_MS);
@@ -3496,7 +3486,6 @@ function ChatHost() {
         onStop={stop}
         running={running}
         coreSwitchNotice={coreSwitchNotice}
-        coreSwitched={coreSwitched}
         approvals={approvalRequests}
         onApproval={respondToApproval}
         todos={todos}
@@ -3526,11 +3515,6 @@ function ChatHost() {
           onModelThinkingEffortChange: handleModelThinkingEffort,
           runMode,
           onRunModeChange: handleRunMode,
-          coreMode,
-          onCoreModeChange: handleCoreMode,
-          effectiveCoreMode: activeCoreMode,
-          coreToolCount: toolProfiles[activeSessionId]?.toolCount,
-          coreSwitched,
           tokenUsage,
           contextUsage: tokenUsage,
           usageDetails: {

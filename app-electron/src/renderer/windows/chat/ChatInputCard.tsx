@@ -37,30 +37,6 @@ export type CoreModeEffective = "clean_core" | "heavy_core";
 export const CLEAN_CORE_TOOL_COUNT = 8;
 export const HEAVY_CORE_TOOL_COUNT = 24;
 
-export const CORE_MODES: ReadonlyArray<{
-  id: CoreMode;
-  label: string;
-  description: string;
-}> = [
-  {
-    id: "auto",
-    label: "自动选路",
-    description: "宿主按模型能力与任务自动切档。",
-  },
-  {
-    id: "clean_core",
-    label: "CleanCore",
-    description:
-      "极简原生核，仅暴露 8 个核心基础工具，Prompt Cache 命中率最高、不拖累强模型原生推理。",
-  },
-  {
-    id: "heavy_core",
-    label: "HeavyCore",
-    description:
-      "全功能增强核，挂载完整工具集（桌面操控 / OCR / MCP / 水墨检索 / 能力包等）与增强护栏。",
-  },
-];
-
 /**
  * 后端 `system:init` 的 `tool_profile` → 界面上的内核名。
  *
@@ -94,18 +70,6 @@ export function toolProfileForCoreMode(mode?: CoreMode | null): string {
 /** 内核名称：`CleanCore` / `HeavyCore`。 */
 export function coreModeLabel(mode: CoreModeEffective): string {
   return mode === "clean_core" ? "CleanCore" : "HeavyCore";
-}
-
-/** 该内核的兜底工具数量；后端下发了真实数量时以真实值为准。 */
-export function coreModeDefaultToolCount(mode: CoreModeEffective): number {
-  return mode === "clean_core" ? CLEAN_CORE_TOOL_COUNT : HEAVY_CORE_TOOL_COUNT;
-}
-
-/** 胶囊悬浮提示：`CleanCore · 8 个核心工具` / `HeavyCore · 24 个全量工具`。 */
-export function coreModeTitle(mode: CoreModeEffective, toolCount?: number): string {
-  const count = Math.max(0, Math.trunc(toolCount ?? coreModeDefaultToolCount(mode)));
-  const suffix = mode === "clean_core" ? "个核心工具" : "个全量工具";
-  return `${coreModeLabel(mode)} · ${count} ${suffix}`;
 }
 
 /**
@@ -706,18 +670,6 @@ export interface ChatInputCardProps {
   onModelThinkingEffortChange?: (modelId: string, effort: ThinkingEffort) => void;
   runMode?: RunMode;
   onRunModeChange?: (mode: RunMode) => void;
-  /**
-   * 模块 5：内核档位偏好（`auto` / `clean_core` / `heavy_core`）。
-   * 只持久化偏好；实际生效的内核以下发的 `effectiveCoreMode` 为准。
-   */
-  coreMode?: CoreMode;
-  onCoreModeChange?: (mode: CoreMode) => void;
-  /** 当前生效内核（由 `system:init` 的 `tool_profile` 决定）。 */
-  effectiveCoreMode?: CoreModeEffective;
-  /** 本轮 `system:init` 下发的顶层工具数量。 */
-  coreToolCount?: number;
-  /** 切换提醒：胶囊 1.5s 柔和脉冲高亮。 */
-  coreSwitched?: boolean;
   /** Opens the universal workspace search from the input toolbar. */
   onOpenSearch?: () => void;
   /** Toggles the independent side-question drawer. */
@@ -2028,88 +1980,6 @@ export function InlineReferenceChip({
             </span>
           )}
         </span>
-      ) : null}
-    </span>
-  );
-}
-
-export interface CoreModePillProps {
-  coreMode?: CoreMode;
-  onCoreModeChange?: (mode: CoreMode) => void;
-  effectiveCoreMode: CoreModeEffective;
-  coreToolCount?: number;
-  coreSwitched?: boolean;
-}
-
-/**
- * 模块 5：内核（CleanCore / HeavyCore）独立胶囊。
- *
- * 批次 1 把它从底部输入卡工具栏迁到 AI 助手顶栏左侧（紧挨 `AI 助手`），
- * 浮层改为向下展开，避免贴顶被裁切。三档切换、区别说明与切换脉冲提示不变。
- */
-export function CoreModePill({
-  coreMode = "auto",
-  onCoreModeChange,
-  effectiveCoreMode,
-  coreToolCount,
-  coreSwitched = false,
-}: CoreModePillProps) {
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open]);
-  return (
-    <span className="lunac-core-mode-slot">
-      <button
-        type="button"
-        className="lunac-core-mode-pill"
-        data-core={effectiveCoreMode === "clean_core" ? "clean" : "heavy"}
-        data-switched={coreSwitched ? "true" : "false"}
-        aria-label={`内核 ${coreModeLabel(effectiveCoreMode)}`}
-        title={coreModeTitle(effectiveCoreMode, coreToolCount)}
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <span className="lunac-core-mode-pill__dot" aria-hidden="true" />
-        <span className="lunac-core-mode-pill__label">{coreModeLabel(effectiveCoreMode)}</span>
-        {ChevronGlyph}
-      </button>
-      {open ? (
-        <div className="lunac-core-mode-popover" data-testid="core-mode-popover">
-          <div className="lunac-core-mode-popover__title">内核档位</div>
-          <div className="lunac-core-mode-popover__hint">
-            切换后下一回合生效
-          </div>
-          <div className="lunac-core-mode-popover__list">
-            {CORE_MODES.map((mode) => (
-              <button
-                key={mode.id}
-                type="button"
-                role="menuitem"
-                className="lunac-core-mode-popover__row"
-                data-active={mode.id === coreMode ? "true" : "false"}
-                aria-label={mode.label}
-                onClick={() => {
-                  onCoreModeChange?.(mode.id);
-                  setOpen(false);
-                }}
-              >
-                <span className="lunac-core-mode-popover__radio" />
-                <span className="lunac-core-mode-popover__name">{mode.label}</span>
-                <span className="lunac-core-mode-popover__desc">{mode.description}</span>
-              </button>
-            ))}
-          </div>
-        </div>
       ) : null}
     </span>
   );
