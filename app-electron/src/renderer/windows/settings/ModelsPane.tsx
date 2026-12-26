@@ -341,6 +341,7 @@ export function ModelsPane({
   const [routing, setRouting] = useState<ModelRoutingConfig | null>(null);
   const [draft, setDraft] = useState<ModelDraft>(EMPTY_MODEL_DRAFT);
   const [saving, setSaving] = useState(false);
+  const [visionMenuOpen, setVisionMenuOpen] = useState(false);
 
   useEffect(() => setList(models), [models]);
   useEffect(() => {
@@ -586,21 +587,85 @@ export function ModelsPane({
             </svg>
             <span>视觉辅助模型（看屏 / 桌宠圈选 / 桌面视觉兜底）</span>
           </label>
-          <select
-            id="lunac-vision-model-select"
-            className="lunac-settings-select"
-            aria-label="视觉辅助模型"
-            value={visionModelId}
-            onChange={(event) => void onSetVisionModel?.(event.target.value)}
-            style={{ minWidth: "200px" }}
-          >
-            <option value="">跟随当前主模型（默认）</option>
-            {list.map((model) => (
-              <option key={model.id} value={model.id}>
-                {model.name || model.model} ({model.model})
-              </option>
-            ))}
-          </select>
+          <div style={{ position: "relative", minWidth: "220px" }}>
+            <button
+              id="lunac-vision-model-select"
+              type="button"
+              className="lunac-settings-button"
+              aria-label="视觉辅助模型"
+              aria-haspopup="listbox"
+              aria-expanded={visionMenuOpen}
+              onClick={() => setVisionMenuOpen((open) => !open)}
+              style={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+              }}
+            >
+              <span>
+                {(() => {
+                  const found = list.find((m) => m.id === visionModelId);
+                  return found ? `${found.name || found.model} (${found.model})` : "跟随当前主模型（默认）";
+                })()}
+              </span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M6 9l6 6l6-6" />
+              </svg>
+            </button>
+            {visionMenuOpen ? (
+              <div
+                role="listbox"
+                aria-label="视觉辅助模型选项"
+                style={{
+                  position: "absolute",
+                  top: "calc(100% + 4px)",
+                  left: 0,
+                  right: 0,
+                  zIndex: 40,
+                  padding: "4px",
+                  borderRadius: "8px",
+                  border: "1px solid var(--lunac-border)",
+                  background: "var(--lunac-surface-elevated, var(--lunac-bg))",
+                  boxShadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "2px",
+                }}
+              >
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={!visionModelId}
+                  className="lunac-settings-button"
+                  style={{ textAlign: "left", justifyContent: "flex-start" }}
+                  onClick={() => {
+                    setVisionMenuOpen(false);
+                    void onSetVisionModel?.("");
+                  }}
+                >
+                  跟随当前主模型（默认）
+                </button>
+                {list.map((model) => (
+                  <button
+                    key={model.id}
+                    type="button"
+                    role="option"
+                    aria-selected={visionModelId === model.id}
+                    className="lunac-settings-button"
+                    style={{ textAlign: "left", justifyContent: "flex-start" }}
+                    onClick={() => {
+                      setVisionMenuOpen(false);
+                      void onSetVisionModel?.(model.id);
+                    }}
+                  >
+                    {model.name || model.model} ({model.model})
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
         <p className="lunac-settings-note" style={{ marginTop: "6px", marginBottom: 0 }}>
           纯文本与网页 DOM 仍走主模型；仅在截屏分析、桌宠看屏或桌面视觉兜底时自动切换此模型。

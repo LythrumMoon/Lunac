@@ -2,9 +2,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-afterEach(cleanup);
-
 import { ModelsPane, type ModelProfile } from "../src/renderer/windows/settings/ModelsPane";
+
+afterEach(cleanup);
 
 const SAMPLE_MODELS: ModelProfile[] = [
   {
@@ -25,8 +25,8 @@ const SAMPLE_MODELS: ModelProfile[] = [
   },
 ];
 
-describe("ModelsPane visionModelId slot (Slice U2-B)", () => {
-  it("renders saved models with default fallback option and notifies on change", () => {
+describe("ModelsPane visionModelId slot (custom dropdown)", () => {
+  it("renders default fallback and selects a vision model via custom listbox", () => {
     const onSetVisionModel = vi.fn();
     render(
       <ModelsPane
@@ -37,11 +37,11 @@ describe("ModelsPane visionModelId slot (Slice U2-B)", () => {
       />,
     );
 
-    const select = screen.getByLabelText("视觉辅助模型") as HTMLSelectElement;
-    expect(select.value).toBe("");
-    expect(screen.getByText("跟随当前主模型（默认）")).toBeTruthy();
+    const trigger = screen.getByLabelText("视觉辅助模型");
+    expect(trigger.textContent).toContain("跟随当前主模型（默认）");
 
-    fireEvent.change(select, { target: { value: "m-vision" } });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("option", { name: /Qwen VL/ }));
     expect(onSetVisionModel).toHaveBeenCalledWith("m-vision");
   });
 
@@ -54,8 +54,8 @@ describe("ModelsPane visionModelId slot (Slice U2-B)", () => {
       />,
     );
 
-    const select = screen.getByLabelText("视觉辅助模型") as HTMLSelectElement;
-    expect(select.value).toBe("m-vision");
+    const trigger = screen.getByLabelText("视觉辅助模型");
+    expect(trigger.textContent).toContain("Qwen VL");
     expect(screen.getByText("视觉")).toBeTruthy();
   });
 });
