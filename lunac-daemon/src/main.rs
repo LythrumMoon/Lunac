@@ -9,8 +9,12 @@
 //! `--parent-pid` process disappears.
 
 mod auth;
+mod power_profile;
 mod routes;
 mod ws;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -33,8 +37,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// saw a failed fetch it used to swallow, and the answer never reached
 /// `chat.db`. 16 MiB covers the worst case a session can legally carry.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const ACCEPT_POLL_MS: u64 = 25;
-const PARENT_POLL_MS: u64 = 500;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -43,6 +45,7 @@ struct Args {
 }
 
 fn main() {
+    power_profile::init_runtime();
     // R1（2026-12-09）：单文件多模式后端。
     //
     // `lunac-daemon.exe --agent <args…>` = 独立 `agent.exe <args…>`。
@@ -142,8 +145,11 @@ fn run() -> Result<(), String> {
     routes::market::kick_pending_installs(&root);
     let listener = TcpListener::bind(("127.0.0.1", args.port))
         .map_err(|e| format!("bind 127.0.0.1:{}: {e}", args.port))?;
+    // Zero idle CPU wakeups: keep the listener blocking and let `accept()`
+    // sleep until a real connection arrives. Shutdown wakes it with a dummy
+    // loopback connection (see `request_shutdown`).
     listener
-        .set_nonblocking(true)
+        .set_nonblocking(false)
         .map_err(|e| format!("set_nonblocking: {e}"))?;
     let port = listener
         .local_addr()
@@ -161,10 +167,11 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("flush handshake: {e}"))?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    spawn_stdin_watch(shutdown.clone());
+    spawn_stdin_watch(shutdown.clone(), port);
     if let Some(parent) = args.parent_pid {
-        spawn_parent_watch(shutdown.clone(), parent);
+        spawn_parent_watch(shutdown.clone(), parent, port);
     }
+    power_profile::spawn_idle_maintenance(shutdown.clone());
 
     // Boot-time resume sweep. Every journal row still marked `running` belongs
     // to the previous process: its tools can never commit, and its long command
@@ -174,6 +181,7 @@ fn run() -> Result<(), String> {
     // never delay the handshake.
     let sweep_root = root.clone();
     thread::spawn(move || {
+        power_profile::enable_thread_eco_qos();
         lunac_agent::journal::init();
         let flipped = lunac_agent::journal::mark_stale_runs_interrupted();
         let resumable = lunac_agent::journal::resumable_runs().len();
@@ -267,6 +275,12 @@ fn run() -> Result<(), String> {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                power_profile::mark_activity();
+                if shutdown.load(Ordering::SeqCst) {
+                    // Dummy wake-up connection from `request_shutdown`.
+                    drop(stream);
+                    break;
+                }
                 let token = token.clone();
                 let root = root.clone();
                 thread::spawn(move || {
@@ -275,10 +289,11 @@ fn run() -> Result<(), String> {
                     }
                 });
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
-            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 eprintln!("lunac-daemon: accept: {err}");
                 break;
             }
@@ -357,7 +372,17 @@ where
     Ok(Args { port, parent_pid })
 }
 
-fn spawn_stdin_watch(shutdown: Arc<AtomicBool>) {
+fn request_shutdown(shutdown: &Arc<AtomicBool>, port: u16) {
+    if shutdown.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if port != 0 {
+        // Wake the blocking `listener.accept()` immediately (<5ms).
+        let _ = TcpStream::connect(("127.0.0.1", port));
+    }
+}
+
+fn spawn_stdin_watch(shutdown: Arc<AtomicBool>, port: u16) {
     thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buffer = [0u8; 256];
@@ -368,47 +393,54 @@ fn spawn_stdin_watch(shutdown: Arc<AtomicBool>) {
                 Err(_) => break,
             }
         }
-        shutdown.store(true, Ordering::SeqCst);
-    });
-}
-
-fn spawn_parent_watch(shutdown: Arc<AtomicBool>, parent: u32) {
-    thread::spawn(move || {
-        while !shutdown.load(Ordering::SeqCst) {
-            if !process_alive(parent) {
-                shutdown.store(true, Ordering::SeqCst);
-                break;
-            }
-            thread::sleep(Duration::from_millis(PARENT_POLL_MS));
-        }
+        request_shutdown(&shutdown, port);
     });
 }
 
 #[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
+fn spawn_parent_watch(shutdown: Arc<AtomicBool>, parent: u32, port: u16) {
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-        fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn CloseHandle(object: Handle) -> i32;
     }
 
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
+    // Single blocking wait on the parent process handle: zero polling wakeups
+    // and instant exit the moment the Electron parent terminates.
+    thread::spawn(move || {
+        power_profile::enable_thread_eco_qos();
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, parent);
+            if handle.is_null() {
+                request_shutdown(&shutdown, port);
+                return;
+            }
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
         }
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE
-    }
+        request_shutdown(&shutdown, port);
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_parent_watch(shutdown: Arc<AtomicBool>, parent: u32, port: u16) {
+    thread::spawn(move || {
+        power_profile::enable_thread_eco_qos();
+        while !shutdown.load(Ordering::SeqCst) {
+            if !process_alive(parent) {
+                request_shutdown(&shutdown, port);
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
 }
 
 #[cfg(not(windows))]
@@ -553,6 +585,7 @@ fn prepare_accepted_stream(stream: &TcpStream) -> io::Result<()> {
 /// Handle one accepted TCP connection. Public so the EM-01/EM-02 tests can
 /// drive the real HTTP/WS paths without starting a detached process.
 pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io::Result<()> {
+    power_profile::mark_activity();
     prepare_accepted_stream(&stream)?;
     let request = match read_request(&mut stream) {
         Ok(request) => request,

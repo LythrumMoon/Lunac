@@ -926,6 +926,10 @@ export function MusicWindow({
   const seekTargetRef = useRef<number | null>(null);
   /** 最近一次渲染出的待落盘快照，供节流定时器 / beforeunload 直接取用。 */
   const persistSnapshotRef = useRef<PersistedMusicState | null>(null);
+  /** 最新曲库，供可见性同步回调按路径查标题（避免把整个库放进 effect 依赖）。 */
+  const libraryRef = useRef<MusicTrack[]>([]);
+  /** 连续多次看到后端 active=false 才认定歌单自然结束（给 Rust 自动切歌留窗口）。 */
+  const inactivePollsRef = useRef(0);
   const [documentHidden, setDocumentHidden] = useState(
     () => typeof document !== "undefined" && document.hidden,
   );
@@ -1097,12 +1101,16 @@ export function MusicWindow({
         // Storage may be disabled; the in-memory session still works.
       }
     };
-    flush();
+    // 隐藏 / 最小化期间不周期性落盘；可见时的用户动作与 beforeunload 才写。
+    if (!documentHidden) {
+      flush();
+    }
     window.addEventListener("beforeunload", flush);
     return () => window.removeEventListener("beforeunload", flush);
   }, [
     activeQueue,
     covers,
+    documentHidden,
     playNext,
     playbackState.mode,
     playbackState.path,
@@ -1118,9 +1126,10 @@ export function MusicWindow({
    * 播放期间 `positionMs` 每 500ms 变一次：以前每次都整包写 localStorage，
    * 磁盘写入长期 0.1 MB/s。进度只在节流窗口（10s）里落盘，暂停、关键字段
    * 变化与 beforeunload 时由上面的 effect 立即补齐最新进度。
+   * 窗口隐藏 / 最小化时整个定时器停掉（零后台写盘）。
    */
   useEffect(() => {
-    if (!storageKey || !playbackState.playing) {
+    if (!storageKey || !playbackState.playing || documentHidden) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -1135,7 +1144,7 @@ export function MusicWindow({
       }
     }, POSITION_PERSIST_MS);
     return () => window.clearInterval(timer);
-  }, [playbackState.playing, storageKey]);
+  }, [documentHidden, playbackState.playing, storageKey]);
 
   /**
    * 重新打开音乐插件时对齐 daemon 的真实播放状态。
@@ -1146,10 +1155,13 @@ export function MusicWindow({
    * 报告 `status.playing === false`，就把 UI 落到 `paused`，并保留上次的曲目与
    * 进度；用户点播放时从该位置重新唤起 daemon 继续播。
    *
+   * 窗口从隐藏 / 最小化恢复可见时也会立刻拉一次 `/api/music/player-status`，
+   * 把 Rust 侧自动切歌后的曲目与进度同步回来。
+   *
    * 受控窗口（`onPlaybackChange` 由宿主提供）不动，状态由宿主负责。
    */
   useEffect(() => {
-    if (onPlaybackChange) {
+    if (onPlaybackChange || documentHidden) {
       return;
     }
     let cancelled = false;
@@ -1164,16 +1176,24 @@ export function MusicWindow({
         }
         const backendPlaying = data.playing === true;
         const backendPath = typeof data.path === "string" ? data.path : "";
-        // 后端在放同一首：UI 的 playing 与进度以它为准。
+        // 后端在放同一首：UI 的 playing 与进度以它为准。若 Rust 已在后台
+        // 自动切到下一首（路径变了），同样把 UI 的曲目 / 标题同步过来。
         if (backendPlaying) {
           setPlaybackState((current) => {
-            if (backendPath && current.path !== backendPath) {
-              return current;
-            }
             const position =
               typeof data.positionMs === "number" && data.positionMs >= 0
                 ? data.positionMs
                 : current.positionMs;
+            if (backendPath && current.path !== backendPath) {
+              const track = libraryRef.current.find((item) => item.path === backendPath);
+              return {
+                ...current,
+                path: backendPath,
+                title: track?.title ?? trackTitleFromPath(backendPath),
+                playing: true,
+                positionMs: position,
+              };
+            }
             if (current.playing && current.positionMs === position) {
               return current;
             }
@@ -1201,9 +1221,9 @@ export function MusicWindow({
     return () => {
       cancelled = true;
     };
-    // 只在挂载时探一次；之后的轮询由播放状态自己驱动。
+    // 挂载与每次恢复可见各探一次；之后的轮询由播放状态自己驱动。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onPlaybackChange]);
+  }, [documentHidden, onPlaybackChange]);
 
   /**
    * 音乐插件被真正隐藏/关闭（关闭按钮 / toggle / OS close）时让 daemon 停播。
@@ -1287,6 +1307,7 @@ export function MusicWindow({
 
   /** Explicit `tracks` win; a bare window renders the daemon library instead. */
   const library = source === "online" ? onlineTracks : (tracks ?? daemonTracks);
+  libraryRef.current = library;
   const activeQueuePaths = queueList.find((queue) => queue.id === activeQueue)?.paths ?? null;
   const filtered = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -1393,14 +1414,39 @@ export function MusicWindow({
    * 00:01` came from guessing the length out of the lyrics, not from the file.
    */
   useEffect(() => {
-    if (onPlaybackChange || !playbackState.playing || !playbackState.path) {
+    if (onPlaybackChange || documentHidden || !playbackState.playing || !playbackState.path) {
       return;
     }
     const currentPath = playbackState.path;
     const timer = window.setInterval(() => {
       void daemonGetJson<DaemonPlaybackReply>("/api/music/player-status")
         .then((data) => {
-          const total = data?.data?.durationMs;
+          const status = data?.data;
+          if (!status) {
+            return;
+          }
+          const active = status.active === true;
+          const backendPath = typeof status.path === "string" ? status.path : "";
+          // Rust-side auto-advance switched tracks while this window was open:
+          // mirror the new path/title instead of waiting for a reopen.
+          if (active && backendPath && backendPath !== currentPath) {
+            inactivePollsRef.current = 0;
+            const total = status.durationMs;
+            if (typeof total === "number" && total > 0 && Number.isFinite(total)) {
+              setLiveDurationMs(total);
+            }
+            const position = typeof status.positionMs === "number" ? status.positionMs : 0;
+            const track = libraryRef.current.find((item) => item.path === backendPath);
+            setPlaybackState((current) => ({
+              ...current,
+              path: backendPath,
+              title: track?.title ?? trackTitleFromPath(backendPath),
+              playing: status.playing !== false,
+              positionMs: position,
+            }));
+            return;
+          }
+          const total = status.durationMs;
           if (typeof total === "number" && total > 0 && Number.isFinite(total)) {
             setLiveDurationMs(total);
             setDaemonTracks((current) =>
@@ -1411,8 +1457,8 @@ export function MusicWindow({
               ),
             );
           }
-          const position = data?.data?.positionMs;
-          if (typeof position === "number" && data?.data?.active) {
+          const position = status.positionMs;
+          if (typeof position === "number" && active) {
             // A seek just went out: the daemon still reports the pre-seek
             // position for a moment, and honouring it would snap the thumb back.
             const target = seekTargetRef.current;
@@ -1424,17 +1470,35 @@ export function MusicWindow({
               );
             }
           }
-          if (data?.data?.active === false && data?.data?.path === currentPath) {
-            stepTrack(1, { auto: true });
+          if (status.active === false && status.path === currentPath) {
+            // Rust auto-advance normally replaces the session within one event
+            // turn; only fall back to "paused" after two consecutive polls so a
+            // brief hand-off gap never stops the UI from following the next track.
+            inactivePollsRef.current += 1;
+            if (inactivePollsRef.current >= 2 && status.playing !== true) {
+              inactivePollsRef.current = 0;
+              setPlaybackState((current) =>
+                current.path === currentPath
+                  ? {
+                      ...current,
+                      playing: false,
+                      positionMs:
+                        typeof position === "number" ? position : current.positionMs,
+                    }
+                  : current,
+              );
+            }
+          } else {
+            inactivePollsRef.current = 0;
           }
         })
         .catch(() => undefined);
     }, 400);
     return () => window.clearInterval(timer);
-    // `stepTrack` closes over the latest tracks/state, so it is intentionally
-    // not part of the dependency list: only the playing path re-arms the poll.
+    // Only the playing path / visibility re-arms the poll; the callback reads
+    // latest library tracks through `libraryRef`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onPlaybackChange, playbackState.path, playbackState.playing]);
+  }, [documentHidden, onPlaybackChange, playbackState.path, playbackState.playing]);
 
   const selectedTrackPath = filtered.some((track) => track.path === selectedPath)
     ? selectedPath
@@ -1569,6 +1633,8 @@ export function MusicWindow({
       void daemonPostJson<DaemonPlaybackReply>("/api/music/play", {
         path: track.path,
         loudnessMode: modeNow,
+        mode: playbackState.mode,
+        queueId: activeQueue,
         ...(typeof gainNow === "number" ? { loudnessGain: gainNow } : {}),
       })
         .then((res) => {
@@ -1723,6 +1789,8 @@ export function MusicWindow({
       void daemonPostJson<DaemonPlaybackReply>("/api/music/play", {
         path,
         loudnessMode: modeNow,
+        mode: playbackState.mode,
+        queueId: activeQueue,
         ...(typeof gainNow === "number" ? { loudnessGain: gainNow } : {}),
       })
         .then(() => {
@@ -1835,6 +1903,9 @@ export function MusicWindow({
     setActiveQueue(id);
     setTracklistOpen(true);
     setSwitching(true);
+    if (!onPlaybackChange) {
+      void daemonPostJson("/api/music/playback", { queueId: id }).catch(() => undefined);
+    }
     if (switchTimer.current !== null) {
       window.clearTimeout(switchTimer.current);
     }
@@ -2531,6 +2602,7 @@ export function MusicWindow({
       aria-label="音乐"
       data-mini={miniPlayer ? "true" : "false"}
       data-hidden={documentHidden ? "true" : "false"}
+      data-window-hidden={documentHidden ? "true" : "false"}
       onPointerDown={spawnRipple}
     >
       <div

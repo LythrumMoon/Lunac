@@ -742,6 +742,7 @@ fn decode_clip_pcm(path: &Path) -> Option<Vec<f32>> {
 
 fn spawn_monitor(path: PathBuf, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
+        crate::audio_thread::protect_current_audio_thread();
         let Ok(file) = std::fs::File::open(&path) else {
             return;
         };

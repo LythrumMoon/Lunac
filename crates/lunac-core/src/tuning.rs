@@ -461,7 +461,7 @@ fn shared_root(root: &Path) -> PathBuf {
 }
 
 fn load_config(root: &Path) -> TuningConfig {
-    let Ok(text) = std::fs::read_to_string(config_path(root)) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&config_path(root)) else {
         return default_tuning_config();
     };
     let cfg: TuningConfig = serde_json::from_str(text.trim_start_matches('\u{feff}'))
@@ -475,7 +475,8 @@ fn save_config(root: &Path, cfg: &TuningConfig) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("建 config 目录失败：{e}"))?;
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+    crate::hot_config_cache::write_cached_string(&path, &text)
+        .map_err(|e| format!("写 {} 失败：{e}", path.display()))
 }
 
 fn current(root: &Path) -> Result<TuningConfig, String> {
@@ -820,7 +821,7 @@ fn preset_file_name(name: &str) -> Option<String> {
 }
 
 fn read_preset_file(path: &Path) -> Result<TuningPreset, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("读不了：{e}"))?;
+    let text = crate::hot_config_cache::read_cached_string(path).ok_or_else(|| "读不了".to_string())?;
     let mut preset: TuningPreset = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("不是合法的预设 JSON：{e}"))?;
     if preset.name.trim().is_empty() {
@@ -893,12 +894,16 @@ fn save_user_preset(dir: &Path, preset: &TuningPreset, overwrite: bool) -> Resul
         .ok_or_else(|| format!("预设名「{}」里没有可用字符", preset.name))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("建预设目录失败：{e}"))?;
     let text = serde_json::to_string_pretty(&preset).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(file), text).map_err(|e| format!("写预设失败：{e}"))
+    let path = dir.join(file);
+    crate::hot_config_cache::write_cached_string(&path, &text)
+        .map_err(|e| format!("写预设失败：{e}"))
 }
 
 fn delete_user_preset(dir: &Path, name: &str) -> Result<(), String> {
     let path = find_user_preset_path(dir, name).ok_or_else(|| format!("没有叫「{name}」的预设"))?;
-    std::fs::remove_file(&path).map_err(|e| format!("删预设失败：{e}"))
+    std::fs::remove_file(&path).map_err(|e| format!("删预设失败：{e}"))?;
+    crate::hot_config_cache::invalidate_cached_path(&path);
+    Ok(())
 }
 
 fn rename_user_preset(dir: &Path, from: &str, to: &str) -> Result<(), String> {
@@ -912,6 +917,7 @@ fn rename_user_preset(dir: &Path, from: &str, to: &str) -> Result<(), String> {
     if let Some(new_path) = find_user_preset_path(dir, to) {
         if new_path != old {
             let _ = std::fs::remove_file(&old);
+            crate::hot_config_cache::invalidate_cached_path(&old);
         }
     }
     Ok(())
@@ -1321,7 +1327,7 @@ pub fn preset_export_json(root: &Path, path: &str) -> String {
         Ok(text) => text,
         Err(e) => return fail(e.to_string()),
     };
-    match std::fs::write(path, text) {
+    match crate::hot_config_cache::write_cached_string(Path::new(path), &text) {
         Ok(()) => ok(serde_json::json!({})),
         Err(e) => fail(format!("导出失败：{e}")),
     }
@@ -1354,7 +1360,7 @@ pub fn ab_save_json(root: &Path, slot: &str) -> String {
         Ok(text) => text,
         Err(e) => return fail(e.to_string()),
     };
-    if let Err(e) = std::fs::write(&path, text) {
+    if let Err(e) = crate::hot_config_cache::write_cached_string(&path, &text) {
         return fail(format!("写 {} 失败：{e}", path.display()));
     }
     ok(ab_state(&root))
@@ -1367,7 +1373,7 @@ pub fn ab_apply_json(root: &Path, slot: &str) -> String {
         return fail(format!("ERR_BAD_SLOT：槽只能是 a / b（收到 {slot}）"));
     };
     let name = slot.trim().to_ascii_uppercase();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
         return fail(format!("ERR_EMPTY_SLOT：{name} 槽还没有快照"));
     };
     let parsed: TuningConfig = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {

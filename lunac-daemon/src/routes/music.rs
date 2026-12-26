@@ -2,6 +2,8 @@
 //! persisted playback position/volume/mode.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -54,15 +56,16 @@ fn default_state() -> Value {
             // 往上 44% 是高响度推力区。
             "volume": 0.56,
             "mode": "off",
-            "playing": false
+            "playing": false,
+            "queueId": ""
         }
     })
 }
 
 fn load_state(root: &Path) -> Value {
-    let raw = std::fs::read_to_string(state_path(root))
-        .ok()
-        .or_else(|| std::fs::read_to_string(legacy_state_path(root)).ok());
+    let raw = lunac_core::hot_config_cache::read_cached_string(&state_path(root)).or_else(|| {
+        lunac_core::hot_config_cache::read_cached_string(&legacy_state_path(root))
+    });
     match raw.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
         Some(Value::Object(map)) => {
             let mut state = default_state();
@@ -79,7 +82,8 @@ fn save_state(root: &Path, state: &Value) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
-    std::fs::write(path, text).map_err(|error| error.to_string())
+    lunac_core::hot_config_cache::write_cached_string(&path, &text)
+        .map_err(|error| error.to_string())
 }
 
 fn merge_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
@@ -418,6 +422,173 @@ fn player_response(raw: String) -> Response {
     }
 }
 
+fn player_reply_ok(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(Value::as_bool))
+        == Some(true)
+}
+
+// ── Rust-side auto-advance queue controller ─────────────────────────────
+
+static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn stop_playback_monitor() {
+    MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+fn random_seed() -> usize {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos ^ (MONITOR_GENERATION.load(Ordering::Relaxed) << 7)) as usize
+}
+
+fn track_title_lookup(state: &Value, path: &str) -> String {
+    state["library"]["tracks"]
+        .as_array()
+        .and_then(|tracks| {
+            tracks.iter().find_map(|track| {
+                (track["path"].as_str() == Some(path))
+                    .then(|| track["title"].as_str().map(str::to_string))
+                    .flatten()
+            })
+        })
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| {
+            Path::new(path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        })
+}
+
+fn active_paths(state: &Value, queue_id: &str) -> Vec<String> {
+    let queue_id = queue_id.trim();
+    if !queue_id.is_empty() {
+        if let Some(queue) = state["queues"].as_array().and_then(|queues| {
+            queues
+                .iter()
+                .find(|queue| queue["id"].as_str() == Some(queue_id))
+        }) {
+            let paths: Vec<String> = queue["paths"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+    }
+    state["library"]["tracks"]
+        .as_array()
+        .map(|tracks| {
+            tracks
+                .iter()
+                .filter_map(|track| track["path"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_playback_patch(root: &Path, patch: &[(&str, Value)]) {
+    let mut state = load_state(root);
+    if let Some(playback) = state.get_mut("playback").and_then(Value::as_object_mut) {
+        for (key, value) in patch {
+            playback.insert((*key).to_string(), value.clone());
+        }
+    }
+    let _ = save_state(root, &state);
+}
+
+/// Advance to the next track when the current one ended naturally. Returns
+/// `true` when a new track started (and its monitor was armed).
+fn auto_advance(root: &Path, finished_path: &str) -> bool {
+    let mut state = load_state(root);
+    let mode = state["playback"]["mode"]
+        .as_str()
+        .unwrap_or("off")
+        .to_string();
+    let queue_id = state["playback"]["queueId"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let paths = active_paths(&state, &queue_id);
+    let Some(next) = lunac_core::music::next_track_path(&paths, finished_path, &mode, random_seed())
+    else {
+        state["playback"]["playing"] = Value::Bool(false);
+        let _ = save_state(root, &state);
+        return false;
+    };
+    let reply = lunac_core::player::play_with_loudness_json(root, &next, true, None);
+    if !player_reply_ok(&reply) {
+        state["playback"]["playing"] = Value::Bool(false);
+        let _ = save_state(root, &state);
+        return false;
+    }
+    let title = track_title_lookup(&state, &next);
+    if let Some(playback) = state.get_mut("playback").and_then(Value::as_object_mut) {
+        playback.insert("path".to_string(), Value::String(next.clone()));
+        playback.insert("title".to_string(), Value::String(title));
+        playback.insert("positionMs".to_string(), json!(0));
+        playback.insert("playing".to_string(), Value::Bool(true));
+    }
+    let _ = save_state(root, &state);
+    start_playback_monitor(root, next);
+    true
+}
+
+/// Watch the current track without polling: rodio's end-of-track source wakes
+/// this thread through `player::wait_player_event`. Runs independently of the
+/// MusicWindow renderer, so minimized/hidden windows keep advancing seamlessly.
+fn start_playback_monitor(root: &Path, expected_path: String) {
+    let root = root.to_path_buf();
+    let generation = MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("lunac-music-advance".to_string())
+        .spawn(move || {
+            let mut seen = lunac_core::player::player_event_seq();
+            loop {
+                if MONITOR_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let status = lunac_core::player::status_snapshot();
+                if !status.active || !status.playing {
+                    if !status.active && status.path == expected_path {
+                        let _ = auto_advance(&root, &expected_path);
+                    }
+                    return;
+                }
+                let Some(event) =
+                    lunac_core::player::wait_player_event(seen, Duration::from_secs(2))
+                else {
+                    continue;
+                };
+                seen = event;
+                if MONITOR_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let status = lunac_core::player::status_snapshot();
+                if !status.active {
+                    if status.path == expected_path {
+                        let _ = auto_advance(&root, &expected_path);
+                    }
+                    return;
+                }
+                if !status.playing {
+                    return;
+                }
+            }
+        });
+}
+
 /// Music-1/M-2：响度档位 → 前级增益（与用户音量滑块独立相乘）。
 ///
 /// 三档刻意拉开差距，且都在 `loudness_gain` 的合法范围内（`0.25..=6.3`）：
@@ -528,7 +699,15 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             root,
             "playback",
             body,
-            &["path", "title", "positionMs", "volume", "mode", "playing"],
+            &[
+                "path",
+                "title",
+                "positionMs",
+                "volume",
+                "mode",
+                "playing",
+                "queueId",
+            ],
         ),
         ("GET", "spotify", _) => {
             let state = load_state(root);
@@ -592,16 +771,75 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                         .and_then(Value::as_str)
                         .and_then(loudness_gain_for_mode)
                 });
-            player_response(lunac_core::player::play_with_loudness_json(
+            let queue_id = object
+                .get("queueId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mode = object
+                .get("mode")
+                .and_then(Value::as_str)
+                .filter(|mode| matches!(*mode, "off" | "shuffle" | "repeat_all" | "repeat_one"))
+                .map(str::to_string);
+            let raw = lunac_core::player::play_with_loudness_json(
                 root,
                 path,
                 autoplay,
                 loudness_gain,
-            ))
+            );
+            if player_reply_ok(&raw) {
+                let mut state = load_state(root);
+                let title = track_title_lookup(&state, path);
+                if let Some(playback) = state.get_mut("playback").and_then(Value::as_object_mut) {
+                    playback.insert("path".to_string(), Value::String(path.to_string()));
+                    playback.insert("title".to_string(), Value::String(title));
+                    playback.insert("positionMs".to_string(), json!(0));
+                    playback.insert("playing".to_string(), Value::Bool(autoplay));
+                    if let Some(queue_id) = queue_id {
+                        playback.insert("queueId".to_string(), Value::String(queue_id));
+                    }
+                    if let Some(mode) = mode {
+                        playback.insert("mode".to_string(), Value::String(mode));
+                    }
+                }
+                let _ = save_state(root, &state);
+                if autoplay {
+                    start_playback_monitor(root, path.to_string());
+                } else {
+                    stop_playback_monitor();
+                }
+            }
+            player_response(raw)
         }
-        ("POST", "pause", _) => player_response(lunac_core::player::pause_json()),
-        ("POST", "resume", _) => player_response(lunac_core::player::resume_json()),
-        ("POST", "stop", _) => player_response(lunac_core::player::stop_json()),
+        ("POST", "pause", _) => {
+            let raw = lunac_core::player::pause_json();
+            if player_reply_ok(&raw) {
+                stop_playback_monitor();
+                save_playback_patch(root, &[("playing", Value::Bool(false))]);
+            }
+            player_response(raw)
+        }
+        ("POST", "resume", _) => {
+            let raw = lunac_core::player::resume_json();
+            if player_reply_ok(&raw) {
+                save_playback_patch(root, &[("playing", Value::Bool(true))]);
+                let path = lunac_core::player::status_snapshot().path;
+                if !path.is_empty() {
+                    start_playback_monitor(root, path);
+                }
+            }
+            player_response(raw)
+        }
+        ("POST", "stop", _) => {
+            let raw = lunac_core::player::stop_json();
+            if player_reply_ok(&raw) {
+                stop_playback_monitor();
+                save_playback_patch(
+                    root,
+                    &[("playing", Value::Bool(false)), ("positionMs", json!(0))],
+                );
+            }
+            player_response(raw)
+        }
         ("POST", "seek", _) => {
             let value = match body_json(body) {
                 Ok(value) => value,
@@ -610,7 +848,11 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             let Some(position_ms) = value.get("positionMs").and_then(Value::as_u64) else {
                 return Response::error("400 Bad Request", "positionMs is required");
             };
-            player_response(lunac_core::player::seek_json(position_ms))
+            let raw = lunac_core::player::seek_json(position_ms);
+            if player_reply_ok(&raw) {
+                save_playback_patch(root, &[("positionMs", json!(position_ms))]);
+            }
+            player_response(raw)
         }
         ("POST", "volume", _) => {
             let value = match body_json(body) {

@@ -109,6 +109,9 @@ export function windowOptions(
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      // Batch P1：窗口隐藏 / 最小化时由 Chromium 节流后台定时器；MusicWindow
+      // 自身还会停掉轮询与 localStorage 周期写入。
+      backgroundThrottling: true,
       // 方案 B：Computer Use 网页通道直接内嵌原生 <webview> 渲染真实网页。
       // 只有承载预览面板的窗口需要这个开关；宠物窗 / 通知窗保持关闭。
       webviewTag: kind === "chat" || kind === "preview",

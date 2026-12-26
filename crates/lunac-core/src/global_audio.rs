@@ -2022,6 +2022,8 @@ pub fn set_mode(
     let handle = std::thread::Builder::new()
         .name("lunac-global-audio".to_string())
         .spawn(move || {
+            // Audio DSP thread: keep above-normal priority and opt out of EcoQoS.
+            crate::audio_thread::protect_current_audio_thread();
             bridge_loop(
                 spec,
                 thread_stop,

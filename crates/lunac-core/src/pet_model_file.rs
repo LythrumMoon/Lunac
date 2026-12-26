@@ -19,8 +19,7 @@ pub const MODEL_PET_FILE: &str = "lunac.pet.json";
 /// 读 `<模型目录>/lunac.pet.json`（不存在 / 坏 JSON ⇒ 默认空壳 `schemaVersion: 1`）。
 pub fn read_model_pet(model_dir: &std::path::Path) -> Value {
     let path = model_dir.join(MODEL_PET_FILE);
-    std::fs::read_to_string(&path)
-        .ok()
+    crate::hot_config_cache::read_cached_string(&path)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({ "schemaVersion": 1 }))
@@ -45,7 +44,7 @@ pub fn write_model_pet(model_dir: &std::path::Path, patch: &Value) -> Result<(),
     map.insert("schemaVersion".to_string(), json!(1));
     std::fs::create_dir_all(model_dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
     let text = serde_json::to_string_pretty(&current).map_err(|e| format!("序列化失败：{e}"))?;
-    std::fs::write(model_dir.join(MODEL_PET_FILE), text)
+    crate::hot_config_cache::write_cached_string(&model_dir.join(MODEL_PET_FILE), &text)
         .map_err(|e| format!("写 lunac.pet.json 失败：{e}"))
 }
 

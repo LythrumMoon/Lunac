@@ -599,9 +599,61 @@ fn normalize_queues(list: Vec<LocalQueue>) -> Vec<LocalQueue> {
     out
 }
 
+/// Parse a local track up to 32 MiB into memory once on track start so
+/// playback keeps the SSD idle; larger files keep streaming from disk.
+pub const MEMORY_PRELOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Next track when the current one finishes naturally, honouring play mode.
+///
+/// `paths` is the active playlist/queue (or full library when no queue is
+/// loaded) in display order. `random_pick` lets the caller supply a random
+/// index for shuffle without hiding the decision behind global state.
+pub fn next_track_path(
+    paths: &[String],
+    current: &str,
+    mode: &str,
+    random_pick: usize,
+) -> Option<String> {
+    let mode = mode.trim().to_ascii_lowercase();
+    let current = current.trim();
+    if mode == "repeat_one" {
+        if !current.is_empty() {
+            return Some(current.to_string());
+        }
+        return paths.first().cloned();
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let index = paths.iter().position(|path| path == current);
+    match mode.as_str() {
+        "shuffle" => {
+            let others: Vec<&String> = paths
+                .iter()
+                .filter(|path| path.as_str() != current)
+                .collect();
+            if others.is_empty() {
+                return Some(paths[0].clone());
+            }
+            Some(others[random_pick % others.len()].clone())
+        }
+        "repeat_all" => {
+            let next = match index {
+                Some(i) => (i + 1) % paths.len(),
+                None => 0,
+            };
+            Some(paths[next].clone())
+        }
+        _ => match index {
+            Some(i) if i + 1 < paths.len() => Some(paths[i + 1].clone()),
+            _ => None,
+        },
+    }
+}
+
 /// 读自定义队列；缺文件 / 坏 JSON = 空表（不抛错、不建文件）。
 pub fn read_queues(exe_root: &Path) -> Vec<LocalQueue> {
-    let Ok(text) = std::fs::read_to_string(queues_path(exe_root)) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&queues_path(exe_root)) else {
         return Vec::new();
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -635,8 +687,9 @@ pub fn save_queues(exe_root: &Path, text: &str) -> Result<Vec<LocalQueue>, Strin
     let body = serde_json::to_string_pretty(&serde_json::json!({ "queues": queues }))
         .map_err(|e| format!("序列化失败：{e}"))?;
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, body).map_err(|e| format!("写队列失败：{e}"))?;
+    std::fs::write(&temp, &body).map_err(|e| format!("写队列失败：{e}"))?;
     std::fs::rename(&temp, &path).map_err(|e| format!("写队列失败：{e}"))?;
+    crate::hot_config_cache::store_cached_string(&path, &body);
     Ok(queues)
 }
 
@@ -1068,6 +1121,38 @@ mod tests {
         assert!(save_queues(&exe, r#"{"queues": 3}"#).is_err());
         assert_eq!(std::fs::read_to_string(queues_path(&exe)).unwrap(), before);
 
+        let _ = std::fs::remove_dir_all(&exe);
+    }
+
+    #[test]
+    fn music_next_track_respects_modes_and_shuffle() {
+        let paths: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
+        assert_eq!(next_track_path(&paths, "a", "off", 0).as_deref(), Some("b"));
+        assert_eq!(next_track_path(&paths, "c", "off", 0), None);
+        assert_eq!(next_track_path(&paths, "c", "repeat_all", 0).as_deref(), Some("a"));
+        assert_eq!(next_track_path(&paths, "b", "repeat_one", 0).as_deref(), Some("b"));
+        let shuffled = next_track_path(&paths, "b", "shuffle", 0).expect("shuffle next");
+        assert_ne!(shuffled, "b");
+        assert!(paths.contains(&shuffled));
+        assert_eq!(next_track_path(&[], "a", "repeat_all", 0), None);
+    }
+
+    #[test]
+    fn music_queues_are_served_from_hot_config_cache() {
+        let exe = temp_dir("queues-cache");
+        let first = serde_json::json!({
+            "queues": [{ "id": "q1", "name": "One", "paths": ["D:/a.mp3"] }]
+        })
+        .to_string();
+        save_queues(&exe, &first).unwrap();
+        assert_eq!(read_queues(&exe)[0].name, "One");
+
+        let second = serde_json::json!({
+            "queues": [{ "id": "q1", "name": "Two", "paths": ["D:/b.mp3"] }]
+        })
+        .to_string();
+        save_queues(&exe, &second).unwrap();
+        assert_eq!(read_queues(&exe)[0].name, "Two");
         let _ = std::fs::remove_dir_all(&exe);
     }
 }

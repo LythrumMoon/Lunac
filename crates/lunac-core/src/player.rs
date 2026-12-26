@@ -15,9 +15,11 @@
 //! 改预设**不打断正在放的这一首**，下一个样本就换上新链。滤波器一行都不在这里重写，
 //! 用的是 `tuning-engine` 的 `Chain` / `ChainRuntime` / `Convolver`。
 
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use rodio::{ChannelCount, Decoder, Sample, SampleRate, Source};
@@ -269,21 +271,169 @@ fn is_webm_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Decoder input: small local files are fully preloaded into memory once on
+/// track start (SSD idle during playback); larger files keep streaming.
+enum AudioInput {
+    Memory(Cursor<Vec<u8>>),
+    Stream(BufReader<File>),
+}
+
+impl Read for AudioInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            AudioInput::Memory(cursor) => cursor.read(buf),
+            AudioInput::Stream(reader) => reader.read(buf),
+        }
+    }
+}
+
+impl Seek for AudioInput {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            AudioInput::Memory(cursor) => cursor.seek(pos),
+            AudioInput::Stream(reader) => reader.seek(pos),
+        }
+    }
+}
+
+fn should_preload_audio_len(len: u64) -> bool {
+    len <= crate::music::MEMORY_PRELOAD_MAX_BYTES
+}
+
+fn open_audio_input(path: &Path) -> Result<(AudioInput, u64), String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let len = file
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .len();
+    if should_preload_audio_len(len) {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let actual_len = bytes.len() as u64;
+        Ok((AudioInput::Memory(Cursor::new(bytes)), actual_len))
+    } else {
+        Ok((AudioInput::Stream(BufReader::new(file)), len))
+    }
+}
+
 /// 打开解码器：解码器 + 总时长（毫秒，0 = 报不出来）。
 ///
-/// 必须走 `Decoder::try_from(File)`：它顺手把 `byte_len` 设上，symphonia 靠这个才算得出
-/// 总时长、才支持 seek（换成 `BufReader` 就没有）。
-fn open_decoder(path: &Path) -> Result<(Decoder<std::io::BufReader<std::fs::File>>, u64), String> {
+/// 必须走 builder 设上 `byte_len`：symphonia 靠这个才算得出总时长、才支持 seek
+/// （换成裸 `BufReader` 就没有）。小文件直接进内存 `Cursor`，大文件流式读盘。
+fn open_decoder(path: &Path) -> Result<(Decoder<AudioInput>, u64), String> {
     if !path.is_file() {
         return Err(format!("找不到这个文件：{}", path.display()));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("打不开 {}：{e}", path.display()))?;
-    let decoder = Decoder::try_from(file).map_err(|e| format!("解不开 {}：{e}", path.display()))?;
+    let (input, byte_len) = open_audio_input(path)
+        .map_err(|e| format!("打不开 {}：{e}", path.display()))?;
+    let decoder = Decoder::builder()
+        .with_data(input)
+        .with_byte_len(byte_len)
+        .with_seekable(true)
+        .build()
+        .map_err(|e| format!("解不开 {}：{e}", path.display()))?;
     let duration = decoder
         .total_duration()
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     Ok((decoder, duration))
+}
+
+// ── 自然播完 / 播放状态事件（零轮询通知）────────────────────────────────
+
+static PLAYER_EVENT: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn player_event_state() -> &'static (Mutex<u64>, Condvar) {
+    PLAYER_EVENT.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Wake waiters (track finished naturally, or pause/resume/stop/play changed).
+fn notify_player_event() {
+    let (lock, condvar) = player_event_state();
+    let mut seq = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *seq = seq.wrapping_add(1);
+    condvar.notify_all();
+}
+
+/// Current event sequence; capture before waiting so no event is missed.
+pub fn player_event_seq() -> u64 {
+    let (lock, _) = player_event_state();
+    *lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Block until the sequence changes after `since`, or `timeout` elapses.
+pub fn wait_player_event(since: u64, timeout: Duration) -> Option<u64> {
+    let (lock, condvar) = player_event_state();
+    let guard = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (guard, _) = condvar
+        .wait_timeout_while(guard, timeout, |seq| *seq == since)
+        .ok()?;
+    if *guard != since {
+        Some(*guard)
+    } else {
+        None
+    }
+}
+
+/// 播放源最外层：自然播完时通知等待中的自动下一首线程（设备/idle 时不轮询）。
+struct TrackEndSource<S: Source> {
+    inner: S,
+    ended: bool,
+}
+
+impl<S: Source> TrackEndSource<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            ended: false,
+        }
+    }
+}
+
+impl<S: Source> Iterator for TrackEndSource<S> {
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Sample> {
+        let item = self.inner.next();
+        if item.is_none() && !self.ended {
+            self.ended = true;
+            notify_player_event();
+        }
+        item
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<S: Source> Source for TrackEndSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.ended = false;
+        self.inner.try_seek(pos)
+    }
 }
 
 /// `.webm` 的音轨抽成缓存里的 m4a（rodio 没有 Matroska 解复用器）。
@@ -581,6 +731,7 @@ impl<S: Source> Source for TuningSource<S> {
 struct SoftLimitSource<S: Source> {
     inner: S,
     limiter: LimitState,
+    audio_thread_protected: bool,
 }
 
 impl<S: Source> SoftLimitSource<S> {
@@ -589,6 +740,7 @@ impl<S: Source> SoftLimitSource<S> {
         Self {
             inner,
             limiter: LimitState::new(rate),
+            audio_thread_protected: false,
         }
     }
 }
@@ -597,6 +749,10 @@ impl<S: Source> Iterator for SoftLimitSource<S> {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
+        if !self.audio_thread_protected {
+            self.audio_thread_protected = true;
+            crate::audio_thread::protect_current_audio_thread();
+        }
         let sample = self.inner.next()?;
         self.limiter.ensure_rate(self.inner.sample_rate().get());
         // 每次取样都读一次档位：改音量立刻生效，不用重建播放链路。
@@ -680,14 +836,14 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
     // 音量交给 `SoftLimitSource`（非线性 + 响度前级 + 包络限幅）；`Player::set_volume` 保持 1.0 直通。
     match tuning_shared {
         Some(shared) => {
-            player.append(SoftLimitSource::new(TuningSource::new(
+            player.append(SoftLimitSource::new(TrackEndSource::new(TuningSource::new(
                 decoder,
                 shared,
                 root.to_path_buf(),
-            )));
+            ))));
         }
         // 默认直通：解码器直接进响度/限幅层，不碰调音分页的任何配置。
-        None => player.append(SoftLimitSource::new(decoder)),
+        None => player.append(SoftLimitSource::new(TrackEndSource::new(decoder))),
     }
     if !autoplay {
         player.pause();
@@ -698,6 +854,7 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
         path: requested,
         duration_ms,
     });
+    notify_player_event();
     Ok(dto_of(guard.as_ref()))
 }
 
@@ -792,6 +949,7 @@ pub fn pause_json() -> String {
     match guard.as_ref() {
         Some(session) if !session.player.empty() => {
             session.player.pause();
+            notify_player_event();
             ok(dto_of(guard.as_ref()))
         }
         _ => fail("没有正在播放的曲目"),
@@ -806,6 +964,7 @@ pub fn resume_json() -> String {
     match guard.as_ref() {
         Some(session) if !session.player.empty() => {
             session.player.play();
+            notify_player_event();
             ok(dto_of(guard.as_ref()))
         }
         _ => fail("没有可继续的曲目"),
@@ -821,6 +980,7 @@ pub fn stop_json() -> String {
         Some(session) => {
             session.player.stop();
             *guard = None;
+            notify_player_event();
             ok(dto_of(None))
         }
         None => ok(dto_of(None)),
@@ -880,11 +1040,16 @@ pub fn play_with_loudness_json(
     play_json(root, path, autoplay)
 }
 
-pub fn status_json() -> String {
+/// Current player state snapshot (used by the daemon's auto-advance thread).
+pub fn status_snapshot() -> PlayerDto {
     match SESSION.lock() {
-        Ok(guard) => ok(dto_of(guard.as_ref())),
-        Err(_) => ok(dto_of(None)),
+        Ok(guard) => dto_of(guard.as_ref()),
+        Err(_) => dto_of(None),
     }
+}
+
+pub fn status_json() -> String {
+    ok(status_snapshot())
 }
 
 #[cfg(test)]
@@ -952,6 +1117,31 @@ mod tests {
         };
         assert!(message.contains("broken.mp3"), "{message}");
         let _ = std::fs::remove_file(&broken);
+    }
+
+    #[test]
+    fn music_preload_threshold_is_32mb_boundary() {
+        assert!(should_preload_audio_len(0));
+        assert!(should_preload_audio_len(32 * 1024 * 1024));
+        assert!(!should_preload_audio_len(32 * 1024 * 1024 + 1));
+    }
+
+    #[test]
+    fn music_small_file_is_preloaded_into_memory() {
+        let path = tmp("preload.wav");
+        tiny_wav(&path);
+        let (input, len) = open_audio_input(&path).expect("open audio input");
+        match input {
+            AudioInput::Memory(cursor) => {
+                assert_eq!(cursor.get_ref().len() as u64, len);
+                assert!(len > 44, "preloaded bytes should include the WAV header");
+            }
+            AudioInput::Stream(_) => panic!("small audio file must be preloaded into memory"),
+        }
+        let (decoder, ms) = open_decoder(&path).unwrap();
+        assert!(ms <= 10, "duration should still be reported: {ms}");
+        assert_eq!(decoder.sample_rate().get(), 8000);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

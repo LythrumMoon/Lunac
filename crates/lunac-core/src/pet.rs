@@ -506,9 +506,9 @@ pub fn config_path(root: &std::path::Path) -> std::path::PathBuf {
 /// 自动迁移并回填变换 / 热键 / 动作 / 参数快照，重开桌宠不会丢。
 pub fn load_config(root: &std::path::Path) -> PetConfig {
     let path = config_path(root);
-    let mut cfg = match std::fs::read_to_string(&path) {
-        Ok(text) => parse_config(&text),
-        Err(_) => PetConfig::default(),
+    let mut cfg = match crate::hot_config_cache::read_cached_string(&path) {
+        Some(text) => parse_config(&text),
+        None => PetConfig::default(),
     };
     overlay_model_pet(&mut cfg);
     cfg
@@ -589,7 +589,8 @@ pub fn save_config(root: &std::path::Path, cfg: &PetConfig) -> Result<(), String
         std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("写配置失败：{e}"))?;
+    crate::hot_config_cache::write_cached_string(&path, &text)
+        .map_err(|e| format!("写配置失败：{e}"))?;
     if !cfg.model.trim().is_empty() {
         if let Ok(dir) = pet_model_dir(&cfg.model) {
             let transform = json!({
@@ -806,7 +807,7 @@ pub(crate) fn read_side_array(dir: &std::path::Path, name: &str, key: &str) -> V
     } else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
         return Vec::new();
     };
     match serde_json::from_str::<Value>(&text) {
@@ -900,7 +901,7 @@ pub fn read_param_aliases(model_dir: &std::path::Path) -> Value {
         });
     }
     let path = model_dir.join(PET_SIDE_DIR).join(SIDECAR_PARAM_ALIASES);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
         return json!({ "aliases": {}, "updatedAt": 0 });
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -961,7 +962,7 @@ pub fn write_param_aliases(model_dir: &std::path::Path, aliases: &Value) -> Resu
 // Plan A·P2：同上，跨模块调用故放宽到 `pub(crate)`（签名不变）。
 pub(crate) fn legacy_sidecar_motion_chains(model_dir: &std::path::Path) -> Value {
     let path = model_dir.join(PET_SIDE_DIR).join(SIDECAR_MOTION_CHAINS);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
         return json!({ "motions": {}, "updatedAt": 0 });
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -1142,7 +1143,7 @@ pub(crate) fn read_vtube_hotkeys(path: &str) -> (Vec<Value>, String) {
             "没找到 .vtube.json：先用 VTube Studio 导出热键表，或把它放到模型目录".to_string(),
         );
     };
-    let Ok(text) = std::fs::read_to_string(&resolved) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&resolved) else {
         return (Vec::new(), "读不到这个文件".to_string());
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -1350,14 +1351,15 @@ pub fn write_sidecar(dir: &std::path::Path, name: &str, json: &str) -> Result<()
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
     }
-    std::fs::write(&target, json).map_err(|e| format!("写 {name} 失败：{e}"))
+    crate::hot_config_cache::write_cached_string(&target, json)
+        .map_err(|e| format!("写 {name} 失败：{e}"))
 }
 
 /// 旧版动作链旁挂文件（`lunac-live2d/lunac.chains.json`）的原始读数。**只给迁移用**。
 // Plan A·P2：同上，跨模块调用故放宽到 `pub(crate)`（签名不变）。
 pub(crate) fn legacy_sidecar_chains(dir: &std::path::Path) -> Vec<Value> {
     let path = dir.join(PET_SIDE_DIR).join(SIDECAR_CHAINS);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
         return Vec::new();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -1373,7 +1375,7 @@ pub(crate) fn legacy_sidecar_chains(dir: &std::path::Path) -> Vec<Value> {
 // Plan A·P2：同上，跨模块调用故放宽到 `pub(crate)`（签名不变）。
 pub(crate) fn legacy_sidecar_hotkeys(dir: &std::path::Path) -> Vec<Value> {
     let path = dir.join(PET_SIDE_DIR).join(SIDECAR_HOTKEYS);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
         return Vec::new();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -1434,7 +1436,8 @@ fn write_persona_at(root: &std::path::Path, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
     }
     let trimmed: String = text.chars().take(PERSONA_MAX_CHARS).collect();
-    std::fs::write(&path, trimmed).map_err(|e| format!("写人格失败：{e}"))
+    crate::hot_config_cache::write_cached_string(&path, &trimmed)
+        .map_err(|e| format!("写人格失败：{e}"))
 }
 
 /// 读人格：新位置优先；只有旧位置有 ⇒ 顺手搬到 `config/`（搬不动就退回旧文件读）。
@@ -1447,17 +1450,17 @@ fn read_persona_for(root: &std::path::Path) -> String {
 }
 
 fn read_persona_at(path: &std::path::Path, legacy: &std::path::Path) -> String {
-    if let Ok(text) = std::fs::read_to_string(path) {
+    if let Some(text) = crate::hot_config_cache::read_cached_string(path) {
         return text;
     }
-    let Ok(text) = std::fs::read_to_string(legacy) else {
+    let Some(text) = crate::hot_config_cache::read_cached_string(legacy) else {
         return String::new();
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     // 迁移失败不影响读取：人格内容照旧从旧文件来。
-    let _ = std::fs::write(path, &text);
+    let _ = crate::hot_config_cache::write_cached_string(path, &text);
     text
 }
 
@@ -1727,9 +1730,9 @@ fn read_side_file(model_path: &str, name: &str, what: &str) -> Result<Option<Str
     if !path.is_file() {
         return Ok(None);
     }
-    std::fs::read_to_string(&path)
+    crate::hot_config_cache::read_cached_string(&path)
         .map(Some)
-        .map_err(|e| format!("读{what}失败：{e}"))
+        .ok_or_else(|| format!("读{what}失败"))
 }
 
 fn write_side_file(
@@ -1739,7 +1742,8 @@ fn write_side_file(
     what: &str,
 ) -> Result<String, String> {
     let path = prepare_pet_side_write(model_path, name)?;
-    std::fs::write(&path, json).map_err(|e| format!("写{what}失败：{e}"))?;
+    crate::hot_config_cache::write_cached_string(&path, json)
+        .map_err(|e| format!("写{what}失败：{e}"))?;
     Ok(path.to_string_lossy().to_string())
 }
 

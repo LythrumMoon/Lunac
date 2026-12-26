@@ -643,7 +643,7 @@ pub fn config_value(root: &Path) -> serde_json::Value {
         if !path.is_file() {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
             continue;
         };
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -659,8 +659,8 @@ pub fn load_config(root: &Path) -> Result<(AiConfig, PathBuf), String> {
         if !path.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取 AI 配置失败（{}）: {e}", path.display()))?;
+        let text = crate::hot_config_cache::read_cached_string(&path)
+            .ok_or_else(|| format!("读取 AI 配置失败（{}）", path.display()))?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| format!("AI 配置不是合法 JSON（{}）: {e}", path.display()))?;
         let read = |key: &str| -> String {
@@ -743,8 +743,9 @@ pub fn save_config(root: &Path, update: &serde_json::Value) -> Result<(), String
     let text = serde_json::to_string_pretty(&base)
         .map_err(|e| format!("序列化 AI 配置失败: {e}"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("写配置失败（{}）: {e}", tmp.display()))?;
+    std::fs::write(&tmp, &text).map_err(|e| format!("写配置失败（{}）: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("替换配置失败（{}）: {e}", path.display()))?;
+    crate::hot_config_cache::store_cached_string(&path, &text);
     Ok(())
 }
 
@@ -782,7 +783,7 @@ pub fn routing_config_path(root: &Path) -> PathBuf {
 
 /// 读已保存的路由配置；文件缺失 / 坏 JSON / 形状不符都返回 `None`。
 pub fn load_routing_config(root: &Path) -> Option<ModelRoutingConfig> {
-    let text = std::fs::read_to_string(routing_config_path(root)).ok()?;
+    let text = crate::hot_config_cache::read_cached_string(&routing_config_path(root))?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     serde_json::from_value::<ModelRoutingConfig>(value)
         .ok()
@@ -853,10 +854,11 @@ pub fn save_routing_config(
     let text = serde_json::to_string_pretty(&config)
         .map_err(|error| format!("序列化路由配置失败: {error}"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)
+    std::fs::write(&tmp, &text)
         .map_err(|error| format!("写路由配置失败（{}）: {error}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
         .map_err(|error| format!("替换路由配置失败（{}）: {error}", path.display()))?;
+    crate::hot_config_cache::store_cached_string(&path, &text);
     Ok(config)
 }
 
@@ -1531,7 +1533,7 @@ fn vision_slot_env(config: &AiConfig) -> Option<Vec<(&'static str, String)>> {
 ///
 /// 只读配置、不建目录、不写盘：agent 启动路径上不能因为桌宠没配过就多出副作用。
 fn pet_model_deny_dir(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(crate::pet::config_path(root)).ok()?;
+    let text = crate::hot_config_cache::read_cached_string(&crate::pet::config_path(root))?;
     let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
     let model = cfg.get("model")?.as_str()?.trim();
     if model.is_empty() {
@@ -1556,8 +1558,7 @@ const PROJECT_HIDDEN_MARKER: &str = ".hidden-skills.project.json";
 const PROJECT_HIDDEN_SKILLS: &[&str] = &["sandbox-workspace"];
 
 fn read_json_string_list(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .ok()
+    crate::hot_config_cache::read_cached_string(path)
         .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
         .unwrap_or_default()
 }
@@ -1570,10 +1571,11 @@ fn write_json_string_list(path: &Path, items: &[String]) -> Result<(), String> {
     let text = serde_json::to_string_pretty(items)
         .map_err(|e| format!("序列化技能隐藏清单失败: {e}"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)
+    std::fs::write(&tmp, &text)
         .map_err(|e| format!("写技能隐藏清单失败（{}）: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("替换技能隐藏清单失败（{}）: {e}", path.display()))?;
+    crate::hot_config_cache::store_cached_string(path, &text);
     Ok(())
 }
 

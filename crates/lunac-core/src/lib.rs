@@ -18,12 +18,14 @@ use serde_json::json;
 
 pub mod agent;
 pub mod appearance;
+pub mod audio_thread;
 pub mod auto_start;
 // 能力市场 / 铸造厂（CMD-092，Stage 4A）：`abi: 3` 清单 + 原子安装 + 多镜像竞速 +
 // 认知图自动挂载。`pub` 是为了让宿主侧测试 / 诊断直接调用安装器。
 pub mod capability_pack;
 pub mod change_review;
 pub mod chat_history;
+pub mod chat_store;
 // Batch 2：删会话时对 `turn-journal` 行的级联清理（单开模块，避免 chat_history 过 1500 行）。
 pub mod chat_cascade;
 pub mod chat_settings;
@@ -39,6 +41,7 @@ pub mod download_hub;
 pub mod crash;
 mod cron;
 pub mod hotkey;
+pub mod hot_config_cache;
 mod image_pattern;
 mod library;
 // 情景检查点（daemon 的 `/api/mind/checkpoints` 读侧）：只暴露这两个入口，
@@ -80,7 +83,7 @@ pub mod model_probe;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源 + 一次性无损迁移。
 mod migration;
 mod mouse_hook;
-mod music;
+pub mod music;
 mod music_online;
 mod music_spotify;
 mod native_proxy;

@@ -77,9 +77,34 @@ fn open(root: &Path) -> Result<Connection, String> {
 /// 每个根只 leak 一个 `Mutex<Connection>`（进程内根数量是个位数，量级可忽略）。
 type ConnectionPool = Mutex<std::collections::HashMap<PathBuf, &'static Mutex<Connection>>>;
 
-fn pooled_connection(root: &Path) -> Result<std::sync::MutexGuard<'static, Connection>, String> {
+fn connection_pool() -> &'static ConnectionPool {
     static POOL: OnceLock<ConnectionPool> = OnceLock::new();
-    let pool = POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Batch P1：空闲时释放 SQLite 页缓存（`PRAGMA shrink_memory`）。
+///
+/// 对进程内已打开的每条常驻连接都执行一次；没有打开的连接时是空操作。
+pub fn shrink_memory() -> usize {
+    let slots: Vec<&'static Mutex<Connection>> = match connection_pool().lock() {
+        Ok(guard) => guard.values().copied().collect(),
+        Err(poisoned) => poisoned.into_inner().values().copied().collect(),
+    };
+    let mut shrunk = 0usize;
+    for slot in slots {
+        let conn = match slot.lock() {
+            Ok(conn) => conn,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if conn.execute_batch("PRAGMA shrink_memory;").is_ok() {
+            shrunk += 1;
+        }
+    }
+    shrunk
+}
+
+fn pooled_connection(root: &Path) -> Result<std::sync::MutexGuard<'static, Connection>, String> {
+    let pool = connection_pool();
     let slot = {
         let mut guard = pool.lock().map_err(|_| "历史连接池被中毒".to_string())?;
         match guard.get(root) {
@@ -114,7 +139,8 @@ fn open_once(root: &Path) -> Result<Connection, String> {
         "PRAGMA auto_vacuum=INCREMENTAL;
          PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
-         PRAGMA busy_timeout=5000;",
+         PRAGMA busy_timeout=5000;
+         PRAGMA cache_size=-2000;",
     );
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
     conn.execute_batch(

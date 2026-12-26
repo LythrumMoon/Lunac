@@ -2759,6 +2759,13 @@
 }
 
 /* 窗口隐藏/最小化时暂停全部动画：合成器不必再为旋转黑胶与均衡器出帧。 */
-.lunac-music[data-hidden="true"] * {
+.lunac-music[data-hidden="true"] *,
+.lunac-music[data-window-hidden="true"] * {
   animation-play-state: paused !important;
+}
+
+.lunac-music[data-window-hidden="true"],
+.lunac-music[data-window-hidden="true"] * {
+  animation-play-state: paused !important;
+  transition: none !important;
 }

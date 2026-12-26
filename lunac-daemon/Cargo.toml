@@ -19,6 +19,9 @@ url = "2"
 sha1 = "0.10"
 base64 = "0.22"
 getrandom = "0.2"
+# Batch P1：全局分配器换成 mimalloc（本地 MinGW 静态编译）。空闲时按
+# `MIMALLOC_PURGE_DELAY=100` 激进归还物理页，配合空闲 WorkingSet trim。
+mimalloc = { version = "0.1", default-features = false }
 
 # Wave 0 / A-R1-1（2026-12-13）：与 `core-agent/Cargo.toml` 保持一致的 Release 瘦身档位。
 [profile.release]
