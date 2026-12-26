@@ -178,6 +178,8 @@ pub mod subagent;
 // M9：Git Worktree 多写者物理隔离 + 冲突感知三方合并 + 孤儿回收。
 pub mod worktree;
 pub mod system_catalog;
+// F3：`GET /api/workspace/diff` 的真实文件差异（git HEAD / 检查点基线 → 逐行 Myers）。
+pub mod workspace_diff;
 // 通用后台任务队列（docs/todo.md §待办 3-28.16 ①，2026-11-16）：重建 v1 丢失的
 // `task_queue.rs` —— worker 只读档单发 agent，契约与 core-agent 的 TaskEnqueue 一致。
 mod task_queue;

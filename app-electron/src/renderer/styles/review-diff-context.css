@@ -1,0 +1,238 @@
+/* Slice F3：Review 差异审阅 + 上下文 tab 的增量样式。
+   从 `chat-wave-a1.css` 巨石里抽出来的独立子模块，原文件只留一行接入。 */
+
+/* F3：会话树 Level-3 文件行 + 「在 Review 中定位第一处改动」并排。 */
+.lunac-session-tree__file-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lunac-session-tree__file-row .lunac-session-tree__file {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-session-tree__file-jump {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.lunac-session-tree__file-jump:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+  opacity: 1;
+}
+
+/* F3：文件行 + 「在 Review 中定位第一处改动」按钮并排，行本身仍占满剩余宽度。 */
+.lunac-chat-files__item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.lunac-chat-files__jump {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.lunac-chat-files__jump:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+  opacity: 1;
+}
+
+/* F3：差异行自己的滚动容器（hunk 跳转只滚它自己，不带动外层列表）。 */
+.lunac-review-tab__lines {
+  max-height: 420px;
+  overflow: auto;
+}
+
+/* F3：IDE 风格差异工具条（+A -D / hunk 跳转 / 精准行打开）。 */
+.lunac-review-tab__diffbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface);
+  font-family: inherit;
+}
+
+.lunac-review-tab__diffstat {
+  display: inline-flex;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-review-tab__hunknav {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.lunac-review-tab__hunkbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-review-tab__hunkbtn:hover:not(:disabled) {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-review-tab__hunkbtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.lunac-review-tab__hunkcount {
+  min-width: 34px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.lunac-review-tab__precise {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.45);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-review-tab__precise:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.8);
+  background: rgba(var(--lunac-accent-rgb), 0.2);
+}
+
+/* F3：文件状态字母（A / M / D）。 */
+.lunac-review-tab__badge {
+  flex: none;
+  width: 14px;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.lunac-review-tab__badge[data-status="A"] {
+  color: var(--lunac-success);
+}
+
+.lunac-review-tab__badge[data-status="D"] {
+  color: var(--lunac-danger);
+}
+
+/* F3：旧 / 新双行号列（IDE 同口径：缺侧留空，等宽对齐）。 */
+.lunac-review-tab__num {
+  flex: none;
+  width: 30px;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  opacity: 0.7;
+  user-select: none;
+}
+
+/* F3：精准行跳转命中行的整行高亮（左侧强调条 + 轻底色）。 */
+.lunac-review-tab__line[data-focus="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  box-shadow: inset 2px 0 0 rgba(var(--lunac-accent-rgb), 0.85);
+}
+
+.lunac-review-tab__line--add[data-focus="true"] {
+  background: rgba(var(--lunac-success-rgb), 0.24);
+  box-shadow: inset 2px 0 0 var(--lunac-success);
+}
+
+.lunac-review-tab__line--del[data-focus="true"] {
+  background: rgba(var(--lunac-danger-rgb), 0.24);
+  box-shadow: inset 2px 0 0 var(--lunac-danger);
+}
+
+/* F3：占比卡片改成响应式网格 —— 旧 flex 横排会把小占比的卡（如 0.1%）挤出
+   右边缘。`min-width: 0` + `overflow-x: hidden` 是硬要求。
+   面板在本文件之前加载，同特异性靠**导入顺序**取胜。 */
+.lunac-context-tab__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 6px;
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+/* 网格下不再用 flex-grow 拉伸；宽度由网格列宽决定。 */
+.lunac-context-tab__card {
+  flex: none;
+}
+
+/* F3：次要明细折叠块（趋势 / 会话大户 / 构成 / 指标），默认收起。 */
+.lunac-context-tab__more {
+  min-width: 0;
+  margin: 8px 12px 0;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+  overflow: hidden;
+}
+
+.lunac-context-tab__more > summary {
+  padding: 6px 10px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.lunac-context-tab__more > summary:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-context-tab__more[open] > summary {
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}

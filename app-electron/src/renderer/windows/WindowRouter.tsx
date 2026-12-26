@@ -1202,9 +1202,33 @@ function ChatHost() {
    * `Review` 标签页。
    */
   const [reviewTabRequest, setReviewTabRequest] = useState<{ nonce: number }>({ nonce: 0 });
-  const openReviewTabInPreview = useCallback(() => {
+  /**
+   * `resolveRelativePath` 定义在本段之后，而这里要在回调里用到它；用一个
+   * ref 转发最新实现，回调本身保持稳定（不因为依赖变化而重建）。
+   */
+  const resolveRelativePathRef = useRef<(path: string) => string>((value) => value);
+  /**
+   * F3：`path` 可选。不带路径 = 只聚焦 `Review` 标签页（原行为）；带路径 =
+   * 同时要求 Review 面板展开该文件并定位到它的 `firstChangedLine`。
+   */
+  const [reviewFocusRequest, setReviewFocusRequest] = useState<{
+    path: string;
+    line?: number;
+    nonce: number;
+  } | null>(null);
+  const reviewFocusNonce = useRef(0);
+  const openReviewTabInPreview = useCallback((path?: string) => {
     setPreviewOpen(true);
     setReviewTabRequest((current) => ({ nonce: current.nonce + 1 }));
+    const target = (path ?? "").trim();
+    if (!target) {
+      return;
+    }
+    reviewFocusNonce.current += 1;
+    setReviewFocusRequest({
+      path: resolveRelativePathRef.current(target) || target,
+      nonce: reviewFocusNonce.current,
+    });
   }, []);
   /**
    * 修复 2.1-C：相对路径读取兜底。工具/历史里常记 `hello-lunac.md` 这样的
@@ -1233,6 +1257,9 @@ function ChatHost() {
     },
     [activeSessionMeta?.workspace, workspacePath],
   );
+  // 「聚焦 Review + 定位第一处改动」的回调定义在 `resolveRelativePath` 之前，
+  // 这里把最新实现接上，相对路径才会被规范成绝对路径。
+  resolveRelativePathRef.current = resolveRelativePath;
 
   const openAttachmentInPreview = useCallback(
     (path: string) => {
@@ -2888,23 +2915,36 @@ function ChatHost() {
    * B6：`/compact [关注点]` 与上下文 tab 的「触发上下文压缩」共用入口。
    * 会话还没绑定 slot 时给出可操作提示，绝不静默失败。
    *
-   * 回执在 `await` 之后才写：先写「已发送」再撞上 409 会让对话流同时出现
-   * 「已发送」和「失败」两条自相矛盾的行。失败时先把原因写进对话流，再抛给
-   * 调用方——上下文 tab 借此把自己的状态区也标成失败。
+   * F3：区分「聊天里敲 /compact」与「上下文面板点压缩」两种入口：
+   *   · `silent`（面板入口传 true）：**一律不写对话流**，状态原样返回给面板
+   *     就地显示。会话空闲 / agent 未启动时后端回 `status: "idle"`，这不是错误，
+   *     绝不能在对话流里插一条带 Copy/Rewind/Fork 的假助手气泡。
+   *   · 聊天 `/compact` 入口：沿用原行为，成功与失败都留一行回执。
    */
   const handleCompactContext = useCallback(
-    async (targetSessionId?: string, focus?: string): Promise<void> => {
+    async (
+      targetSessionId?: string,
+      focus?: string,
+      silent = false,
+    ): Promise<{ status: "dispatched" | "idle" | "failed"; message: string }> => {
       const sessionId = targetSessionId || activeSessionId;
       const push = (note: string) =>
         setSessionTurns(sessionId, (current) => [...current, localNoteTurn(note)]);
+      const report = (
+        status: "dispatched" | "idle" | "failed",
+        message: string,
+      ): { status: "dispatched" | "idle" | "failed"; message: string } => {
+        if (!silent) {
+          push(message);
+        }
+        return { status, message };
+      };
       const slot = slotForSession(sessionId);
       if (!slot) {
-        push("当前会话尚未启动后端进程，发送一条消息后可压缩。");
-        return;
+        return report("idle", "当前会话尚未启动后端进程，发送一条消息后可压缩。");
       }
       if (!client) {
-        push("尚未连接后端进程，无法压缩上下文。");
-        return;
+        return report("failed", "尚未连接后端进程，无法压缩上下文。");
       }
       const trimmed = focus?.trim();
       try {
@@ -2912,14 +2952,22 @@ function ChatHost() {
         if (result?.error) {
           throw new Error(result.error);
         }
+        // 空闲 / 未启动：结构化状态，不是失败。
+        if (result?.idle === true || result?.status === "idle") {
+          return report(
+            "idle",
+            result.message || "当前会话没有运行中的 agent，发送一条消息后可压缩上下文。",
+          );
+        }
+        return report(
+          "dispatched",
+          trimmed ? `已发送上下文压缩请求（关注点：${trimmed}）。` : "已发送上下文压缩请求。",
+        );
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error ?? "");
-        push(reason ? `上下文压缩失败：${reason}` : "上下文压缩失败，请重试。");
-        throw error instanceof Error ? error : new Error(reason || "上下文压缩失败");
+        report("failed", reason ? `上下文压缩失败：${reason}` : "上下文压缩失败，请重试。");
+        return { status: "failed", message: reason || "上下文压缩失败" };
       }
-      push(
-        trimmed ? `已发送上下文压缩请求（关注点：${trimmed}）。` : "已发送上下文压缩请求。",
-      );
     },
     [activeSessionId, client, setSessionTurns, slotForSession],
   );
@@ -3664,6 +3712,7 @@ function ChatHost() {
             context={contextTabInfo}
             contextTabRequest={contextTabRequest}
             reviewTabRequest={reviewTabRequest}
+            reviewFocusRequest={reviewFocusRequest}
             reviewGroups={reviewTurnGroups}
             reviewFiles={reviewSessionFiles}
             reviewReadFile={readReviewFile}
@@ -3671,7 +3720,8 @@ function ChatHost() {
             sessionId={activeSessionId}
             onOpenFile={(path) => openCardInPreview(path)}
             onResolveWorktreeConflicts={(item) => send(worktreeConflictPrompt(item))}
-            onCompactContext={() => handleCompactContext(activeSessionId)}
+            /* F3：面板入口 `silent` —— 状态只在上下文 tab 就地显示，不写对话流。 */
+            onCompactContext={() => handleCompactContext(activeSessionId, undefined, true)}
           />
         }
         settingsView={

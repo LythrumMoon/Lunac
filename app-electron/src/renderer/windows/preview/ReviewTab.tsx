@@ -1,15 +1,19 @@
 /**
- * 修复 2.1-B：预览工作区 `Review` 标签页。
+ * 修复 2.1-B + Slice F3：预览工作区 `Review` 标签页。
  *
  * 顶部是当前轮次筛选胶囊（`For Turn · <轮次摘要> ×`），下方列出该轮（或当前
- * 会话）的全部修改文件；每个文件可展开/折叠，展开后内联渲染 Unified Diff
- * （红删绿增 + 上下文折叠行 `+N more lines`）。
+ * 会话）的全部修改文件；每个文件可展开/折叠，展开后内联渲染 IDE 风格 Unified
+ * Diff（红删绿增 + 旧/新双行号 + 折叠未改动上下文 + `↑/↓` hunk 跳转）。
  *
- * 后端没有给 diff 时（`change_review` 只带计数、没有逐行内容），这里按文件
- * 路径拉一次真实内容做朴素行对比，保证展开永远有东西可看，而不是一个空框。
+ * F3 的关键修正：`change_review` 只带计数、没有逐行内容时，**不再**把「读到的
+ * 当前文件」当成 `original = ""` 去做整份文件全绿对比；改为向后端
+ * `GET /api/workspace/diff` 要真实基线（git HEAD / 检查点快照）与实际内容的差异。
+ * 拿不到真实差异就明确说「没有可显示的差异」，绝不伪造。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { daemonGetJson } from "../../api/daemonBridge";
 
 export interface ReviewFileEntry {
   /** Absolute or workspace-relative path of the changed file. */
@@ -24,6 +28,8 @@ export interface ReviewFileEntry {
   original?: string;
   /** Current content, when the backend can hand it over. */
   modified?: string;
+  /** F3: 1-based line of the first change in `modified` (精准行跳转目标). */
+  firstChangedLine?: number;
 }
 
 export interface ReviewHunk {
@@ -53,12 +59,24 @@ export interface ReviewTabProps {
   groups: readonly ReviewTurnGroup[];
   /** Files of the whole session (used when no turn filter is active). */
   sessionFiles?: readonly ReviewFileEntry[];
-  /** Reads one file's current text; falls back to `—` when unavailable. */
+  /**
+   * Reads one file's current text. Kept for API compatibility only: F3 never
+   * diffs a file against `""` any more (that produced an all-green "diff").
+   */
   readFile?: (path: string) => Promise<string | null>;
-  /** Opens a file in its own preview tab. */
-  onOpenFile?: (path: string) => void;
+  /** Opens a file in its own preview tab, optionally at a 1-based line. */
+  onOpenFile?: (path: string, line?: number) => void;
   /** Nonce that resets the turn filter (the `Review` card button bumps it). */
   requestNonce?: number;
+  /** Workspace root, forwarded to `/api/workspace/diff`. */
+  workspaceRoot?: string;
+  /** Session id, forwarded to `/api/workspace/diff` (checkpoint baseline). */
+  sessionId?: string;
+  /**
+   * F3：聊天卡片 / 会话树点某个文件时，Review 面板展开并高亮到这个文件的
+   * `firstChangedLine`（或显式给出的行）。
+   */
+  focusRequest?: { path: string; line?: number; nonce?: number } | null;
 }
 
 /** Renders the diff numstat as the familiar `+A -D` pair. */
@@ -242,6 +260,75 @@ export function foldLabel(count: number): string {
   return `+${count} more lines`;
 }
 
+/**
+ * F3：每处改动的起始行在 `rows` 里的下标（`↑ / ↓` 与「精准行」定位都用它）。
+ * 连续的 add / del 视为同一处改动。
+ */
+export function hunkStarts(rows: readonly DiffRow[]): number[] {
+  const starts: number[] = [];
+  let insideChange = false;
+  rows.forEach((row, index) => {
+    if (row.kind === "add" || row.kind === "del") {
+      if (!insideChange) {
+        starts.push(index);
+      }
+      insideChange = true;
+      return;
+    }
+    insideChange = false;
+  });
+  return starts;
+}
+
+/** `modified` 侧的第一条改动行（1-based）；没有改动返回 0。 */
+export function firstChangedLineOf(rows: readonly DiffRow[]): number {
+  let nextNew = 1;
+  for (const row of rows) {
+    if (row.kind === "ctx" || row.kind === "fold") {
+      if (row.kind === "ctx" && row.newLine !== undefined) {
+        nextNew = row.newLine + 1;
+      }
+      continue;
+    }
+    if (row.kind === "add") {
+      return row.newLine ?? nextNew;
+    }
+    // 删除行本身不在 `modified` 里：改动发生在它插入的位置。
+    return nextNew;
+  }
+  return 0;
+}
+
+/** `{ header, lines }[]` → 扁平的逐行列表。 */
+function flattenHunks(hunks: readonly ReviewHunk[]): ReviewDiffLine[] {
+  return hunks.flatMap((hunk) => hunk.lines ?? []);
+}
+
+/** `/api/workspace/diff` 响应里本组件关心的最小形状。 */
+interface WorkspaceDiffPayload {
+  ok?: boolean;
+  error?: string;
+  status?: string;
+  original?: string;
+  modified?: string;
+  additions?: number;
+  deletions?: number;
+  firstChangedLine?: number;
+  hunks?: Array<{ header?: string; lines?: ReviewDiffLine[] }>;
+}
+
+interface FileDiffState {
+  status: "idle" | "loading" | "ready";
+  rows: DiffRow[];
+  message?: string;
+  /** F3：后端算出的第一条改动行；没有真实差异时为 0。 */
+  firstChangedLine?: number;
+  additions?: number;
+  deletions?: number;
+  /** F3：差异基线来源（`baseline` / `none` / `local`）。 */
+  source?: string;
+}
+
 function baseName(path: string): string {
   const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : path;
@@ -252,18 +339,23 @@ function parentLabel(path: string): string {
   return parts.length > 1 ? parts.slice(0, -1).join("/") : "";
 }
 
-interface FileDiffState {
-  status: "idle" | "loading" | "ready";
-  rows: DiffRow[];
-  message?: string;
+/** Status letter shown next to the file name (`A` 新增 / `M` 修改 / `D` 删除). */
+function statusLetter(entry: ReviewFileEntry): string {
+  const value = (entry.status ?? "").toUpperCase();
+  if (value === "A" || value === "M" || value === "D") {
+    return value;
+  }
+  return "";
 }
 
 export function ReviewTab({
   groups,
   sessionFiles,
-  readFile,
   onOpenFile,
   requestNonce = 0,
+  workspaceRoot,
+  sessionId,
+  focusRequest,
 }: ReviewTabProps) {
   const turns = useMemo(
     () => groups.filter((group) => group.files.length > 0),
@@ -272,6 +364,14 @@ export function ReviewTab({
   const [turnFilter, setTurnFilter] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [diffs, setDiffs] = useState<Record<string, FileDiffState>>({});
+  /** 每个文件当前定位到的改动序号（`↑ / ↓` 与精准行跳转共用）。 */
+  const [hunkCursor, setHunkCursor] = useState<Record<string, number>>({});
+  /** 高亮的目标行（1-based，`modified` 侧）。 */
+  const [focusLine, setFocusLine] = useState<Record<string, number>>({});
+  const rowRefs = useRef<Record<string, Record<number, HTMLElement | null>>>({});
+  /** 每个文件差异列表自己的滚动容器（**只滚它自己**，绝不 `scrollIntoView`）。 */
+  const linesRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const focusNonceRef = useRef(0);
 
   // The `Review` card button asks the tab to widen back to the whole session.
   useEffect(() => {
@@ -293,52 +393,93 @@ export function ReviewTab({
     async (entry: ReviewFileEntry) => {
       const key = entry.path;
       setDiffs((current) => ({ ...current, [key]: { status: "loading", rows: [] } }));
-      // Backend hunks win: no read needed.
+
+      // 1. 后端已经给了 hunk ⇒ 直接用（最精确）。
       if (entry.hunks && entry.hunks.length > 0) {
-        const lines = entry.hunks.flatMap((hunk) => hunk.lines);
+        const lines = flattenHunks(entry.hunks);
+        const rows = foldDiffContext(lines);
         setDiffs((current) => ({
           ...current,
-          [key]: { status: "ready", rows: foldDiffContext(lines) },
+          [key]: {
+            status: "ready",
+            rows,
+            firstChangedLine: entry.firstChangedLine ?? firstChangedLineOf(rows),
+            source: "hunks",
+          },
         }));
         return;
       }
-      if (typeof entry.original === "string" || typeof entry.modified === "string") {
-        const lines = diffLines(entry.original ?? "", entry.modified ?? "");
+
+      // 2. 后端给了 original + modified ⇒ 本地 LCS 算精确差异。
+      if (typeof entry.original === "string" && typeof entry.modified === "string") {
+        const rows = foldDiffContext(diffLines(entry.original, entry.modified));
         setDiffs((current) => ({
           ...current,
-          [key]: { status: "ready", rows: foldDiffContext(lines) },
+          [key]: {
+            status: "ready",
+            rows,
+            firstChangedLine: entry.firstChangedLine ?? firstChangedLineOf(rows),
+            source: "local",
+          },
         }));
         return;
       }
-      if (!readFile) {
-        setDiffs((current) => ({
-          ...current,
-          [key]: { status: "ready", rows: [], message: "后端未提供该文件的差异内容" },
-        }));
-        return;
-      }
-      let text: string | null = null;
+
+      // 3. F3：向后端要真实基线差异（git HEAD / 检查点快照 → 当前磁盘内容）。
+      //    绝不退化成「拿当前文件当全绿新增」。
       try {
-        text = await readFile(entry.path);
-      } catch {
-        text = null;
-      }
-      if (text === null) {
+        const params = new URLSearchParams({ path: entry.path });
+        if (workspaceRoot) {
+          params.set("workspace", workspaceRoot);
+        }
+        if (sessionId) {
+          params.set("sessionId", sessionId);
+        }
+        const payload = await daemonGetJson<WorkspaceDiffPayload>(
+          `/api/workspace/diff?${params.toString()}`,
+        );
+        if (!payload || payload.ok === false) {
+          setDiffs((current) => ({
+            ...current,
+            [key]: {
+              status: "ready",
+              rows: [],
+              message: payload?.error ?? "后端未提供该文件的真实差异",
+            },
+          }));
+          return;
+        }
+        const backendHunks = payload.hunks ?? [];
+        const lines = backendHunks.length > 0
+          ? backendHunks.flatMap((hunk) => hunk.lines ?? [])
+          : diffLines(payload.original ?? "", payload.modified ?? "");
+        const rows = foldDiffContext(lines);
         setDiffs((current) => ({
           ...current,
-          [key]: { status: "ready", rows: [], message: "无法读取该文件的差异内容" },
+          [key]: {
+            status: "ready",
+            rows,
+            firstChangedLine:
+              payload.firstChangedLine ?? entry.firstChangedLine ?? firstChangedLineOf(rows),
+            additions: payload.additions,
+            deletions: payload.deletions,
+            source: "baseline",
+            message: rows.length === 0 ? "该文件相对基线没有改动" : undefined,
+          },
         }));
-        return;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error ?? "");
+        setDiffs((current) => ({
+          ...current,
+          [key]: {
+            status: "ready",
+            rows: [],
+            message: reason ? `无法获取真实差异：${reason}` : "无法获取真实差异",
+          },
+        }));
       }
-      // Only the current revision is known: show it as an all-add diff, which
-      // still tells the user what changed instead of an empty panel.
-      const lines = diffLines("", text);
-      setDiffs((current) => ({
-        ...current,
-        [key]: { status: "ready", rows: foldDiffContext(lines) },
-      }));
     },
-    [readFile],
+    [workspaceRoot, sessionId],
   );
 
   const toggleFile = useCallback(
@@ -353,6 +494,86 @@ export function ReviewTab({
       });
     },
     [diffs, loadDiff],
+  );
+
+  /** 展开并定位到某个文件的第 `line` 行（精准行跳转）。 */
+  const focusFile = useCallback(
+    (path: string, line?: number) => {
+      const entry =
+        files.find((candidate) => candidate.path === path) ??
+        turns.flatMap((group) => group.files).find((candidate) => candidate.path === path);
+      if (!entry) {
+        return;
+      }
+      setExpanded((current) => ({ ...current, [entry.path]: true }));
+      if (!diffs[entry.path]) {
+        void loadDiff(entry);
+      }
+      if (line !== undefined && line > 0) {
+        setFocusLine((current) => ({ ...current, [entry.path]: line }));
+      }
+    },
+    [diffs, files, loadDiff, turns],
+  );
+
+  // 聊天卡片 / 会话树发来的「打开这个文件的这一行」请求。
+  useEffect(() => {
+    const nonce = focusRequest?.nonce ?? 0;
+    if (!focusRequest?.path || nonce <= focusNonceRef.current) {
+      return;
+    }
+    focusNonceRef.current = nonce;
+    focusFile(focusRequest.path, focusRequest.line);
+  }, [focusRequest?.nonce, focusRequest?.path, focusRequest?.line, focusFile]);
+
+  /**
+   * 把某个文件的第 `index` 行滚进视野（hunk 跳转 / 精准行共用）。
+   *
+   * 只用差异列表自己的 `scrollTop` 做矩形算术（与 `WorkspaceTree` / `ChatStream`
+   * 同口径）：`scrollIntoView` 会把祖先列表一起滚走，项目的视觉门禁明令禁用。
+   */
+  const scrollToRow = useCallback((path: string, index: number) => {
+    const container = linesRef.current[path];
+    const node = rowRefs.current[path]?.[index];
+    if (!container || !node) {
+      return;
+    }
+    const containerRect = container.getBoundingClientRect();
+    const nodeRect = node.getBoundingClientRect();
+    const offsetInScroller = nodeRect.top - containerRect.top + container.scrollTop;
+    const desired = Math.max(
+      0,
+      offsetInScroller - container.clientHeight / 2 + node.offsetHeight / 2,
+    );
+    if (typeof container.scrollTo === "function") {
+      container.scrollTo({ top: desired, behavior: "smooth" });
+    } else {
+      container.scrollTop = desired;
+    }
+  }, []);
+
+  const jumpHunk = useCallback(
+    (entry: ReviewFileEntry, delta: number) => {
+      const rows = diffs[entry.path]?.rows ?? [];
+      const starts = hunkStarts(rows);
+      if (starts.length === 0) {
+        return;
+      }
+      const current = hunkCursor[entry.path] ?? 0;
+      const next = (current + delta + starts.length) % starts.length;
+      setHunkCursor((state) => ({ ...state, [entry.path]: next }));
+      scrollToRow(entry.path, starts[next]);
+    },
+    [diffs, hunkCursor, scrollToRow],
+  );
+
+  /** `在编辑器打开精准行`：把文件连同第一条改动行交给宿主的文件打开通道。 */
+  const openAtChange = useCallback(
+    (entry: ReviewFileEntry, line?: number) => {
+      const target = line ?? focusLine[entry.path] ?? diffs[entry.path]?.firstChangedLine;
+      onOpenFile?.(entry.path, target && target > 0 ? target : undefined);
+    },
+    [diffs, focusLine, onOpenFile],
   );
 
   return (
@@ -391,6 +612,13 @@ export function ReviewTab({
             const open = Boolean(expanded[entry.path]);
             const diff = diffs[entry.path];
             const parent = parentLabel(entry.path);
+            const letter = statusLetter(entry);
+            const rows = diff?.rows ?? [];
+            const starts = hunkStarts(rows);
+            const cursor = hunkCursor[entry.path] ?? 0;
+            const target = focusLine[entry.path] ?? diff?.firstChangedLine ?? 0;
+            const additions = diff?.additions ?? entry.additions;
+            const deletions = diff?.deletions ?? entry.deletions;
             return (
               <li key={`${entry.status ?? "M"}:${entry.path}`} className="lunac-review-tab__item">
                 <div className="lunac-review-tab__row">
@@ -422,12 +650,21 @@ export function ReviewTab({
                       </span>
                     ) : null}
                   </button>
+                  {letter ? (
+                    <span
+                      className="lunac-review-tab__badge"
+                      data-status={letter}
+                      data-testid="review-status-badge"
+                    >
+                      {letter}
+                    </span>
+                  ) : null}
                   <span className="lunac-review-tab__stat">
-                    {(entry.additions ?? 0) > 0 ? (
-                      <span className="lunac-review-tab__add">{`+${entry.additions}`}</span>
+                    {(additions ?? 0) > 0 ? (
+                      <span className="lunac-review-tab__add">{`+${additions}`}</span>
                     ) : null}
-                    {(entry.deletions ?? 0) > 0 ? (
-                      <span className="lunac-review-tab__del">{`-${entry.deletions}`}</span>
+                    {(deletions ?? 0) > 0 ? (
+                      <span className="lunac-review-tab__del">{`-${deletions}`}</span>
                     ) : null}
                   </span>
                   <button
@@ -444,29 +681,135 @@ export function ReviewTab({
                   <div className="lunac-review-tab__diff" data-testid="review-diff">
                     {diff?.status === "loading" ? (
                       <div className="lunac-review-tab__notice">正在载入差异…</div>
-                    ) : diff?.rows && diff.rows.length > 0 ? (
-                      diff.rows.map((row) =>
-                        row.kind === "fold" ? (
-                          <div
-                            key={row.key}
-                            className="lunac-review-tab__fold"
-                            data-testid="review-fold"
-                          >
-                            {foldLabel(row.count)}
-                          </div>
-                        ) : (
-                          <div
-                            key={row.key}
-                            className={`lunac-review-tab__line lunac-review-tab__line--${row.kind}`}
-                            data-kind={row.kind}
-                          >
-                            <span className="lunac-review-tab__sign" aria-hidden="true">
-                              {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
+                    ) : rows.length > 0 ? (
+                      <>
+                        <div className="lunac-review-tab__diffbar" data-testid="review-diffbar">
+                          <span className="lunac-review-tab__diffstat">
+                            {(additions ?? 0) > 0 ? (
+                              <span className="lunac-review-tab__add">{`+${additions}`}</span>
+                            ) : null}
+                            {(deletions ?? 0) > 0 ? (
+                              <span className="lunac-review-tab__del">{`-${deletions}`}</span>
+                            ) : null}
+                          </span>
+                          <span className="lunac-review-tab__hunknav">
+                            <button
+                              type="button"
+                              className="lunac-review-tab__hunkbtn"
+                              data-testid="review-hunk-prev"
+                              aria-label="上一处改动"
+                              title="上一处改动"
+                              disabled={starts.length === 0}
+                              onClick={() => jumpHunk(entry, -1)}
+                            >
+                              <svg
+                                width="12"
+                                height="12"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M12 19V5M5 12l7-7 7 7" />
+                              </svg>
+                            </button>
+                            <span className="lunac-review-tab__hunkcount" data-testid="review-hunk-count">
+                              {`${starts.length === 0 ? 0 : cursor + 1}/${starts.length}`}
                             </span>
-                            <span className="lunac-review-tab__text">{row.text}</span>
-                          </div>
-                        ),
-                      )
+                            <button
+                              type="button"
+                              className="lunac-review-tab__hunkbtn"
+                              data-testid="review-hunk-next"
+                              aria-label="下一处改动"
+                              title="下一处改动"
+                              disabled={starts.length === 0}
+                              onClick={() => jumpHunk(entry, 1)}
+                            >
+                              <svg
+                                width="12"
+                                height="12"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M12 5v14M5 12l7 7 7-7" />
+                              </svg>
+                            </button>
+                          </span>
+                          <button
+                            type="button"
+                            className="lunac-review-tab__precise"
+                            data-testid="review-open-precise"
+                            aria-label={`在编辑器打开精准行 ${target}`}
+                            title={target > 0 ? `在编辑器打开第 ${target} 行` : "在编辑器打开"}
+                            onClick={() => openAtChange(entry, target)}
+                          >
+                            {target > 0 ? `在编辑器打开第 ${target} 行` : "在编辑器打开"}
+                          </button>
+                        </div>
+                        <div
+                          className="lunac-review-tab__lines"
+                          data-testid="review-lines"
+                          ref={(node) => {
+                            linesRef.current[entry.path] = node;
+                          }}
+                        >
+                          {rows.map((row, index) =>
+                            row.kind === "fold" ? (
+                              <div
+                                key={row.key}
+                                className="lunac-review-tab__fold"
+                                data-testid="review-fold"
+                                ref={(node) => {
+                                  rowRefs.current[entry.path] = {
+                                    ...(rowRefs.current[entry.path] ?? {}),
+                                    [index]: node,
+                                  };
+                                }}
+                              >
+                                {foldLabel(row.count)}
+                              </div>
+                            ) : (
+                              <div
+                                key={row.key}
+                                className={`lunac-review-tab__line lunac-review-tab__line--${row.kind}`}
+                                data-kind={row.kind}
+                                data-focus={
+                                  row.newLine !== undefined &&
+                                  target > 0 &&
+                                  row.newLine === target
+                                    ? "true"
+                                    : undefined
+                                }
+                                ref={(node) => {
+                                  rowRefs.current[entry.path] = {
+                                    ...(rowRefs.current[entry.path] ?? {}),
+                                    [index]: node,
+                                  };
+                                }}
+                              >
+                                <span className="lunac-review-tab__num" aria-hidden="true">
+                                  {row.oldLine ?? ""}
+                                </span>
+                                <span className="lunac-review-tab__num" aria-hidden="true">
+                                  {row.newLine ?? ""}
+                                </span>
+                                <span className="lunac-review-tab__sign" aria-hidden="true">
+                                  {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
+                                </span>
+                                <span className="lunac-review-tab__text">{row.text}</span>
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      </>
                     ) : (
                       <div className="lunac-review-tab__notice">
                         {diff?.message ?? "没有可显示的差异"}

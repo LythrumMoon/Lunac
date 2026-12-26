@@ -64,10 +64,21 @@ export interface ContextTabData {
   toolOutputTokens?: number;
 }
 
+/**
+ * F3：上下文压缩的结构化结果。
+ *
+ * `idle` = 该会话此刻没有运行中的 agent 子进程 —— 不是失败，只是无可压缩的
+ * 活会话；面板就地提示，绝不往对话流里插一条假的「压缩失败」助手气泡。
+ */
+export interface CompactContextResult {
+  status: "dispatched" | "idle" | "failed";
+  message: string;
+}
+
 export interface ContextTabProps {
   data?: ContextTabData;
   /** B5: 同步或异步都支持；异步完成后按钮才恢复可点。 */
-  onCompact?: () => void | Promise<void>;
+  onCompact?: () => CompactContextResult | void | Promise<CompactContextResult | void>;
   onTrimToolOutputs?: () => void;
   onExport?: () => void;
 }
@@ -380,8 +391,13 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
     setCompacting(true);
     setExportNote("正在发送上下文压缩请求…");
     try {
-      await onCompact();
-      setExportNote("已发送上下文压缩请求");
+      // F3：宿主现在会把结构化结果交回来（无需改对话流即可就地提示）。
+      const result = await onCompact();
+      if (result && typeof result === "object" && typeof result.message === "string") {
+        setExportNote(result.message || "已发送上下文压缩请求");
+      } else {
+        setExportNote("已发送上下文压缩请求");
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error ?? "");
       setExportNote(reason ? `压缩请求失败：${reason}` : "压缩请求失败");
@@ -745,6 +761,12 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
         )}
       </div>
 
+      {/* F3：次要明细全部收进一个默认收起的折叠块 —— 页面主体只剩
+          「顶部总览 / 占比网格 / 原始消息 JSON」三块，不再堆叠六段。 */}
+      <details className="lunac-context-tab__more" data-testid="context-more">
+        <summary>
+          更多明细 · 趋势 / 会话大户 / 构成 / 指标
+        </summary>
       {/* 3. 随时间新增柱状图 */}
       <div className="lunac-context-tab__chart" data-testid="context-chart">
         <div className="lunac-context-tab__section-head">
@@ -965,6 +987,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
             </div>
           ))}
         </div>
+      </details>
       </details>
 
       {view === "structured" ? (

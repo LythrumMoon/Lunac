@@ -175,7 +175,8 @@ export interface ChatWindowProps {
   onFork?: (turn: ChatTurn) => void;
   onRetryError?: () => void;
   /** 修复 2.1-A：更改文件卡片 `Review` 按钮 → 预览区 Review 标签页。 */
-  onOpenReview?: () => void;
+  /** F3：可选带 path —— 卡片文件行要求「进 Review 并定位该文件第一处改动」。 */
+  onOpenReview?: (path?: string) => void;
   /** Unfinished turn the daemon can re-attach (`resumableRun`). */
   resumableRun?: ResumableRunInfo | null;
   onResumeRun?: (run: ResumableRunInfo) => void;

@@ -112,6 +112,28 @@ describe("ContextTab", () => {
     });
   });
 
+  /**
+   * F3：会话空闲 / agent 未启动时后端回结构化 `idle`，面板就地显示这条状态，
+   * 不抛错（也就不会让宿主往对话流里插一条「上下文压缩失败」的假助手气泡）。
+   */
+  it("shows the idle compaction status inline instead of throwing", async () => {
+    const onCompact = vi.fn(async () => ({
+      status: "idle" as const,
+      message: "当前会话没有运行中的 agent，发送一条消息后可压缩上下文。",
+    }));
+    render(<ContextTab data={baseData} onCompact={onCompact} />);
+
+    fireEvent.click(screen.getByTestId("context-compact-button"));
+    await vi.waitFor(() => {
+      expect(
+        screen.getByText("当前会话没有运行中的 agent，发送一条消息后可压缩上下文。"),
+      ).toBeTruthy();
+    });
+    // 状态留在面板里（role=status 的就地提示），没有 error 抛出。
+    expect(screen.queryByText(/压缩请求失败/)).toBeNull();
+    expect(screen.getByTestId("context-compact-button").hasAttribute("disabled")).toBe(false);
+  });
+
   it("switches to the raw JSON view and back without losing the structured view", () => {
     render(
       <ContextTab

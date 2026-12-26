@@ -778,11 +778,27 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 Ok(line) => line,
                 Err(error) => return Response::error("400 Bad Request", error),
             };
+            // F3：会话的 agent 子进程没在跑（空闲 / 未启动）时不要当失败处理 ——
+            // 前端会把 4xx 当成「上下文压缩失败」，早期还会在对话流里插一条带
+            // Copy/Rewind/Fork 的假助手气泡。这里返回结构化状态（200 + idle），
+            // 由上下文面板就地显示，绝不污染对话流。
+            if !agent::running_slot(&slot) {
+                return Response::ok(json!({
+                    "ok": true,
+                    "slot": slot,
+                    "dispatched": false,
+                    "idle": true,
+                    "status": "idle",
+                    "message": "当前会话没有运行中的 agent，发送一条消息后可压缩上下文。",
+                }));
+            }
             match agent::send_slot(&slot, &line) {
                 Ok(()) => Response::ok(json!({
                     "ok": true,
                     "slot": slot,
                     "dispatched": true,
+                    "idle": false,
+                    "status": "dispatched",
                 })),
                 Err(error) => Response::error("409 Conflict", error),
             }
@@ -2381,9 +2397,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_route_conflicts_when_no_live_slot() {
+    fn compact_route_reports_idle_status_when_no_live_slot() {
         let root = temp_root("compact");
-        // 没有跑起来的 core-agent：与 `send` 同口径 409 Conflict + ok=false。
+        // F3：没有跑起来的 core-agent 时不再 409 —— 空闲是正常状态，返回
+        // 结构化 `status: "idle"`。前端只在上下文面板里就地显示，绝不往对话流
+        // 里插一条假的「上下文压缩失败」助手气泡。
         let response = dispatch(
             &root,
             "POST",
@@ -2391,10 +2409,13 @@ mod tests {
             "/api/agent/chat0/compact",
             r#"{"focus":"最近对话"}"#.as_bytes(),
         );
-        assert_eq!(response.status, "409 Conflict", "{}", response.body);
-        let value: Value = serde_json::from_str(&response.body).expect("conflict JSON");
-        assert_eq!(value["ok"], false);
-        assert!(value["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("idle JSON");
+        assert_eq!(value["ok"], true, "value={value}");
+        assert_eq!(value["status"], "idle");
+        assert_eq!(value["idle"], true);
+        assert_eq!(value["dispatched"], false);
+        assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
 
         // 坏 body 先在解析层挡住，不当作「已经发给 agent」。
         let response = dispatch(

@@ -212,12 +212,14 @@ fn snapshot_in(store: &Path, path: &str, turn: u32) -> Result<(), String> {
 }
 
 /// 一行差异：符号（` ` / `-` / `+`）、文本、旧 / 新侧行号（1-based，缺侧为 `None`）。
+///
+/// F3：`workspace_diff` 复用同一份 Myers 逐行差异，所以字段对本 crate 可见。
 #[derive(Debug, Clone)]
-struct DiffLine {
-    sign: char,
-    text: String,
-    old_line: Option<u32>,
-    new_line: Option<u32>,
+pub(crate) struct DiffLine {
+    pub(crate) sign: char,
+    pub(crate) text: String,
+    pub(crate) old_line: Option<u32>,
+    pub(crate) new_line: Option<u32>,
 }
 
 impl DiffLine {
@@ -419,7 +421,10 @@ fn diff_range(
 }
 
 /// 逐行差异：符号 / 文本 / 旧侧行号 / 新侧行号。
-fn diff_text(old: &str, new: &str) -> (Vec<DiffLine>, usize, usize, bool) {
+///
+/// F3：`workspace_diff` 复用这份 Myers 实现算真实文件差异（`additions` /
+/// `deletions` 精确到行，绝不整份文件全绿）。
+pub(crate) fn diff_text(old: &str, new: &str) -> (Vec<DiffLine>, usize, usize, bool) {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
 
@@ -894,6 +899,22 @@ pub fn diff(session: &str, path: &str) -> String {
         Some(store) => diff_in(&store, path),
         None => diff_in(&store_dir(), path),
     }
+}
+
+/// F3：该文件在**这次会话里最早**那份「改动前原文」（检查点基线）。
+///
+/// `GET /api/workspace/diff` 在 git HEAD 拿不到基线时用它当第二基线；两边都没有
+/// 才判定为新增文件。快照缺失 / 二进制 / 读取失败都返回 `None`。
+pub fn earliest_original(session: &str, path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let stores = stores_for(session).ok()?;
+    let store = earliest_store(&stores, path)?;
+    let snap = earliest(&store, path)?;
+    let bytes = fs::read(orig_path(&store, &snap.key)).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 pub fn accept(session: &str, path: &str) -> String {

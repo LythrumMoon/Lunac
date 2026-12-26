@@ -10,7 +10,7 @@ import type { SubagentWorktreeItem, WorktreeMetricsSnapshot } from "../../api/da
 import type { ChangeReviewFile, ChangeReviewLine } from "../../components/UniversalSearch";
 import type { CardTarget } from "../chat/ChatStream";
 import type { ComputerUseDataSource, ComputerUseSession } from "../preview/ComputerUsePanel";
-import type { ContextTabData } from "../preview/ContextTab";
+import type { CompactContextResult, ContextTabData } from "../preview/ContextTab";
 import type {
   PreviewAutoSurface,
   PreviewSideChatBinding,
@@ -70,6 +70,8 @@ interface PreviewHostProps {
   contextTabRequest?: { nonce?: number };
   /** 修复 2.1-B：`Review` 卡片按钮请求聚焦 `Review` 标签页。 */
   reviewTabRequest?: { nonce?: number };
+  /** F3：请求 Review 面板定位到某个文件的第一处改动（并聚焦该标签页）。 */
+  reviewFocusRequest?: { path: string; line?: number; nonce?: number } | null;
   /** 修复 2.1-B：`Review` 标签页的按轮次分组修改文件。 */
   reviewGroups?: readonly ReviewTurnGroup[];
   /** 修复 2.1-B：`Review` 标签页的整会话修改文件。 */
@@ -77,7 +79,7 @@ interface PreviewHostProps {
   /** 修复 2.1-B：读取文件当前内容（后端没给 diff 时兜底）。 */
   reviewReadFile?: (path: string) => Promise<string | null>;
   /** 修复 2.1-B：点击被审阅文件时在预览区打开。 */
-  onOpenReviewFile?: (path: string) => void;
+  onOpenReviewFile?: (path: string, line?: number) => void;
   /** Current conversation whose subagent worktrees are shown by the 并行 tab. */
   sessionId?: string;
   /** Host navigation that opens a conflict file in the preview workspace. */
@@ -85,7 +87,7 @@ interface PreviewHostProps {
   /** Send a structured worktree conflict bundle back to the main conversation. */
   onResolveWorktreeConflicts?: (item: SubagentWorktreeItem) => void;
   /** B5：上下文 tab 的「触发上下文压缩」。 */
-  onCompactContext?: () => void | Promise<void>;
+  onCompactContext?: () => CompactContextResult | void | Promise<CompactContextResult | void>;
   /** B5：上下文 tab 的「裁剪大工具输出」。 */
   onTrimToolOutputs?: () => void;
 }
@@ -110,6 +112,7 @@ export function PreviewHost({
   context,
   contextTabRequest,
   reviewTabRequest,
+  reviewFocusRequest = null,
   reviewGroups,
   reviewFiles,
   reviewReadFile,
@@ -361,6 +364,7 @@ export function PreviewHost({
         context={context}
         contextTabRequest={contextTabRequest}
         reviewTabRequest={reviewTabRequest}
+        reviewFocusRequest={reviewFocusRequest}
         reviewGroups={reviewGroups}
         reviewFiles={reviewFiles}
         reviewReadFile={reviewReadFile}

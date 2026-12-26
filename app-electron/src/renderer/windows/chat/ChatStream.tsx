@@ -317,7 +317,7 @@ export interface ChatStreamProps {
   onForkTurn?: (turn: number, turnData: ChatTurn) => void;
   onRetryError?: () => void;
   /** 修复 2.1-A：更改文件卡片与过程内多文件折叠卡片共用。 */
-  onOpenReview?: () => void;
+  onOpenReview?: (path?: string) => void;
   /** Text selected inside a turn, offered as a floating quote capsule. */
   onQuoteSelection?: (selection: ChatSelection) => void;
   /** Sends the same selection to the side chat inside the preview workspace. */
@@ -917,7 +917,11 @@ export interface TurnChangedFilesProps {
   files: readonly ChangedFile[];
   onOpenFile?: (path: string) => void;
   /** 修复 2.1-A：`Review` 按钮 → 打开/聚焦预览区 `Review` 标签页。 */
-  onOpenReview?: () => void;
+  /**
+   * F3：点击某个文件行 → 聚焦 Review 并**跳到该文件的 firstChangedLine**。
+   * 带 path 的文件行点击走这里；`Review` 按钮仍旧只聚焦标签页。
+   */
+  onOpenReview?: (path?: string) => void;
 }
 
 function changedFileKey(file: ChangedFile, index: number): string {
@@ -1065,7 +1069,7 @@ export function TurnChangedFiles({
             const name = attachmentFileName(file.path) || file.path;
             const parent = changedFileParent(file.path);
             return (
-              <li key={changedFileKey(file, index)}>
+              <li key={changedFileKey(file, index)} className="lunac-chat-files__item">
                 <button
                   type="button"
                   className="lunac-chat-files__row"
@@ -1091,6 +1095,32 @@ export function TurnChangedFiles({
                     ) : null}
                   </span>
                 </button>
+                {onOpenReview ? (
+                  /* F3：这一行直接进 Review 面板并定位到该文件的 firstChangedLine。 */
+                  <button
+                    type="button"
+                    className="lunac-chat-files__jump"
+                    data-testid="turn-changed-files-jump"
+                    aria-label={`在 Review 中定位 ${file.path} 的第一处改动`}
+                    title="在 Review 中定位第一处改动"
+                    onClick={() => onOpenReview(file.path)}
+                  >
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M4 6h16M4 12h10M4 18h7" />
+                      <path d="M17 15l3 3l-3 3" />
+                    </svg>
+                  </button>
+                ) : null}
               </li>
             );
           })}
@@ -1218,7 +1248,7 @@ interface TurnViewProps {
   onForkTurn?: (turn: number, turnData: ChatTurn) => void;
   onRetryError?: () => void;
   /** 修复 2.1-A：`Review` 按钮 → 预览区 `Review` 标签页。 */
-  onOpenReview?: () => void;
+  onOpenReview?: (path?: string) => void;
   /** Batch 2B：侧对话「引用到主对话」回调；不传则不渲染按钮。 */
   onQuoteToMain?: (turn: ChatTurn) => void;
 }

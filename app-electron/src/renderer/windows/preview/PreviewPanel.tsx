@@ -42,7 +42,11 @@ import {
   type PreviewTab,
   type PreviewTabKind,
 } from "./TabBar";
-import { ContextTab, type ContextTabData } from "./ContextTab";
+import {
+  ContextTab,
+  type CompactContextResult,
+  type ContextTabData,
+} from "./ContextTab";
 import { ReviewTab, type ReviewTurnGroup } from "./ReviewTab";
 import { WorktreePanel } from "./WorktreePanel";
 import type {
@@ -492,9 +496,11 @@ export interface PreviewPanelProps {
   /** 修复 2.1-B：读取文件当前内容（后端未给 diff 时兜底）。 */
   reviewReadFile?: (path: string) => Promise<string | null>;
   /** 修复 2.1-B：点击被审阅文件时在预览里打开。 */
-  onOpenReviewFile?: (path: string) => void;
+  onOpenReviewFile?: (path: string, line?: number) => void;
   /** 修复 2.1-B：`Review` 卡片按钮请求聚焦该标签页。 */
   reviewTabRequest?: { nonce?: number };
+  /** F3：聊天卡片 / 会话树请求「打开这个文件的这一行」并聚焦 Review。 */
+  reviewFocusRequest?: { path: string; line?: number; nonce?: number } | null;
   /**
    * 宿主请求把一个外部路径挂进 `额外` 分类并展开（设置 → 源码目录 →
    * 在工作区预览）。`nonce` 变化即触发，重复路径由 `mountExternalItem` 去重。
@@ -515,7 +521,7 @@ export interface PreviewPanelProps {
   onResolveWorktreeConflicts?: (item: SubagentWorktreeItem) => void;
   /** Host navigation for a conflict path; falls back to an in-panel file tab. */
   onOpenWorktreeDiff?: (path: string) => void;
-  onCompactContext?: () => void;
+  onCompactContext?: () => CompactContextResult | void | Promise<CompactContextResult | void>;
   onTrimToolOutputs?: () => void;
   onExportContext?: () => void;
   className?: string;
@@ -775,6 +781,7 @@ export function PreviewPanel({
   reviewReadFile,
   onOpenReviewFile,
   reviewTabRequest,
+  reviewFocusRequest = null,
   externalMountRequest = null,
   autoOpen = null,
   worktrees = [],
@@ -991,6 +998,32 @@ export function PreviewPanel({
 
   const terminalVisible = terminalOpen && terminalTabs.length > 0;
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
+
+  /**
+   * F3：`上下文` / `Review` 这类非文件标签是要**读**的版面（环形占用率、
+   * 分类网格、差异行）。浮动文件树开着会正好压在它们上面，所以切到这些
+   * 标签时自动收起抽屉 —— 只收起一次（`lastAutoHiddenRef` 记住已经收过哪
+   * 个标签），用户若再次手动展开，停留在这个标签期间不会再被抢走。
+   */
+  const autoHideTreeFor = useMemo<ReadonlySet<string>>(
+    () => new Set(["context", "review"]),
+    [],
+  );
+  const lastAutoHiddenRef = useRef<string>("");
+  const activeTabKind = activeTab.kind;
+  const activeTabId = activeTab.id;
+  useEffect(() => {
+    if (!autoHideTreeFor.has(activeTabKind)) {
+      // 离开这个标签就清掉记忆，下次再进来仍会重新收一次。
+      lastAutoHiddenRef.current = "";
+      return;
+    }
+    if (lastAutoHiddenRef.current === activeTabId) {
+      return;
+    }
+    lastAutoHiddenRef.current = activeTabId;
+    setSidebarVisible(false);
+  }, [activeTabKind, activeTabId, autoHideTreeFor]);
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
   /** 标签页上这条侧对话标签对应的会话 id（`target` 里存的就是它）。 */
   const sideChatTabSessionId = sideChatOpen ? activeTab.target ?? "" : "";
@@ -2170,6 +2203,9 @@ export function PreviewPanel({
                   readFile={reviewReadFile}
                   onOpenFile={onOpenReviewFile}
                   requestNonce={reviewTabRequest?.nonce ?? 0}
+                  workspaceRoot={workspaceRoot}
+                  sessionId={context?.sessionId}
+                  focusRequest={reviewFocusRequest}
                 />
               ) : worktreeActive ? (
                 <WorktreePanel

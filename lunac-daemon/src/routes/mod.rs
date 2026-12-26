@@ -19,6 +19,7 @@ pub mod settings;
 pub mod terminal;
 pub mod tools_misc;
 pub mod tuning;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -222,6 +223,10 @@ fn dispatch_scoped(
     }
     if let Some(rest) = path.strip_prefix("/api/market/") {
         return market::dispatch(root, method, rest, target, body);
+    }
+    // F3：工作区真实文件差异（git HEAD / 检查点基线 → 逐行 Myers hunk）。
+    if let Some(rest) = path.strip_prefix("/api/workspace/") {
+        return workspace::dispatch(root, method, rest, target, body);
     }
     if path == "/api/downloads" || path.starts_with("/api/downloads/") {
         return downloads::dispatch(root, method, path, body);

@@ -194,6 +194,56 @@ export interface SubagentWorktreesResponse {
   metrics?: WorktreeMetricsSnapshot;
 }
 
+/** F3：`/api/workspace/diff` 的一行差异（缺侧行号表示该侧没有这一行）。 */
+export interface WorkspaceDiffLine {
+  kind: "add" | "del" | "ctx";
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+/**
+ * F3：`POST /api/agent/{slot}/compact` 的结构化回执。
+ *
+ * `status: "idle"`（`idle: true`）表示该会话此刻没有运行中的 agent 子进程 ——
+ * 这不是错误：上下文面板就地显示提示，绝不往对话流里插假助手气泡。
+ */
+export interface AgentCompactResponse {
+  ok?: boolean;
+  slot?: string;
+  dispatched?: boolean;
+  idle?: boolean;
+  status?: "idle" | "dispatched" | string;
+  message?: string;
+  error?: string;
+}
+
+export interface WorkspaceDiffHunk {
+  header?: string;
+  lines: WorkspaceDiffLine[];
+}
+
+/** F3：`/api/workspace/diff` 的真实文件差异（基线 → 当前磁盘内容）。 */
+export interface WorkspaceDiffResponse {
+  ok?: boolean;
+  error?: string;
+  path?: string;
+  workspace?: string;
+  relativePath?: string | null;
+  /** `A` 新增 / `M` 修改 / `D` 删除。 */
+  status?: string;
+  /** `baseline`（git HEAD 或检查点快照）或 `none`（确实是新文件）。 */
+  source?: string;
+  original?: string;
+  modified?: string;
+  additions?: number;
+  deletions?: number;
+  /** 1-based：`modified` 侧第一条改动行的行号（0 = 没有改动）。 */
+  firstChangedLine?: number;
+  truncated?: boolean;
+  hunks?: WorkspaceDiffHunk[];
+}
+
 /** M10 三档路由槽位；空字符串 / 缺省 = 跟随当前模型。 */
 export type RoutingTierId = "fast" | "balanced" | "deep";
 
@@ -391,9 +441,9 @@ export class DaemonClient {
   compactAgent(
     slot: string,
     focus?: string,
-  ): Promise<{ ok?: boolean; dispatched?: boolean; error?: string }> {
+  ): Promise<AgentCompactResponse> {
     const trimmed = focus?.trim();
-    return this.request<{ ok?: boolean; dispatched?: boolean; error?: string }>(
+    return this.request<AgentCompactResponse>(
       `/api/agent/${encodeURIComponent(slot)}/compact`,
       { method: "POST", body: trimmed ? { focus: trimmed } : {} },
     );
@@ -566,6 +616,28 @@ export class DaemonClient {
 
   coreWorkspace(signal?: AbortSignal): Promise<{ ok?: boolean; path?: string; locked?: boolean }> {
     return this.getJson("/api/core/workspace", signal);
+  }
+
+  /**
+   * F3：工作区真实文件差异（git HEAD / 检查点基线 → 逐行 hunk）。
+   *
+   * Review 面板在 `change_review` 只给计数时走这条路，拿到的永远是真实
+   * `original` / `modified`，不会把「没有基线」退化成「整份文件全绿」。
+   */
+  workspaceDiff(
+    path: string,
+    workspace?: string,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceDiffResponse> {
+    const params = new URLSearchParams({ path });
+    if (workspace) {
+      params.set("workspace", workspace);
+    }
+    if (sessionId) {
+      params.set("sessionId", sessionId);
+    }
+    return this.getJson(`/api/workspace/diff?${params.toString()}`, signal);
   }
 
   chatHistoryList(signal?: AbortSignal): Promise<{ ok?: boolean; sessions?: Array<Record<string, unknown>> }> {

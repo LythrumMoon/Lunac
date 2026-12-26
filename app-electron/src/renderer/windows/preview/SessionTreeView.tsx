@@ -34,6 +34,11 @@ export interface SessionTreeViewProps {
   onSelectTurn?: (sessionId: string, turnId: string) => void;
   /** Level-3 click: open the file (or its diff) in the preview pane. */
   onOpenFile?: (path: string, sessionId: string, turnId: string) => void;
+  /**
+   * F3：Level-3 的「在 Review 中定位」—— 打开该文件的 Review 视图并直接跳到
+   * 后端算出的 `firstChangedLine`。不传则不渲染这个按钮。
+   */
+  onReviewFile?: (path: string, sessionId: string, turnId: string) => void;
   /** Level-1 click: switch the chat to that session. */
   onSelectSession?: (sessionId: string) => void;
   className?: string;
@@ -93,6 +98,7 @@ export function SessionTreeView({
   activeSessionId,
   onSelectTurn,
   onOpenFile,
+  onReviewFile,
   onSelectSession,
   className,
 }: SessionTreeViewProps) {
@@ -267,25 +273,57 @@ export function SessionTreeView({
                                 turn.files.map((file) => {
                                   const diff = diffLabel(file);
                                   return (
-                                    <button
+                                    <div
                                       key={`${key}::${file.path}`}
-                                      type="button"
-                                      className="lunac-session-tree__file"
-                                      data-level="3"
-                                      title={file.path}
-                                      onClick={() =>
-                                        onOpenFile?.(file.path, node.id, turn.id)
-                                      }
+                                      className="lunac-session-tree__file-row"
                                     >
-                                      <FileIcon />
-                                      <span className="lunac-session-tree__file-name">
-                                        {file.path.replace(/\\/g, "/").split("/").pop() || file.path}
-                                      </span>
-                                      <StatusBadge status={file.status} />
-                                      {diff ? (
-                                        <span className="lunac-session-tree__diff">{diff}</span>
+                                      <button
+                                        type="button"
+                                        className="lunac-session-tree__file"
+                                        data-level="3"
+                                        title={file.path}
+                                        onClick={() =>
+                                          onOpenFile?.(file.path, node.id, turn.id)
+                                        }
+                                      >
+                                        <FileIcon />
+                                        <span className="lunac-session-tree__file-name">
+                                          {file.path.replace(/\\/g, "/").split("/").pop() ||
+                                            file.path}
+                                        </span>
+                                        <StatusBadge status={file.status} />
+                                        {diff ? (
+                                          <span className="lunac-session-tree__diff">{diff}</span>
+                                        ) : null}
+                                      </button>
+                                      {onReviewFile ? (
+                                        <button
+                                          type="button"
+                                          className="lunac-session-tree__file-jump"
+                                          data-testid="session-tree-review-jump"
+                                          aria-label={`在 Review 中定位 ${file.path} 的第一处改动`}
+                                          title="在 Review 中定位第一处改动"
+                                          onClick={() =>
+                                            onReviewFile(file.path, node.id, turn.id)
+                                          }
+                                        >
+                                          <svg
+                                            width="11"
+                                            height="11"
+                                            viewBox="0 0 24 24"
+                                            fill="none"
+                                            stroke="currentColor"
+                                            strokeWidth="1.8"
+                                            strokeLinecap="round"
+                                            strokeLinejoin="round"
+                                            aria-hidden="true"
+                                          >
+                                            <path d="M4 6h16M4 12h10M4 18h7" />
+                                            <path d="M17 15l3 3l-3 3" />
+                                          </svg>
+                                        </button>
                                       ) : null}
-                                    </button>
+                                    </div>
                                   );
                                 })
                               )}
