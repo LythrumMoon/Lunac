@@ -31,11 +31,13 @@ export interface ModelTestResult {
 export interface ModelsPaneProps {
   models?: ModelProfile[];
   activeModelId?: string;
+  visionModelId?: string;
   presets?: readonly ModelProviderPreset[];
   onAdd?: (model: ModelProfile) => void | Promise<void>;
   onUpdate?: (model: ModelProfile) => void | Promise<void>;
   onDelete?: (id: string) => void | Promise<void>;
   onSetActive?: (id: string) => void | Promise<void>;
+  onSetVisionModel?: (id: string) => void | Promise<void>;
   onTest?: (model: ModelProfile) => Promise<ModelTestResult>;
 }
 
@@ -323,11 +325,13 @@ function ModelModal({
 export function ModelsPane({
   models = EMPTY_MODELS,
   activeModelId,
+  visionModelId = "",
   presets = MODEL_PROVIDER_PRESETS,
   onAdd,
   onUpdate,
   onDelete,
   onSetActive,
+  onSetVisionModel,
   onTest,
 }: ModelsPaneProps) {
   const [list, setList] = useState<ModelProfile[]>(models);
@@ -423,24 +427,26 @@ export function ModelsPane({
    * 徽章如实反映**当前生效**的分配，而不是只显示显式写进 routing.json 的那几格。
    */
   const rolesFor = (modelId: string): string[] => {
-    if (!routing) {
-      return [];
-    }
     const roles: string[] = [];
-    const deep = routing.tiers.deep || active;
-    const balanced = routing.tiers.balanced || active;
-    const fast = routing.tiers.fast || active;
-    if (deep && deep === modelId) {
-      roles.push("规划");
+    if (routing) {
+      const deep = routing.tiers.deep || active;
+      const balanced = routing.tiers.balanced || active;
+      const fast = routing.tiers.fast || active;
+      if (deep && deep === modelId) {
+        roles.push("规划");
+      }
+      if (balanced && balanced === modelId) {
+        roles.push("力工");
+      }
+      if (fast && fast === modelId) {
+        roles.push("杂活");
+      }
+      if (routing.fallbackChain.includes(modelId)) {
+        roles.push("备胎");
+      }
     }
-    if (balanced && balanced === modelId) {
-      roles.push("力工");
-    }
-    if (fast && fast === modelId) {
-      roles.push("杂活");
-    }
-    if (routing.fallbackChain.includes(modelId)) {
-      roles.push("备胎");
+    if (visionModelId && visionModelId === modelId) {
+      roles.push("视觉");
     }
     return roles;
   };
@@ -532,6 +538,74 @@ export function ModelsPane({
       <p className="lunac-settings-note">
         保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。
       </p>
+
+      <div
+        className="lunac-settings-field"
+        data-testid="vision-model-slot"
+        style={{
+          marginTop: "12px",
+          padding: "12px 14px",
+          borderRadius: "10px",
+          border: "1px solid var(--lunac-border)",
+          background: "var(--lunac-surface-soft, rgba(255, 255, 255, 0.02))",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            flexWrap: "wrap",
+          }}
+        >
+          <label
+            htmlFor="lunac-vision-model-select"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "8px",
+              fontSize: "13px",
+              fontWeight: 500,
+              color: "var(--lunac-text)",
+            }}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2 12s3.5-7 10-7s10 7 10 7s-3.5 7-10 7s-10-7-10-7Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            <span>视觉辅助模型（看屏 / 桌宠圈选 / 桌面视觉兜底）</span>
+          </label>
+          <select
+            id="lunac-vision-model-select"
+            className="lunac-settings-select"
+            aria-label="视觉辅助模型"
+            value={visionModelId}
+            onChange={(event) => void onSetVisionModel?.(event.target.value)}
+            style={{ minWidth: "200px" }}
+          >
+            <option value="">跟随当前主模型（默认）</option>
+            {list.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.name || model.model} ({model.model})
+              </option>
+            ))}
+          </select>
+        </div>
+        <p className="lunac-settings-note" style={{ marginTop: "6px", marginBottom: 0 }}>
+          纯文本与网页 DOM 仍走主模型；仅在截屏分析、桌宠看屏或桌面视觉兜底时自动切换此模型。
+        </p>
+      </div>
 
         <RoutingPane models={list} onConfigChange={setRouting} />
       </div>

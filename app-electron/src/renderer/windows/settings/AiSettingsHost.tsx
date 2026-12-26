@@ -182,6 +182,48 @@ export function AiSettingsHost({
   const [proposalStatus, setProposalStatus] = useState("pending");
   const [selfEvolve, setSelfEvolve] = useState(false);
   const [autoPopup, setAutoPopup] = useState(true);
+  const [visionModelId, setVisionModelId] = useState("");
+
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    let cancelled = false;
+    void client
+      .getJson<{ models?: { visionModelId?: unknown } }>("/api/ai/models")
+      .then((response) => {
+        if (cancelled) {
+          return;
+        }
+        const id =
+          typeof response.models?.visionModelId === "string"
+            ? response.models.visionModelId.trim()
+            : "";
+        setVisionModelId(id);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  const saveVisionModel = useCallback(
+    async (nextId: string) => {
+      const cleaned = nextId.trim();
+      setVisionModelId(cleaned);
+      if (!client) {
+        return;
+      }
+      try {
+        await client.postJson("/api/ai/models", {
+          visionModelId: cleaned || null,
+        });
+      } catch {
+        // Keep UI responsive; next reload reconciles from daemon.
+      }
+    },
+    [client],
+  );
 
   const loadTools = useCallback(async () => {
     if (!client) {
@@ -815,6 +857,7 @@ export function AiSettingsHost({
       modelsPane={{
         models,
         activeModelId,
+        visionModelId,
         onAdd: (model) => persistModels([...models, model], model.id),
         onUpdate: (model) =>
           persistModels(
@@ -824,9 +867,13 @@ export function AiSettingsHost({
         onDelete: (id) => {
           const next = models.filter((entry) => entry.id !== id);
           const active = activeModelId === id ? next[0]?.id ?? "" : activeModelId;
+          if (visionModelId === id) {
+            void saveVisionModel("");
+          }
           return persistModels(next, active);
         },
         onSetActive: (id) => persistModels(models, id),
+        onSetVisionModel: saveVisionModel,
         onTest: testModel,
       }}
       capabilityPane={{
