@@ -490,11 +490,8 @@ export function WorkspaceTree({
     const candidate = projectRoot || projects.find((project) => project.workspace)?.workspace || "";
     return normalizePath(candidate);
   }, [projectRoot, projects]);
-  const rootName = projects.find((project) => normalizePath(project.workspace ?? "") === root)?.name
-    || (root ? fileName(root) : "工作区");
   const drillRoot = drillPath && root && drillPath !== root ? drillPath : "";
   const activeRoot = drillRoot || root;
-  const activeRootName = drillRoot ? fileName(drillRoot) : rootName;
   const breadcrumbs = useMemo(() => treeBreadcrumb(root, drillRoot), [root, drillRoot]);
 
   useEffect(() => {
@@ -578,9 +575,15 @@ export function WorkspaceTree({
     };
     window.addEventListener("mousedown", dismiss);
     window.addEventListener("keydown", onKeyDown);
+    // F2：文件列表一滚动 / 窗口一缩放，右键菜单立刻收起 —— 菜单是固定
+    // 坐标的浮层，不收起就会跟滚动后的行错位。
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("scroll", dismiss, true);
     return () => {
       window.removeEventListener("mousedown", dismiss);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("scroll", dismiss, true);
     };
   }, [context]);
 
@@ -1486,28 +1489,11 @@ export function WorkspaceTree({
             </div>
           ) : (
             <div className="lunac-workspace-tree__project" data-level="project">
-              <button
-                type="button"
-                className="lunac-workspace-tree__row lunac-workspace-tree__project-root"
-                aria-expanded={expandedFolders.has(activeRoot)}
-                title={activeRoot}
-                {...rowProps(activeRoot, true)}
-                onClick={() => toggleFolder(activeRoot)}
-              >
-                <span className="lunac-workspace-tree__indicator">
-                  <Chevron open={expandedFolders.has(activeRoot)} />
-                </span>
-                <FileTypeIcon path={activeRoot} directory />
-                <span className="lunac-workspace-tree__name">{activeRootName}</span>
-                <span className="lunac-workspace-tree__count">{changeCount(
-                  projects.flatMap((project) => project.sessions.flatMap((session) => session.files)),
-                )}</span>
-              </button>
               {/*
-                The root's immediate children are always listed: `全部文件` must
-                show the workspace contents without a second click, and the root
-                node above stays a pure collapse switch for the session files of
-                `loadDirectory`-less callers.
+                F2：不再套一层「工作区名 + 变更计数」的根目录外壳行 —— 工作区
+                的顶层文件夹与文件直接列出，层级从 indent 0 开始。抽屉的胶囊和
+                `title` 已经写明当前工作区，根行只是白占一行还多一次点击。
+                没有 `loadDirectory` 的宿主仍回落到会话文件的平铺列表。
               */}
               <div className="lunac-workspace-tree__children">
                 {loadDirectory

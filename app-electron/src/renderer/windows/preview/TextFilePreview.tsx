@@ -233,6 +233,8 @@ export interface TextFilePreviewProps {
   onOpenPath?: (path: string) => void;
   /** Debounced workspace file search for the path bar dropdown (files only). */
   onSearchWorkspaceFiles?: (query: string) => Promise<WorkspaceFileEntry[]>;
+  /** F2：写回磁盘。缺省时退回 daemon `/api/core/fs/write`。 */
+  writeFile?: (path: string, content: string) => Promise<void>;
 }
 
 const NO_BRIDGE_MESSAGE = "当前窗口没有文件读取通道，无法显示文件内容";
@@ -247,9 +249,14 @@ export function TextFilePreview({
   workspaceRoot,
   onOpenPath,
   onSearchWorkspaceFiles,
+  writeFile,
 }: TextFilePreviewProps) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [reloadToken, setReloadToken] = useState(0);
+  /** F2：编辑默认开启；只有「编辑 / 只读」开关把它关掉才只读。 */
+  const [editing, setEditing] = useState(true);
+  /** 编辑中的草稿与脏标记。 */
+  const [draft, setDraft] = useState<string | null>(null);
   /**
    * 修复 2.1-C：宿主可以注入读取器；否则优先用 daemon `/api/core/fs/read`
    * （带 `workspace` 透传），最后才退回预加载桥的 `readFileText`。
@@ -352,6 +359,41 @@ export function TextFilePreview({
   const ready = state.status === "ready";
   /** The real path once the fallback matched a bare file name. */
   const effectivePath = ready ? state.path : path;
+  /** F2：保存到磁盘。优先用宿主注入的写入器，否则走 daemon 的写文件路由。 */
+  const save = useCallback(() => {
+    if (!ready || draft === null) {
+      return;
+    }
+    /**
+     * 截断的预览（> 1 MB）只有开头一段：写回去等于把原文件截断，直接拒绝。
+     */
+    if (state.status === "ready" && state.truncated) {
+      return;
+    }
+    const content = draft;
+    void (writeFile
+      ? writeFile(effectivePath, content)
+      : daemonPostJson("/api/core/fs/write", { path: effectivePath, content })
+    )
+      .then(() => {
+        // 写成功才收草稿：失败时必须把未保存的修改留在编辑器里，不能被吞掉。
+        setDraft(null);
+        setState((current) =>
+          current.status === "ready"
+            ? { ...current, text: content, size: content.length }
+            : current,
+        );
+        setReloadToken((value) => value + 1);
+      })
+      .catch(() => {});
+  }, [ready, draft, writeFile, effectivePath, state]);
+
+  /**
+   * 切文件 / 重读之后草稿作废：否则上一个文件的改动会显示在新文件标签上。
+   */
+  useEffect(() => {
+    setDraft(null);
+  }, [path, reloadToken]);
   /**
    * 修复 3：单行压缩 JSON 的只读预览美化 + 超长单行的换行兜底。纯函数，不改原文件。
    */
@@ -359,6 +401,12 @@ export function TextFilePreview({
     () => (state.status === "ready" ? preparePreviewText(effectivePath, state.text) : null),
     [state, effectivePath],
   );
+  /**
+   * F2：编辑用的是**原文件内容**（`plan.text` 可能是美化 / 截断后的预览），
+   * 否则一保存就会把压缩 JSON 改写成美化版本，等于改了用户的文件。
+   */
+  const editText = draft ?? (ready ? state.text : "");
+  const dirty = draft !== null && ready && draft !== state.text;
   const reveal = useCallback(() => {
     // 修复 2：优先走 preload 桥 → 主进程原生 `shell.showItemInFolder`
     // （Windows 底层 `SHOpenFolderAndSelectItems`，带空格 / 中文 / `+` 号的路径也精准选中）。
@@ -383,6 +431,10 @@ export function TextFilePreview({
         path={effectivePath}
         workspaceRoot={workspaceRoot ?? workspace}
         fileSize={ready ? formatFileSize(state.size) : ""}
+        editing={editing}
+        dirty={dirty}
+        onEditingChange={setEditing}
+        onSave={save}
         onReload={reload}
         onRevealInFolder={reveal}
         actionDisabled={!effectivePath}
@@ -406,10 +458,13 @@ export function TextFilePreview({
         {ready && plan ? (
           <MonacoFileView
             path={effectivePath}
-            value={plan.text}
-            readOnly
+            value={editText}
+            dirty={dirty}
+            readOnly={!editing}
             showHeader={false}
             forceWrap={plan.forceWrap}
+            onChange={(next) => setDraft(next)}
+            onSave={() => save()}
           />
         ) : state.status === "loading" ? (
           <div className="lunac-text-preview__notice" data-testid="text-file-preview-loading">

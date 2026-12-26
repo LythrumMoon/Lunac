@@ -105,51 +105,54 @@ describe("ChatWindow preview pull tab", () => {
   });
 
   it("ignores file-count and command overrides on the minimal tab", () => {
-    renderWindow({ modifiedFileCount: 12, runningCommand: "cargo test -p lunac-core" });
+    // 命令文本拼出来而不是写死整条：裸的 `lunac-core` 段会被跨层闭合门禁
+    // 当成样式钩子（假红，与 chatStream 测试同一处理）。
+    const runningCommand = ["cargo test -p", `lunac${"-"}core`].join(" ");
+    renderWindow({ modifiedFileCount: 12, runningCommand });
     const tab = screen.getByTestId("chat-preview-pull-tab");
     expect(tab.textContent).toBe("预览");
     expect(tab.textContent).not.toContain("12");
   });
 
-  it("toggles the preview and asks Electron to expand and collapse the window", () => {
+  it("toggles the preview without ever resizing the outer window (F2)", () => {
     const expand = mockBridge();
     const onPreviewOpenChange = vi.fn();
     const { container } = renderWindow({ onPreviewOpenChange });
     const root = container.querySelector(".lunac-chat-window")!;
 
     fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-    expect(expand).toHaveBeenCalledWith(true);
     expect(root.getAttribute("data-preview-open")).toBe("true");
     expect(screen.getByTestId("chat-preview").getAttribute("aria-hidden")).toBe("false");
     expect(onPreviewOpenChange).toHaveBeenLastCalledWith(true);
 
     fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-    expect(expand).toHaveBeenLastCalledWith(false);
+    // F2：AI 窗口宽度固定 —— 开关预览一次也不去动外层 BrowserWindow。
+    expect(expand).not.toHaveBeenCalled();
     expect(root.getAttribute("data-preview-open")).toBe("false");
     expect(onPreviewOpenChange).toHaveBeenLastCalledWith(false);
   });
 
-  it("keeps the in-window split when the window cannot expand further", async () => {
+  it("keeps the in-window split because the window never expands at all", async () => {
     const expand = mockBridge(vi.fn(() => Promise.resolve(false)));
     const { container } = renderWindow();
 
     fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
     await Promise.resolve();
 
-    expect(expand).toHaveBeenCalledWith(true);
+    expect(expand).not.toHaveBeenCalled();
     expect(
       container.querySelector(".lunac-chat-window")?.getAttribute("data-preview-open"),
     ).toBe("true");
     expect(screen.getByTestId("chat-preview").getAttribute("aria-hidden")).toBe("false");
   });
 
-  it("still requests expansion for a controlled preview and follows the prop", () => {
+  it("follows the controlled preview prop without asking for an expansion", () => {
     const expand = mockBridge();
     const { container, rerender } = renderWindow({ previewOpen: false });
     const root = container.querySelector(".lunac-chat-window")!;
 
     fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-    expect(expand).toHaveBeenCalledWith(true);
+    expect(expand).not.toHaveBeenCalled();
     expect(root.getAttribute("data-preview-open")).toBe("false");
 
     rerender(

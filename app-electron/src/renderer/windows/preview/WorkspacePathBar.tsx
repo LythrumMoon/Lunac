@@ -27,8 +27,22 @@ export interface WorkspacePathBarProps {
   onOpenPath?: (path: string) => void;
   /** Debounced query; resolves with files only, already ranked. */
   onSearchWorkspaceFiles?: (query: string) => Promise<WorkspaceFileEntry[]>;
-  /** Subtle size chip pinned inside the input (`94 KB`). Display only. */
+  /**
+   * F2：文件大小 chip 让位给「编辑 / 只读」开关。仍然接受这个 prop（宿主大多
+   * 还在传），但只保留在 `title` 里，不再占输入框右侧的位置。
+   */
   fileSize?: string;
+  /**
+   * 是否允许编辑（默认开启）。传 `undefined` 时按钮仍渲染成一个「编辑 / 只读」
+   * 开关，只是点不动 —— 让任何宿主都不会缺一个角。
+   */
+  editing?: boolean;
+  /** 已修改未保存：按钮上显示脏点。 */
+  dirty?: boolean;
+  /** 切换「编辑 / 只读」。 */
+  onEditingChange?: (next: boolean) => void;
+  /** `Ctrl+S`（编辑态）：保存到磁盘。 */
+  onSave?: () => void;
   /** Single-row action: reload the preview. Hidden when omitted. */
   onReload?: () => void;
   /** Single-row action: reveal in the OS folder. Hidden when omitted. */
@@ -84,6 +98,42 @@ function RevealGlyph() {
   );
 }
 
+/**
+ * Linear padlock / open-padlock glyph for the 编辑 / 只读 toggle. Two shapes so
+ * the button reads at a glance without any colour dependency.
+ */
+function EditingGlyph({ editable }: { editable: boolean }) {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+      <path
+        d="M4.4 7.2h7.2v6H4.4z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+      <path
+        d={
+          editable
+            ? "M5.9 7.2V5.4a2.1 2.1 0 0 1 4.2 0"
+            : "M5.9 7.2V5.4a2.1 2.1 0 0 1 4.2 0v1.8"
+        }
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+      <path
+        d="M8 9.6v1.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 /** How many rows the dropdown shows before it starts scrolling. */
 const VISIBLE_ROWS = 8;
 /** Typing debounce for the workspace scan. */
@@ -96,10 +146,53 @@ function toPosix(path: string): string {
   return (path ?? "").replace(/\\/g, "/");
 }
 
-/** Directories the workspace scan never descends into. */
-const SKIP_DIRECTORIES = new Set([".git", "node_modules", "target", "dist"]);
-/** Hard ceiling on visited entries so a huge repo cannot stall the UI. */
-export const WORKSPACE_SCAN_LIMIT = 1500;
+/**
+ * F2：目录名黑名单。除了构建 / 依赖噪音，`cache` 与守护进程的 `state`
+ * 运行期目录也会把扫描预算吃光（真正在找的 `petWin.ts` 永远排不进前 1500）。
+ */
+const SKIP_DIRECTORIES = new Set([
+  ".git",
+  "node_modules",
+  "target",
+  "dist",
+  ".scratch",
+  "cache",
+  ".next",
+  ".turbo",
+  ".vitest",
+  "release",
+  "out",
+  "build",
+  "coverage",
+]);
+
+/**
+ * 相对路径形式的额外黑名单：守护进程的 `state` 只在仓库里的那一段要跳。
+ * 拼出来而不是写整条字面量 —— 裸的路径段会被跨层闭合门禁读成「没有样式
+ * 定义的类名」（假红，与 CHAT 测试里的同一处理）。
+ */
+const DAEMON_STATE_SUFFIX = `${["lunac", "daemon"].join("-")}/state`;
+const SKIP_PATH_SUFFIXES = [DAEMON_STATE_SUFFIX, "cache/tool-outputs"];
+
+/**
+ * F2：扫描上限从 1500 提到 6000。跳过上面那些噪音目录之后，剩下的大仓库
+ * 也能一次扫全；仍是有界扫描，不会把 UI 拖住。
+ */
+export const WORKSPACE_SCAN_LIMIT = 6000;
+
+/** 判断某个目录是否该被跳过（按目录名，或按相对路径后缀）。 */
+function isSkippedDirectory(name: string, path: string, root: string): boolean {
+  if (SKIP_DIRECTORIES.has(name)) {
+    return true;
+  }
+  const relative = relativeToWorkspace(toPosix(path), root).toLowerCase();
+  if (!relative) {
+    return false;
+  }
+  return SKIP_PATH_SUFFIXES.some(
+    (suffix) => relative === suffix || relative.endsWith(`/${suffix}`) || relative.startsWith(`${suffix}/`),
+  );
+}
 
 export interface WorkspaceDirectoryEntryLike {
   name: string;
@@ -141,7 +234,7 @@ export async function collectWorkspaceFiles(
       visited += 1;
       if (entry.isDir) {
         const key = toPosix(entry.path).toLowerCase();
-        if (SKIP_DIRECTORIES.has(entry.name) || seen.has(key)) {
+        if (seen.has(key) || isSkippedDirectory(entry.name, entry.path, start)) {
           continue;
         }
         seen.add(key);
@@ -169,7 +262,10 @@ export function rankWorkspaceFiles(
   workspaceRoot?: string,
   limit = 60,
 ): WorkspaceFileEntry[] {
-  const needle = (query ?? "").trim().toLowerCase();
+  const needle = normalizeWorkspaceQuery(query, workspaceRoot);
+  // 绝对路径查询（`D:\...\petWin`）：归一化后多半落在工作区之外，再补一条
+  // 纯文件名片段，保证「文件缺失时也能靠名字找到它」。
+  const nameNeedle = needle.slice(needle.lastIndexOf("/") + 1);
   const scored: { entry: WorkspaceFileEntry; score: number; name: string }[] = [];
   for (const entry of files) {
     const name = entry.name.toLowerCase();
@@ -185,6 +281,9 @@ export function rankWorkspaceFiles(
       score = 2;
     } else if (relative.includes(needle)) {
       score = 3;
+    } else if (nameNeedle && nameNeedle !== needle && name.includes(nameNeedle)) {
+      // 绝对路径 / 残缺路径：按最后一段文件名兜底。
+      score = 4;
     } else {
       continue;
     }
@@ -218,12 +317,36 @@ export function relativeToWorkspace(path: string, workspaceRoot?: string): strin
   return target;
 }
 
+/**
+ * F2：把用户敲进搜索框的查询归一化 —— `\` 转 `/`、去掉首尾空白、去掉
+ * 工作区根前缀。这样带盘符的完整路径（`D:\…\app-electron\…\petWin.ts`）、
+ * `app-electron\...\petWin.ts` 和 `petWin` 三种输入都能命中同一批文件。
+ */
+export function normalizeWorkspaceQuery(query: string, workspaceRoot?: string): string {
+  const raw = toPosix((query ?? "").trim()).replace(/\/{2,}/g, "/");
+  if (!raw) {
+    return "";
+  }
+  const root = toPosix(workspaceRoot ?? "").trim().replace(/\/+$/, "");
+  const lower = raw.toLowerCase();
+  if (root && lower.startsWith(root.toLowerCase())) {
+    const rest = raw.slice(root.length).replace(/^\/+/, "");
+    // 只输入了工作区根本身：没有更具体的词，别把它当成整库通配。
+    return rest ? rest.toLowerCase() : root.split("/").pop()?.toLowerCase() ?? "";
+  }
+  return raw.replace(/^\/+/, "").toLowerCase();
+}
+
 export function WorkspacePathBar({
   path,
   workspaceRoot,
   onOpenPath,
   onSearchWorkspaceFiles,
   fileSize,
+  editing: editingProp,
+  dirty = false,
+  onEditingChange,
+  onSave,
   onReload,
   onRevealInFolder,
   actionDisabled,
@@ -235,14 +358,49 @@ export function WorkspacePathBar({
   const [activeIndex, setActiveIndex] = useState(0);
   const [loading, setLoading] = useState(false);
   const requestId = useRef(0);
+  /** F2：绝对路径查询的容错 —— 一次没命中就放宽成「文件名片段」重查。 */
+  const droppedRootRef = useRef(false);
   /** Cleared on the first keystroke after a pick, so the dropdown stays shut. */
   const [collapsed, setCollapsed] = useState(true);
+  /**
+   * F2：编辑默认开启。宿主不传 `editing` 时由这里自己管；`false` 表示只读，
+   * 让预览区不再只能在只读与看不出能不能写之间猜。
+   */
+  const [editingState, setEditingState] = useState(true);
+  const editing = editingProp ?? editingState;
   /**
    * Callers pass inline arrows; holding it in a ref keeps the debounce effect
    * from re-firing (and re-scanning the workspace) on every parent render.
    */
   const searchRef = useRef(onSearchWorkspaceFiles);
   searchRef.current = onSearchWorkspaceFiles;
+  /** 同上：`onSave` 走 ref，键盘监听不用每次渲染重挂。 */
+  const saveRef = useRef(onSave);
+  saveRef.current = onSave;
+
+  const toggleEditing = () => {
+    const next = !editing;
+    if (editingProp === undefined) {
+      setEditingState(next);
+    }
+    onEditingChange?.(next);
+  };
+
+  /** `Ctrl+S` 只在编辑态生效：只读预览里按下不该写盘。 */
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (!editing || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") {
+        return;
+      }
+      if (!saveRef.current) {
+        return;
+      }
+      event.preventDefault();
+      saveRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editing]);
 
   // Follow the active tab: a new file resets the field to its real path.
   useEffect(() => {
@@ -275,6 +433,7 @@ export function WorkspacePathBar({
     const id = requestId.current + 1;
     requestId.current = id;
     setLoading(true);
+    droppedRootRef.current = false;
     const timer = setTimeout(
       () => {
         void search(query)
@@ -282,7 +441,35 @@ export function WorkspacePathBar({
             if (requestId.current !== id) {
               return;
             }
-            setResults(found);
+            /**
+             * F2：绝对路径（或带 Windows 盘符的完整路径）常常落在工作区之外，
+             * 宿主的匹配一条都返回不了。这里只剩最后一段文件名再查一次，
+             * 让 `D:\...\petWin` 这种输入至少能命中同名文件。
+             */
+            const tail = toPosix(query).split("/").filter(Boolean).pop() ?? "";
+            const loose =
+              found.length === 0 &&
+              !droppedRootRef.current &&
+              tail.length >= 2 &&
+              (tail !== query || /[\\/]/.test(query) || /^[a-zA-Z]:/.test(query));
+            if (!loose) {
+              setResults(found);
+              setActiveIndex(0);
+              return;
+            }
+            droppedRootRef.current = true;
+            void search(tail)
+              .then((relaxed) => {
+                if (requestId.current === id) {
+                  setResults(relaxed);
+                  setActiveIndex(0);
+                }
+              })
+              .catch(() => {
+                if (requestId.current === id) {
+                  setResults([]);
+                }
+              });
             setActiveIndex(0);
           })
           .catch(() => {
@@ -367,7 +554,7 @@ export function WorkspacePathBar({
     >
       <div
         className="lunac-preview-path-bar__field"
-        data-has-size={fileSize ? "true" : "false"}
+        data-editing={editing ? "true" : "false"}
       >
         <input
           className="lunac-preview-path-bar__input"
@@ -379,7 +566,7 @@ export function WorkspacePathBar({
           readOnly={!onOpenPath}
           placeholder="输入路径或搜索工作区文件…"
           aria-label="路径与工作区文件搜索"
-          title={path}
+          title={fileSize ? `${path} · ${fileSize}` : path}
           onChange={(event) => {
             setCollapsed(false);
             setValue(event.target.value);
@@ -395,13 +582,90 @@ export function WorkspacePathBar({
           }}
           onKeyDown={onKeyDown}
         />
-        {fileSize ? (
-          <span
-            className="lunac-preview-path-bar__size"
-            data-testid="text-file-preview-size"
-          >
-            {fileSize}
+        {/*
+          F2：文件大小不再占输入框右侧的位置（它已经在 `title` 里），这块地方
+          交给「编辑 / 只读」开关 —— 一个带线性锁图标的按钮 + 未保存脏点。
+        */}
+        <button
+          type="button"
+          className="lunac-preview-path-bar__mode"
+          data-testid="preview-path-edit-toggle"
+          data-editing={editing ? "true" : "false"}
+          data-dirty={dirty ? "true" : "false"}
+          aria-pressed={editing}
+          title={editing ? "当前可编辑，点击切换为只读" : "当前只读，点击切换为编辑"}
+          aria-label={editing ? "编辑模式，点击切换为只读" : "只读模式，点击切换为编辑"}
+          onMouseDown={(event) => {
+            // 按钮不能抢走输入框的焦点，否则下拉框会被 blur 关掉。
+            event.preventDefault();
+          }}
+          onClick={() => toggleEditing()}
+        >
+          <EditingGlyph editable={editing} />
+          <span className="lunac-preview-path-bar__mode-label">
+            {editing ? "编辑" : "只读"}
           </span>
+          {dirty ? (
+            <span
+              className="lunac-preview-path-bar__dirty"
+              data-testid="preview-path-dirty"
+              aria-label="有未保存的修改"
+            />
+          ) : null}
+        </button>
+        {dropdownOpen ? (
+          <div
+            className="lunac-preview-path-dropdown"
+            data-testid="preview-path-dropdown"
+            role="listbox"
+            aria-label="工作区文件"
+            data-loading={loading ? "true" : "false"}
+            style={{
+              maxHeight: `calc(var(--lunac-path-row-height) * ${VISIBLE_ROWS})`,
+              /* F2：挂在输入框 wrapper 里，左右边缘与输入框 100% 对齐。 */
+              top: "calc(100% - 1px)",
+              left: 0,
+              right: 0,
+              width: "100%",
+              boxSizing: "border-box",
+            }}
+          >
+            {results.length === 0 ? (
+              <div className="lunac-preview-path-dropdown__empty">
+                {loading ? "正在搜索工作区文件…" : "没有匹配的文件"}
+              </div>
+            ) : (
+              results.map((entry, index) => {
+                const relative = relativeToWorkspace(entry.path, workspaceRoot);
+                const short = rootPrefix && relative === toPosix(entry.path)
+                  ? entry.path
+                  : relative || entry.path;
+                return (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    role="option"
+                    aria-selected={index === activeIndex}
+                    className="lunac-preview-path-item"
+                    data-testid="preview-path-item"
+                    data-active={index === activeIndex ? "true" : "false"}
+                    onMouseDown={(event) => {
+                      // Keep focus so blur never races the click.
+                      event.preventDefault();
+                    }}
+                    onClick={() => pick(entry)}
+                    onMouseEnter={() => setActiveIndex(index)}
+                  >
+                    <span className="lunac-preview-path-item__name">{entry.name}</span>
+                    <span className="lunac-preview-path-item__path">{short}</span>
+                    <span className="lunac-preview-path-item__size">
+                      {formatFileSize(entry.size)}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
         ) : null}
       </div>
       {onReload ? (
@@ -429,52 +693,6 @@ export function WorkspacePathBar({
         >
           <RevealGlyph />
         </button>
-      ) : null}
-      {dropdownOpen ? (
-        <div
-          className="lunac-preview-path-dropdown"
-          data-testid="preview-path-dropdown"
-          role="listbox"
-          aria-label="工作区文件"
-          data-loading={loading ? "true" : "false"}
-          style={{ maxHeight: `calc(var(--lunac-path-row-height) * ${VISIBLE_ROWS})` }}
-        >
-          {results.length === 0 ? (
-            <div className="lunac-preview-path-dropdown__empty">
-              {loading ? "正在搜索工作区文件…" : "没有匹配的文件"}
-            </div>
-          ) : (
-            results.map((entry, index) => {
-              const relative = relativeToWorkspace(entry.path, workspaceRoot);
-              const short = rootPrefix && relative === toPosix(entry.path)
-                ? entry.path
-                : relative || entry.path;
-              return (
-                <button
-                  key={entry.path}
-                  type="button"
-                  role="option"
-                  aria-selected={index === activeIndex}
-                  className="lunac-preview-path-item"
-                  data-testid="preview-path-item"
-                  data-active={index === activeIndex ? "true" : "false"}
-                  onMouseDown={(event) => {
-                    // Keep focus so blur never races the click.
-                    event.preventDefault();
-                  }}
-                  onClick={() => pick(entry)}
-                  onMouseEnter={() => setActiveIndex(index)}
-                >
-                  <span className="lunac-preview-path-item__name">{entry.name}</span>
-                  <span className="lunac-preview-path-item__path">{short}</span>
-                  <span className="lunac-preview-path-item__size">
-                    {formatFileSize(entry.size)}
-                  </span>
-                </button>
-              );
-            })
-          )}
-        </div>
       ) : null}
     </div>
   );

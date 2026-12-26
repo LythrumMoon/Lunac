@@ -133,17 +133,26 @@ export function FloatingWorkspaceDrawer({
   const [fabPos, setFabPos] = useState<FloatingPoint>({ x: FLOAT_MARGIN, y: FLOAT_MARGIN });
   const [openState, setOpenState] = useState(false);
   const open = openProp ?? openState;
+  /**
+   * F2 修复：`setOpen` / `closeDrawer` 曾经用 `useCallback` 捕获初始 `open`
+   * （受控模式下永远是 `false`），于是 `<<` 收起按钮走 `want !== open` 时
+   * 判定为「没变化」直接跳过 `onOpenChange`，点击毫无反应。用一个 ref 拿
+   * 最新值，`setOpen` 就能保持稳定且始终读得到真实开关状态。
+   */
+  const openRef = useRef(open);
+  openRef.current = open;
   const setOpen = useCallback(
     (next: boolean | ((current: boolean) => boolean)) => {
-      const want = typeof next === "function" ? next(open) : next;
+      const current = openRef.current;
+      const want = typeof next === "function" ? next(current) : next;
       if (openProp === undefined) {
         setOpenState(want);
       }
-      if (want !== open) {
+      if (want !== current) {
         onOpenChange?.(want);
       }
     },
-    [open, openProp, onOpenChange],
+    [openProp, onOpenChange],
   );
   const [pinned, setPinned] = useState(false);
   const [view, setView] = useState<WorkspaceTreeView>("sessions");
@@ -153,6 +162,8 @@ export function FloatingWorkspaceDrawer({
   const [results, setResults] = useState<WorkspaceFileEntry[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [searching, setSearching] = useState(false);
+  /** F2：顶栏拖动后的抽屉左上角；`null` = 跟随 fab 自动落位。 */
+  const [drawerPos, setDrawerPos] = useState<FloatingPoint | null>(null);
 
   /* ---- container measurement: re-clamp on mount and on every resize ---- */
   useLayoutEffect(() => {
@@ -216,18 +227,95 @@ export function FloatingWorkspaceDrawer({
     setOpen(true);
   }, [viewRequest]);
 
+  /** 容器尺寸变化（窗口缩放 / 侧栏开合）时把抽屉重新夹回可见区域内。 */
+  useEffect(() => {
+    if (!ready) {
+      return;
+    }
+    setDrawerPos((current) =>
+      current
+        ? clampFloatingPos(current, drawerSizeFor(container, FLOAT_MARGIN), container, FLOAT_MARGIN)
+        : current,
+    );
+  }, [ready, container]);
+
   const closeDrawer = useCallback(() => {
     setOpen(false);
     setPillOpen(false);
     setQuery("");
     setResults([]);
-  }, []);
+    setDrawerPos(null);
+  }, [setOpen]);
 
   /** 收起浮窗：即使开启 Pin 也强制一键收起（同时关掉胶囊搜索）。 */
   const collapseDrawer = useCallback(() => {
     setPinned(false);
     closeDrawer();
   }, [closeDrawer]);
+
+  /**
+   * F2：整条顶栏即拖拽手柄。按住顶栏移动就平移浮窗位置（按角落贴靠），
+   * 没有位移则什么都不做；按钮自己 `stopPropagation`，所以仍可正常点击。
+   * 抽屉的 top/left 由 `state pos` 决定，不再只绑在 36px 的 fab 上。
+   */
+  const onHeaderMouseDown = (event: React.MouseEvent<HTMLElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    // 顶栏里的按钮 / 输入框不接受拖拽，点击语义优先。
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, input, a")) {
+      return;
+    }
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const size = drawerSizeFor(container, FLOAT_MARGIN);
+    const origin: FloatingPoint = drawerPos ?? {
+      x: computeDrawerPlacement(
+        fabPos,
+        { width: FAB_SIZE, height: FAB_SIZE },
+        size,
+        container,
+        FLOAT_MARGIN,
+      ).left,
+      y: computeDrawerPlacement(
+        fabPos,
+        { width: FAB_SIZE, height: FAB_SIZE },
+        size,
+        container,
+        FLOAT_MARGIN,
+      ).top,
+    };
+    let moved = false;
+    let latest = origin;
+    const onMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > DRAG_CLICK_THRESHOLD) {
+        moved = true;
+      }
+      if (!moved) {
+        return;
+      }
+      latest = clampFloatingPos(
+        { x: origin.x + dx, y: origin.y + dy },
+        size,
+        container,
+        FLOAT_MARGIN,
+      );
+      setDrawerPos(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (moved) {
+        setDrawerPos(latest);
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   /** Un-pinned drawers fold away on Escape and on any click outside. */
   useEffect(() => {
@@ -430,13 +518,18 @@ export function FloatingWorkspaceDrawer({
   };
 
   const drawerSize = drawerSizeFor(container, FLOAT_MARGIN);
-  const placement = computeDrawerPlacement(
+  /** 顶栏拖动时不能引用自身，先把当前尺寸与容器拿在手里。 */
+  const autoPlacement = computeDrawerPlacement(
     fabPos,
     { width: FAB_SIZE, height: FAB_SIZE },
     drawerSize,
     container,
     FLOAT_MARGIN,
   );
+  // 手动拖动过顶栏后用抽屉自己的位置，否则跟随 fab 的角落自动落位。
+  const placement = drawerPos
+    ? { ...autoPlacement, left: drawerPos.x, top: drawerPos.y }
+    : autoPlacement;
   const needle = query.trim();
   const treeViewRequest = useMemo(() => ({ view, nonce: viewNonce }), [view, viewNonce]);
 
@@ -471,10 +564,15 @@ export function FloatingWorkspaceDrawer({
             left: `${placement.left}px`,
             top: `${placement.top}px`,
             width: `${drawerSize.width}px`,
+            maxHeight: `${drawerSize.height}px`,
           }}
           onMouseDown={(event) => event.stopPropagation()}
         >
-          <header className="lunac-float-tree__bar">
+          <header
+            className="lunac-float-tree__bar"
+            data-testid="floating-tree-drag-handle"
+            onMouseDown={onHeaderMouseDown}
+          >
             <div className="lunac-float-tree__pillwrap">
               <button
                 type="button"
@@ -519,19 +617,10 @@ export function FloatingWorkspaceDrawer({
                 data-testid="floating-tree-change-workspace"
                 title="更换项目 / 工作区"
                 aria-label="更换项目 / 工作区"
+                onMouseDown={(event) => event.stopPropagation()}
                 onClick={() => onChangeWorkspace?.()}
               >
                 <StrokeIcon d={ICON_SWAP} />
-              </button>
-              <button
-                type="button"
-                className="lunac-float-tree__action"
-                data-testid="floating-tree-add-file"
-                title="添加文件"
-                aria-label="添加文件"
-                onClick={() => onAddFile?.()}
-              >
-                <StrokeIcon d={ICON_ADD_FILE} />
               </button>
               <button
                 type="button"
@@ -541,6 +630,7 @@ export function FloatingWorkspaceDrawer({
                 title={pinned ? "取消固定浮层" : "固定浮层（常开）"}
                 aria-label="固定浮层"
                 aria-pressed={pinned}
+                onMouseDown={(event) => event.stopPropagation()}
                 onClick={() => setPinned((current) => !current)}
               >
                 <StrokeIcon d={ICON_PIN} />
@@ -551,6 +641,7 @@ export function FloatingWorkspaceDrawer({
                 data-testid="floating-tree-collapse"
                 title="收起浮窗"
                 aria-label="收起浮窗"
+                onMouseDown={(event) => event.stopPropagation()}
                 onClick={() => collapseDrawer()}
               >
                 <StrokeIcon d={ICON_COLLAPSE} size={16} />
@@ -584,6 +675,19 @@ export function FloatingWorkspaceDrawer({
               focusNonce={focusNonce}
               viewRequest={treeViewRequest}
             />
+            {onAddFile ? (
+              <button
+                type="button"
+                className="lunac-float-tree__addrow"
+                data-testid="floating-tree-add-file"
+                title="添加文件"
+                aria-label="添加文件"
+                onClick={() => onAddFile()}
+              >
+                <StrokeIcon d={ICON_ADD_FILE} size={13} />
+                <span>添加文件</span>
+              </button>
+            ) : null}
           </div>
         </section>
       ) : null}

@@ -120,6 +120,10 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+  /* F2：严格限制在预览编辑容器内，只有文件树内部列表滚动，
+     绝不把外层预览工作区顶出滚动条。 */
+  max-height: calc(100% - 24px);
+  box-sizing: border-box;
   overflow: hidden;
   border: 1px solid var(--lunac-divider);
   border-radius: 12px;
@@ -138,10 +142,18 @@
   padding: 8px 8px 6px;
   border-bottom: 1px solid var(--lunac-divider);
   background: var(--lunac-surface-raised);
+  /* F2：整条顶栏即拖拽手柄（按钮内部 stopPropagation 保持可点）。
+     `cursor: grab / grabbing` 是 ui-visual-gate 的违禁项（透明窗口手感错位），
+     这里用 `move` 表达同一条可拖拽语义。 */
+  cursor: move;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
 }
 
 .lunac-float-tree__pillwrap {
-  position: relative;
+  /* F2：胶囊下拉改为挂到抽屉容器上，才能 100% 撑满抽屉宽度。 */
+  position: static;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -239,12 +251,14 @@
 /* -------------------------------------------- combobox pill dropdown ----- */
 .lunac-float-tree__pop {
   position: absolute;
-  top: calc(100% + 4px);
+  /* 顶栏高 41px（8 + 26 + 6 + 1 边框）：下拉紧贴其下并吃满抽屉全宽。 */
+  top: 41px;
   left: 0;
   right: 0;
   z-index: 2;
   overflow: hidden;
-  width: auto;
+  width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--lunac-divider);
   border-radius: 10px;
   background: var(--lunac-surface-raised);
@@ -366,4 +380,41 @@
 
 .lunac-float-tree__body .lunac-workspace-tree__size {
   color: var(--lunac-text-dim);
+}
+
+/* ------------------------------------------------- 底部「添加文件」虚线行 --- */
+/* F2：从顶栏的小 +file 图标挪到文件树列表底部，整行虚线更好点。 */
+.lunac-float-tree__addrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px dashed var(--lunac-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.lunac-float-tree__addrow:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-float-tree__addrow:focus-visible {
+  outline: 2px solid rgba(var(--lunac-accent-rgb), 0.55);
+  outline-offset: 1px;
+}
+
+.lunac-float-tree__addrow svg {
+  flex: 0 0 auto;
 }

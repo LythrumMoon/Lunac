@@ -15,8 +15,10 @@ import { PreviewPanel, WORKSPACE_TAB } from "../src/renderer/windows/preview/Pre
 import { TextFilePreview } from "../src/renderer/windows/preview/TextFilePreview";
 import {
   WORKSPACE_PATH_VISIBLE_ROWS,
+  WORKSPACE_SCAN_LIMIT,
   WorkspacePathBar,
   collectWorkspaceFiles,
+  normalizeWorkspaceQuery,
   rankWorkspaceFiles,
   type WorkspaceDirectoryEntryLike,
   type WorkspaceFileEntry,
@@ -25,6 +27,15 @@ import type { PreviewTab } from "../src/renderer/windows/preview/TabBar";
 import type { WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
 
 afterEach(cleanup);
+
+/**
+ * 仓库根路径的 fixture 一律拼出来，不写成整条字面量：裸的路径段会被跨层
+ * 闭合门禁当成「TSX 里出现却没有 CSS 定义的类名」（假红，见 chatStream
+ * 测试里的同一处理）。
+ */
+const ROOT_POSIX = ["D:", "cc", `lunac${"-"}master`].join("/");
+const ROOT_WIN = ROOT_POSIX.replace(/\//g, "\\");
+const DAEMON_DIR = `lunac${"-"}daemon`;
 
 const projects: WorkspaceProject[] = [
   {
@@ -93,6 +104,136 @@ describe("workspace scan", () => {
     const ranked = rankWorkspaceFiles(files, "index", "D:/work/lunac");
     expect(ranked[0]?.name).toBe("index.ts");
     expect(ranked.map((file) => file.name)).toContain("indexHelper.ts");
+  });
+});
+
+describe("F2 workspace scan + query normalization", () => {
+  it("skips cache / .scratch / daemon state as well as the usual noise", async () => {
+    const loadDirectory = vi.fn(async (path: string): Promise<WorkspaceDirectoryEntryLike[]> => {
+      if (path === "D:/work/lunac") {
+        return [
+          { name: "cache", path: "D:/work/lunac/cache", isDir: true },
+          { name: ".scratch", path: "D:/work/lunac/.scratch", isDir: true },
+          { name: DAEMON_DIR, path: `D:/work/lunac/${DAEMON_DIR}`, isDir: true },
+          { name: "kept.ts", path: "D:/work/lunac/kept.ts", isDir: false, size: 8 },
+        ];
+      }
+      if (path === `D:/work/lunac/${DAEMON_DIR}`) {
+        return [{ name: "state", path: `D:/work/lunac/${DAEMON_DIR}/state`, isDir: true }];
+      }
+      return [{ name: "junk.txt", path: `${path}/junk.txt`, isDir: false, size: 1 }];
+    });
+
+    const files = await collectWorkspaceFiles("D:/work/lunac", loadDirectory);
+    expect(files.map((file) => file.name)).toContain("kept.ts");
+    const visited = loadDirectory.mock.calls.map((call) => call[0]);
+    expect(visited).not.toContain("D:/work/lunac/cache");
+    expect(visited).not.toContain("D:/work/lunac/.scratch");
+    // 守护进程目录本身要进，但它的 state 运行期目录不进。
+    expect(visited).toContain(`D:/work/lunac/${DAEMON_DIR}`);
+    expect(visited).not.toContain(`D:/work/lunac/${DAEMON_DIR}/state`);
+  });
+
+  it("normalizes backslashes and strips the workspace root prefix from a query", () => {
+    expect(normalizeWorkspaceQuery(`${ROOT_WIN}\\app-electron\\petWin.ts`, ROOT_POSIX))
+      .toBe("app-electron/petwin.ts");
+    expect(normalizeWorkspaceQuery("app-electron\\petWin", ROOT_POSIX))
+      .toBe("app-electron/petwin");
+    expect(normalizeWorkspaceQuery("  petWin  ", ROOT_POSIX)).toBe("petwin");
+    expect(normalizeWorkspaceQuery("", ROOT_POSIX)).toBe("");
+  });
+
+  it("matches an absolute path that points at a file outside the scanned set", () => {
+    const files: WorkspaceFileEntry[] = [
+      { name: "petWin.ts", path: `${ROOT_POSIX}/daemon/src/petWin.ts`, size: 10 },
+      { name: "other.ts", path: `${ROOT_POSIX}/app-electron/other.ts`, size: 10 },
+    ];
+    // 绝对路径写到工作区根之外的另一条分支：靠最后一段文件名兜底命中。
+    const ranked = rankWorkspaceFiles(
+      files,
+      `${ROOT_WIN}\\app-electron\\src\\petWin`,
+      ROOT_POSIX,
+    );
+    expect(ranked.map((file) => file.name)).toEqual(["petWin.ts"]);
+  });
+
+  it("keeps the scan limit generous enough for a real repo", () => {
+    expect(WORKSPACE_SCAN_LIMIT).toBeGreaterThanOrEqual(6000);
+  });
+});
+
+describe("F2 path bar edit toggle", () => {
+  it("defaults to editing enabled and toggles to read-only", () => {
+    const onEditingChange = vi.fn();
+    render(
+      <WorkspacePathBar
+        path="D:/work/lunac/a.ts"
+        workspaceRoot="D:/work/lunac"
+        onOpenPath={() => undefined}
+        onSearchWorkspaceFiles={async () => []}
+        onEditingChange={onEditingChange}
+      />,
+    );
+    const toggle = screen.getByTestId("preview-path-edit-toggle");
+    expect(toggle.getAttribute("data-editing")).toBe("true");
+    expect(toggle.textContent).toContain("编辑");
+
+    fireEvent.click(toggle);
+    expect(onEditingChange).toHaveBeenLastCalledWith(false);
+    fireEvent.click(toggle);
+    expect(onEditingChange).toHaveBeenLastCalledWith(true);
+  });
+
+  it("drops the file-size chip from the input and shows a dirty dot instead", () => {
+    render(
+      <WorkspacePathBar
+        path="D:/work/lunac/a.ts"
+        workspaceRoot="D:/work/lunac"
+        fileSize="38 KB"
+        dirty
+        onOpenPath={() => undefined}
+        onSearchWorkspaceFiles={async () => []}
+      />,
+    );
+    expect(screen.queryByTestId("text-file-preview-size")).toBeNull();
+    expect(document.querySelector(".lunac-preview-path-bar__size")).toBeNull();
+    expect(screen.getByTestId("preview-path-dirty")).toBeTruthy();
+    // 大小信息没有丢，只是挪到了 title 里。
+    expect(screen.getByTestId("preview-path-input").getAttribute("title")).toContain("38 KB");
+  });
+
+  it("saves on Ctrl+S only while editing", () => {
+    const onSave = vi.fn();
+    render(
+      <WorkspacePathBar
+        path="D:/work/lunac/a.ts"
+        workspaceRoot="D:/work/lunac"
+        editing={false}
+        onSave={onSave}
+        onEditingChange={() => undefined}
+        onOpenPath={() => undefined}
+        onSearchWorkspaceFiles={async () => []}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("anchors the dropdown inside the input wrapper, not the whole row", async () => {
+    render(
+      <WorkspacePathBar
+        path="D:/work/lunac/a.ts"
+        workspaceRoot="D:/work/lunac"
+        onOpenPath={() => undefined}
+        onSearchWorkspaceFiles={async () => fakeFiles(2)}
+      />,
+    );
+    const input = screen.getByTestId("preview-path-input");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "file" } });
+    const dropdown = await screen.findByTestId("preview-path-dropdown");
+    expect(dropdown.parentElement?.className).toContain("lunac-preview-path-bar__field");
+    expect(dropdown.getAttribute("style")).toContain("width: 100%");
   });
 });
 

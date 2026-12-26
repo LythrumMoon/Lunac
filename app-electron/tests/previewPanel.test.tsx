@@ -800,7 +800,10 @@ describe("WorkspaceTree", () => {
       await Promise.resolve();
     });
     const content = container.querySelector(".lunac-workspace-tree__content");
-    expect(content?.textContent).toContain("lunac");
+    // F2：不再渲染「工作区名 + 变更计数」的冗余根目录外壳行，工作区顶层
+    // 条目直接列在列表里。
+    expect(content?.textContent).not.toContain("lunac");
+    expect(container.querySelector(".lunac-workspace-tree__project-root")).toBeNull();
 
     const folder = container.querySelector('[data-path="D:/work/lunac/src"]');
     expect(folder).not.toBeNull();

@@ -1180,7 +1180,6 @@ function ChatHost() {
       externalMountNonce.current += 1;
       setExternalMountRequest({ path: target, nonce: externalMountNonce.current });
       setPreviewOpen(true);
-      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     });
     return () => {
       off?.();
@@ -1195,7 +1194,7 @@ function ChatHost() {
   const [contextTabRequest, setContextTabRequest] = useState<{ nonce: number }>({ nonce: 0 });
   const openContextTabInPreview = useCallback(() => {
     setPreviewOpen(true);
-    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+    // F2：不再请求主进程撑大窗口 —— 预览直接在当前窗口内按分栏比例切开。
     setContextTabRequest((current) => ({ nonce: current.nonce + 1 }));
   }, []);
   /**
@@ -1205,7 +1204,6 @@ function ChatHost() {
   const [reviewTabRequest, setReviewTabRequest] = useState<{ nonce: number }>({ nonce: 0 });
   const openReviewTabInPreview = useCallback(() => {
     setPreviewOpen(true);
-    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setReviewTabRequest((current) => ({ nonce: current.nonce + 1 }));
   }, []);
   /**
@@ -1243,9 +1241,7 @@ function ChatHost() {
         return;
       }
       setPreviewOpen(true);
-      // Opening a file from a bubble / blue path / changed-file row must work even
-      // when the Electron chat window is only a halo: expand it first.
-      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+      // F2：不再撑大外层窗口 —— AI 窗口宽度固定，预览在当前窗口内分栏。
       setPreviewAttachment((current) => ({ path: target, nonce: current.nonce + 1 }));
     },
     [resolveRelativePath],
@@ -1349,7 +1345,6 @@ function ChatHost() {
       const resolvedTarget =
         typed.type === "file" ? resolveRelativePath(typed.target) || typed.target : typed.target;
       setPreviewOpen(true);
-      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
       previewNavigationNonce.current += 1;
       setPreviewNavigation({ ...typed, target: resolvedTarget, nonce: previewNavigationNonce.current });
     },
@@ -1374,7 +1369,6 @@ function ChatHost() {
       return;
     }
     setPreviewOpen(true);
-    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setPreviewFocusPath(fresh[fresh.length - 1]);
   }, [activeModifiedFiles]);
 
@@ -1402,7 +1396,6 @@ function ChatHost() {
         return;
       }
       setPreviewOpen(true);
-      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
       previewAutoNonce.current += 1;
       setPreviewAutoOpen({ surface, path, nonce: previewAutoNonce.current });
       if (path) {

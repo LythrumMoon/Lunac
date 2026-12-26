@@ -667,10 +667,11 @@ export function ChatWindow({
       setInternalOpen(next);
     }
     onPreviewOpenChange?.(next);
-    // Ask the shell to grow the window outward; a false result means the
-    // work area is already maxed out, so the in-window split is the fallback.
-    const request = window.lunac?.expandChatWindow?.(next);
-    request?.catch(() => {});
+    /**
+     * F2：切换预览工作区不再撑大 / 收回外层 BrowserWindow —— 窗口宽度由用户
+     * 决定（拖过的大小原样保留），Chat | Preview 直接在当前窗口内按记忆的
+     * 分栏比例切开，宽度不再来回跳。
+     */
   };
 
   const setSearchOpen = (next: boolean) => {

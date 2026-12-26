@@ -15,6 +15,7 @@ import {
   applyLunacMonacoTheme,
   subscribeLunacMonacoTheme,
 } from "./monacoTheme";
+import { MonacoContextMenu, type MonacoMenuAction } from "./MonacoContextMenu";
 
 export type MonacoModule = typeof Monaco;
 export type MonacoLoader = () => Promise<MonacoModule | null>;
@@ -90,6 +91,15 @@ export interface MonacoFileViewProps {
   onSave?: (value: string) => void;
   onDiscard?: () => void;
   onModeChange?: (mode: "edit" | "diff") => void;
+  /** F2：把选中代码引用进对话输入框（含路径与行号）。 */
+  onQuoteSelection?: (payload: { path: string; text: string; from: number; to: number }) => void;
+  /** F2：把选中代码交给 AI（解释 / 重构）。 */
+  onAskAi?: (
+    payload: { path: string; text: string; from: number; to: number },
+    intent: "explain" | "refactor",
+  ) => void;
+  /** F2：在资源管理器中打开当前文件。 */
+  onRevealInExplorer?: (path: string) => void;
 }
 
 export function MonacoFileView({
@@ -108,6 +118,9 @@ export function MonacoFileView({
   onSave,
   onDiscard,
   onModeChange,
+  onQuoteSelection,
+  onAskAi,
+  onRevealInExplorer,
 }: MonacoFileViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -117,6 +130,16 @@ export function MonacoFileView({
   forceWrapRef.current = forceWrap;
   const [monacoReady, setMonacoReady] = useState(false);
   const [failed, setFailed] = useState(monacoLoader === null);
+  /** F2：自绘中文右键菜单的视口坐标；`null` = 关闭。 */
+  const [menu, setMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
+  /** 最新回调，键盘 / 事件监听不必每次渲染重挂。 */
+  const handlersRef = useRef({
+    onQuoteSelection,
+    onAskAi,
+    onRevealInExplorer,
+    onSave,
+  });
+  handlersRef.current = { onQuoteSelection, onAskAi, onRevealInExplorer, onSave };
 
   useEffect(() => {
     if (!monacoLoader) {
@@ -127,6 +150,7 @@ export function MonacoFileView({
     let editor: Monaco.editor.IStandaloneCodeEditor | null = null;
     let model: Monaco.editor.ITextModel | null = null;
     let unsubscribeTheme: (() => void) | null = null;
+    let disposeContext: (() => void) | null = null;
     monacoLoader()
       .then((monaco) => {
         if (disposed || !monaco || !hostRef.current) {
@@ -142,6 +166,8 @@ export function MonacoFileView({
           model,
           readOnly,
           theme: LUNAC_MONACO_THEME,
+          // F2：关掉 Monaco 自带的英文菜单，换成 Lunac 的中文玻璃菜单。
+          contextmenu: false,
           automaticLayout: true,
           smoothScrolling: true,
           scrollBeyondLastLine: false,
@@ -165,6 +191,34 @@ export function MonacoFileView({
         editor.onDidChangeModelContent(() => {
           onChange?.(model?.getValue() ?? "");
         });
+        /**
+         * F2：`contextmenu: false` 之后 Monaco 不再响应右键，我们在宿主元素上
+         * 自己接 `contextmenu`，弹出 Lunac 菜单。
+         */
+        const onContext = (event: MouseEvent) => {
+          const target = event.target as HTMLElement | null;
+          if (!hostRef.current?.contains(target)) {
+            return;
+          }
+          event.preventDefault();
+          const selection = editorRef.current?.getSelection();
+          const selected = selection
+            ? (editorRef.current?.getModel()?.getValueInRange(selection) ?? "")
+            : "";
+          setMenu({
+            x: event.clientX,
+            y: event.clientY,
+            hasSelection: selected.trim().length > 0,
+          });
+        };
+        const hostEl = hostRef.current;
+        hostEl.addEventListener("contextmenu", onContext);
+        // F2：编辑器一滚动就收起菜单，避免菜单与代码行错位。
+        const scrollSub = editor.onDidScrollChange(() => setMenu(null));
+        disposeContext = () => {
+          hostEl.removeEventListener("contextmenu", onContext);
+          scrollSub.dispose();
+        };
         editorRef.current = editor;
         setMonacoReady(true);
         setFailed(false);
@@ -176,6 +230,7 @@ export function MonacoFileView({
       });
     return () => {
       disposed = true;
+      disposeContext?.();
       unsubscribeTheme?.();
       editor?.dispose();
       model?.dispose();
@@ -199,6 +254,52 @@ export function MonacoFileView({
   useEffect(() => {
     editorRef.current?.updateOptions({ wordWrap: forceWrap ? "on" : "off" });
   }, [forceWrap]);
+
+  /**
+   * F2：菜单动作。所有「选中代码」相关的动作都把 `path` + 1 起始行号范围
+   * 一起带上，AI 侧拿到的引用自带出处，用户不用再手打文件名。
+   */
+  const runMenuAction = (action: MonacoMenuAction) => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const selection = editor?.getSelection() ?? null;
+    const from = selection ? selection.startLineNumber : 1;
+    const to = selection ? selection.endLineNumber : 1;
+    const text = selection && model ? model.getValueInRange(selection) : "";
+    const handlers = handlersRef.current;
+    switch (action) {
+      case "quote":
+        handlers.onQuoteSelection?.({ path, text, from, to });
+        return;
+      case "explain":
+        handlers.onAskAi?.({ path, text, from, to }, "explain");
+        return;
+      case "refactor":
+        handlers.onAskAi?.({ path, text, from, to }, "refactor");
+        return;
+      case "copy":
+        void navigator.clipboard?.writeText(text).catch(() => {});
+        return;
+      case "copyRef":
+        void navigator.clipboard
+          ?.writeText(`${path}:${from}${to > from ? `-${to}` : ""}`)
+          .catch(() => {});
+        return;
+      case "selectAll":
+        // Monaco 的 source id 只是触发来源标识，不是 CSS 钩子；用普通标识符
+        // 免得跨层门禁把它读成「没有样式定义的类名」。
+        editor?.trigger("lunacContextMenu", "editor.action.selectAll", null);
+        return;
+      case "save":
+        handlers.onSave?.(valueRef.current);
+        return;
+      case "reveal":
+        handlers.onRevealInExplorer?.(path);
+        return;
+      default:
+        return;
+    }
+  };
 
   return (
     <section className="lunac-monaco-file" data-dirty={dirty ? "true" : "false"}>
@@ -267,6 +368,17 @@ export function MonacoFileView({
         data-testid="monaco-host"
         hidden={failed || !monacoReady}
       />
+      {menu ? (
+        <MonacoContextMenu
+          x={menu.x}
+          y={menu.y}
+          hasSelection={menu.hasSelection}
+          editable={!readOnly && Boolean(onChange)}
+          dirty={dirty}
+          onAction={runMenuAction}
+          onClose={() => setMenu(null)}
+        />
+      ) : null}
     </section>
   );
 }

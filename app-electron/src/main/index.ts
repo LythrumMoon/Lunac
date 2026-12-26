@@ -2052,13 +2052,23 @@ async function bootstrap(): Promise<void> {
   });
   ipcMain.handle(
     "lunac:expand-chat-window",
-    (_event, expanded: boolean): boolean => {
+    (_event, _expanded: boolean): boolean => {
       const win = pool?.get("chat") as BrowserWindow | undefined;
       if (!win || win.isDestroyed()) {
         chatExpansion.reset();
         return false;
       }
-      return chatExpansion.setExpanded(win, Boolean(expanded)).expanded;
+      /**
+       * F2：切换预览工作区时**不再**撑大 / 收回外层 BrowserWindow 的宽度。
+       * 以前开预览就把 AI 窗口横向撑开 420px、关预览又缩回去，窗口宽度来回
+       * 跳；现在窗口保持用户自己的尺寸（用户拖过的大小原样尊重），Chat | Preview
+       * 直接在窗口内部按记忆的分栏比例切分。
+       *
+       * 保留这个通道与 `chatExpansion.reset()`：老 renderer / 旧版插件还会发，
+       * 收到就只清掉基线，绝不动 `setBounds`。
+       */
+      chatExpansion.reset();
+      return false;
     },
   );
   ipcMain.handle(

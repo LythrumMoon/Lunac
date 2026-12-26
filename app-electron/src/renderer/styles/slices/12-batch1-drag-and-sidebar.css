@@ -89,7 +89,7 @@ body:has(.lunac-chat-window__sidebar-resizer[data-dragging="true"]) {
 /* 3. 文件树目录展开后的三种占位：                                     */
 /*    正在读取 / 读取失败可重试 / 空文件夹。                            */
 /* ------------------------------------------------------------------ */
-.lunac-workspace-tree__empty.lunac-workspace-tree__retry {
+.lunac-workspace-tree__retry {
   display: block;
   width: 100%;
   border: 0;

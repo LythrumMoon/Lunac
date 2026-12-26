@@ -353,6 +353,87 @@ describe("FloatingWorkspaceDrawer pill dropdown", () => {
   });
 });
 
+describe("F2 floating drawer polish", () => {
+  const CONTAINER_RECT = {
+    width: 1200,
+    height: 800,
+    top: 0,
+    left: 0,
+    right: 1200,
+    bottom: 800,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  } as DOMRect;
+
+  const renderDrawer = (props: Partial<Parameters<typeof FloatingWorkspaceDrawer>[0]> = {}) => {
+    const onAddFile = vi.fn();
+    const onOpenFile = vi.fn();
+    render(
+      <FloatingWorkspaceDrawer
+        projects={projects}
+        projectRoot="D:/work/lunac"
+        workspaceRoot="D:/work/lunac"
+        open
+        onAddFile={onAddFile}
+        onOpenFile={onOpenFile}
+        {...props}
+      />,
+    );
+    return { onAddFile, onOpenFile };
+  };
+
+  it("collapses on a single << click even in controlled mode", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    const onOpenChange = vi.fn();
+    renderDrawer({ open: true, onOpenChange });
+    fireEvent.click(screen.getByTestId("floating-tree-collapse"));
+    // 受控模式：父级必须真的收到 `false`，否则 << 点了没反应（F2 回归点）。
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps the whole top bar as the drag handle", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    renderDrawer();
+    const handle = screen.getByTestId("floating-tree-drag-handle");
+    expect(handle.className).toContain("lunac-float-tree__bar");
+    // 顶栏里的按钮必须阻止冒泡，否则按钮点击会变成拖拽起手。
+    expect(() => fireEvent.mouseDown(screen.getByTestId("floating-tree-pill"), { button: 0 })).not.toThrow();
+  });
+
+  it("never exceeds the preview container height", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    renderDrawer();
+    const drawer = screen.getByTestId("floating-workspace-tree-drawer");
+    const top = Number.parseFloat(drawer.style.top);
+    const maxHeight = Number.parseFloat(drawer.style.maxHeight);
+    expect(maxHeight).toBeGreaterThan(0);
+    expect(top + maxHeight).toBeLessThanOrEqual(CONTAINER_RECT.height);
+  });
+
+  it("moves 添加文件 from the header to a dashed bottom row", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    const { onAddFile } = renderDrawer();
+    const row = screen.getByTestId("floating-tree-add-file");
+    expect(row.className).toContain("lunac-float-tree__addrow");
+    expect(row.textContent).toContain("添加文件");
+    // 顶栏里不再有第二个 +file 图标按钮。
+    expect(screen.getAllByTestId("floating-tree-add-file").length).toBe(1);
+    fireEvent.click(row);
+    expect(onAddFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("anchors the pill dropdown to the drawer container for full width", () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(CONTAINER_RECT);
+    renderDrawer();
+    fireEvent.click(screen.getByTestId("floating-tree-pill"));
+    const pop = screen.getByTestId("floating-tree-pop");
+    expect(pop.parentElement?.className).toContain("lunac-float-tree__pillwrap");
+    // `pillwrap` 的定位查 CSS（position: static），判定交给样式文件断言。
+    expect(pop.className).toContain("lunac-float-tree__pop");
+  });
+});
+
 describe("floating drawer geometry (Batch 1)", () => {
   it("upgraded the storage key so the new default position applies", () => {
     expect(FLOATING_TREE_POS_KEY).toBe("lunac.preview.floatingTreePos.v2");
