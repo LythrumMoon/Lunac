@@ -47,8 +47,9 @@ import {
   type TodoItem,
 } from "./ChatStream";
 import { DockedStatusStrip, type DockedStatusStripProps } from "./DockedStatusStrip";
-import { TaskStatusBar } from "./TaskStatusBar";
+import { TaskStatusBar, type RunningCommandItem } from "./TaskStatusBar";
 import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
+import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter";
 import { WindowHeader } from "../../components/WindowHeader";
 
 export const CHAT_SPLIT_MS = 200;
@@ -227,8 +228,10 @@ export interface ChatWindowProps {
   modifiedFileCount?: number;
   /** Overrides the pull-tab command status; defaults to the active session activity. */
   runningCommand?: string | null;
+  /** 多条并行后台命令 / 持久终端（与 runningCommand 兼容并存）。 */
+  runningCommands?: readonly RunningCommandItem[];
   /** Aborts the background command surfaced in the resident task bar. */
-  onStopRunningCommand?: () => void;
+  onStopRunningCommand?: (id?: string) => void;
 
   title?: string;
   pinned?: boolean;
@@ -318,6 +321,7 @@ export function ChatWindow({
   previewTitle: _previewTitle = "预览",
   modifiedFileCount: _modifiedFileCount,
   runningCommand,
+  runningCommands,
   onStopRunningCommand,
   title = "AI 助手",
   pinned = false,
@@ -921,6 +925,7 @@ export function ChatWindow({
               </div>
 
               <div className="lunac-chat-window__bottom" data-docked={dockProps ? "true" : "false"}>
+                <FloatingDownloadCenter />
                 {convergedCard}
                 {approvals.length > 0 ? (
                   <ApprovalDock
@@ -944,6 +949,7 @@ export function ChatWindow({
                     <TaskStatusBar
                       todos={todos}
                       runningCommand={runningCommand}
+                      runningCommands={runningCommands}
                       onStopCommand={onStopRunningCommand}
                     />
                     <ChatInputCard

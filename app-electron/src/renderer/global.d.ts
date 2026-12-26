@@ -93,6 +93,31 @@ declare global {
     percent: number;
   }
 
+  /** Batch 3：全局统一下载中心记录（与主进程 / daemon 两端对齐）。 */
+  interface LunacDownloadEntry {
+    id: string;
+    filename: string;
+    url: string;
+    savePath: string;
+    receivedBytes: number;
+    totalBytes: number;
+    speedBytesPerSec: number;
+    state: "downloading" | "paused" | "completed" | "failed" | "cancelled";
+    source: "browser" | "pet" | "market" | "agent";
+    createdAt: number;
+    updatedAt: number;
+    error?: string;
+  }
+
+  type LunacDownloadAction =
+    | "pause"
+    | "resume"
+    | "cancel"
+    | "reveal"
+    | "open"
+    | "remove"
+    | "clear_completed";
+
   interface Window {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
@@ -183,6 +208,21 @@ declare global {
       relaunchApp?(): Promise<boolean>;
       onUpdateProgress?(
         callback: (payload: LunacUpdateProgress) => void,
+      ): () => void;
+      /** Batch 3：全局统一下载中心（主进程 / daemon 聚合由渲染层完成）。 */
+      listDownloads?(): Promise<LunacDownloadEntry[]>;
+      downloadsAction?(payload: {
+        id: string;
+        action: LunacDownloadAction;
+      }): Promise<{ ok: boolean; error?: string }>;
+      startDownload?(payload: {
+        url: string;
+        filename?: string;
+        saveDir?: string;
+        source?: string;
+      }): Promise<{ ok: boolean; id?: string; error?: string }>;
+      onDownloadsUpdated?(
+        callback: (entries: LunacDownloadEntry[]) => void,
       ): () => void;
       /** R3: report a renderer crash into `logs/crashes/` (path or null). */
       reportCrash?(payload: {

@@ -7,6 +7,7 @@ import {
   Menu,
   nativeImage,
   screen,
+  session,
   shell,
   Tray,
 } from "electron";
@@ -55,6 +56,12 @@ import {
   type SyncSourceStrategy,
 } from "./selfSourceUpdate";
 import { stageClipboardImage } from "./clipboardStaging";
+import {
+  broadcastDownloadEntries,
+  downloadSourceForKind,
+  forwardDownloadStart,
+} from "./downloadBridge";
+import { DownloadManager } from "./downloadManager";
 import { saveScreenshot, type ScreenshotSaveResult } from "./screenshotStore";
 import {
   ScreenshotOverlayController,
@@ -209,6 +216,8 @@ let petRawWindow: BrowserWindow | null = null;
  * crashes the pet window.
  */
 let petContextMenuOpen = false;
+/** Batch 3: 全局统一下载中心（接管内部浏览器窗口下载）。 */
+let downloadManager: DownloadManager | null = null;
 
 /**
  * Batch 14: screenshot global hotkeys (`mode -> accelerator`).
@@ -1700,6 +1709,17 @@ async function bootstrap(): Promise<void> {
       return null;
     });
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
+
+  // Batch 3：全局统一下载中心（浏览器 / 桌宠 / 插件窗口全部接管）。
+  downloadManager = new DownloadManager({
+    downloadsDir: () => app.getPath("downloads"),
+    resolveSource: (webContents) =>
+      downloadSourceForKind(webContents ? windowKinds.get(webContents.id) : undefined),
+    broadcast: broadcastDownloadEntries,
+    forwardStart: (payload) => forwardDownloadStart(daemon?.handshake ?? null, payload),
+  });
+  downloadManager.attachSession(session.defaultSession);
+  downloadManager.registerIpc(ipcMain);
 
   // 包 2: 热更新状态订阅 + 手动应用（前端一键重载 / 立即切后端）。
   ipcMain.handle("lunac:hot-update-status", (): HotUpdateStatus | null => hotUpdate?.status ?? null);

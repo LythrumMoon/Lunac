@@ -1,21 +1,32 @@
 /**
  * Resident collapsible task bar docked directly above the composer.
  *
- * It mirrors the Antigravity checklist: one-line summary (status glyph, the
- * item currently in flight, progress counter) plus an optional background
- * command capsule; expanding reveals the full checklist and the complete
- * command line. Renders nothing at all when there is neither a todo list nor a
- * running command, so the composer keeps its exact footprint when idle.
+ * Mirrors the Antigravity checklist: one-line summary (status glyph, the item
+ * currently in flight, progress counter), plus single background command
+ * (`runningCommand`, kept for backwards compatibility) or multiple concurrent
+ * background commands / persistent terminals (`runningCommands`). Expanding
+ * reveals the full checklist and per-command summaries, elapsed time and stop
+ * buttons. Renders nothing at all when idle.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { todoProgress, type TodoItem } from "./stream/TodoWidgets";
+
+export interface RunningCommandItem {
+  id: string;
+  label: string;
+  startedAt: number;
+  kind?: "command" | "terminal" | "task";
+}
 
 export interface TaskStatusBarProps {
   todos?: readonly TodoItem[];
   runningCommand?: string | null;
-  onStopCommand?: () => void;
+  /** 多条并行后台命令 / 持久终端。 */
+  runningCommands?: readonly RunningCommandItem[];
+  /** 旧单条命令调用时不传参；多命令逐条停止时传入 id。 */
+  onStopCommand?: (id?: string) => void;
 }
 
 /** Summaries longer than this are clipped with an ellipsis inside the capsule. */
@@ -31,32 +42,76 @@ function summarizeCommand(command: string): string {
   return `${flat.slice(0, COMMAND_SUMMARY_LIMIT - 1)}…`;
 }
 
-export function TaskStatusBar({ todos = [], runningCommand, onStopCommand }: TaskStatusBarProps) {
+function kindLabel(kind: RunningCommandItem["kind"]): string {
+  if (kind === "terminal") {
+    return "终端";
+  }
+  if (kind === "task") {
+    return "任务";
+  }
+  return "命令";
+}
+
+export function formatCommandElapsed(startedAt: number, now: number): string {
+  if (!Number.isFinite(startedAt) || startedAt <= 0) {
+    return "0s";
+  }
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  if (seconds < 60) {
+    return `${seconds}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+  }
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+export function TaskStatusBar({
+  todos = [],
+  runningCommand,
+  runningCommands = [],
+  onStopCommand,
+}: TaskStatusBarProps) {
   const command = typeof runningCommand === "string" && runningCommand.trim().length > 0
     ? runningCommand.trim()
     : null;
+  const commands = runningCommands.filter((item) => item.label.trim().length > 0);
   const [override, setOverride] = useState<boolean | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
-  if (todos.length === 0 && !command) {
+  useEffect(() => {
+    if (commands.length === 0) {
+      return;
+    }
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [commands.length]);
+
+  if (todos.length === 0 && !command && commands.length === 0) {
     return null;
   }
 
   const progress = todoProgress(todos);
-  const open = override ?? (todos.length > 0 && todos.length <= AUTO_EXPAND_LIMIT);
-  const heading = todos.length > 0 ? progress.current || "任务清单" : "后台命令";
   const hasTodoList = todos.length > 0;
+  const hasCommands = commands.length > 0;
+  const open = override ?? (hasTodoList && todos.length <= AUTO_EXPAND_LIMIT);
+  const heading = hasTodoList ? progress.current || "任务清单" : "后台命令";
 
   return (
     <section
       className="lunac-task-status-bar"
       data-testid="chat-task-status-bar"
       data-open={open ? "true" : "false"}
-      data-running={command ? "true" : "false"}
+      data-running={command || hasCommands ? "true" : "false"}
+      data-command-count={commands.length}
       aria-label="任务状态"
     >
       <div className="lunac-task-status-bar__head">
         <span className="lunac-task-status-bar__mark" aria-hidden="true">
-          {command && !hasTodoList ? (
+          {(command || hasCommands) && !hasTodoList ? (
             <svg
               width="12"
               height="12"
@@ -96,6 +151,14 @@ export function TaskStatusBar({ todos = [], runningCommand, onStopCommand }: Tas
             {progress.done}/{progress.total}
           </span>
         ) : null}
+        {hasCommands ? (
+          <span
+            className="lunac-task-status-bar__commands-count"
+            data-testid="task-status-commands-count"
+          >
+            后台运行 {commands.length} 项
+          </span>
+        ) : null}
         {command ? (
           <span className="lunac-task-status-bar__command-pill" data-running="true">
             <span className="lunac-task-status-bar__pulse" aria-hidden="true" />
@@ -112,7 +175,7 @@ export function TaskStatusBar({ todos = [], runningCommand, onStopCommand }: Tas
                 className="lunac-task-status-bar__stop"
                 aria-label="中止后台命令"
                 data-testid="task-status-stop"
-                onClick={onStopCommand}
+                onClick={() => onStopCommand()}
               >
                 中止
               </button>
@@ -203,6 +266,42 @@ export function TaskStatusBar({ todos = [], runningCommand, onStopCommand }: Tas
                   <span className="lunac-task-status-bar__text">
                     {todo.status === "in_progress" ? todo.activeForm?.trim() || todo.content : todo.content}
                   </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {hasCommands ? (
+            <ul className="lunac-task-status-bar__commands" data-testid="task-status-commands-list">
+              {commands.map((item) => (
+                <li
+                  key={item.id}
+                  className="lunac-task-status-bar__command-line"
+                  data-kind={item.kind ?? "command"}
+                  data-testid={`task-status-command-item-${item.id}`}
+                >
+                  <span className="lunac-task-status-bar__command-label">
+                    {kindLabel(item.kind)}
+                  </span>
+                  <code className="lunac-task-status-bar__command-text" title={item.label}>
+                    {summarizeCommand(item.label)}
+                  </code>
+                  <span
+                    className="lunac-task-status-bar__elapsed"
+                    data-testid={`task-status-command-elapsed-${item.id}`}
+                  >
+                    {formatCommandElapsed(item.startedAt, now)}
+                  </span>
+                  {onStopCommand ? (
+                    <button
+                      type="button"
+                      className="lunac-task-status-bar__stop"
+                      aria-label={`停止 ${item.label}`}
+                      data-testid={`task-status-command-stop-${item.id}`}
+                      onClick={() => onStopCommand(item.id)}
+                    >
+                      停止
+                    </button>
+                  ) : null}
                 </li>
               ))}
             </ul>

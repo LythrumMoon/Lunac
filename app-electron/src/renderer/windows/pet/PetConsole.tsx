@@ -16,6 +16,7 @@ import {
   MarketDownloadRing,
   useMarketInstallProgress,
 } from "../../components/MarketDownloadRing";
+import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter";
 import { WindowHeader } from "../../components/WindowHeader";
 import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
@@ -1965,6 +1966,9 @@ export function PetConsole({
         onMinimize={onMinimize}
         onClose={onClose}
       />
+      <div className="lunac-pet-download-bar">
+        <FloatingDownloadCenter variant="inline" />
+      </div>
       <TopTransformPanel
         config={localConfig}
         onChange={updateConfig}

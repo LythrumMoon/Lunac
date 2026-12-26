@@ -90,6 +90,31 @@ export interface DownloadProgress {
   percent: number;
 }
 
+/** Batch 3：全局统一下载中心的单条下载记录。 */
+export interface DownloadEntry {
+  id: string;
+  filename: string;
+  url: string;
+  savePath: string;
+  receivedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  state: "downloading" | "paused" | "completed" | "failed" | "cancelled";
+  source: "browser" | "pet" | "market" | "agent";
+  createdAt: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export type DownloadAction =
+  | "pause"
+  | "resume"
+  | "cancel"
+  | "reveal"
+  | "open"
+  | "remove"
+  | "clear_completed";
+
 const kindArg = process.argv.find((arg) => arg.startsWith("--lunac-window-kind="));
 const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "launcher";
 
@@ -276,6 +301,29 @@ contextBridge.exposeInMainWorld("lunac", {
     const listener = (_event: IpcRendererEvent, payload: DownloadProgress) => callback(payload);
     ipcRenderer.on("lunac:update-progress", listener);
     return () => ipcRenderer.removeListener("lunac:update-progress", listener);
+  },
+  /** Batch 3：全局统一下载中心——列表 / 动作 / 启动 / 更新广播。 */
+  listDownloads: (): Promise<DownloadEntry[]> => ipcRenderer.invoke("lunac:downloads-list"),
+  downloadsAction: (payload: {
+    id: string;
+    action: DownloadAction;
+  }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("lunac:downloads-action", payload),
+  startDownload: (payload: {
+    url: string;
+    filename?: string;
+    saveDir?: string;
+    source?: string;
+  }): Promise<{ ok: boolean; id?: string; error?: string }> =>
+    ipcRenderer.invoke("lunac:downloads-start", payload),
+  onDownloadsUpdated: (callback: (entries: DownloadEntry[]) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, entries: DownloadEntry[]) => {
+      if (Array.isArray(entries)) {
+        callback(entries);
+      }
+    };
+    ipcRenderer.on("lunac:downloads-updated", listener);
+    return () => ipcRenderer.removeListener("lunac:downloads-updated", listener);
   },
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
   /**
