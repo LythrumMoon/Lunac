@@ -255,6 +255,7 @@ fn dispatch_scoped(
         ("POST", "/api/core/fs/reveal") => core::fs_reveal(body),
         ("POST", "/api/core/fs/copy") => core::fs_copy(body),
         ("POST", "/api/core/fs/move") => core::fs_move(body),
+        ("POST", "/api/core/fs/mkdir") => core::fs_mkdir(body),
         ("POST", "/api/core/fs/delete") => core::fs_delete(body),
         ("POST", "/api/core/fs/pick-native") => core::fs_pick_native(body),
         ("GET", "/api/core/system-catalog") => core::system_catalog(&query),

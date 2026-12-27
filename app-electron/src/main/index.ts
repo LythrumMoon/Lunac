@@ -292,6 +292,9 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
     screenshotOverlay = new ScreenshotOverlayController({
       root: resolveRoot(),
       notify: broadcastScreenshotSaved,
+      onOpenHistory: () => {
+        void pool?.open("plugin:toolbox");
+      },
     });
   }
   return screenshotOverlay;

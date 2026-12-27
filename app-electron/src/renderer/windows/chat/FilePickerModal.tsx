@@ -242,7 +242,15 @@ export function matchTypeAhead(
   return { matchId: null, nextBuffer: raw };
 }
 
-/** Prefix-first, then substring matching; de-duplicated by path, capped at 12. */
+function canonicalCandidateKey(rawPath: string): string {
+  const norm = rawPath.trim().replace(/\//g, "\\").replace(/\\+/g, "\\");
+  if (/^[a-zA-Z]:\\?$/.test(norm)) {
+    return `${norm[0].toLowerCase()}:\\`;
+  }
+  return norm.replace(/\\+$/, "").toLowerCase();
+}
+
+/** Prefix-first, then substring matching; de-duplicated by canonical path, capped at 12. */
 export function filterPathCandidates(
   candidates: readonly PathCandidate[],
   raw: string,
@@ -250,20 +258,20 @@ export function filterPathCandidates(
   const seen = new Set<string>();
   const unique: PathCandidate[] = [];
   for (const item of candidates) {
-    const key = item.path.toLowerCase();
+    const key = canonicalCandidateKey(item.path);
     if (!key || seen.has(key)) {
       continue;
     }
     seen.add(key);
     unique.push(item);
   }
-  const needle = String(raw ?? "").trim().toLowerCase();
+  const needle = String(raw ?? "").trim().replace(/\//g, "\\").toLowerCase();
   if (!needle) {
     return unique.slice(0, PATH_CANDIDATE_LIMIT);
   }
   const scored: { item: PathCandidate; rank: number; index: number }[] = [];
   unique.forEach((item, index) => {
-    const path = item.path.toLowerCase();
+    const path = item.path.replace(/\//g, "\\").toLowerCase();
     const label = item.label.toLowerCase();
     if (path.startsWith(needle) || label.startsWith(needle)) {
       scored.push({ item, rank: 0, index });
@@ -849,7 +857,11 @@ export function FilePickerModal({
   const [sort, setSort] = useState<FilePickerSort>(() => readSort());
   const [pathHistory, setPathHistory] = useState<string[]>(() => readPathHistory());
   const [pathOpen, setPathOpen] = useState(false);
-  const [pathIndex, setPathIndex] = useState(0);
+  const [pathIndex, setPathIndex] = useState(-1);
+  const [dragDropTarget, setDragDropTarget] = useState<string | null>(null);
+  const draggedPathsRef = useRef<string[]>([]);
+  const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [mkdirName, setMkdirName] = useState("新建文件夹");
   const [sortOpen, setSortOpen] = useState(false);
   const [capsule, setCapsule] = useState("");
   const [sidebarFocus, setSidebarFocus] = useState("");
@@ -886,7 +898,8 @@ export function FilePickerModal({
       setNotice("");
       setPathOpen(false);
       setSortOpen(false);
-      setPathIndex(0);
+      setPathIndex(-1);
+      setMkdirOpen(false);
       setSidebarFocus("");
       setCapsule("");
       typeAheadRef.current = { buffer: "", at: 0 };
@@ -1350,9 +1363,11 @@ export function FilePickerModal({
       if (target && !selected.has(target.path)) {
         selectSingle(target);
       }
+      const clampedX = Math.max(8, Math.min(event.clientX, window.innerWidth - 220));
+      const clampedY = Math.max(8, Math.min(event.clientY, window.innerHeight - 310));
       setMenu({
-        x: event.clientX,
-        y: event.clientY,
+        x: clampedX,
+        y: clampedY,
         target,
         blank: target === null,
       });
@@ -1553,16 +1568,54 @@ export function FilePickerModal({
     [pathCandidates, address],
   );
   const activeCandidateIndex =
-    visibleCandidates.length === 0 ? 0 : Math.min(pathIndex, visibleCandidates.length - 1);
+    visibleCandidates.length === 0 || pathIndex < 0
+      ? -1
+      : Math.min(pathIndex, visibleCandidates.length - 1);
 
   const jumpToPath = useCallback(
     (target: string) => {
       setPathOpen(false);
-      setPathIndex(0);
+      setPathIndex(-1);
       navigate(target);
     },
     [navigate],
   );
+
+  const moveDraggedTo = useCallback(
+    async (sources: string[], destDir: string) => {
+      const cleanSources = sources.filter(
+        (src) => src && src.toLowerCase() !== destDir.toLowerCase(),
+      );
+      if (cleanSources.length === 0 || !destDir) return;
+      try {
+        await postDaemon("/api/core/fs/move", { sources: cleanSources, destDir });
+        setNotice(`已移动 ${cleanSources.length} 项到目标文件夹`);
+        setReloadToken((token) => token + 1);
+      } catch (err) {
+        console.error("[file-picker] move failed", err);
+        setNotice("移动失败");
+      }
+    },
+    [],
+  );
+
+  const confirmMkdir = useCallback(async () => {
+    const trimmed = mkdirName.trim();
+    if (!trimmed || !displayPath) {
+      setMkdirOpen(false);
+      return;
+    }
+    try {
+      await postDaemon("/api/core/fs/mkdir", { parentDir: displayPath, name: trimmed });
+      setMkdirOpen(false);
+      setMkdirName("新建文件夹");
+      setNotice(`已创建文件夹「${trimmed}」`);
+      setReloadToken((token) => token + 1);
+    } catch (err) {
+      console.error("[file-picker] mkdir failed", err);
+      setNotice("新建文件夹失败");
+    }
+  }, [displayPath, mkdirName]);
 
   /** Clicking the active field flips the direction; a new field starts ascending. */
   const applySort = useCallback((field: FilePickerSortField) => {
@@ -1690,11 +1743,47 @@ export function FilePickerModal({
         role="option"
         aria-selected={active}
         tabIndex={0}
+        draggable
         className="lunac-file-picker__row"
         data-dir={entry.isDir ? "true" : "false"}
         data-active={active ? "true" : "false"}
         data-focused={focused ? "true" : "false"}
+        data-drop-target={entry.isDir && dragDropTarget === entry.path ? "true" : "false"}
         data-path={entry.path}
+        onDragStart={(event) => {
+          const list = selected.has(entry.path)
+            ? entries.filter((item) => selected.has(item.path)).map((item) => item.path)
+            : [entry.path];
+          draggedPathsRef.current = list;
+          try {
+            event.dataTransfer.setData("text/plain", list.join("\n"));
+            event.dataTransfer.effectAllowed = "move";
+          } catch {
+            // Ignore in synthetic drag events.
+          }
+        }}
+        onDragEnd={() => {
+          draggedPathsRef.current = [];
+          setDragDropTarget(null);
+        }}
+        onDragOver={(event) => {
+          if (!entry.isDir) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "move";
+          if (dragDropTarget !== entry.path) setDragDropTarget(entry.path);
+        }}
+        onDragLeave={() => {
+          if (dragDropTarget === entry.path) setDragDropTarget(null);
+        }}
+        onDrop={(event) => {
+          if (!entry.isDir) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const list = draggedPathsRef.current;
+          setDragDropTarget(null);
+          draggedPathsRef.current = [];
+          void moveDraggedTo(list, entry.path);
+        }}
         onClick={(event) =>
           handleEntryClick(entry, { ctrl: event.ctrlKey, shift: event.shiftKey })
         }
@@ -1871,12 +1960,12 @@ export function FilePickerModal({
               spellCheck={false}
               onFocus={() => {
                 setPathOpen(true);
-                setPathIndex(0);
+                setPathIndex(-1);
               }}
               onChange={(event) => {
                 setAddress(normalizeDisplayPath(event.target.value));
                 setPathOpen(true);
-                setPathIndex(0);
+                setPathIndex(-1);
               }}
               onKeyDown={(event) => {
                 if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1891,13 +1980,19 @@ export function FilePickerModal({
                     return;
                   }
                   const delta = event.key === "ArrowDown" ? 1 : -1;
-                  setPathIndex((current) => (current + delta + total) % total);
+                  setPathIndex((current) =>
+                    current < 0 ? (delta > 0 ? 0 : total - 1) : (current + delta + total) % total,
+                  );
                   return;
                 }
-                if (event.key === "Enter" && pathOpen && visibleCandidates.length > 0) {
+                if (
+                  event.key === "Enter" &&
+                  pathOpen &&
+                  activeCandidateIndex >= 0 &&
+                  visibleCandidates.length > 0
+                ) {
                   event.preventDefault();
-                  const pick =
-                    visibleCandidates[Math.min(activeCandidateIndex, visibleCandidates.length - 1)];
+                  const pick = visibleCandidates[activeCandidateIndex];
                   if (pick) {
                     jumpToPath(pick.path);
                   }
@@ -2154,6 +2249,41 @@ export function FilePickerModal({
           </div>
 
           <div className="lunac-file-picker__listwrap">
+            {mkdirOpen ? (
+              <div className="lunac-file-picker__mkdir-bar" role="region" aria-label="新建文件夹">
+                <input
+                  type="text"
+                  autoFocus
+                  className="lunac-file-picker__mkdir-input"
+                  value={mkdirName}
+                  placeholder="输入新文件夹名称…"
+                  onChange={(event) => setMkdirName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void confirmMkdir();
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      setMkdirOpen(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="lunac-file-picker__mkdir-btn"
+                  onClick={() => void confirmMkdir()}
+                >
+                  创建
+                </button>
+                <button
+                  type="button"
+                  className="lunac-file-picker__mkdir-btn"
+                  onClick={() => setMkdirOpen(false)}
+                >
+                  取消
+                </button>
+              </div>
+            ) : null}
             {viewMode === "details" ? (
               <div className="lunac-file-picker__head" role="row">
                 {DETAIL_COLUMNS.map((column) => (
@@ -2443,6 +2573,23 @@ export function FilePickerModal({
               <PasteIcon />
             </span>
             粘贴
+          </button>
+          <div className="lunac-file-picker__menusep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-file-picker__menuitem"
+            disabled={!displayPath}
+            onClick={() => {
+              setMenu(null);
+              setMkdirName("新建文件夹");
+              setMkdirOpen(true);
+            }}
+          >
+            <span className="lunac-file-picker__menuicon">
+              <FolderIcon size={14} />
+            </span>
+            新建文件夹
           </button>
           <div className="lunac-file-picker__menusep" />
           <button

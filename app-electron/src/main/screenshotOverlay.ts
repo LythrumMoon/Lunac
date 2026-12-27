@@ -18,9 +18,89 @@
  * 推给渲染层。全程不碰系统截屏，也不依赖任何三方 npm 包。
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+export interface WindowSnapRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  title: string;
+}
+
+/**
+ * 枚举当前显示器上的可见顶层应用窗口渲染边界（DWMWA_EXTENDED_FRAME_BOUNDS），
+ * 限时 180ms，超时或非 Windows 静默返回空数组，绝不拖慢截屏唤起。
+ */
+function listVisibleWindowRects(
+  displayBounds: { x: number; y: number; width: number; height: number },
+  scaleFactor: number,
+): WindowSnapRect[] {
+  if (process.platform !== "win32") return [];
+  const ps = [
+    "Add-Type -TypeDefinition @'",
+    "using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;",
+    "public class LunacWinEnum {",
+    "  public delegate bool EnumProc(IntPtr h, IntPtr l);",
+    "  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }",
+    "  [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EnumProc p, IntPtr l);",
+    "  [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h);",
+    "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr h);",
+    "  [DllImport(\"user32.dll\")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);",
+    "  [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r);",
+    "  [DllImport(\"dwmapi.dll\")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int s);",
+    "  [DllImport(\"dwmapi.dll\")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int s);",
+    "  public static List<string> List() {",
+    "    var res = new List<string>();",
+    "    EnumWindows((h, l) => {",
+    "      if (!IsWindowVisible(h) || IsIconic(h)) return true;",
+    "      int cloaked = 0; DwmGetWindowAttribute(h, 14, out cloaked, 4); if (cloaked != 0) return true;",
+    "      var sb = new StringBuilder(128); if (GetWindowText(h, sb, 128) <= 0) return true;",
+    "      RECT r; if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0) { if (!GetWindowRect(h, out r)) return true; }",
+    "      if (r.R - r.L < 40 || r.B - r.T < 40) return true;",
+    "      res.Add(r.L + \"|\" + r.T + \"|\" + (r.R - r.L) + \"|\" + (r.B - r.T) + \"|\" + sb.ToString().Replace(\"|\",\" \").Replace(\"\\r\",\"\").Replace(\"\\n\",\"\"));",
+    "      return res.Count < 28;",
+    "    }, IntPtr.Zero);",
+    "    return res;",
+    "  }",
+    "}",
+    "'@",
+    "[LunacWinEnum]::List() -join \"`n\"",
+  ].join("\n");
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", ps],
+      { timeout: 260, encoding: "utf8", windowsHide: true },
+    );
+    const factor = scaleFactor > 0 ? scaleFactor : 1;
+    const rects: WindowSnapRect[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      const parts = line.split("|");
+      if (parts.length < 5) continue;
+      const x = Math.round(Number(parts[0]) / factor) - displayBounds.x;
+      const y = Math.round(Number(parts[1]) / factor) - displayBounds.y;
+      const w = Math.round(Number(parts[2]) / factor);
+      const h = Math.round(Number(parts[3]) / factor);
+      const title = parts.slice(4).join("|").trim();
+      if (w < 40 || h < 40) continue;
+      if (x + w <= 0 || y + h <= 0 || x >= displayBounds.width || y >= displayBounds.height) continue;
+      rects.push({
+        x: Math.max(0, x),
+        y: Math.max(0, y),
+        w: Math.min(displayBounds.width - Math.max(0, x), w + Math.min(0, x)),
+        h: Math.min(displayBounds.height - Math.max(0, y), h + Math.min(0, y)),
+        title,
+      });
+    }
+    return rects;
+  } catch {
+    return [];
+  }
+}
 
 /** 支持的截屏模式（与 `ScreenshotPane.tsx` 的 `ShotMode` 一致）。 */
 export type ScreenshotMode = "region" | "fullscreen" | "window" | "delayed";
@@ -94,6 +174,8 @@ export interface ScreenshotOverlayDeps {
   save?: (root: string, data: string, dir?: string) => { ok: boolean; path?: string; error?: string };
   /** 落盘后的通知出口（主进程广播 `lunac:screenshot-saved`）。 */
   notify?: (payload: ScreenshotSavedPayload) => void;
+  /** 点击右下角预览浮窗 → 直接跳转到工具箱对应截屏历史记录。 */
+  onOpenHistory?: (savedPath: string) => void;
   /** 延时截屏等待时长（测试里调小）。 */
   delayMs?: number;
   /** 预览浮窗存活时长（测试里调小）。 */
@@ -218,22 +300,23 @@ export class ScreenshotOverlayController {
     }
   }
 
-  /** 抓当前鼠标所在显示器的整屏帧（物理像素，考虑 `scaleFactor`）。 */
-  private async captureScreen(): Promise<{
+  /** 抓当前鼠标所在显示器的整屏帧（物理像素，优先 JPEG 极速编码降低唤起延迟）。 */
+  private async captureScreen(preferFastJpeg = false): Promise<{
     dataUrl: string;
     bounds: { x: number; y: number; width: number; height: number };
-  } | null> {    const electron = this.deps.electron ?? electronRuntime();
+    scaleFactor: number;
+  } | null> {
+    const electron = this.deps.electron ?? electronRuntime();
     if (!electron?.desktopCapturer || !electron.screen) {
       return null;
     }
     const cursor = electron.screen.getCursorScreenPoint();
     const display = electron.screen.getDisplayNearestPoint(cursor);
     const { bounds, scaleFactor } = display;
-    // `thumbnailSize` 按物理像素给（Electron 会再乘屏幕缩放），4K / 150% 机器
-    // 抓到的帧才不会糊成马赛克。
+    const factor = scaleFactor || 1;
     const size = {
-      width: Math.max(1, Math.round(bounds.width * (scaleFactor || 1))),
-      height: Math.max(1, Math.round(bounds.height * (scaleFactor || 1))),
+      width: Math.max(1, Math.round(bounds.width * factor)),
+      height: Math.max(1, Math.round(bounds.height * factor)),
     };
     const sources = await electron.desktopCapturer.getSources({
       types: ["screen"],
@@ -243,11 +326,24 @@ export class ScreenshotOverlayController {
       return null;
     }
     const target = sources.find((source) => source.display_id === String(display.id)) ?? sources[0];
-    const dataUrl = target.thumbnail.toDataURL();
+    let dataUrl = "";
+    if (preferFastJpeg && typeof target.thumbnail.toJPEG === "function") {
+      try {
+        const jpeg = target.thumbnail.toJPEG(92);
+        if (jpeg && jpeg.length > 0) {
+          dataUrl = `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+        }
+      } catch {
+        dataUrl = "";
+      }
+    }
+    if (!dataUrl) {
+      dataUrl = target.thumbnail.toDataURL();
+    }
     if (!dataUrl) {
       return null;
     }
-    return { dataUrl, bounds };
+    return { dataUrl, bounds, scaleFactor: factor };
   }
 
   /**
@@ -274,12 +370,15 @@ export class ScreenshotOverlayController {
           return { ok: false, error: "已取消延时截屏" };
         }
       }
-      const frame = await this.captureScreen();
+      const frame = await this.captureScreen(mode !== "fullscreen");
       if (!frame) {
         return { ok: false, error: "没能抓到屏幕画面（远程桌面 / 无显示器环境会这样）" };
       }
       if (mode === "fullscreen") {
-        const saved = await this.persist(frame.dataUrl, 0, 0, saveDir, { mode });
+        const saved = await this.persist(frame.dataUrl, 0, 0, saveDir, {
+          preview: frame.dataUrl,
+          mode,
+        });
         if (!saved) {
           return { ok: false, error: "截屏保存失败；请检查保存目录是否可写" };
         }
@@ -350,13 +449,13 @@ export class ScreenshotOverlayController {
     this.latest = saved;
     this.deps.notify?.(saved);
     if (opts.preview) {
-      this.showPreview(opts.preview);
+      this.showPreview(opts.preview, saved.path);
     }
     return saved;
   }
 
-  /** 右下角预览浮窗：无边框置顶，2 秒自动关闭，点击即关闭。 */
-  showPreview(dataUrl: string): void {
+  /** 右下角预览浮窗：无边框置顶，2 秒自动关闭；悬停保活并显示路径，点击直达工具箱历史。 */
+  showPreview(dataUrl: string, savedPath = ""): void {
     const electron = this.deps.electron ?? electronRuntime();
     if (!electron?.BrowserWindow || !electron.screen) {
       return;
@@ -365,11 +464,10 @@ export class ScreenshotOverlayController {
     const display = electron.screen.getDisplayNearestPoint(
       electron.screen.getCursorScreenPoint(),
     );
-    const { bounds, scaleFactor } = display;
-    const factor = scaleFactor || 1;
+    const { bounds } = display;
     const win = new electron.BrowserWindow({
-      width: Math.round(PREVIEW_WIDTH * factor),
-      height: Math.round(PREVIEW_HEIGHT * factor),
+      width: PREVIEW_WIDTH,
+      height: PREVIEW_HEIGHT,
       x: Math.round(bounds.x + bounds.width - PREVIEW_WIDTH - 16),
       y: Math.round(bounds.y + bounds.height - PREVIEW_HEIGHT - 16),
       frame: false,
@@ -387,6 +485,36 @@ export class ScreenshotOverlayController {
     });
     win.setAlwaysOnTop(true, "screen-saver");
     win.setIgnoreMouseEvents(false);
+    const armClose = (delayMs: number) => {
+      if (this.previewTimer) clearTimeout(this.previewTimer);
+      this.previewTimer = setTimeout(() => {
+        this.previewTimer = null;
+        this.closePreview();
+      }, delayMs);
+      this.previewTimer.unref?.();
+    };
+    win.webContents.on(
+      "console-message",
+      (_event: unknown, levelOrDetails: unknown, legacyMessage?: unknown) => {
+        const text =
+          typeof legacyMessage === "string"
+            ? legacyMessage
+            : typeof (levelOrDetails as { message?: unknown } | undefined)?.message === "string"
+              ? (levelOrDetails as { message: string }).message
+              : "";
+        if (text === "LUNAC_PREVIEW::pause") {
+          if (this.previewTimer) {
+            clearTimeout(this.previewTimer);
+            this.previewTimer = null;
+          }
+        } else if (text === "LUNAC_PREVIEW::resume") {
+          armClose(1200);
+        } else if (text === "LUNAC_PREVIEW::open-history") {
+          this.closePreview();
+          this.deps.onOpenHistory?.(savedPath);
+        }
+      },
+    );
     win.once("ready-to-show", () => {
       if (!win.isDestroyed()) {
         win.showInactive();
@@ -397,13 +525,11 @@ export class ScreenshotOverlayController {
         this.closePreview();
       }
     });
-    void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(previewHtml(dataUrl))}`);
+    void win.loadURL(
+      `data:text/html;charset=utf-8,${encodeURIComponent(previewHtml(dataUrl, savedPath))}`,
+    );
     this.preview = win;
-    this.previewTimer = setTimeout(() => {
-      this.previewTimer = null;
-      this.closePreview();
-    }, this.deps.previewMs ?? PREVIEW_AUTO_CLOSE_MS);
-    this.previewTimer.unref?.();
+    armClose(this.deps.previewMs ?? PREVIEW_AUTO_CLOSE_MS);
   }
 
   /** 在目标显示器上开全屏标注覆层（暗色遮罩 + 框选 + 选区下方工具栏）。 */
@@ -412,6 +538,7 @@ export class ScreenshotOverlayController {
     frame: {
       dataUrl: string;
       bounds: { x: number; y: number; width: number; height: number };
+      scaleFactor?: number;
     },
     saveDir?: string,
   ): void {
@@ -484,8 +611,11 @@ export class ScreenshotOverlayController {
         this.overlay = null;
       }
     });
-    const png = frame.dataUrl.slice(frame.dataUrl.indexOf(",") + 1);
-    const html = overlayHtml({ mode, png });
+    const comma = frame.dataUrl.indexOf(",");
+    const png = comma >= 0 ? frame.dataUrl.slice(comma + 1) : frame.dataUrl;
+    const mime = frame.dataUrl.startsWith("data:image/jpeg") ? "image/jpeg" : "image/png";
+    const windowRects = listVisibleWindowRects(bounds, frame.scaleFactor ?? 1);
+    const html = overlayHtml({ mode, png, mime, windowRects });
     /**
      * Batch 27：几 MB 的 `data:` URL 在 Electron 33 里会被截断，覆层页缺半截
      * 图片直接白屏。改成写临时文件 + `loadFile`，关闭覆层时删掉（见
@@ -587,8 +717,15 @@ export class ScreenshotOverlayController {
   }
 }
 
-/** 覆层页面：暗色遮罩 + 拖动框选 + 选区下方紧凑标注工具栏（纯内联，无外部资源）。 */
-export function overlayHtml(input: { mode: ScreenshotMode; png: string }): string {
+/** 覆层页面：暗色遮罩 + 窗口边界自动吸附 + 拖动框选 + 选区下方紧凑标注工具栏。 */
+export function overlayHtml(input: {
+  mode: ScreenshotMode;
+  png: string;
+  mime?: string;
+  windowRects?: WindowSnapRect[];
+}): string {
+  const mime = input.mime || "image/png";
+  const rectsJson = JSON.stringify(input.windowRects ?? []);
   return `<!doctype html><html><head><meta charset="utf-8"><title>Lunac Screenshot</title>
 <style>
 /* 覆层是独立的 data: 文档，读不到宿主 tokens.css，这里只镜像它的主题变量，
@@ -600,21 +737,24 @@ html,body{margin:0;height:100%;overflow:hidden;background:var(--lunac-background
 font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;user-select:none}
 #stage{position:fixed;inset:0;cursor:crosshair}
 #frame{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none}
+#winSnap{position:absolute;border:2px solid var(--lunac-selection);box-shadow:0 0 0 9999px var(--lunac-shade);
+display:none;pointer-events:none;box-sizing:border-box}
 #sel{position:absolute;border:1px solid var(--lunac-selection);box-shadow:0 0 0 9999px var(--lunac-shade);display:none;
-background:transparent}
+background:transparent;box-sizing:border-box}
 #badge{position:absolute;padding:2px 6px;border-radius:4px;background:var(--lunac-surface);font-size:12px;
-border:1px solid var(--lunac-border);display:none}
+border:1px solid var(--lunac-border);display:none;pointer-events:none;white-space:nowrap}
 #bar{position:absolute;display:none;gap:4px;align-items:center;padding:4px 6px;border-radius:8px;
 background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:0 6px 20px var(--lunac-shadow)}
 #bar button{font:inherit;font-size:12px;padding:3px 8px;border-radius:6px;
   border:1px solid var(--lunac-border);background:var(--lunac-surface-raised);color:var(--lunac-text);cursor:pointer}
-#bar button[data-active="true"]{background:var(--lunac-accent);border-color:var(--lunac-accent-line)}
+#bar button[data-active="true"]{background:var(--lunac-accent);color:var(--lunac-background);border-color:var(--lunac-accent-line)}
 #bar .sep{width:1px;height:16px;background:var(--lunac-border);margin:0 2px}
 #toast{position:absolute;left:50%;bottom:24px;transform:translateX(-50%);font-size:12px;
   background:var(--lunac-surface);padding:4px 10px;border-radius:6px;display:none}
 </style></head><body>
 <div id="stage">
-  <img id="frame" alt="" src="data:image/png;base64,${input.png}">
+  <img id="frame" alt="" src="data:${mime};base64,${input.png}">
+  <div id="winSnap"></div>
   <div id="sel"></div>
   <div id="badge"></div>
   <div id="bar"></div>
@@ -623,17 +763,21 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
 <script>
 (function(){
   var MODE = ${JSON.stringify(input.mode)};
+  var WINDOW_RECTS = ${rectsJson};
   var stage = document.getElementById("stage");
+  var winSnap = document.getElementById("winSnap");
   var sel = document.getElementById("sel");
   var badge = document.getElementById("badge");
   var bar = document.getElementById("bar");
   var toastEl = document.getElementById("toast");
   var frameImg = document.getElementById("frame");
-  var rect = null, dragging = false, start = null;
-  var tool = "rect";
+  var rect = null, dragging = false, movingRect = false, start = null, moveOffset = null;
+  var hoveredWin = null;
+  // 默认不激活标注工具：防止选完框后再点框内误画第二个蓝框；点击工具栏按钮才激活对应标注。
+  var tool = null;
   var color = "accent";
-  var shapes = [];        // 标注草稿：只记几何，绘制在合成时重放
-  var drawing = null;     // 正在画的形状
+  var shapes = [];
+  var drawing = null;
 
   // 颜色一律从 CSS 变量读，不在脚本里写死色值。
   var rootStyle = getComputedStyle(document.documentElement);
@@ -670,7 +814,12 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
       bar.appendChild(b);
     }
     function sep(){ var s = document.createElement("span"); s.className = "sep"; bar.appendChild(s); }
-    tools.forEach(function(item){ addButton(item[1], tool === item[0], function(){ tool = item[0]; renderBar(); }); });
+    tools.forEach(function(item){
+      addButton(item[1], tool === item[0], function(){
+        tool = (tool === item[0]) ? null : item[0];
+        renderBar();
+      });
+    });
     sep();
     colors.forEach(function(item){ addButton(item[1], color === item[0], function(){ color = item[0]; renderBar(); }); });
     sep();
@@ -688,19 +837,60 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
   function undo(){ shapes.pop(); redraw(); }
   function clearShapes(){ shapes.length = 0; redraw(); }
 
+  function findSnapWindow(x, y) {
+    for (var i = 0; i < WINDOW_RECTS.length; i++) {
+      var r = WINDOW_RECTS[i];
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return r;
+    }
+    return null;
+  }
+
+  function renderWinSnap(r) {
+    hoveredWin = r;
+    if (!r || rect || dragging) {
+      winSnap.style.display = "none";
+      if (!rect) { mask.style.display = "block"; badge.style.display = "none"; }
+      return;
+    }
+    mask.style.display = "none";
+    winSnap.style.display = "block";
+    winSnap.style.left = r.x + "px";
+    winSnap.style.top = r.y + "px";
+    winSnap.style.width = r.w + "px";
+    winSnap.style.height = r.h + "px";
+    badge.style.display = "block";
+    badge.textContent = (r.title ? r.title + " · " : "") + Math.round(r.w) + " × " + Math.round(r.h) + "（单击截窗 / 拖动自由选）";
+    badge.style.left = r.x + "px";
+    badge.style.top = Math.max(4, r.y - 24) + "px";
+  }
+
   function begin(event){
     if (bar.contains(event.target)) return;
     dragging = true;
     start = { x: event.clientX, y: event.clientY };
     rect = { x: start.x, y: start.y, w: 0, h: 0 };
     shapes.length = 0;
+    tool = null;
+    // 清除上次选区残留的背景图，防止第一张截图内容附带进新选框！
+    sel.style.backgroundImage = "";
+    winSnap.style.display = "none";
     bar.style.display = "none";
     sel.style.display = "none"; badge.style.display = "none";
     mask.style.display = "block";
   }
 
   function move(event){
-    if (!dragging || !start) return;
+    if (movingRect && rect && moveOffset) {
+      rect.x = Math.max(0, Math.min(window.innerWidth - rect.w, event.clientX - moveOffset.x));
+      rect.y = Math.max(0, Math.min(window.innerHeight - rect.h, event.clientY - moveOffset.y));
+      drawSelection();
+      renderBar();
+      return;
+    }
+    if (!dragging || !start) {
+      if (!rect) renderWinSnap(findSnapWindow(event.clientX, event.clientY));
+      return;
+    }
     var x = Math.min(start.x, event.clientX);
     var y = Math.min(start.y, event.clientY);
     rect = { x: x, y: y, w: Math.abs(event.clientX - start.x), h: Math.abs(event.clientY - start.y) };
@@ -708,10 +898,19 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
   }
 
   function end(){
+    if (movingRect) { movingRect = false; moveOffset = null; return; }
     if (!dragging) return;
     dragging = false;
     if (!rect || rect.w < 6 || rect.h < 6) {
+      if (hoveredWin) {
+        rect = { x: hoveredWin.x, y: hoveredWin.y, w: hoveredWin.w, h: hoveredWin.h };
+        winSnap.style.display = "none";
+        drawSelection();
+        renderBar();
+        return;
+      }
       rect = null; shapes.length = 0;
+      sel.style.backgroundImage = "";
       mask.style.display = "block";
       sel.style.display = "none"; badge.style.display = "none"; bar.style.display = "none";
       return;
@@ -734,10 +933,15 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     badge.style.top = Math.max(2, rect.y - 20) + "px";
   }
 
-  // 在选区内部画标注（按住左键拖一笔；"text" 工具单击落一个文本段）。
+  // 选区内部：未选标注工具时拖动移动选框；选中标注工具时绘制标注。
   stage.addEventListener("mousedown", function(event){
     if (bar.contains(event.target)) return;
     if (rect && inside(event)) {
+      if (!tool) {
+        movingRect = true;
+        moveOffset = { x: event.clientX - rect.x, y: event.clientY - rect.y };
+        return;
+      }
       if (tool === "text") {
         // Electron 不支持 window.prompt，用覆层页自己的内联输入框。
         typeIn(event.clientX, event.clientY);
@@ -760,7 +964,7 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
       renderBar();
       return;
     }
-    if (dragging) { end(); }
+    if (dragging || movingRect) { end(); }
   });
   document.addEventListener("keydown", function(event){
     if (event.key === "Escape") cancel();
@@ -989,26 +1193,39 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
 </script></body></html>`;
 }
 
-/** 预览浮窗页面（右下角 2 秒自动消失；点击即关闭）。 */
-export function previewHtml(dataUrl: string): string {
+/** 预览浮窗页面（右下角 2 秒自动消失；悬停保活并显示路径，点击直达工具箱截屏历史）。 */
+export function previewHtml(dataUrl: string, savedPath = ""): string {
+  const safePath = savedPath
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
   return `<!doctype html><html><head><meta charset="utf-8"><title>Lunac Shot Preview</title>
 <style>
-/* mirror of tokens.css (the popup is its own data: document). */
-:root{--lunac-surface:#1b1e22;--lunac-text:#f2f1ee;--lunac-border:rgba(255,255,255,.12);--lunac-shadow:rgba(0,0,0,.47)}
+:root{--lunac-surface:#1b1e22;--lunac-text:#f2f1ee;--lunac-muted:#a3a6ad;--lunac-accent:#7ea8ff;--lunac-border:rgba(255,255,255,.14);--lunac-shadow:rgba(0,0,0,.5)}
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;
 font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;user-select:none}
 #card{position:absolute;inset:0;border-radius:10px;overflow:hidden;background:var(--lunac-surface);
 border:1px solid var(--lunac-border);box-shadow:0 8px 28px var(--lunac-shadow);
-display:flex;flex-direction:column;cursor:pointer}
+display:flex;flex-direction:column;cursor:pointer;transition:border-color 140ms ease}
+#card:hover{border-color:var(--lunac-accent)}
 #shot{flex:1;min-height:0;width:100%;object-fit:cover}
-#row{display:flex;gap:6px;padding:6px 8px;align-items:center}
-#row span{flex:1;font-size:12px;color:var(--lunac-text)}
+#row{display:flex;flex-direction:column;gap:2px;padding:6px 8px}
+#title{font-size:12px;color:var(--lunac-text);font-weight:500}
+#path{font-size:10.5px;color:var(--lunac-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none}
+#card:hover #path{display:block;color:var(--lunac-accent)}
 </style></head><body>
-<div id="card">
+<div id="card" title="${safePath || "点击在工具箱查看截屏历史"}">
   <img id="shot" alt="" src="${dataUrl}">
-  <div id="row"><span>已复制到剪贴板</span></div>
+  <div id="row">
+    <span id="title">已复制到剪贴板 · 点击查看历史</span>
+    <span id="path">${safePath}</span>
+  </div>
 </div>
 <script>
-document.getElementById("card").onclick = function(){ window.close(); };
+var card = document.getElementById("card");
+card.onmouseenter = function(){ console.log("LUNAC_PREVIEW::pause"); };
+card.onmouseleave = function(){ console.log("LUNAC_PREVIEW::resume"); };
+card.onclick = function(){ console.log("LUNAC_PREVIEW::open-history"); };
 </script></body></html>`;
 }

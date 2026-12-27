@@ -754,6 +754,42 @@ pub fn fs_move(body: &[u8]) -> Response {
     Response::ok(json!({ "ok": true, "moved": moved }))
 }
 
+/// Create a new subfolder inside `parentDir`.
+pub fn fs_mkdir(body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let parent = value
+        .get("parentDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if parent.is_empty() || name.is_empty() {
+        return Response::error("400 Bad Request", "目录路径与文件夹名称不能为空");
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) || name == "." || name == ".." {
+        return Response::error("400 Bad Request", "文件夹名称包含非法字符");
+    }
+    let parent_path = std::path::Path::new(parent);
+    if !parent_path.is_dir() {
+        return Response::error("400 Bad Request", "父目录不存在");
+    }
+    let target = parent_path.join(name);
+    if target.exists() {
+        return Response::error("400 Bad Request", "同名文件或文件夹已存在");
+    }
+    if let Err(error) = std::fs::create_dir(&target) {
+        return Response::error("500 Internal Server Error", format!("新建文件夹失败：{error}"));
+    }
+    Response::ok(json!({ "ok": true, "path": clean_display_path(&target) }))
+}
+
 /// Delete files or directories, refusing drive roots and empty paths.
 pub fn fs_delete(body: &[u8]) -> Response {
     let value = match body_json(body) {
