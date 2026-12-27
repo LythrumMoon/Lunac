@@ -1,7 +1,7 @@
 /**
  * Desktop Pet Console (EM-17): model transform debug, hotkeys, preset motions
  * and motion chains, proactive reactions, voice (GPT-SoVITS) and the pet
- * persona selector (`#selPetPersona`).
+ * persona cards (Pet V4: 独立人格库 + `PetPersonaEditorModal` 弹窗).
  *
  * Layout is a single vertical column — header, fixed transform panel, the six
  * horizontal tabs, then a scrollable pane — styled by `styles/pet.css`.
@@ -10,7 +10,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import "../../styles/pet.css";
-import "./PetConsole.css";
 
 import { daemonGetJson, daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
 import { useWindowActive } from "../../hooks/useWindowActive";
@@ -23,8 +22,13 @@ import { WindowHeader } from "../../components/WindowHeader";
 import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 import { PetHistoryPanel } from "./PetHistoryPanel";
+import { PetUiSkinPane } from "./PetUiSkinPane";
+import {
+  PetPersonaEditorModal,
+  type PetPersonaRecord,
+} from "./PetPersonaEditorModal";
 
-export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona" | "history";
+export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona" | "history" | "ui";
 
 export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "debug", label: "调试" },
@@ -34,6 +38,7 @@ export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "voice", label: "语音" },
   { id: "persona", label: "人格" },
   { id: "history", label: "对话" },
+  { id: "ui", label: "外观" },
 ];
 
 export type PetThinkingEffort = "off" | "low" | "medium";
@@ -72,6 +77,10 @@ export interface PetConfigState {
   petThinkingEffort?: PetThinkingEffort;
   /** Batch A: 主动搭话冷却秒数（「主动」页签的频次胶囊）。 */
   proactiveCooldownSecs?: number;
+  /** Pet V4 切片 D：正在循环播放的动作 ID（落 `pet-state.json`，停止播放时清空）。 */
+  activeLoopMotionId?: string;
+  /** Pet V4 切片 D：正在循环播放的动作链 ID（落 `pet-state.json`，停止播放时清空）。 */
+  activeLoopChainId?: string;
 }
 
 export interface ProactiveSettings {
@@ -161,9 +170,11 @@ export function chainStepDurations(
   });
 }
 
-export interface PetPersonaOption {
-  id: string;
-  name: string;
+/**
+ * 桌宠人格（Pet V4 起独立存储，`GET /api/pet/personas` 直接下发该结构）。
+ * `scope` 只为兼容旧调用方保留。
+ */
+export interface PetPersonaOption extends PetPersonaRecord {
   scope?: string;
 }
 
@@ -405,19 +416,6 @@ const PROACTIVE_SCENES: ReadonlyArray<{ id: string; label: string; desc: string 
   { id: "windowSwitch", label: "专注窗口切换", desc: "切换到新项目或全屏阅读时感知" },
   { id: "downloadDone", label: "下载完成通知", desc: "大文件或模型包下完时主动探头" },
   { id: "highLoad", label: "系统高负载预警", desc: "CPU / 内存异常飙升时轻提示" },
-];
-
-const PERSONA_QUICK_CARDS: ReadonlyArray<{ id: string; title: string; desc: string }> = [
-  { id: "gentle", title: "温柔陪伴", desc: "语气温和细腻，专注鼓励与陪伴" },
-  { id: "sharp", title: "毒舌吐槽", desc: "一针见血幽默吐槽，提神醒脑" },
-  { id: "efficient", title: "高效助手", desc: "极简干练，只说重点与下一步" },
-  { id: "energetic", title: "元气伙伴", desc: "轻快活泼，给工作台一点活力" },
-];
-
-const REPLY_LENGTH_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: "short", label: "简短（1-2 句）" },
-  { id: "medium", label: "适中" },
-  { id: "detailed", label: "详细" },
 ];
 
 const VOICE_DEFAULTS = {
@@ -937,7 +935,10 @@ export function PetConsole({
   const [resume, setResume] = useState(externalResume ?? true);
   const [personaId, setPersonaId] = useState(externalPersonaId ?? "");
   const [daemonPersonas, setDaemonPersonas] = useState<PetPersonaOption[]>([]);
-  const [personaOpen, setPersonaOpen] = useState(false);
+  /** Pet V4：桌宠人格独立弹窗（`null` = 关闭；`{ persona: null }` = 新增）。 */
+  const [personaEditor, setPersonaEditor] = useState<{
+    persona: PetPersonaOption | null;
+  } | null>(null);
   const [picker, setPicker] = useState<PickerKind | null>(null);
   const [lastDir, setLastDir] = useState("");
   const [notice, setNotice] = useState("");
@@ -978,6 +979,8 @@ export function PetConsole({
   const [daemonChains, setDaemonChains] = useState<PetChainEntry[]>([]);
   /** Batch 31：动作链「循环」开关的本地覆盖表（默认 OFF，用户点了才 ON）。 */
   const [chainLoops, setChainLoops] = useState<Record<string, boolean>>({});
+  /** Pet V4 切片 D：动作「循环」开关的本地覆盖表（与 `chainLoops` 同口径）。 */
+  const [motionLoops, setMotionLoops] = useState<Record<string, boolean>>({});
   const [engineOpen, setEngineOpen] = useState(false);
   const [voiceLangOpen, setVoiceLangOpen] = useState(false);
   const [voiceDeviceOpen, setVoiceDeviceOpen] = useState(false);
@@ -991,12 +994,15 @@ export function PetConsole({
     downloadDone: true,
     highLoad: false,
   });
-  const [personaAddress, setPersonaAddress] = useState("");
-  const [personaLength, setPersonaLength] = useState("short");
   const motionList = daemonMotions.length > 0 ? daemonMotions : motions;
   const chainList = daemonChains.length > 0 ? daemonChains : chains;
   const activeMotion = motionList.find((item) => item.id === playingMotion) ?? null;
   const activeChain = chainList.find((item) => item.id === playingChain) ?? null;
+  /** 「循环」开关的真实取值：本地覆盖表优先，没点过才回落到条目自带的 `loop`。 */
+  const motionLoopsOn = (motion: PetMotionEntry) =>
+    motionLoops[motion.id] ?? Boolean(motion.loop);
+  const chainLoopsOn = (chain: PetChainEntry) =>
+    chainLoops[chain.id] ?? Boolean(chain.loop);
   // 真实时长（逐步 + 总计）：之前总时长硬编码 4 秒，长链只显示 00:04。
   const activeChainDurations = chainStepDurations(
     activeChain ?? undefined,
@@ -1246,7 +1252,7 @@ export function PetConsole({
    * folder, the `.model3.json` the daemon resolved. The display window is
    * opened only after that answer, so an invalid folder never pops one up.
    */
-  const saveConfig = (patch: PetConfigState, okText: string) => {
+  const saveConfig = (patch: PetConfigState, okText: string, silent = false) => {
     if (!daemon) {
       return;
     }
@@ -1266,9 +1272,28 @@ export function PetConsole({
         if (payload?.valid !== false) {
           syncPetWindow(nextConfig);
         }
-        flash(okText);
+        if (!silent) {
+          flash(okText);
+        }
       })
       .catch((error: Error) => reportFailure("保存桌宠设置", error));
+  };
+
+  /**
+   * Pet V4 切片 D：把「正在循环播放的动作 / 动作链」ID 持久化到 `pet-state.json`
+   * （`activeLoopMotionId` / `activeLoopChainId`），下次启动 Lunac / 打开桌宠插件时
+   * 显示窗据此自动续播；传 `null` = 清空（停止播放）。
+   */
+  const saveLoopState = (motionId: string | null, chainId: string | null) => {
+    const patch: PetConfigState = {
+      activeLoopMotionId: motionId ?? "",
+      activeLoopChainId: chainId ?? "",
+    };
+    setLocalConfig((current) => ({ ...current, ...patch }));
+    if (!daemon) {
+      return;
+    }
+    saveConfig(patch, "已记住循环播放状态", true);
   };
 
   // Mount: one read of `/api/pet/status` seeds config, proactive, voice, persona.
@@ -1286,6 +1311,13 @@ export function PetConsole({
         if (payload.config) {
           setLocalConfig(payload.config);
           setPetEffort(normalizePetThinkingEffort(payload.config.petThinkingEffort));
+          // Pet V4 切片 D：回读上次的循环播放状态（重新打开控制台 / 下次启动时恢复）。
+          if (String(payload.config.activeLoopMotionId ?? "").trim()) {
+            setPlayingMotion(String(payload.config.activeLoopMotionId).trim());
+          }
+          if (String(payload.config.activeLoopChainId ?? "").trim()) {
+            setPlayingChain(String(payload.config.activeLoopChainId).trim());
+          }
           // Batch 13：进入控制台时，若上次是「显示中」且已经有可用形象，
           // 立刻把显示窗拉起来（宿主已在 `lunac:window` 里试过一次，这里兜底
           // 配置来自 daemon、宿主当时还没有 model / image 的情况）。
@@ -1505,6 +1537,15 @@ export function PetConsole({
       flash("当前窗口不支持覆层圈选", true);
       return;
     }
+    // 覆层圈选要配一句旁白：后端留一条 overlay 主动事件，显示窗立刻开口说话。
+    const line = "已为你圈出重点区域，需要我继续分析吗？";
+    void petPost("/api/pet/proactive/test", { kind: "overlay", text: line }).catch(
+      () => undefined,
+    );
+    const spoken = bridge?.dispatchPetMessage?.({ type: "say", text: line });
+    if (spoken) {
+      spoken.catch(() => undefined);
+    }
     void show
       .call(bridge, {
         rect: PROACTIVE_OVERLAY_DEMO_RECT,
@@ -1603,7 +1644,6 @@ export function PetConsole({
 
   const commitPersona = (id: string) => {
     setPersonaId(id);
-    setPersonaOpen(false);
     onPersonaChange?.(id);
     if (!daemon) {
       return;
@@ -1633,17 +1673,25 @@ export function PetConsole({
   };
 
   const mergedPersonas = daemonPersonas.length > 0 ? daemonPersonas : personas;
-  const personaOptions = [
-    { id: "", name: "跟随当前 AI 人格", label: "跟随当前 AI 人格" },
-    ...mergedPersonas.map((persona) => ({
-      id: persona.id,
-      name: persona.name,
-      label: persona.name,
-    })),
-  ];
-  const personaLabel =
-    personaOptions.find((option) => option.id === personaId)?.name ??
-    (personaId || "跟随当前 AI 人格");
+
+  /**
+   * Pet V4：桌宠人格独立存储（`config/pet/personas.json`），
+   * 弹窗保存 / 删除之后由这里重新拉一遍权威列表。
+   */
+  const reloadPetPersonas = () => {
+    petGet<{ personas?: PetPersonaOption[]; store?: { personas?: PetPersonaOption[] } }>(
+      "/api/pet/personas",
+    )
+      .then((payload) => {
+        const list = Array.isArray(payload?.personas)
+          ? payload.personas
+          : payload?.store?.personas ?? [];
+        if (mounted.current) {
+          setDaemonPersonas(list);
+        }
+      })
+      .catch(() => undefined);
+  };
 
   // Params/aliases/hotkeys/motions/chains: one best-effort read per route. A
   // daemon without a model answers empty, so the fallback stays on screen.
@@ -1863,15 +1911,36 @@ export function PetConsole({
     );
   });
 
+  /**
+   * Pet V4 切片 D：动作「循环」开关 —— 本地立刻翻转（UI 立刻响应），并同步
+   * `daemonMotions` 里那条的 `loop` 字段。
+   */
+  const toggleMotionLoop = (motion: PetMotionEntry) => {
+    const next = !motionLoopsOn(motion);
+    setMotionLoops((current) => ({ ...current, [motion.id]: next }));
+    setDaemonMotions((current) =>
+      current.map((item) => (item.id === motion.id ? { ...item, loop: next } : item)),
+    );
+    // 正在播这条动作时，翻转循环要落盘：下次启动 / 打开桌宠据此自动续播。
+    if (playingMotion === motion.id) {
+      saveLoopState(next ? motion.id : null, null);
+    }
+    flash(`动作 ${motion.name} 循环已${next ? "开启" : "关闭"}`);
+  };
+
   const runMotion = (motion: PetMotionEntry) => {
     if (playingMotion === motion.id) {
       setPlayingMotion(null);
       setProgress({ elapsed: 0, step: 0 });
+      // 停止播放 ⇒ 清空 `pet-state.json` 里记着的循环动作 ID。
+      saveLoopState(null, null);
       flash(`已停止动作 ${motion.name}`);
       return;
     }
     setPlayingMotion(motion.id);
     setProgress({ elapsed: 0, step: 0 });
+    // 开循环才持久化 ID；播一次性的动作要把上一次的循环标记清掉。
+    saveLoopState(motionLoopsOn(motion) ? motion.id : null, null);
     onRunMotion?.(motion.id);
     // B-PET-2: the console has no Live2D handle — tell the live display window
     // to play it (id falls back to the display name for daemon-sourced rows).
@@ -1890,12 +1959,16 @@ export function PetConsole({
   // Batch 31：循环开关 —— 本地状态立刻翻转（UI 立刻响应），再把整张链表的
   // `loop` 字段落盘到 `/api/pet/chains`（daemon 写回 `lunac.pet.json` 的 `chains`）。
   const toggleChainLoop = (chain: PetChainEntry) => {
-    const next = !(chainLoops[chain.id] ?? Boolean(chain.loop));
+    const next = !chainLoopsOn(chain);
     setChainLoops((current) => ({ ...current, [chain.id]: next }));
     const nextChains = chainList.map((item) =>
       item.id === chain.id ? { ...item, loop: next } : { ...item, loop: Boolean(item.loop) },
     );
     setDaemonChains(nextChains);
+    // Pet V4 切片 D：正在播这条链时，循环开关的翻转要落盘（下次启动自动续播）。
+    if (playingChain === chain.id) {
+      saveLoopState(null, next ? chain.id : null);
+    }
     if (!daemon) {
       flash(`动作链 ${chain.name} 循环已${next ? "开启" : "关闭"}`);
       return;
@@ -1915,6 +1988,10 @@ export function PetConsole({
           return reverted;
         });
         setDaemonChains(chainList);
+        // 落盘失败 ⇒ 把「循环播放中」的标记一起撤掉，别让下次启动去续播一条没存的链。
+        if (playingChain === chain.id) {
+          saveLoopState(null, null);
+        }
         reportFailure("切换动作链循环", error);
       });
   };
@@ -1925,11 +2002,15 @@ export function PetConsole({
       setProgress({ elapsed: 0, step: 0 });
       // 停止也要通知桌宠窗，否则显示窗那侧的链定时器还在跑下一步。
       petBridge()?.dispatchPetMessage?.({ type: "chains-stop" })?.catch(() => undefined);
+      // 停止播放 ⇒ 清空 `pet-state.json` 里记着的循环动作链 ID。
+      saveLoopState(null, null);
       flash(`已停止动作链 ${chain.name}`);
       return;
     }
     setPlayingChain(chain.id);
     setProgress({ elapsed: 0, step: 0 });
+    // 开循环才持久化 ID；播一次性的链要把上一次的循环标记清掉。
+    saveLoopState(null, chainLoopsOn(chain) ? chain.id : null);
     onRunChain?.(chain.id);
     petBridge()
       ?.dispatchPetMessage?.({ type: "play-chain", id: chain.id || chain.name })
@@ -2378,14 +2459,9 @@ export function PetConsole({
                           type="button"
                           className="lunac-pet-icon-btn"
                           aria-label={`循环 ${motion.name}`}
-                          data-active={motion.loop ? "true" : "false"}
-                          onClick={() =>
-                            setDaemonMotions((current) =>
-                              current.map((item) =>
-                                item.id === motion.id ? { ...item, loop: !item.loop } : item,
-                              ),
-                            )
-                          }
+                          aria-pressed={motionLoopsOn(motion)}
+                          data-active={motionLoopsOn(motion) ? "true" : "false"}
+                          onClick={() => toggleMotionLoop(motion)}
                         >
                           <LoopIcon />
                         </button>
@@ -2911,65 +2987,51 @@ export function PetConsole({
         ) : null}
         {tab === "persona" ? (
           <Card title="桌宠人格">
+            <div className="lunac-pet-footer-bar">
+              <button
+                type="button"
+                className="lunac-pet-btn lunac-pet-btn--primary"
+                aria-label="新增桌宠人格预设"
+                onClick={() => setPersonaEditor({ persona: null })}
+              >
+                + 新增预设
+              </button>
+            </div>
             <div className="lunac-pet-persona-grid">
-              {PERSONA_QUICK_CARDS.map((card) => (
-                <button
-                  key={card.id}
-                  type="button"
-                  className="lunac-pet-persona-card"
-                  data-active={personaId === card.id ? "true" : "false"}
-                  onClick={() => commitPersona(card.id)}
-                >
-                  <span className="lunac-pet-persona-card__head">
-                    <span className="lunac-pet-persona-card__title">{card.title}</span>
-                    <span className="lunac-pet-persona-card__dot" aria-hidden="true" />
-                  </span>
-                  <span className="lunac-pet-persona-card__desc">{card.desc}</span>
-                </button>
-              ))}
-            </div>
-            <div className="lunac-pet-field">
-              <span className="lunac-pet-field__label">同步 AI 人格库</span>
-              <div id="selPetPersona">
-                <Dropdown
-                  label={personaLabel}
-                  ariaLabel="桌宠人格"
-                  value={personaId}
-                  options={personaOptions}
-                  open={personaOpen}
-                  onToggle={() => setPersonaOpen((open) => !open)}
-                  onPick={commitPersona}
-                />
-              </div>
-            </div>
-            <div className="lunac-pet-field">
-              <span className="lunac-pet-field__label">称呼我为</span>
-              <input
-                className="lunac-pet-input"
-                aria-label="自定义称呼"
-                placeholder="例如：指挥官 / 老板 / 你的昵称"
-                value={personaAddress}
-                onChange={(event) => setPersonaAddress(event.target.value)}
-              />
-            </div>
-            <div className="lunac-pet-field">
-              <span className="lunac-pet-field__label">回复篇幅</span>
-              <div className="lunac-pet-pills" role="group" aria-label="回复篇幅">
-                {REPLY_LENGTH_OPTIONS.map((item) => (
+              {mergedPersonas.map((persona) => (
+                <div key={persona.id} className="lunac-pet-persona-cell">
                   <button
-                    key={item.id}
                     type="button"
-                    className="lunac-pet-pill"
-                    data-active={personaLength === item.id ? "true" : "false"}
-                    onClick={() => {
-                      setPersonaLength(item.id);
-                      flash(`桌宠回复篇幅已设为：${item.label}`);
+                    className="lunac-pet-persona-card"
+                    data-active={personaId === persona.id ? "true" : "false"}
+                    aria-label={`切换到桌宠人格 ${persona.name}`}
+                    onClick={() => commitPersona(persona.id)}
+                  >
+                    <span className="lunac-pet-persona-card__head">
+                      <span className="lunac-pet-persona-card__title">{persona.name}</span>
+                      <span className="lunac-pet-persona-card__dot" aria-hidden="true" />
+                    </span>
+                    <span className="lunac-pet-persona-card__desc">
+                      {persona.description?.trim() || "暂无简介"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="lunac-pet-persona-card__edit"
+                    aria-label={`编辑桌宠人格 ${persona.name}`}
+                    title="编辑桌宠人格"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setPersonaEditor({ persona });
                     }}
                   >
-                    {item.label}
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 20l4.5-1l9-9l-3.5-3.5l-9 9z" />
+                      <path d="M14 6.5l3.5 3.5" />
+                    </svg>
                   </button>
-                ))}
-              </div>
+                </div>
+              ))}
             </div>
             <div className="lunac-pet-field lunac-pet-field--spaced">
               <span className="lunac-pet-field__label">桌宠思考力度</span>
@@ -2994,17 +3056,35 @@ export function PetConsole({
               </div>
             </div>
             <div className="lunac-pet-note">
-              只影响桌宠对话，主聊天的模型配置不会被改动；「开机自动恢复热键状态」已移至「热键」页签。
+              点卡片切换桌宠当前人格；右上角笔形按钮打开该人格的详细设置（称呼、回复篇幅、思考力度、提示词与专属记忆）。
             </div>
           </Card>
         ) : null}
         {tab === "history" ? <PetHistoryPanel onNotice={flash} /> : null}
+        {tab === "ui" ? <PetUiSkinPane onNotice={flash} /> : null}
       </div>
       {notice ? (
         <div className="lunac-pet-notice" role="status" data-error={noticeError ? "true" : "false"}>
           {notice}
         </div>
       ) : null}
+      <PetPersonaEditorModal
+        open={personaEditor !== null}
+        persona={personaEditor?.persona ?? null}
+        onClose={() => setPersonaEditor(null)}
+        onSaved={(saved) => {
+          flash(`已保存桌宠人格「${saved.name}」`);
+          reloadPetPersonas();
+        }}
+        onDeleted={(id) => {
+          const remaining = mergedPersonas.filter((item) => item.id !== id);
+          setDaemonPersonas(remaining);
+          flash("已删除桌宠人格");
+          if (personaId === id) {
+            commitPersona(remaining[0]?.id ?? "");
+          }
+        }}
+      />
       <FilePickerModal
         open={picker !== null}
         title={

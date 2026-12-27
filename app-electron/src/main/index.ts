@@ -1421,8 +1421,9 @@ function getPetController(): PetWindowController {
 
 /**
  * Batch A：桌宠主动搭话的兜底投递。daemon 把攒下的主动消息排在
- * `/api/pet/proactive/drain` 上，主进程每 15s 取一次，把最后一条有正文的
- * 事件交给渲染进程气泡。任何异常都静默吞掉，绝不能拖垮主进程。
+ * `/api/pet/proactive/drain` 上，主进程每 3s 取一次（只有显示窗开着才真的发请求，
+ * 关窗后空转零开销），把最后一条有正文的事件交给渲染进程气泡。任何异常都静默
+ * 吞掉，绝不能拖垮主进程。
  */
 async function drainPetProactiveEvents(): Promise<void> {
   if (isSmoke || !petController?.isOpen) {
@@ -1471,8 +1472,10 @@ function startPetProactiveDrain(): void {
     return;
   }
   petProactiveDrainTimer = setInterval(() => {
-    void drainPetProactiveEvents();
-  }, 15000);
+    if (petController?.isOpen) {
+      void drainPetProactiveEvents();
+    }
+  }, 3000);
 }
 
 function stopPetProactiveDrain(): void {

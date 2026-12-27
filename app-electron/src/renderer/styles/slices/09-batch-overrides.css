@@ -2778,3 +2778,34 @@
   color: var(--lunac-text-muted);
 }
 
+/* Pet V4 切片 A：AI 设置人格弹窗里的「回复风格」胶囊（精炼 / 均衡 / 详尽）。 */
+.lunac-persona-style {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lunac-persona-style__pill {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.lunac-persona-style__pill:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-persona-style__pill[data-active="true"] {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+

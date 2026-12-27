@@ -1100,12 +1100,6 @@ fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
     }
 }
 
-fn personas(root: &Path) -> Response {
-    let raw = lunac_core::chat_settings::personas_json(root);
-    let presets = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({ "personas": [] }));
-    Response::ok(json!({ "ok": true, "store": presets }))
-}
-
 // ── Live2D asset server ─────────────────────────────────────────
 
 const HOST_SHIM_TEMPLATE: &str = r#"<script>
@@ -1381,7 +1375,23 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))
         }
         ("POST", "persona") => patch_state_section(root, "persona", body),
-        ("GET", "personas") => personas(root),
+        ("GET", "personas") => {
+            let state = load_state(root);
+            let active = state["persona"]["activePetPersonaId"]
+                .as_str()
+                .unwrap_or("gentle");
+            super::pet_v4::personas_list(root, active)
+        }
+        ("POST", "personas/save") => super::pet_v4::personas_save(root, body),
+        ("POST", "personas/delete") => super::pet_v4::personas_delete(root, body),
+        ("GET", "memory") => super::pet_v4::memory_get(root, target),
+        ("POST", "memory") => super::pet_v4::memory_save(root, body),
+        ("GET", "sessions") => super::pet_v4::session_get(root, target),
+        ("POST", "sessions/append") => super::pet_v4::session_append(root, body),
+        ("POST", "sessions/clear") => super::pet_v4::session_clear(root, body),
+        ("GET", "ui-skin") => super::pet_v4::ui_skin_get(root),
+        ("POST", "ui-skin") => super::pet_v4::ui_skin_save(root, body),
+        ("GET", "ui-skin/asset") => super::pet_v4::ui_skin_asset(target),
 
         _ => Response::error("404 Not Found", "unknown pet action"),
     }

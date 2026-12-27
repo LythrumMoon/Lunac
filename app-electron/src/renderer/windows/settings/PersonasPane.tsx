@@ -1,13 +1,19 @@
 /**
- * Personas pane (Batch 3B).
+ * Personas pane (Batch 3B / Pet V4 slice A).
  *
  * Thin-bordered v2 rows with scope / current badges, a standalone add/edit
  * dialog, and row-click activation persisted to config/personas.json.
+ *
+ * Pet V4 切片 A：桌宠人格已迁到 pet-console 的「人格」页签（独立存储），
+ * 这里只保留 AI 人格 —— `scope === "pet"` 一律过滤掉，也不再渲染桌宠标签。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 export type PersonaScope = "ai" | "pet" | "both";
+
+/** AI 人格的回复风格（弹窗里的胶囊按钮）。 */
+export type PersonaStyle = "concise" | "balanced" | "detailed";
 
 export interface PersonaEntry {
   id: string;
@@ -16,11 +22,16 @@ export interface PersonaEntry {
   prompt: string;
   role?: string;
   builtin?: boolean;
+  /** 「称呼我为」：AI 回复时对用户的固定称呼。 */
+  address?: string;
+  /** 「回复风格」：精炼 / 均衡 / 详尽。 */
+  style?: PersonaStyle;
 }
 
 export interface PersonasPaneProps {
   personas?: PersonaEntry[];
   activeAiId?: string;
+  /** 宿主仍会注入桌宠字段；AI 设置已不再使用它们（桌宠人格独立存储）。 */
   activePetId?: string;
   maxChars?: number;
   onSave?: (persona: PersonaEntry) => void | Promise<void>;
@@ -37,51 +48,30 @@ const SCOPE_LABEL: Record<PersonaScope, string> = {
 
 const EMPTY_PERSONAS: PersonaEntry[] = [];
 
-const SCOPE_OPTIONS: ReadonlyArray<{ id: PersonaScope; label: string }> = [
-  { id: "ai", label: "AI" },
-  { id: "pet", label: "桌宠" },
-  { id: "both", label: "通用" },
+const STYLE_OPTIONS: ReadonlyArray<{ id: PersonaStyle; label: string }> = [
+  { id: "concise", label: "精炼" },
+  { id: "balanced", label: "均衡" },
+  { id: "detailed", label: "详尽" },
 ];
+
+/** 桌宠人格有独立存储，AI 设置里只留 `ai` / `both` 两种作用域。 */
+function aiOnly(personas: PersonaEntry[]): PersonaEntry[] {
+  return personas.filter((persona) => persona.scope !== "pet");
+}
 
 export function PersonasPane({
   personas = EMPTY_PERSONAS,
   activeAiId,
-  activePetId,
   maxChars = 8000,
   onSave,
   onDelete,
   onActivateAi,
-  onActivatePet,
 }: PersonasPaneProps) {
-  const [list, setList] = useState(personas);
+  const [list, setList] = useState(() => aiOnly(personas));
   const [editing, setEditing] = useState<PersonaEntry | null>(null);
   const [draft, setDraft] = useState<PersonaEntry | null>(null);
-  const [scopeOpen, setScopeOpen] = useState(false);
-  const scopeRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => setList(personas), [personas]);
-
-  useEffect(() => {
-    if (!scopeOpen) {
-      return;
-    }
-    const onPointerDown = (event: MouseEvent) => {
-      if (!scopeRef.current?.contains(event.target as Node)) {
-        setScopeOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setScopeOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [scopeOpen]);
+  useEffect(() => setList(aiOnly(personas)), [personas]);
 
   const beginAdd = () => {
     const persona: PersonaEntry = {
@@ -89,21 +79,21 @@ export function PersonasPane({
       name: "新人格",
       scope: "ai",
       prompt: "",
+      address: "",
+      style: "balanced",
     };
     setEditing(null);
     setDraft(persona);
-    setScopeOpen(false);
   };
 
   const beginEdit = (persona: PersonaEntry) => {
     setEditing(persona);
-    setDraft({ ...persona });
+    setDraft({ ...persona, style: persona.style ?? "balanced" });
   };
 
   const close = () => {
     setEditing(null);
     setDraft(null);
-    setScopeOpen(false);
   };
 
   const save = async () => {
@@ -113,6 +103,10 @@ export function PersonasPane({
     const persona: PersonaEntry = {
       ...draft,
       name: draft.name.trim() || "未命名人格",
+      // 弹窗里没有作用域选择：新增固定 `ai`，编辑时沿用原作用域（不把 `both` 悄悄改写）。
+      scope: editing ? draft.scope : "ai",
+      address: (draft.address ?? "").trim(),
+      style: draft.style ?? "balanced",
     };
     setList((current) => {
       const exists = current.some((entry) => entry.id === persona.id);
@@ -133,11 +127,7 @@ export function PersonasPane({
   };
 
   const activate = async (persona: PersonaEntry) => {
-    if (persona.scope === "pet") {
-      await onActivatePet?.(persona.id);
-    } else {
-      await onActivateAi?.(persona.id);
-    }
+    await onActivateAi?.(persona.id);
   };
 
   const promptLength = draft?.prompt.length ?? 0;
@@ -157,12 +147,11 @@ export function PersonasPane({
       <ul className="lunac-persona-list" aria-label="人格列表">
         {list.map((persona) => {
           const isAi = activeAiId === persona.id;
-          const isPet = activePetId === persona.id;
           return (
             <li
               key={persona.id}
               className="lunac-persona-row"
-              data-active={isAi || isPet ? "true" : "false"}
+              data-active={isAi ? "true" : "false"}
             >
               <button
                 type="button"
@@ -181,7 +170,9 @@ export function PersonasPane({
                       {SCOPE_LABEL[persona.scope]}
                     </span>
                     {isAi ? <span className="lunac-settings-badge">AI 当前</span> : null}
-                    {isPet ? <span className="lunac-settings-badge">桌宠当前</span> : null}
+                    {persona.address ? (
+                      <span className="lunac-settings-badge">称呼 {persona.address}</span>
+                    ) : null}
                   </span>
                   <span className="lunac-persona-row__desc">
                     {persona.prompt.trim().slice(0, 80) || "（空人格）"}
@@ -220,7 +211,7 @@ export function PersonasPane({
       </ul>
 
       <p className="lunac-settings-note">
-        保存到 config/personas.json ; 点一行切换人格，改动在下次启动 AI 时生效。
+        保存到 config/personas.json ; 点一行切换人格，改动在下次启动 AI 时生效。桌宠人格已迁到桌宠控制台的「人格」页签。
       </p>
 
       {draft ? (
@@ -247,50 +238,33 @@ export function PersonasPane({
                   onChange={(event) => setDraft({ ...draft, name: event.target.value })}
                 />
               </label>
-              <div className="lunac-settings-field">
-                <span>作用域</span>
-                <div className="lunac-dropdown" ref={scopeRef}>
+            </div>
+            <div className="lunac-settings-inline">
+              <label className="lunac-settings-grow">
+                <span>称呼我为</span>
+                <input
+                  aria-label="称呼我为"
+                  placeholder="例如：老板 / 指挥官 / 你的昵称"
+                  value={draft.address ?? ""}
+                  onChange={(event) => setDraft({ ...draft, address: event.target.value })}
+                />
+              </label>
+            </div>
+            <div className="lunac-settings-field">
+              <span>回复风格</span>
+              <div className="lunac-persona-style" role="group" aria-label="回复风格">
+                {STYLE_OPTIONS.map((option) => (
                   <button
+                    key={option.id}
                     type="button"
-                    className="lunac-dropdown__trigger"
-                    aria-label="人格作用域"
-                    aria-haspopup="listbox"
-                    aria-expanded={scopeOpen}
-                    onClick={() => setScopeOpen((value) => !value)}
+                    className="lunac-persona-style__pill"
+                    data-active={(draft.style ?? "balanced") === option.id ? "true" : "false"}
+                    aria-pressed={(draft.style ?? "balanced") === option.id}
+                    onClick={() => setDraft({ ...draft, style: option.id })}
                   >
-                    <span>{SCOPE_LABEL[draft.scope]}</span>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M6 9l6 6 6-6" />
-                    </svg>
+                    {option.label}
                   </button>
-                  {scopeOpen ? (
-                    <ul className="lunac-dropdown__menu" role="listbox" aria-label="人格作用域">
-                      {SCOPE_OPTIONS.map((option) => (
-                        <li
-                          key={option.id}
-                          role="option"
-                          aria-selected={draft.scope === option.id}
-                          tabIndex={0}
-                          className="lunac-dropdown__option"
-                          data-active={draft.scope === option.id ? "true" : "false"}
-                          onClick={() => {
-                            setDraft({ ...draft, scope: option.id });
-                            setScopeOpen(false);
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" || event.key === " ") {
-                              event.preventDefault();
-                              setDraft({ ...draft, scope: option.id });
-                              setScopeOpen(false);
-                            }
-                          }}
-                        >
-                          {option.label}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </div>
+                ))}
               </div>
             </div>
             <textarea

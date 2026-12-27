@@ -14,6 +14,7 @@ pub mod market;
 pub mod mind;
 pub mod music;
 pub mod pet;
+pub mod pet_v4;
 pub mod proxy;
 pub mod sandbox;
 pub mod settings;

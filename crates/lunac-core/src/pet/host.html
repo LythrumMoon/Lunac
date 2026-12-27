@@ -875,6 +875,18 @@ var applySeq = 0;
 var mounting = false;
 /// 动作清单变过（新建 / 改名 / 删除 / 恢复）后，下一次 `apply` 必须重挂模型。
 var reloadPending = false;
+/// Pet V4 切片 D：模型挂好并画出首帧后才置 true。循环动作的自动续播必须等它 ——
+/// 冷启动 / 刷新模型时「并发 applyModel + playMotion」是 Live2D 内核崩溃（闪退）的直接原因。
+var modelReady = false;
+/// 循环动作续播定时器（固定 250ms：等 Cubism 内核把首帧与物理稳定下来）。
+var loopResumeTimer = 0;
+/// 已续播过的循环键（`activeLoopMotionId|activeLoopChainId`）：同一份键不重复播，
+/// 否则每次配置增量更新（拖滑条 / 改缩放）都会把循环动作从头重来一遍。
+var loopAppliedKey = '';
+/// 上一份皮肤配置 JSON：真的变了才重拉图 / 重上九宫格。
+var lastUiSkinJson = '';
+/// 模型就绪后延迟多久再恢复循环动作（毫秒）。
+var LOOP_RESUME_DELAY_MS = 250;
 var rafId = 0;
 var t0 = performance.now();
 var dragging = false;
@@ -938,6 +950,12 @@ function destroyModel() {
   handle = null;
   mountedKey = '';
   motionGroup = '';
+  // Pet V4 切片 D：引擎实例没了 ⇒ 不再 ready，挂着的续播定时器一并作废；
+  // `loopAppliedKey` 也必须清掉，否则上下文丢失后重建好的模型会以为「这份循环
+  // 已经续播过了」而永远不再播。
+  modelReady = false;
+  loopAppliedKey = '';
+  if (loopResumeTimer) { clearTimeout(loopResumeTimer); loopResumeTimer = 0; }
   // 引擎实例没了，它上面的表情分层也一并消失：登记表必须清空，
   // 否则「关一条表情热键」会去摘一个不存在的层，模型上真正挂着的那条摘不掉。
   hotkeyExprLayers = {};
@@ -957,18 +975,55 @@ function applyImage(c) {
   startBreath();
 }
 
-async function applyModel(c, force) {
-  // `force`（「刷新模型」菜单）：跳过「同一个模型就不重挂」的短路，
-  // 强制把模型从盘上重新读一遍 —— 用户改了纹理 / 动作后靠这个生效。
-  if (!force && handle && mountedKey === c.model) {
-    // 同一个模型（只是拖滑条 / 改旋转）：不重挂，直接改参数。
+/// Pet V4 切片 D：同模型去重判定 —— 新推来的 `config.model` 与当前已挂载的模型路径
+/// **完全一致**、句柄还在、WebGL 上下文没丢，才算「同一个模型」。
+function isSameMountedModel(c) {
+  if (!c || !handle || !mountedKey) return false;
+  var next = c.model == null ? '' : String(c.model);
+  if (!next || next !== String(mountedKey)) return false;
+  return !isCanvasContextLost();
+}
+
+/// 同模型路径下**只做增量**：缩放 / 位置 / 旋转 / 循环清单 / 皮肤。
+/// 绝不碰 WebGL / Cubism 实例本身 —— 重挂一次就是内核重建一次。
+function applyModelIncremental(c) {
+  if (!c) return;
+  if (handle) {
+    try { handle.setScale(c.scale); } catch (e) {}
+    try { handle.setOffset(c.offsetX, c.offsetY); } catch (e) {}
+    try { handle.setRotation(c.rotation); } catch (e) {}
+    // 「循环常驻」清单可以随时换，不用重挂模型。
+    try { if (handle.setIdleMotions) handle.setIdleMotions(c.idleMotions || []); } catch (e) {}
+    // 动作清单变了（CMD-055 Item 4）：引擎有增量接口就走它；没有就留到下次换模型，
+    // 反正不再用「销毁重建」来让它生效。
     try {
-      handle.setScale(c.scale);
-      handle.setOffset(c.offsetX, c.offsetY);
-      handle.setRotation(c.rotation);
-      // 「循环常驻」清单可以随时换，不用重挂模型。
-      if (handle.setIdleMotions) handle.setIdleMotions(c.idleMotions || []);
+      if (typeof handle.setExtraMotions === 'function') handle.setExtraMotions(c.extraMotions || []);
     } catch (e) {}
+  }
+  applyUiSkinIncremental(c);
+}
+
+/// 皮肤（`#galBox` 九宫格）跟着配置增量刷新：内容真的变了才重画。
+function applyUiSkinIncremental(c) {
+  if (!c || !c.uiSkin) return;
+  var json = '';
+  try { json = JSON.stringify(c.uiSkin); } catch (e) { json = ''; }
+  if (!json || json === lastUiSkinJson) return;
+  lastUiSkinJson = json;
+  try {
+    if (typeof window.__lunacPetReloadUiSkin === 'function') window.__lunacPetReloadUiSkin(c.uiSkin);
+  } catch (e) {}
+}
+
+async function applyModel(c, hardReload) {
+  // ── Pet V4 切片 D：严格的同模型去重守卫 ──
+  // 新推来的 `config.model` 与当前已挂载的 Live2D 模型路径完全一致 ⇒ 只执行
+  // 缩放 / 位置 / 旋转 / 循环 / 皮肤的增量更新，**绝不**销毁重建 WebGL / Cubism 实例。
+  // 唯一的例外是用户自己点了右键菜单的「刷新模型」（`reload-model` → hardReload），
+  // 那时才允许把整套资源从盘上重读一遍。
+  if (!hardReload && isSameMountedModel(c)) {
+    applyModelIncremental(c);
+    reloadPending = false;
     return;
   }
   // Batch 13：进入异步挂载前先立旗（`__lunacPetRebind` 见到 `mounting` 直接
@@ -1087,6 +1142,82 @@ async function mountModelNow(c, token) {
   // 把这份模型的能力报给宿主：控制台的调试滑条 / 表情按钮都靠它生成
   // （控制台自己没有引擎实例，只能拿副本）。
   publishModelMeta(c.model);
+  // Pet V4 切片 D：模型挂好 + 首帧画出来之后才置 `modelReady`，再延迟 250ms
+  // 按 `pet-state.json` 里记着的循环 ID 自动续播（`activeLoopMotionId` /
+  // `activeLoopChainId`）。冷启动 / 刷新模型时「并发 applyModel + playMotion」
+  // 正是 Live2D 内核崩溃的直接原因，这一拍必须等。
+  requestAnimationFrame(function () {
+    if (token !== applySeq) return;
+    modelReady = true;
+    scheduleLoopResume();
+  });
+}
+
+/// 动作 id / 名字 → 动作条目（自动续播 `activeLoopMotionId` 用）。
+function findMotionByKey(key) {
+  var want = String(key == null ? '' : key).trim();
+  if (!want) return null;
+  var list = (CONS && CONS.motions) || [];
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i] || {};
+    if (m.id && String(m.id) === want) return m;
+  }
+  return findMotionByName(want);
+}
+
+/// 动作链 id / 名字 → 链条目（自动续播 `activeLoopChainId` 用）。
+function findChainByKey(key) {
+  var want = String(key == null ? '' : key).trim();
+  if (!want) return null;
+  var list = (CONS && CONS.chains) || [];
+  var lower = want.toLowerCase();
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i] || {};
+    if (c.id && String(c.id) === want) return c;
+  }
+  for (var j = 0; j < list.length; j++) {
+    var n = list[j] || {};
+    if (String(n.name || '').trim().toLowerCase() === lower) return n;
+  }
+  return null;
+}
+
+/// 按配置里的 `activeLoopMotionId` / `activeLoopChainId` 恢复循环播放。
+/// 同一份键只播一次（配置增量更新不会把循环从头重来）；两个都空 ⇒ 停掉并清键。
+function applyLoopState() {
+  if (IS_CONSOLE || !cfg) return;
+  var motionId = String(cfg.activeLoopMotionId || '').trim();
+  var chainId = String(cfg.activeLoopChainId || '').trim();
+  if (!motionId && !chainId) {
+    if (loopAppliedKey) {
+      loopAppliedKey = '';
+      stopMotionChain();
+    }
+    return;
+  }
+  var key = motionId + '|' + chainId;
+  if (key === loopAppliedKey) return;
+  // 还没 ready（首次挂载 / 刷新进行中）：让路，`mountModelNow` 画完首帧会再叫。
+  if (!modelReady || !handle || mounting) return;
+  // 先把目标解析出来再停、再记键：解析不到（动作清单还没送到 / 条目已删）时
+  // 绝不能把键记成「已续播」，否则下一次就再也不会重试，而且白白把正在播的停了。
+  var chain = chainId ? findChainByKey(chainId) : null;
+  var entry = (!chain && motionId) ? findMotionByKey(motionId) : null;
+  if (!chain && !entry) return;
+  loopAppliedKey = key;
+  stopMotionChain();
+  if (chain) { playChain(chain, true, ++chainToken); return; }
+  if (entry) playMotionEntry(entry, true);
+}
+
+/// 延迟 `LOOP_RESUME_DELAY_MS`（250ms）后再恢复循环动作：模型刚挂好那一拍绝不播。
+function scheduleLoopResume() {
+  if (IS_CONSOLE) return;
+  if (loopResumeTimer) { clearTimeout(loopResumeTimer); loopResumeTimer = 0; }
+  loopResumeTimer = setTimeout(function () {
+    loopResumeTimer = 0;
+    applyLoopState();
+  }, LOOP_RESUME_DELAY_MS);
 }
 
 /// 从引擎读一份「这个模型有哪些参数 / 表情 / 部件」，推给宿主再转给控制台。
@@ -1168,12 +1299,15 @@ window.__lunacPetApplyIncremental = applyIncremental;function applyConfig(c) {
   var hasModel = !!(c.model && c.model.trim());
   var hasImage = !!(c.image && c.image.trim());
   if (hasModel) {
-    // CMD-055 Item 4：动作清单变了必须重挂模型（`mountLive2D` 只在挂载时把
-    // `extraMotions` 注入 `'Lunac'` 组）。宿主在 motions-create / reset / rename /
-    // delete 之后会带 `reloadModel` 标记再发一次 `apply`，这里据此强制重挂。
-    var force = !!(c.reloadModel) || (reloadPending && mountedKey === c.model);
+    // ── Pet V4 切片 D：配置更新路径只走增量 ──
+    // 模型路径与盘上挂着的一致时，`applyModel` 里的同模型守卫只做缩放 / 位置 /
+    // 循环 / 皮肤的增量更新，绝不销毁重建 WebGL / Cubism 实例。动作清单变了
+    // （`reloadPending` / `reloadModel`）也不再靠「重挂模型」来生效 —— 重建一次
+    // 就可能崩一次。
     reloadPending = false;
-    applyModel(c, force).catch(function (e) { showErr('Live2D 载入失败：' + (e && e.message ? e.message : e)); });
+    applyModel(c, false).catch(function (e) { showErr('Live2D 载入失败：' + (e && e.message ? e.message : e)); });
+    // 配置里可能带着新的循环 ID（控制台开了 / 关了循环）：延后 250ms 再恢复。
+    scheduleLoopResume();
     return;
   }
   if (hasImage) { applyImage(c); return; }
@@ -1223,7 +1357,7 @@ function scheduleContextRestore() {
     try {
       if (!cfg || IS_CONSOLE || mounting) return;
       if (!(cfg.model && cfg.model.trim())) return;
-      applyModel(cfg, true).catch(function (e) {
+      applyModel(cfg, false).catch(function (e) {
         showErr('Live2D 载入失败：' + (e && e.message ? e.message : e));
       });
     } catch (e) {}
@@ -1262,7 +1396,7 @@ window.__lunacPetRebind = function () {
         if (hiddenPaused) pauseRendering(false);
         return true;
       }
-      applyModel(cfg, true).catch(function (e) {
+      applyModel(cfg, false).catch(function (e) {
         showErr('Live2D 载入失败：' + (e && e.message ? e.message : e));
       });
       return true;
@@ -2014,6 +2148,15 @@ window.chrome.webview.addEventListener('message', function (ev) {
     applyConfig(incoming);
     return;
   }
+  // Pet V4 切片 C-2：控制台「外观」页签保存并应用后宿主广播 `ui-skin-updated`
+  // （兼容 `ui-skin`）；显示窗重新拉一次皮肤配置并应用到 `#galBox`。
+  // 消息里已带皮肤对象时直接用，省一次回源往返。
+  if (m.type === 'ui-skin-updated' || m.type === 'ui-skin') {
+    if (typeof window.__lunacPetReloadUiSkin === 'function') {
+      window.__lunacPetReloadUiSkin(m.skin || m.config || null);
+    }
+    return;
+  }
   // ── 增量更新：只改参数 / 变换 / 热键 / 动作，**绝不**重新挂载模型 ──
   if (m.type === 'incremental') {
     applyIncremental(m.kind, m.payload);
@@ -2124,13 +2267,18 @@ window.chrome.webview.addEventListener('message', function (ev) {
     return;
   }
   if (m.type === 'reload-model') {
-    // CMD-062 Item 4：「刷新模型」菜单项由宿主发来，走 `force=true` 完整重挂。
+    // CMD-062 Item 4：「刷新模型」菜单项由宿主发来 —— 这是**唯一**允许绕开同模型
+    // 去重守卫的路径（`hardReload = true`），因为用户明确要求从盘上重读资源。
     if (!cfg || (!cfg.model && !cfg.image)) {
       showErr('还没有形象，先在控制台里导入模型');
       return;
     }
     if (cfg.model) {
-      applyModel(cfg, true);
+      // 重挂也是串行的：先撤 ready，挂完再延迟 250ms 续播循环（不并发 playMotion）。
+      modelReady = false;
+      applyModel(cfg, true).catch(function (e) {
+        showErr('Live2D 载入失败：' + (e && e.message ? e.message : e));
+      });
     } else if (cfg.image) {
       // 图片形象：换 ci 参数绕过 WebView 缓存，否则拿到的是旧纹理。
       var rsImg = $('img');
@@ -5455,7 +5603,20 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '.lp3-aura[data-mode="music"],.lp3-aura[data-mode="thinking"],.lp3-aura[data-mode="done"]{opacity:1;animation:lp3Pulse 2.4s ease-in-out infinite;}',
     '@keyframes lp3Pulse{0%,100%{transform:scaleX(0.92);opacity:0.55;}50%{transform:scaleX(1.12);opacity:1;}}',
     'body[data-lp3-peek="true"] #stage{transform:translateX(62%);opacity:0.78;transition:transform 260ms ease,opacity 260ms ease;}',
-    'body[data-lp3-peek="true"]:hover #stage{transform:translateX(0);opacity:1;}'
+    'body[data-lp3-peek="true"]:hover #stage{transform:translateX(0);opacity:1;}',
+    // Pet V4 切片 B：Galgame 风格底部回答框。固定在桌宠下半身、`#chatbar` 正上方，
+    // 对话正文永远落在窗内可见区，不再依赖容易被窗口边缘裁切的顶部气泡。
+    '#galBox{position:fixed;left:8px;right:8px;bottom:8px;display:none;z-index:30;flex-direction:column;gap:6px;padding:8px 10px 9px;background:rgba(20,22,28,0.92);border:1px solid rgba(255,255,255,0.16);border-radius:14px;backdrop-filter:blur(14px);font:12.5px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:rgba(243,240,234,0.96);box-shadow:0 8px 24px rgba(0,0,0,0.34);}',
+    '#galBox.on{display:flex;}',
+    '#chatbar.on ~ #galBox{bottom:52px;}',
+    '#galHead{display:flex;align-items:center;gap:6px;}',
+    '#galName{flex:1;min-width:0;font-size:11.5px;font-weight:600;letter-spacing:0.02em;color:rgba(207,200,187,0.95);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+    '#galHead button{appearance:none;flex:none;height:20px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);color:rgba(243,240,234,0.9);font:11px/1 system-ui,"Microsoft YaHei",sans-serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}',
+    '#galHead button:hover{background:rgba(255,255,255,0.16);border-color:rgba(207,200,187,0.55);}',
+    '#galClose{width:22px;padding:0;font-size:13px;}',
+    '#galText{max-height:132px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;color:rgba(243,240,234,0.98);}',
+    '#galBox.thinking #galText::after{content:"\\2026";animation:bubbleBlink 1s steps(2,end) infinite;}',
+    '#galBox.err #galText{color:rgba(255,154,154,0.96);}'
   ].join('');
   document.head.appendChild(style);
 
@@ -5607,6 +5768,585 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   window.__lunacPetSetAmbiance = function (mode) {
     aura.setAttribute('data-mode', mode || 'idle');
   };
+
+  // ── Pet V4 切片 B：Galgame 风格底部回答框（`#galBox`）──────────────
+  // 固定在桌宠下半身、`#chatbar` 正上方：名牌 + 「回复 / ×」线性按钮 + 正文。
+  // 所有发言（say / say-delta / say-done / say-media / say-error 与 bubbleShow 占位）
+  // 都同步渲染到这里，每轮发言结束再把 `{ personaId, user, answer }` 落盘到会话文件。
+  var galBox = document.createElement('div');
+  galBox.id = 'galBox';
+  galBox.setAttribute('role', 'status');
+  galBox.setAttribute('aria-live', 'polite');
+  galBox.innerHTML = '<div id="galHead">' +
+    '<span id="galName">桌宠</span>' +
+    '<button id="galReply" type="button" title="展开 / 收起输入框">回复</button>' +
+    '<button id="galClose" type="button" title="关闭回答框" aria-label="关闭回答框">×</button>' +
+    '</div><div id="galText"></div>';
+  document.body.appendChild(galBox);
+  var galNameEl = galBox.querySelector('#galName');
+  var galTextEl = galBox.querySelector('#galText');
+  var galReplyBtn = galBox.querySelector('#galReply');
+  var galCloseBtn = galBox.querySelector('#galClose');
+  var galState = { timer: 0, round: { user: '', answer: '' } };
+
+  function galPersonaId() {
+    var fromCfg = cfg && (cfg.personaId || cfg.activePetPersonaId);
+    return String(fromCfg || 'gentle');
+  }
+  function galScrollEnd() {
+    galTextEl.scrollTop = galTextEl.scrollHeight;
+  }
+  function galOpen() {
+    galBox.classList.add('on');
+  }
+  function galCancelType() {
+    if (galState.timer) { clearTimeout(galState.timer); galState.timer = 0; }
+  }
+  function galPaint(text, cls) {
+    galTextEl.textContent = String(text == null ? '' : text);
+    galBox.className = 'on' + (cls ? ' ' + cls : '');
+    galScrollEnd();
+  }
+  function galClose() {
+    galCancelType();
+    galBox.className = '';
+    galTextEl.textContent = '';
+    galState.round.user = '';
+    galState.round.answer = '';
+  }
+  /// 整段发言：跟气泡同一节奏逐字吐到回答框里。
+  function galType(text, onDone) {
+    galCancelType();
+    var full = String(text == null ? '' : text);
+    if (!full) {
+      galPaint('', '');
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+    var at = 0;
+    galPaint('', '');
+    (function tick() {
+      if (at >= full.length) {
+        galState.timer = 0;
+        galScrollEnd();
+        if (typeof onDone === 'function') onDone();
+        return;
+      }
+      at += 1;
+      galTextEl.textContent = full.slice(0, at);
+      galScrollEnd();
+      galState.timer = setTimeout(tick, typeDelay());
+    })();
+  }
+  /// 一轮发言收尾：把 `{ personaId, user, answer }` 追加进该人格的会话文件。
+  function galAppendSession() {
+    var answer = String(galState.round.answer || '').trim();
+    if (!answer) { return; }
+    var body = { personaId: galPersonaId(), user: galState.round.user, answer: answer };
+    galState.round.user = '';
+    galState.round.answer = '';
+    try {
+      fetch(petChatUrl('/api/pet/sessions/append'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
+  // 钩住 `bubbleShow`：占位 / 报错 / 直接展示的文字也同步进回答框。
+  var galBaseBubbleShow = bubbleShow;
+  bubbleShow = function (text, cls) {
+    galBaseBubbleShow(text, cls);
+    var value = String(text == null ? '' : text);
+    if (cls === 'thinking') { galOpen(); galPaint(value || '…', 'thinking'); return; }
+    if (cls === 'err') { galCancelType(); galPaint(value, 'err'); return; }
+    if (value) { galCancelType(); galPaint(value, ''); }
+  };
+
+  // 钩住 `bubbleOn`：say / say-delta / say-done / say-media / say-error 全走这里。
+  var galBaseBubbleOn = bubbleOn;
+  bubbleOn = function (m) {
+    galBaseBubbleOn(m);
+    if (!m || typeof m !== 'object') { return; }
+    var type = String(m.type || '');
+    if (type === 'say') {
+      var said = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
+      galOpen();
+      // 整段发言不会再有 `say-done` 收尾：上一轮先落盘，本轮吐完字再落盘。
+      galAppendSession();
+      galState.round.answer = said;
+      if (!said) { galCancelType(); galPaint('', ''); } else { galType(said, galAppendSession); }
+      return;
+    }
+    if (type === 'say-delta') {
+      var delta = String(m.text == null ? '' : m.text);
+      if (!delta) { return; }
+      galCancelType();
+      // 「思考中…」只是占位符，不是正文。
+      if (galBox.classList.contains('thinking')) {
+        galState.round.answer = '';
+        galPaint('', '');
+      }
+      galState.round.answer += delta;
+      galOpen();
+      galPaint(galState.round.answer, '');
+      return;
+    }
+    if (type === 'say-done') {
+      if (!String(galState.round.answer || '').trim()) { return; }
+      galCancelType();
+      galPaint(galState.round.answer, '');
+      galAppendSession();
+      return;
+    }
+    if (type === 'say-media') {
+      var mediaText = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
+      galCancelType();
+      galOpen();
+      galPaint(mediaText, '');
+      galState.round.answer = mediaText;
+      galAppendSession();
+      return;
+    }
+    if (type === 'say-error') {
+      galCancelType();
+      galOpen();
+      galPaint(String(m.text == null ? '出错了' : m.text), 'err');
+      galState.round.answer = '';
+      return;
+    }
+  };
+
+  // 记下用户这一轮的提问，收尾时与回答一起落盘。
+  var galBaseChat = window.__lunacPetAgentChat;
+  if (typeof galBaseChat === 'function') {
+    window.__lunacPetAgentChat = function (text) {
+      galState.round.user = String(text == null ? '' : text).trim();
+      galState.round.answer = '';
+      return galBaseChat.apply(this, arguments);
+    };
+  }
+
+  galReplyBtn.addEventListener('click', function () {
+    var bar = $('chatbar');
+    if (bar && bar.classList.contains('on')) closeChatBar();
+    else openChatBar();
+  });
+  galCloseBtn.addEventListener('click', function () { galClose(); });
+  window.__lunacPetSetGalName = function (name) {
+    var label = String(name == null ? '' : name).trim();
+    if (label) galNameEl.textContent = label;
+  };
+
+  // ── Pet V4 切片 C-2：自定义 UI 皮肤（`#galBox` 九宫格）+ 5 区域点击参数联动 ──
+  // 皮肤配置走 daemon 的 `GET /api/pet/ui-skin`：`{ ok, skin }`，skin 里是
+  // `frameImage`（兼容 `imagePath`）/ `sliceTop|Right|Bottom|Left` / `opacity` /
+  // `paddingX|paddingY`（兼容 `padding`）/ `tapReactionEnabled` / `tapStrength`。
+  // 贴图用 `fetch` + `Authorization: Bearer` 取成 blob 再交给 CSS：`url()` 与
+  // `<img>` 带不上自定义请求头，直接写地址在带鉴权的宿主上只会拿到 401/403。
+  var uiSkinProps = [
+    'background', 'backgroundColor', 'backgroundImage', 'backgroundSize', 'backgroundRepeat',
+    'backdropFilter', 'webkitBackdropFilter', 'boxShadow', 'border', 'borderStyle', 'borderColor',
+    'borderWidth', 'borderImageSource', 'borderImageSlice', 'borderImageWidth',
+    'borderImageRepeat', 'opacity', 'padding'
+  ];
+  var uiSkinBlobUrl = '';
+  var uiSkinSeq = 0;
+
+  function uiSkinToken() {
+    var token = '';
+    try { token = petChatToken(); } catch (e) {}
+    if (token) return token;
+    // 宿主没注入 `__LUNAC_TOKEN_QS__` 时，页面地址上的 `?token=` 就是同一份回环令牌。
+    try {
+      var hit = /[?&]token=([^&#]*)/.exec(location.search || '');
+      if (hit) token = decodeURIComponent(hit[1]);
+    } catch (e) {}
+    return token;
+  }
+  function uiSkinHeader() {
+    var headers = {};
+    var token = uiSkinToken();
+    if (token) headers.Authorization = 'Bearer ' + token;
+    return headers;
+  }
+  function uiSkinNum(raw, fallback, min, max) {
+    var n = Number(raw);
+    if (!isFinite(n)) n = fallback;
+    if (!isFinite(n)) return fallback;
+    if (n < min) n = min;
+    if (n > max) n = max;
+    return n;
+  }
+  function uiSkinNormalize(raw) {
+    var src = raw && typeof raw === 'object' ? raw : {};
+    if (src.skin && typeof src.skin === 'object') src = src.skin;
+    var padX = uiSkinNum(src.paddingX, 18, 0, 80);
+    var padY = uiSkinNum(src.paddingY, 14, 0, 80);
+    if (src.padding !== undefined && src.padding !== null) {
+      var pad = uiSkinNum(src.padding, NaN, 0, 80);
+      if (isFinite(pad)) { padX = pad; padY = pad; }
+    }
+    return {
+      enabled: src.enabled === true,
+      imagePath: String(src.imagePath || src.frameImage || '').trim(),
+      sliceTop: Math.round(uiSkinNum(src.sliceTop, 36, 0, 240)),
+      sliceRight: Math.round(uiSkinNum(src.sliceRight, 36, 0, 240)),
+      sliceBottom: Math.round(uiSkinNum(src.sliceBottom, 36, 0, 240)),
+      sliceLeft: Math.round(uiSkinNum(src.sliceLeft, 36, 0, 240)),
+      opacity: uiSkinNum(src.opacity, 0.92, 0, 1),
+      paddingX: Math.round(padX),
+      paddingY: Math.round(padY),
+      tapReactionEnabled: src.tapReactionEnabled !== false,
+      tapStrength: uiSkinNum(src.tapStrength, 1, 0, 2)
+    };
+  }
+  function uiSkinDropBlob() {
+    if (!uiSkinBlobUrl) return;
+    // 旧皮肤的 blob: 不释放会一直占着内存（每换一次皮肤漏一张贴图）。
+    try { URL.revokeObjectURL(uiSkinBlobUrl); } catch (e) {}
+    uiSkinBlobUrl = '';
+  }
+  function uiSkinWipeInline() {
+    var s = galBox.style;
+    for (var i = 0; i < uiSkinProps.length; i++) s[uiSkinProps[i]] = '';
+  }
+  /// 恢复默认深色毛玻璃（`#galBox` 的 CSS 规则），并释放上一张皮肤图的 blob:。
+  function uiSkinClear() {
+    uiSkinDropBlob();
+    uiSkinWipeInline();
+  }
+  function uiSkinPaint(skin, assetUrl) {
+    uiSkinWipeInline();
+    var s = galBox.style;
+    var top = skin.sliceTop, right = skin.sliceRight, bottom = skin.sliceBottom, left = skin.sliceLeft;
+    s.background = 'transparent';
+    s.backgroundColor = 'transparent';
+    s.backdropFilter = 'none';
+    s.boxShadow = 'none';
+    s.padding = skin.paddingY + 'px ' + skin.paddingX + 'px';
+    s.opacity = String(skin.opacity);
+    if (top + right + bottom + left > 0) {
+      // 九宫格：四边切片按像素保留，中段拉伸（`fill` 让中间也铺上皮肤图）。
+      s.borderStyle = 'solid';
+      s.borderColor = 'transparent';
+      s.borderWidth = top + 'px ' + right + 'px ' + bottom + 'px ' + left + 'px';
+      s.borderImageSource = 'url("' + assetUrl + '")';
+      s.borderImageSlice = top + ' ' + right + ' ' + bottom + ' ' + left + ' fill';
+      s.borderImageWidth = top + 'px ' + right + 'px ' + bottom + 'px ' + left + 'px';
+      s.borderImageRepeat = 'stretch';
+      return;
+    }
+    // 四切片都是 0：border-image 没东西可切，退回整图拉伸当底图（与外观页签预览同口径）。
+    s.border = '0';
+    s.backgroundImage = 'url("' + assetUrl + '")';
+    s.backgroundSize = '100% 100%';
+    s.backgroundRepeat = 'no-repeat';
+  }
+  function uiSkinApply(raw, seq) {
+    var skin = uiSkinNormalize(raw);
+    tapConfig(skin.tapReactionEnabled, skin.tapStrength);
+    if (!skin.enabled || !skin.imagePath) { uiSkinClear(); return; }
+    var url = petChatUrl('/api/pet/ui-skin/asset?path=' + encodeURIComponent(skin.imagePath));
+    fetch(url, { headers: uiSkinHeader(), cache: 'no-store' }).then(function (res) {
+      if (!res || !res.ok) throw new Error('skin asset ' + (res && res.status));
+      return res.blob();
+    }).then(function (blob) {
+      if (seq !== uiSkinSeq) return;
+      if (!blob || !blob.size) throw new Error('skin asset empty');
+      var next = URL.createObjectURL(blob);
+      uiSkinDropBlob();
+      uiSkinBlobUrl = next;
+      uiSkinPaint(skin, next);
+    }).catch(function () {
+      if (seq !== uiSkinSeq) return;
+      // 图取不到（文件被删 / 当前宿主不提供该接口）：退回默认样式，别把回答框弄花。
+      uiSkinClear();
+    });
+  }
+  /// 拉一次皮肤配置。`payload` 是宿主消息里直接带来的皮肤对象（不带则回源 daemon）。
+  function uiSkinReload(payload) {
+    var seq = ++uiSkinSeq;
+    var inline = !!payload && typeof payload === 'object' &&
+      (payload.enabled !== undefined || payload.skin !== undefined ||
+        payload.frameImage !== undefined || payload.imagePath !== undefined);
+    if (inline) { uiSkinApply(payload, seq); return; }
+    fetch(petChatUrl('/api/pet/ui-skin'), { headers: uiSkinHeader(), cache: 'no-store' }).then(function (res) {
+      if (!res || !res.ok) throw new Error('ui-skin ' + (res && res.status));
+      return res.json();
+    }).then(function (data) {
+      if (seq !== uiSkinSeq) return;
+      uiSkinApply(data, seq);
+    }).catch(function () {
+      // 拉取失败（daemon 刚重启 / 当前宿主不提供该接口）：保留上一份已生效的皮肤与
+      // 点击力度 —— 启动时本来就是这个默认态，一次网络抖动不该把用户刚应用好的配置冲掉。
+    });
+  }
+  window.__lunacPetReloadUiSkin = function (payload) { uiSkinReload(payload); };
+
+  // ── 5 区域点击参数弹簧阻尼联动（Tap-to-Parameter Physics）─────────────────
+  // 轻点 Live2D 画布 → 按归一化坐标分到 5 个区域 → 给对应参数各记一条二阶弹簧；
+  // 每帧 rAF 把弹簧当前位移以「增量」写进 coreModel（优先 `addParameterValueById`，
+  // 退而求其次 `setParameterValueById` / `handle.setParameter` + 基值累加），静止归零。
+  // 因为写的是增量，引擎自己的呼吸、眨眼、视线追踪、动作播放全都不受影响。
+  var TAP_STIFFNESS = 130;
+  var TAP_DAMPING = 13;
+  var tapEnabled = true;
+  var tapStrength = 1;
+  var tap = { handleRef: null, core: null, mode: '', known: null, springs: {}, raf: 0, last: 0 };
+
+  function tapConfig(enabled, strength) {
+    tapEnabled = enabled !== false;
+    var s = Number(strength);
+    tapStrength = isFinite(s) ? Math.max(0, Math.min(2, s)) : 1;
+    if (tapEnabled) return;
+    // 关掉点击反应：还在衰减的增量立刻写回基值，再把弹簧清零停表。
+    for (var id in tap.springs) {
+      if (!Object.prototype.hasOwnProperty.call(tap.springs, id)) continue;
+      var sp = tap.springs[id];
+      if (sp.active) { tapResolve(); tapWrite(id, 0, sp); }
+      sp.x = 0; sp.v = 0; sp.prev = 0; sp.addLast = null; sp.active = false;
+    }
+    if (tap.raf) { cancelAnimationFrame(tap.raf); tap.raf = 0; }
+    tap.last = 0;
+  }
+  /// 找到持有 cubism 参数方法的 coreModel。引擎句柄不导出它时返回 null。
+  function tapFindCoreModel(h) {
+    if (!h) return null;
+    var cands = [h.coreModel, h.live2dModel, h.model, h.cubismModel, h._model, h._coreModel];
+    if (typeof h.getModel === 'function') { try { cands.push(h.getModel()); } catch (e) {} }
+    for (var i = 0; i < cands.length; i++) {
+      var c = cands[i];
+      if (!c || typeof c !== 'object') continue;
+      if (typeof c.addParameterValueById === 'function' || typeof c.setParameterValueById === 'function') return c;
+      if (c.coreModel && (typeof c.coreModel.addParameterValueById === 'function' ||
+          typeof c.coreModel.setParameterValueById === 'function')) return c.coreModel;
+    }
+    return null;
+  }
+  /// 解析当前模型的写入通道（换挂模型时自动重来）；返回 'add' / 'core-set' / 'handle-set' / ''。
+  function tapResolve() {
+    if (tap.handleRef === handle) return tap.mode;
+    tap.handleRef = handle;
+    tap.mode = '';
+    tap.core = null;
+    tap.known = null;
+    // 换模型 / 卸模型：上一轮弹簧与已写增量都作废（新实例的基值不能带着旧偏移）。
+    for (var id in tap.springs) {
+      if (!Object.prototype.hasOwnProperty.call(tap.springs, id)) continue;
+      var sp = tap.springs[id];
+      sp.x = 0; sp.v = 0; sp.prev = 0; sp.addLast = null; sp.active = false;
+    }
+    if (!handle) return tap.mode;
+    try {
+      var ids = typeof handle.listCoreIds === 'function' ? handle.listCoreIds() : null;
+      var list = ids && ids.parameters;
+      if (Array.isArray(list) && list.length) {
+        var map = {};
+        for (var i = 0; i < list.length; i++) map[String(list[i])] = true;
+        tap.known = map;
+      }
+    } catch (e) {}
+    tap.core = tapFindCoreModel(handle);
+    var core = tap.core;
+    if (core && typeof core.addParameterValueById === 'function') tap.mode = 'add';
+    else if (core && typeof core.setParameterValueById === 'function' &&
+      typeof core.getParameterValueById === 'function') tap.mode = 'core-set';
+    else if (typeof handle.getParameter === 'function' && typeof handle.setParameter === 'function') tap.mode = 'handle-set';
+    return tap.mode;
+  }
+  /// 把 `delta`（纯增量）写进参数。
+  function tapWrite(id, delta, sp) {
+    var mode = tap.mode;
+    if (!mode) return;
+    if (tap.known && !tap.known[id]) return;
+    var d = Number(delta) || 0;
+    try {
+      if (mode === 'add') {
+        var core = tap.core;
+        if (sp && typeof core.getParameterValueById === 'function') {
+          var cur = Number(core.getParameterValueById(id));
+          if (isFinite(cur)) {
+            // 上一帧写进去的值还在 ⇒ 这引擎不会逐帧重置参数：先把自己上一份撤掉，
+            // 否则每帧都在同一个值上继续加，参数会越漂越远。
+            var mine = sp.addLast !== null && Math.abs(cur - sp.addLast) < 1e-4;
+            if (mine && sp.prev) {
+              core.addParameterValueById(id, -sp.prev);
+              cur -= sp.prev;
+            }
+            core.addParameterValueById(id, d);
+            sp.prev = d;
+            sp.addLast = cur + d;
+            return;
+          }
+        }
+        core.addParameterValueById(id, d);
+        if (sp) { sp.prev = d; sp.addLast = null; }
+        return;
+      }
+      var isCoreSet = mode === 'core-set';
+      var prev = sp ? Number(sp.prev) || 0 : 0;
+      var curS = isCoreSet ? Number(tap.core.getParameterValueById(id)) : Number(handle.getParameter(id));
+      if (!isFinite(curS)) return;
+      // 基值里只把「上一帧自己写进去的那份」扣掉：写 `base + delta` 就是纯增量，
+      // delta 归零时自动回到引擎自己的值。
+      var base = curS;
+      if (sp && sp.addLast !== null && Math.abs(curS - sp.addLast) < 1e-4) base = curS - prev;
+      var next = base + d;
+      if (isCoreSet) tap.core.setParameterValueById(id, next);
+      else handle.setParameter(id, next);
+      if (sp) { sp.prev = d; sp.addLast = next; }
+    } catch (e) {}
+  }
+  function tapEnsureLoop() {
+    if (tap.raf) return;
+    tap.last = 0;
+    tap.raf = requestAnimationFrame(tapTick);
+  }
+  function tapTick(now) {
+    tap.raf = 0;
+    if (!handle) {
+      // 模型被卸了：停表。弹簧留在原处，下次挂载时由 `tapResolve` 清掉。
+      tap.handleRef = null;
+      tap.last = 0;
+      return;
+    }
+    tapResolve();
+    if (!tapEnabled || !tap.mode) { tap.last = 0; return; }
+    var last = tap.last || now;
+    var dt = (now - last) / 1000;
+    tap.last = now;
+    if (!isFinite(dt) || dt <= 0) dt = 1 / 60;
+    if (dt > 0.05) dt = 0.05;
+    var active = 0;
+    for (var id in tap.springs) {
+      if (!Object.prototype.hasOwnProperty.call(tap.springs, id)) continue;
+      var sp = tap.springs[id];
+      if (!sp.active) continue;
+      // 二阶弹簧阻尼：a = -k·x - c·v（欠阻尼，轻点后带一点回弹再归零）。
+      var accel = -TAP_STIFFNESS * sp.x - TAP_DAMPING * sp.v;
+      sp.v += accel * dt;
+      sp.x += sp.v * dt;
+      if (Math.abs(sp.x) < 0.0006 && Math.abs(sp.v) < 0.004) {
+        sp.x = 0;
+        sp.v = 0;
+        sp.active = false;
+        // 收尾：set 模式把基值原样写回（句柄支持 `clearParameter` 时直接摘掉 pin）。
+        if (tap.mode === 'handle-set' && typeof handle.clearParameter === 'function') {
+          try { handle.clearParameter(id); } catch (e) {}
+        } else {
+          tapWrite(id, 0, sp);
+        }
+        sp.prev = 0;
+        sp.addLast = null;
+        continue;
+      }
+      // 幅度上限：连点叠加不许把模型掰到正常范围之外太远。
+      if (sp.cap && Math.abs(sp.x) > sp.cap) {
+        sp.x = sp.x > 0 ? sp.cap : -sp.cap;
+        sp.v *= 0.5;
+      }
+      tapWrite(id, sp.x, sp);
+      active += 1;
+    }
+    if (active > 0) tap.raf = requestAnimationFrame(tapTick);
+    else tap.last = 0;
+  }
+  /// 5 个区域（自上而下按归一化 y 划分）各自对应的参数增量。
+  function tapZoneImpulses(nx, ny, strength) {
+    var list = [];
+    // 以中线为轴的左右偏移（±1）；正好点在中线时也给个小方向，免得完全没反应。
+    var sway = (nx - 0.5) * 2;
+    if (sway >= 0) sway = Math.max(0.35, sway);
+    else sway = Math.min(-0.35, sway);
+    if (ny < 0.24) {
+      // 头部：轻轻偏头 + 眯眼开心 + 脸红。
+      list.push(['ParamAngleZ', 6 * sway * strength]);
+      list.push(['ParamAngleY', 4 * strength]);
+      list.push(['ParamEyeLSmile', 0.35 * strength]);
+      list.push(['ParamEyeRSmile', 0.35 * strength]);
+      list.push(['ParamCheek', 0.5 * strength]);
+    } else if (ny < 0.42) {
+      // 脸 / 脸颊：按左右偏头，眼珠瞄向点击处，轻哼一声。
+      var side = nx < 0.5 ? -1 : 1;
+      list.push(['ParamAngleX', 8 * side * strength]);
+      list.push(['ParamEyeBallX', Math.max(-0.8, Math.min(0.8, (nx - 0.5) * 1.6 * strength))]);
+      list.push(['ParamMouthOpenY', 0.3 * strength]);
+    } else if (ny < 0.62) {
+      // 肩 / 上身：左右轻晃 + 呼吸脉冲。
+      list.push(['ParamBodyAngleX', 5 * sway * strength]);
+      list.push(['ParamBodyAngleZ', 5 * sway * strength]);
+      list.push(['ParamBreath', 0.3 * strength]);
+    } else if (ny < 0.80) {
+      // 腰腹 / 中下身：身体微缩 + 低头看。
+      list.push(['ParamBodyAngleY', -3 * strength]);
+      list.push(['ParamAngleY', -6 * strength]);
+    } else {
+      // 下摆 / 裙摆：摆动 + 轻微跳动感。
+      list.push(['ParamBodyAngleZ', 9 * sway * strength]);
+      list.push(['ParamBodyAngleX', 4 * sway * strength]);
+      list.push(['ParamBodyAngleY', 2.5 * strength]);
+      list.push(['ParamBreath', 0.25 * strength]);
+    }
+    return list;
+  }
+  function tapAt(nx, ny) {
+    if (!tapEnabled || !handle) return;
+    if (tap.handleRef !== handle) tapResolve();
+    if (!tap.mode) return;
+    if (!(tapStrength > 0)) return;
+    var list = tapZoneImpulses(nx, ny, tapStrength);
+    var any = false;
+    for (var i = 0; i < list.length; i++) {
+      var id = list[i][0];
+      var amp = Number(list[i][1]) || 0;
+      if (!amp) continue;
+      var sp = tap.springs[id];
+      if (!sp) sp = tap.springs[id] = { x: 0, v: 0, prev: 0, addLast: null, active: false, cap: 0 };
+      // 增量叠加：连点直接叠在还没衰减完的弹簧上，手感更活泼。
+      sp.x += amp;
+      sp.v += amp * 2;
+      sp.cap = Math.max(sp.cap, Math.abs(amp) * 2.2);
+      if (Math.abs(sp.x) > sp.cap) sp.x = sp.x > 0 ? sp.cap : -sp.cap;
+      sp.active = true;
+      any = true;
+    }
+    if (any) tapEnsureLoop();
+  }
+
+  // 左键轻点 Live2D 画布：换算归一化坐标后触发对应区域的参数弹簧。
+  // 画布由引擎动态插入，所以监听挂在 `#stage` 上再用 contains 判命中；
+  // 拖拽（位移 > 5px / 已在拖窗）、Alt 拖形象与右键菜单都不算轻点。
+  var tapDown = null;
+  stage.addEventListener('mousedown', function (ev) {
+    tapDown = null;
+    if (ev.button !== 0 || ev.altKey) return;
+    var l2d = $('l2d');
+    if (!l2d || !ev.target || !l2d.contains(ev.target)) return;
+    if (ev.target.closest && ev.target.closest('.resize-edge, #resize')) return;
+    var box = (l2d.querySelector('canvas') || l2d).getBoundingClientRect();
+    if (!box || box.width <= 0 || box.height <= 0) return;
+    tapDown = { x: ev.clientX, y: ev.clientY, box: box };
+  });
+  // 捕获阶段先跑：此刻 `moved` / `winDrag` 还没被舞台自己的 mouseup 清掉。
+  window.addEventListener('mouseup', function (ev) {
+    var down = tapDown;
+    tapDown = null;
+    if (!down || ev.button !== 0) return;
+    if (moved || winDrag) return;
+    if (Math.abs(ev.clientX - down.x) + Math.abs(ev.clientY - down.y) > 5) return;
+    var box = down.box;
+    var nx = (ev.clientX - box.left) / box.width;
+    var ny = (ev.clientY - box.top) / box.height;
+    if (!isFinite(nx) || !isFinite(ny)) return;
+    if (nx < 0) nx = 0; else if (nx > 1) nx = 1;
+    if (ny < 0) ny = 0; else if (ny > 1) ny = 1;
+    tapAt(nx, ny);
+  }, true);
+
+  // 首个渲染前就把皮肤拉起来（取不到时是默认深色毛玻璃，不影响别的功能）。
+  uiSkinReload(null);
 })();
 </script>
 </body></html>

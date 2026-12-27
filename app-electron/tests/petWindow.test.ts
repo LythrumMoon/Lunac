@@ -19,6 +19,18 @@ class FakeWindow implements PetWindowLike {
   shown = 0;
   hidden = 0;
   destroyed = false;
+  reloaded = 0;
+  reloadGone: ((event: unknown, details?: { reason?: string }) => void) | null = null;
+  webContents = {
+    on: (event: "render-process-gone", listener: (event: unknown, details?: { reason?: string }) => void) => {
+      if (event === "render-process-gone") {
+        this.reloadGone = listener;
+      }
+    },
+    reload: () => {
+      this.reloaded += 1;
+    },
+  };
   ignoreCalls: Array<{ ignore: boolean; forward?: boolean }> = [];
   alwaysOnTop: boolean[] = [];
   bounds: Array<{ x: number; y: number; width: number; height: number }> = [];
@@ -72,6 +84,9 @@ class FakeWindow implements PetWindowLike {
   }
   on(_event: "closed", listener: () => void): void {
     this.closedListener = listener;
+  }
+  reload(): void {
+    this.reloaded += 1;
   }
 }
 
@@ -692,5 +707,79 @@ describe("PetWindowController chatbar bridge", () => {
     expect(controller.isOpen).toBe(true);
     controller.close();
     expect(controller.isOpen).toBe(false);
+  });
+
+  // 聚焦其他应用时 Windows 会杀掉桌宠的渲染进程（killed / 0x40010004）。
+  // 崩溃监护必须在重载后让计数窗口过期，否则两次偶发崩溃之后就再也不恢复。
+  it("reloads after render-process-gone and resets the crash budget once the page stays healthy", () => {
+    vi.useFakeTimers();
+    try {
+      const windows: FakeWindow[] = [];
+      const controller = new PetWindowController({
+        createWindow: (options) => {
+          const window = new FakeWindow(options);
+          windows.push(window);
+          return window;
+        },
+        hostPath: "D:/app/pet/host.html",
+        preload: "preload.js",
+        workArea,
+        initialConfig: { visible: true, model: "D:/models/x/x.model3.json" },
+      });
+      const window = controller.open(petUrl) as unknown as FakeWindow;
+      expect(window.reloadGone).not.toBeNull();
+
+      window.reloadGone?.({}, { reason: "killed" });
+      vi.advanceTimersByTime(600);
+      expect(window.reloaded).toBe(1);
+
+      // 1 分钟后计数清零：再崩两次仍然能得到重载（以前预算用光就永久失效）。
+      vi.advanceTimersByTime(61_000);
+      window.reloadGone?.({}, { reason: "killed" });
+      vi.advanceTimersByTime(600);
+      expect(window.reloaded).toBe(2);
+      window.reloadGone?.({}, { reason: "killed" });
+      vi.advanceTimersByTime(600);
+      expect(window.reloaded).toBe(3);
+      controller.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rebuilds the display window with the last URL when reload after a crash throws", () => {
+    vi.useFakeTimers();
+    try {
+      const windows: FakeWindow[] = [];
+      const controller = new PetWindowController({
+        createWindow: (options) => {
+          const window = new FakeWindow(options);
+          windows.push(window);
+          return window;
+        },
+        hostPath: "D:/app/pet/host.html",
+        preload: "preload.js",
+        workArea,
+        initialConfig: { visible: true, model: "D:/models/x/x.model3.json", topmost: true },
+      });
+      const first = controller.open(petUrl) as unknown as FakeWindow;
+      first.reload = () => {
+        throw new Error("renderer gone");
+      };
+      first.webContents.reload = () => {
+        throw new Error("renderer gone");
+      };
+      first.reloadGone?.({}, { reason: "killed" });
+      vi.advanceTimersByTime(600);
+      expect(windows).toHaveLength(2);
+      const rebuilt = windows[1];
+      expect(rebuilt.urls).toEqual([petUrl]);
+      expect(rebuilt.shown).toBeGreaterThan(0);
+      expect(controller.isOpen).toBe(true);
+      expect(controller.currentConfig.model).toBe("D:/models/x/x.model3.json");
+      controller.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
