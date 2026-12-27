@@ -58,7 +58,7 @@ export function DownloadRow({
     : formatByteSize(entry.receivedBytes);
   const speedText = entry.state === "downloading" ? formatSpeed(entry.speedBytesPerSec) : "";
   const active = isActive(entry);
-  const canPause = entry.origin === "electron" && active;
+  const canPause = active;
 
   return (
     <li

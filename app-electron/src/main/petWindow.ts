@@ -32,6 +32,9 @@ export interface PetWindowConfig {
   scale?: number;
   /** Live2D model rotation in degrees (-180–180). */
   rotation?: number;
+  /** Pet V5：正在循环播放的动作 / 动作链 ID（跨端记忆，冷启动自动续播）。 */
+  activeLoopMotionId?: string;
+  activeLoopChainId?: string;
   /** Live2D parameters to write once (`{ ParamMouthOpenY: 0.8 }`). */
   params?: Record<string, number>;
   /** Derived model data from the daemon (`config_with_extra_motions`). */
@@ -106,6 +109,12 @@ export interface PetDispatchMessage {
   id?: string;
   /** Batch 21: bubble body for `{ type: "say" }` (proactive test). */
   text?: string;
+  /**
+   * Pet V5 切片 4: full UI skin object for `{ type: "ui-skin-updated" }`.
+   * Optional — the page falls back to parsing `text` (JSON) or re-reading
+   * `GET /api/pet/ui-skin` when the field is missing.
+   */
+  skin?: unknown;
 }
 
 export type PetWindowFactory = (
@@ -281,6 +290,7 @@ export interface PetHostAction {
   type:
     | "context-menu"
     | "bounds-commit"
+    | "transform-commit"
     | "voice-request"
     | "voice-download"
     | "open-console"
@@ -652,6 +662,8 @@ export class PetWindowController {
       id: message.id ?? "",
       // Batch 21: the bubble body for `{ type: "say" }`.
       text: message.text ?? "",
+      // Pet V5 切片 4: `ui-skin-updated` 的整份皮肤配置，原样透传给显示窗。
+      skin: message.skin ?? null,
     }).replace(/</g, "\\u003c");
     const code =
       `(function(){try{var m=${payload};` +
@@ -665,7 +677,7 @@ export class PetWindowController {
       `if(idx<0)return false;` +
       `send({type:m.type==="play-motion"?"motions-play":"chains-play",index:idx});` +
       `return true;}` +
-      `send({type:m.type,text:m.text});return true;}catch(e){return false;}})()`;
+      `send({type:m.type,text:m.text,skin:m.skin});return true;}catch(e){return false;}})()`;
     return this.runScript(window, code);
   }
 
@@ -758,6 +770,14 @@ export class PetWindowController {
       type === "hide-pet"
     ) {
       this.onHostAction?.({ type });
+      return;
+    }
+    // Pet V5：`host.html` 滚轮缩放 / Alt 拖拽结束后已自行回写 daemon，这里只转发给宿主广播。
+    if (type === "transform-commit") {
+      this.onHostAction?.({
+        type: "transform-commit",
+        payload: (message.payload ?? {}) as Record<string, unknown>,
+      });
       return;
     }
     if (type === "alt-down") {

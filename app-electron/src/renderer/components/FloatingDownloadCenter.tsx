@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 全局统一下载中心浮窗（绿框悬浮按钮 + 360px 下载面板）。
  *
  * 聚合主进程 `window.lunac.listDownloads / onDownloadsUpdated` 与 daemon
@@ -197,6 +197,28 @@ export function FloatingDownloadCenter({
         if (entry.savePath) {
           await window.lunac?.revealInFolder?.(entry.savePath).catch(() => undefined);
         }
+        return;
+      }
+      if (action === "pause" || action === "resume") {
+        const route =
+          entry.source === "market"
+            ? action === "pause"
+              ? "/api/market/install/pause"
+              : "/api/market/install/resume"
+            : entry.source === "pet"
+              ? action === "pause"
+                ? "/api/pet/voice/download/pause"
+                : "/api/pet/voice/download/resume"
+              : "/api/downloads/action";
+        try {
+          await daemonPostJson(
+            route,
+            route === "/api/downloads/action" ? { id: entry.id, action } : { id: entry.id },
+          );
+        } catch {
+          // daemon 不在时保留当前快照，下一次轮询恢复真相。
+        }
+        void refreshDaemon();
         return;
       }
       try {

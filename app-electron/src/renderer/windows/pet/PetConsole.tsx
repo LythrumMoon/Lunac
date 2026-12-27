@@ -284,10 +284,26 @@ export async function isPetEngineInstalled(): Promise<boolean> {
   return entries.some((entry) => entry.id === PET_ENGINE_PLUGIN_ID && entry.installed !== false);
 }
 
+/** Pet V5：主进程广播的桌宠实时状态（显隐 / 位置尺寸 / 变换 / 循环动作）。 */
+type PetLiveStatePayload = {
+  visible?: boolean;
+  scale?: number;
+  rotation?: number;
+  offsetX?: number;
+  offsetY?: number;
+  activeLoopMotionId?: string;
+  activeLoopChainId?: string;
+  updatedAt?: number;
+};
+
 /** The preload bridge exposes the Live2D display window as optional methods. */
 type PetBridge = {
   openPetWindow?: (config: unknown) => Promise<unknown>;
+  closePetWindow?: () => Promise<unknown>;
   updatePetWindow?: (config: unknown) => Promise<unknown>;
+  /** Pet V5：桌宠状态单一真源广播与实时状态查询。 */
+  onPetStateSync?: (callback: (payload: PetLiveStatePayload) => void) => () => void;
+  getPetLiveState?: () => Promise<PetLiveStatePayload | null>;
   /** Incremental live update — never reloads the model. */
   applyPetIncremental?: (message: {
     kind: "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
@@ -326,6 +342,21 @@ type PetBridge = {
 
 function petBridge(): PetBridge | undefined {
   return (window.lunac as unknown as PetBridge | undefined) ?? undefined;
+}
+
+/** 倒计时格式：`01:42`（分:秒）。 */
+function formatCountdown(secs: number): string {
+  const total = Math.max(0, Math.round(secs));
+  const mm = Math.floor(total / 60);
+  const ss = total % 60;
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+/** unix 秒 → 本地 `HH:MM:SS`。 */
+function formatClock(epochSecs: number): string {
+  const date = new Date(epochSecs * 1000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 /** Proactive-overlay toggle is a renderer preference, so it lives in localStorage. */
@@ -951,6 +982,12 @@ export function PetConsole({
   );
   const [proactiveTestBusy, setProactiveTestBusy] = useState(false);
   const [proactiveLast, setProactiveLast] = useState("");
+  /** Pet V5：后端算出的真实倒计时（`nextTriggerInSecs` / `lastFiredAt`）。 */
+  const [proactiveLive, setProactiveLive] = useState<{
+    nextTriggerInSecs: number | null;
+    lastFiredAt: number | null;
+    lastReason: string;
+  } | null>(null);
   // Live2D runtime readiness: `null` = still checking, so no card flashes in.
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [engineNotice, setEngineNotice] = useState("");
@@ -1235,6 +1272,14 @@ export function PetConsole({
     }
     const bridge = petBridge();
     if (!bridge) {
+      return;
+    }
+    // 隐藏走真实关闭：留着一个「隐藏但还活着」的窗口会让 isOpen 与 visible 长期打架。
+    if (next.visible === false) {
+      const closed = bridge.closePetWindow?.();
+      if (closed) {
+        closed.catch(() => undefined);
+      }
       return;
     }
     const open = bridge.openPetWindow?.(next);
@@ -1590,6 +1635,72 @@ export function PetConsole({
       unsubscribe?.();
     };
   }, []);
+
+  // Pet V5：三端状态单一真源。主进程广播（显隐 / 位置尺寸 / 变换 / 循环动作）到达
+  // 即校准本窗口；挂载与获焦时再主动拉一次实时状态，避免滑块停在旧值。
+  useEffect(() => {
+    const bridge = petBridge();
+    const applyLive = (payload: PetLiveStatePayload | null) => {
+      if (!payload || !mounted.current) {
+        return;
+      }
+      const patch: PetConfigState = { visible: payload.visible !== false };
+      for (const key of ["scale", "rotation", "offsetX", "offsetY"] as const) {
+        const value = payload[key];
+        if (typeof value === "number" && Number.isFinite(value)) {
+          patch[key] = value;
+        }
+      }
+      setLocalConfig((current) => ({ ...current, ...patch }));
+    };
+    const syncNow = () => {
+      const pending = bridge?.getPetLiveState?.();
+      if (pending) {
+        pending.then((state) => applyLive(state ?? null)).catch(() => undefined);
+      }
+    };
+    const unsubscribe = bridge?.onPetStateSync?.(applyLive);
+    syncNow();
+    window.addEventListener("focus", syncNow);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener("focus", syncNow);
+    };
+  }, []);
+
+  // Pet V5：真倒计时。「主动」页签打开且 daemon 在线时每秒读一次权威状态
+  // （剩余秒数由后端按 `last_fired_at / started_at` 与冷却真实算出）。
+  useEffect(() => {
+    if (!daemon || tab !== "proactive") {
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      petGet<{
+        nextTriggerInSecs?: number | null;
+        lastFiredAt?: number | null;
+        lastReason?: string;
+      }>("/api/pet/proactive/events")
+        .then((payload) => {
+          if (cancelled || !mounted.current || !payload) {
+            return;
+          }
+          setProactiveLive({
+            nextTriggerInSecs:
+              typeof payload.nextTriggerInSecs === "number" ? payload.nextTriggerInSecs : null,
+            lastFiredAt: typeof payload.lastFiredAt === "number" ? payload.lastFiredAt : null,
+            lastReason: typeof payload.lastReason === "string" ? payload.lastReason : "",
+          });
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [daemon, tab]);
 
   const commitVoice = () => {
     onVoiceChange?.(voiceDraft);
@@ -2581,7 +2692,13 @@ export function PetConsole({
                   onChange={commitProactive}
                 />
                 <span className="lunac-pet-status" data-ready={proactiveDraft.enabled ? "true" : "false"}>
-                  {proactiveDraft.enabled ? `运行中 · 冷却 ${proactiveCooldownSecs}s` : "已静默"}
+                  {!proactiveDraft.enabled
+                    ? "已静默"
+                    : localConfig.visible === false
+                      ? "已暂停 · 桌宠未显示"
+                      : proactiveLive && proactiveLive.nextTriggerInSecs !== null
+                        ? `运行中 · 下次搭话 ${formatCountdown(proactiveLive.nextTriggerInSecs)}`
+                        : `运行中 · 冷却 ${proactiveCooldownSecs}s`}
                 </span>
               </div>
               <div className="lunac-pet-field">
@@ -2639,6 +2756,12 @@ export function PetConsole({
               {overlayStop || proactiveLast ? (
                 <div className="lunac-pet-note" role="status">
                   {proactiveLast ? `最近一次：${proactiveLast}` : overlayStop}
+                </div>
+              ) : proactiveLive && proactiveLive.lastFiredAt ? (
+                <div className="lunac-pet-note" role="status">
+                  {`最近触发：${formatClock(proactiveLive.lastFiredAt)}${
+                    proactiveLive.lastReason === "heartbeat" ? " · 主动搭话" : ""
+                  }`}
                 </div>
               ) : (
                 <div className="lunac-pet-note">

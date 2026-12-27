@@ -13,6 +13,25 @@ export interface WindowVisibility {
   visible: boolean;
 }
 
+/**
+ * Pet V5：桌宠实时状态全量快照（`lunac:pet-state-sync` / `lunac:pet-get-live-state`）。
+ * 三端（主进程 / 控制台 / 显示窗）只认这一份口径。
+ */
+export interface PetLiveState {
+  visible: boolean;
+  winX?: number;
+  winY?: number;
+  winW?: number;
+  winH?: number;
+  scale?: number;
+  rotation?: number;
+  offsetX?: number;
+  offsetY?: number;
+  activeLoopMotionId?: string;
+  activeLoopChainId?: string;
+  updatedAt: number;
+}
+
 /** 包 2：运行态热更新状态（文案留在渲染层，不在这里拼）。 */
 export interface HotUpdateStatus {
   renderer: {
@@ -426,6 +445,18 @@ contextBridge.exposeInMainWorld("lunac", {
     ipcRenderer.on("window:visibility", listener);
     return () => ipcRenderer.removeListener("window:visibility", listener);
   },
+  /**
+   * Pet V5：三端状态单一真源广播（显隐 / 位置尺寸 / 变换 / 循环动作）。
+   * 主进程在任一状态变化或 `host.html` 回写完成后推送全量快照。
+   */
+  onPetStateSync: (callback: (payload: PetLiveState) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: PetLiveState) => callback(payload);
+    ipcRenderer.on("lunac:pet-state-sync", listener);
+    return () => ipcRenderer.removeListener("lunac:pet-state-sync", listener);
+  },
+  /** Pet V5：主动查询实时状态（控制台挂载 / 获焦时校准自身显示）。 */
+  getPetLiveState: (): Promise<PetLiveState | null> =>
+    ipcRenderer.invoke("lunac:pet-get-live-state"),
   openWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "open", kind),
   closeWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "close", kind),
   // Item 3: launcher auto-hide into the tray after a plugin / app / file launch.

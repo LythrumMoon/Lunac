@@ -287,6 +287,38 @@ declare global {
       closePetWindow?(): Promise<boolean>;
       /** Bounds / topmost / clickThrough / visible / model / image. */
       updatePetWindow?(patch: Record<string, unknown>): Promise<boolean>;
+      /** Pet V5：桌宠状态单一真源广播（显隐 / 位置尺寸 / 变换 / 循环动作）。 */
+      onPetStateSync?(
+        callback: (payload: {
+          visible: boolean;
+          winX?: number;
+          winY?: number;
+          winW?: number;
+          winH?: number;
+          scale?: number;
+          rotation?: number;
+          offsetX?: number;
+          offsetY?: number;
+          activeLoopMotionId?: string;
+          activeLoopChainId?: string;
+          updatedAt: number;
+        }) => void,
+      ): () => void;
+      /** Pet V5：主动查询桌宠实时状态（控制台挂载 / 获焦时校准）。 */
+      getPetLiveState?(): Promise<{
+        visible: boolean;
+        winX?: number;
+        winY?: number;
+        winW?: number;
+        winH?: number;
+        scale?: number;
+        rotation?: number;
+        offsetX?: number;
+        offsetY?: number;
+        activeLoopMotionId?: string;
+        activeLoopChainId?: string;
+        updatedAt: number;
+      } | null>;
       /** B-PET-2: console → live display message (`play-motion` / `play-chain`); Batch 21: `say` + text. */
       dispatchPetMessage?(message: { type: string; id?: string; text?: string }): Promise<boolean>;
       /** B-PET-3: open / focus the in-pet chatbar. */

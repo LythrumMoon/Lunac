@@ -49,6 +49,9 @@ All runtime data lives under `<install-root>` (no hidden `%APPDATA%` scatter):
    - `Lunac.exe` is patched offline via `resedit` (`after-pack.js`) with multi-res `icon.ico` + `FileDescription="Lunac"`.
    - `installer-v3`, `lunac-daemon`, and `core-agent` embed `icon.ico` + `VERSIONINFO` via GNU `windres` in `build.rs`.
    - `installer-v3` must have **zero** PE import dependency on `WebView2Loader.dll` (embedded via `include_bytes!`, extracted to `%TEMP%\lunac-installer-v3\` and loaded with `LoadLibraryW`).
+8. **UI Copy & Placeholder Hygiene (Hard Redline)**:
+   - NEVER hardcode the user's personal local filenames, local drive paths, or test asset names (e.g. `ui狐狸 1.png`) into UI placeholders, labels, or production source code.
+   - NEVER clutter settings/console panels with verbose multi-line developer explanations of internal mechanics (such as spring-damper physics or CSS 9-slice internals). Keep UI self-explanatory with concise labels only.
 
 ---
 

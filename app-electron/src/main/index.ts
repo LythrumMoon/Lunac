@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
@@ -54,7 +55,7 @@ import {
   type SelfUpdateSnapshot,
   type SyncSourceStrategy,
 } from "./selfSourceUpdate";
-import { stageClipboardImage } from "./clipboardStaging";
+import { clipboardStagingDir, stageClipboardImage } from "./clipboardStaging";
 import {
   broadcastDownloadEntries,
   downloadSourceForKind,
@@ -1384,6 +1385,14 @@ function getPetController(): PetWindowController {
     preload,
     workArea: screen.getPrimaryDisplay().workArea,
     initialConfig: { clickThrough: false, topmost: true, visible: true },
+    onClosed: () => {
+      // 新窗口在重建（崩溃自愈）路径上时 `isOpen` 已为真，不算「用户隐藏」。
+      if (petController?.isOpen) {
+        return;
+      }
+      publishPetState({ visible: false }, false);
+      void stopPetSession();
+    },
     onHostAction: (action) => {
       if (action.type === "context-menu") {
         showPetContextMenu();
@@ -1398,11 +1407,7 @@ function getPetController(): PetWindowController {
         return;
       }
       if (action.type === "skydive-look-screen") {
-        pool?.open("chat");
-        void postPetRoute("/api/pet/proactive/test", {
-          kind: "skydive",
-          text: "已切换到 AI 助手，点击 @当前窗口 即可结合视觉模型分析屏幕",
-        });
+        void runPetLookScreen();
         return;
       }
       if (action.type === "voice-mute-toggle") {
@@ -1410,13 +1415,25 @@ function getPetController(): PetWindowController {
         return;
       }
       if (action.type === "hide-pet") {
-        petController?.close();
-        void postPetConfig({ visible: false });
+        hidePetByUser();
+        return;
+      }
+      // Pet V5：`host.html` 滚轮缩放 / Alt 拖拽挪模型结束后自己已经回写
+      // `POST /api/pet/config`，这里只负责把同一份值同步给控制台。
+      if (action.type === "transform-commit" && action.payload) {
+        const next = sanitizePetConfig(action.payload);
+        const fields: Partial<PetLiveState> = {};
+        for (const key of ["scale", "rotation", "offsetX", "offsetY"] as const) {
+          if (next[key] !== undefined) {
+            fields[key] = next[key];
+          }
+        }
+        publishPetState(fields, false);
         return;
       }
       if (action.type === "bounds-commit" && action.bounds) {
         const bounds = action.bounds;
-        void postPetConfig({
+        publishPetState({
           winX: Math.round(bounds.x),
           winY: Math.round(bounds.y),
           winW: Math.round(bounds.width),
@@ -1525,6 +1542,22 @@ async function postPetRoute(route: string, payload: Record<string, unknown>): Pr
   }
 }
 
+/**
+ * 模块级一次性预填暂存：Launcher / 桌宠「看屏幕」都走同一条通道。
+ * 目标窗口已就绪时立即 `webContents.send`，冷启动时留在暂存区由目标窗口挂载后拉取。
+ */
+let pendingChatPrefill: ChatPrefillPayload | null = null;
+let pendingToolboxPrefill: ToolboxPrefillPayload | null = null;
+
+function deliverPrefillTo(kind: WindowKind, channel: string, payload: unknown): boolean {
+  const win = pool?.get(kind) as BrowserWindow | undefined;
+  if (!win || win.isDestroyed() || win.webContents.isLoading()) {
+    return false;
+  }
+  win.webContents.send(channel, payload);
+  return true;
+}
+
 /** Persists geometry / config through the daemon (single source of truth). */
 async function postPetConfig(patch: Record<string, unknown>): Promise<void> {
   const handshake = daemon?.handshake ?? null;
@@ -1543,6 +1576,49 @@ async function postPetConfig(patch: Record<string, unknown>): Promise<void> {
   } catch {
     // Daemon restarting: the geometry stays in the in-memory controller.
   }
+}
+
+/**
+ * Pet V5：截取主屏并落盘成 `cache/media/clipboard/pet-screen-<ts>.png`。
+ * 这张 PNG 的绝对路径会随 `lunac:chat-prefill` 一起送进 AI 插件输入框。
+ */
+async function capturePetScreen(): Promise<string | null> {
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: 1600, height: 900 },
+    });
+    const primaryId = String(screen.getPrimaryDisplay().id);
+    const source = sources.find((item) => item.display_id === primaryId) ?? sources[0];
+    if (!source || source.thumbnail.isEmpty()) {
+      return null;
+    }
+    const dir = clipboardStagingDir(resolveRoot());
+    fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(dir, `pet-screen-${Date.now()}.png`);
+    fs.writeFileSync(target, source.thumbnail.toPNG());
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+/** 轮盘 / 桌宠「看屏幕」：截屏 → 打开 AI 插件 → 预填截图路径与提示词 → 桌宠旁白确认。 */
+async function runPetLookScreen(): Promise<void> {
+  const shot = await capturePetScreen();
+  pool?.open("chat");
+  if (shot) {
+    const payload: ChatPrefillPayload = {
+      text: "请结合这张当前屏幕截图，帮我看看屏幕上正在处理的内容并给出建议",
+      files: [shot],
+    };
+    pendingChatPrefill = deliverPrefillTo("chat", "lunac:chat-prefill", payload)
+      ? null
+      : payload;
+    petController?.dispatch({ type: "say", text: "截屏好了，已经在 AI 助手里了。" });
+    return;
+  }
+  petController?.dispatch({ type: "say", text: "这次没截到屏幕，稍后再试一次。" });
 }
 
 /** Native dark context menu for the transparent pet window. */
@@ -1604,12 +1680,119 @@ function showPetContextMenu(): void {
  * so the 「显示桌宠」 pill always matches the real display window (it used to
  * stay lit after the pet was hidden from the display window's own menu).
  */
-function notifyPetVisibility(visible: boolean): void {
-  const consoleWindow = pool?.get("pet-console");
-  if (!consoleWindow || consoleWindow.isDestroyed()) {
+/**
+ * Pet V5：桌宠实时状态单一真源。
+ *
+ * 显隐 / 位置尺寸 / 变换 / 循环动作全部先落在这一份内存快照里，再统一广播
+ * `lunac:pet-state-sync` 给控制台与显示窗，同时落盘到 daemon（`POST /api/pet/config`）。
+ */
+interface PetLiveState {
+  visible: boolean;
+  winX?: number;
+  winY?: number;
+  winW?: number;
+  winH?: number;
+  scale?: number;
+  rotation?: number;
+  offsetX?: number;
+  offsetY?: number;
+  activeLoopMotionId?: string;
+  activeLoopChainId?: string;
+  updatedAt: number;
+}
+
+const PET_LIVE_KEYS = [
+  "winX",
+  "winY",
+  "winW",
+  "winH",
+  "scale",
+  "rotation",
+  "offsetX",
+  "offsetY",
+  "activeLoopMotionId",
+  "activeLoopChainId",
+] as const;
+
+const petLiveState: PetLiveState = { visible: false, updatedAt: 0 };
+
+/** 当前实时快照：`visible` 永远取自真实显示窗是否活着。 */
+function petLiveSnapshot(): PetLiveState {
+  return { ...petLiveState, visible: Boolean(petController?.isOpen) };
+}
+
+/** 广播给所有渲染进程（控制台 / 显示窗 / 启动器控制中心）。 */
+function broadcastPetState(): void {
+  const payload = petLiveSnapshot();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue;
+    }
+    try {
+      win.webContents.send("lunac:pet-state-sync", payload);
+    } catch {
+      // 正在销毁的窗口：忽略即可，其它窗口照样收到。
+    }
+  }
+}
+
+/**
+ * 写入最新值并广播；`persist` 为真时把本次确有变化的字段落盘到 daemon。
+ * `host.html` 自己已经 `POST /api/pet/config` 过的回写走 `persist = false`。
+ */
+function publishPetState(patch: Partial<PetLiveState>, persist = true): void {
+  const changes: Record<string, unknown> = {};
+  for (const key of PET_LIVE_KEYS) {
+    const value = patch[key];
+    if (value === undefined) {
+      continue;
+    }
+    petLiveState[key] = value as never;
+    changes[key] = value;
+  }
+  petLiveState.updatedAt = Date.now();
+  broadcastPetState();
+  if (persist && Object.keys(changes).length > 0) {
+    void postPetConfig(changes).catch(() => undefined);
+  }
+}
+
+/** 隐藏 / 退出桌宠时要把运行中的 `pet` 活跃会话停掉，不留后台空转。 */
+/** 把控制器配置里属于「单一真源」的字段挑出来，用于广播。 */
+function petStateFields(config: PetWindowConfig): Partial<PetLiveState> {
+  const fields: Partial<PetLiveState> = {};
+  for (const key of PET_LIVE_KEYS) {
+    const value = (config as unknown as Record<string, unknown>)[key];
+    if (typeof value === "number" || typeof value === "string") {
+      fields[key] = value as never;
+    }
+  }
+  return fields;
+}
+
+async function stopPetSession(): Promise<void> {
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
     return;
   }
-  consoleWindow.webContents.send("window:visibility", { kind: "pet", visible });
+  const post = (route: string): Promise<Response> =>
+    fetch(`http://127.0.0.1:${handshake.port}${route}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${handshake.token}`,
+      },
+      body: JSON.stringify({}),
+    });
+  try {
+    const response = await post("/api/agent/pet/interrupt");
+    if (response.ok) {
+      return;
+    }
+    await post("/api/agent/pet/stop");
+  } catch {
+    // daemon 重启中：下一次隐藏再补。
+  }
 }
 
 /**
@@ -1619,9 +1802,10 @@ function notifyPetVisibility(visible: boolean): void {
  */
 function hidePetByUser(): void {
   petController?.close();
-  notifyPetVisibility(false);
+  publishPetState({ visible: false }, false);
   // Best-effort: the in-memory controller already reflects the hide.
   void postPetConfig({ visible: false }).catch(() => undefined);
+  void stopPetSession();
 }
 
 /**
@@ -1661,7 +1845,10 @@ function openPetWindow(rawConfig?: unknown): boolean {
   // 已存在且原本隐藏的窗口，由 `open()` → `applyVisibility` 触发一次防抖重绑定。
   const alreadyOpen = controller.isOpen;
   const window = controller.open(petHostUrl(daemon?.handshake ?? null));
-  notifyPetVisibility(true);
+  publishPetState(petStateFields(controller.currentConfig), false);
+  if (controller.currentConfig.visible !== false) {
+    void postPetConfig({ visible: true }).catch(() => undefined);
+  }
   if (alreadyOpen) {
     return true;
   }
@@ -1682,6 +1869,7 @@ function updatePetWindow(rawPatch?: unknown): boolean {
   const shouldAutoOpen =
     (patch.model !== undefined || patch.image !== undefined) && !controller.isOpen;
   const config = controller.updateConfig(patch);
+  publishPetState(petStateFields(config), false);
   if (shouldAutoOpen) {
     return openPetWindow(config);
   }
@@ -2272,27 +2460,12 @@ async function bootstrap(): Promise<void> {
    * 暂存一份待消费载荷：目标窗口已就绪时立即 `webContents.send`；冷启动时
    * 留在暂存区，由目标窗口挂载后调用 `consume*` 拉取并消费一次。
    */
-  let pendingChatPrefill: ChatPrefillPayload | null = null;
-  let pendingToolboxPrefill: ToolboxPrefillPayload | null = null;
-
-  const deliverPrefill = (
-    kind: WindowKind,
-    channel: string,
-    payload: unknown,
-  ): boolean => {
-    const win = pool?.get(kind) as BrowserWindow | undefined;
-    if (!win || win.isDestroyed() || win.webContents.isLoading()) {
-      return false;
-    }
-    win.webContents.send(channel, payload);
-    return true;
-  };
   ipcMain.handle("lunac:chat-prefill-handoff", (_event, raw?: unknown): boolean => {
     const payload = normalizeChatPrefill(raw);
     if (!payload) {
       return false;
     }
-    pendingChatPrefill = deliverPrefill("chat", "lunac:chat-prefill", payload)
+    pendingChatPrefill = deliverPrefillTo("chat", "lunac:chat-prefill", payload)
       ? null
       : payload;
     return true;
@@ -2307,7 +2480,7 @@ async function bootstrap(): Promise<void> {
     if (!payload) {
       return false;
     }
-    pendingToolboxPrefill = deliverPrefill(
+    pendingToolboxPrefill = deliverPrefillTo(
       "plugin:toolbox",
       "lunac:toolbox-prefill",
       payload,
@@ -2342,12 +2515,14 @@ async function bootstrap(): Promise<void> {
   );
   ipcMain.handle("lunac:pet-open", (_event, config?: unknown): boolean => openPetWindow(config));
   ipcMain.handle("lunac:pet-close", (): boolean => {
-    petController?.close();
+    // 关闭 = 用户隐藏：广播显隐 + 停掉运行中的桌宠会话，不留后台空转。
+    hidePetByUser();
     return true;
   });
   ipcMain.handle("lunac:pet-update-config", (_event, patch?: unknown): boolean =>
     updatePetWindow(patch),
   );
+  ipcMain.handle("lunac:pet-get-live-state", (): PetLiveState => petLiveSnapshot());
   ipcMain.handle("lunac:pet-incremental", (_event, message?: unknown): boolean => {
     if (!message || typeof message !== "object") {
       return false;
@@ -2358,7 +2533,10 @@ async function bootstrap(): Promise<void> {
       return false;
     }
     if (kind === "setTransform") {
-      return petController.setTransform(sanitizePetConfig(source.payload));
+      const patch = sanitizePetConfig(source.payload);
+      const applied = petController.setTransform(patch);
+      publishPetState(petStateFields(patch), false);
+      return applied;
     }
     if (kind === "setParam" && source.payload && typeof source.payload === "object") {
       return petController.setParam(source.payload as Record<string, number>);

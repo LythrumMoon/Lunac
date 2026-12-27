@@ -46,6 +46,7 @@ pub struct DownloadEntry {
 struct Stored {
     entry: DownloadEntry,
     cancel: Option<Arc<AtomicBool>>,
+    pause: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -287,6 +288,7 @@ pub fn report_external(
             error: None,
         },
         cancel: None,
+        pause: None,
     });
     stored.entry.filename = name;
     stored.entry.url = url.to_string();
@@ -327,6 +329,7 @@ pub fn start_download(
     let part_path = PathBuf::from(format!("{}.part", save_path.display()));
     let id = format!("dl-{}-{}", now_ms(), next_seq());
     let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
     let now = now_ms();
     {
         let mut guard = lock_hub();
@@ -348,13 +351,21 @@ pub fn start_download(
                     error: None,
                 },
                 cancel: Some(Arc::clone(&cancel)),
+                pause: Some(Arc::clone(&pause)),
             },
         );
     }
     let worker_id = id.clone();
     let worker_url = url.to_string();
     thread::spawn(move || {
-        let result = engine::run_download(&worker_id, &worker_url, &part_path, &save_path, &cancel);
+        let result = engine::run_download(
+            &worker_id,
+            &worker_url,
+            &part_path,
+            &save_path,
+            &cancel,
+            &pause,
+        );
         let (received, total) = current_progress(&worker_id);
         let cancelled = matches!(&result, Err(message) if message == engine::CANCEL_MARK);
         if cancel.load(Ordering::SeqCst) || cancelled {
@@ -370,9 +381,64 @@ pub fn start_download(
     Ok(id)
 }
 
-/// 对一条下载执行动作：`cancel` / `remove` / `clear_completed`。
+/// 暂停某个来源（如 `pet` 桌宠语音引擎）的全部进行中下载。
+fn set_source_paused(source: &str, paused: bool) -> usize {
+    let source = normalize_source(source);
+    let mut guard = lock_hub();
+    let mut changed = 0usize;
+    for stored in guard.entries.values_mut() {
+        if stored.entry.source != source {
+            continue;
+        }
+        if !matches!(stored.entry.state.as_str(), "downloading" | "paused") {
+            continue;
+        }
+        let Some(pause) = &stored.pause else {
+            continue;
+        };
+        pause.store(paused, Ordering::SeqCst);
+        stored.entry.state = if paused { "paused" } else { "downloading" }.to_string();
+        stored.entry.speed_bytes_per_sec = 0;
+        stored.entry.updated_at = now_ms();
+        changed += 1;
+    }
+    changed
+}
+
+/// 暂停桌宠语音引擎（`source = "pet"`）下载任务；返回命中的任务数。
+pub fn pause_download() -> usize {
+    set_source_paused("pet", true)
+}
+
+/// 继续桌宠语音引擎（`source = "pet"`）下载任务；返回命中的任务数。
+pub fn resume_download() -> usize {
+    set_source_paused("pet", false)
+}
+
+/// 对一条下载执行动作：`pause` / `resume` / `cancel` / `remove` / `clear_completed`。
 pub fn action(id: &str, action: &str) -> Result<(), String> {
     match action.trim() {
+        "pause" | "resume" => {
+            let paused = action.trim() == "pause";
+            if id == "market-install" {
+                crate::plugin_market::set_install_paused(paused);
+                return Ok(());
+            }
+            let mut guard = lock_hub();
+            let Some(stored) = guard.entries.get_mut(id) else {
+                return Err("下载任务不存在".to_string());
+            };
+            if !matches!(stored.entry.state.as_str(), "downloading" | "paused") {
+                return Ok(());
+            }
+            if let Some(pause) = &stored.pause {
+                pause.store(paused, Ordering::SeqCst);
+            }
+            stored.entry.state = if paused { "paused" } else { "downloading" }.to_string();
+            stored.entry.speed_bytes_per_sec = 0;
+            stored.entry.updated_at = now_ms();
+            Ok(())
+        }
         "cancel" => {
             if id == "market-install" {
                 crate::plugin_market::cancel_dependency_install();

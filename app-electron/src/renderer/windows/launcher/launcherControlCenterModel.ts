@@ -5,7 +5,7 @@
 export interface ControlCenterAiStatus { runningCount: number; activeSessions: number; available: boolean }
 export interface ControlCenterMusicStatus { playing: boolean; title: string; artist: string; available: boolean }
 export interface ControlCenterTuningStatus { enabled: boolean; globalEnabled: boolean; deviceName: string; available: boolean }
-export interface ControlCenterPetStatus { visible: boolean; proactiveEnabled: boolean; available: boolean }
+export interface ControlCenterPetStatus { visible: boolean; proactiveEnabled: boolean; available: boolean; running: boolean; activeSessions: number }
 export interface ControlCenterProxyStatus { enabled: boolean; nodeName: string; latencyMs: number | null; available: boolean }
 export type DownloadEntry = LunacDownloadEntry;
 export type DownloadAction = LunacDownloadAction;
@@ -158,20 +158,46 @@ function activeNodeName(linksText: string, activeIndex: number): string {
   return `${link.split("://")[0]?.trim() || "node"} ${activeIndex + 1}`;
 }
 
-async function readAiStatus(): Promise<ControlCenterAiStatus> {
+type AgentSlotInfo = { slot: string; running: boolean; sessionId: string };
+
+/** 桌宠槽位（`pet` 及 `pet-*`）单独归类，不混进「AI 助手」卡片的统计。 */
+export function isPetAgentSlot(slot: string): boolean {
+  return slot === "pet" || slot.startsWith("pet-");
+}
+
+async function readAgentSlots(): Promise<AgentSlotInfo[] | null> {
   try {
-    const [slotsPayload, historyPayload] = await Promise.all([
-      controlCenterRequest<{ slots?: Array<{ running?: boolean }> }>("/api/agent/slots"),
-      controlCenterRequest<{ sessions?: Array<{ status?: string }> }>("/api/chat/history").catch(() => null),
-    ]);
-    const runningCount = (slotsPayload.slots ?? []).filter((slot) => slot?.running).length;
-    const activeSessions = (historyPayload?.sessions ?? []).filter(
-      (session) => session?.status === "running" || session?.status === "waiting_approval",
-    ).length;
-    return { runningCount, activeSessions: activeSessions || runningCount, available: true };
+    const payload = await controlCenterRequest<{
+      slots?: Array<{ slot?: string; running?: boolean; sessionId?: string }>;
+    }>("/api/agent/slots");
+    return (payload.slots ?? [])
+      .filter((entry) => entry && typeof entry.slot === "string")
+      .map((entry) => ({
+        slot: String(entry.slot),
+        running: entry.running === true,
+        sessionId: typeof entry.sessionId === "string" ? entry.sessionId : "",
+      }));
   } catch {
+    return null;
+  }
+}
+
+async function readAiStatus(slots: AgentSlotInfo[] | null): Promise<ControlCenterAiStatus> {
+  const historyPayload = await controlCenterRequest<{ sessions?: Array<{ id?: string; status?: string }> }>(
+    "/api/chat/history",
+  ).catch(() => null);
+  if (slots === null && !historyPayload) {
     return { runningCount: 0, activeSessions: 0, available: false };
   }
+  const petSessionIds = new Set(
+    (slots ?? []).filter((entry) => isPetAgentSlot(entry.slot)).map((entry) => entry.sessionId).filter(Boolean),
+  );
+  const runningCount = (slots ?? []).filter((entry) => entry.running && !isPetAgentSlot(entry.slot)).length;
+  const activeSessions = (historyPayload?.sessions ?? []).filter(
+    (session) => (session?.status === "running" || session?.status === "waiting_approval")
+      && !(typeof session?.id === "string" && petSessionIds.has(session.id)),
+  ).length;
+  return { runningCount, activeSessions: activeSessions || runningCount, available: true };
 }
 
 async function readMusicStatus(): Promise<ControlCenterMusicStatus> {
@@ -205,13 +231,21 @@ async function readTuningStatus(): Promise<ControlCenterTuningStatus> {
   return { enabled, globalEnabled, deviceName, available: stateRes.status === "fulfilled" || globalRes.status === "fulfilled" };
 }
 
-async function readPetStatus(): Promise<ControlCenterPetStatus> {
+async function readPetStatus(slots: AgentSlotInfo[] | null): Promise<ControlCenterPetStatus> {
+  let visible = false;
+  let proactiveEnabled = false;
+  let available = false;
   try {
     const payload = await controlCenterRequest<{ config?: { visible?: boolean }; proactive?: { enabled?: boolean } }>("/api/pet/status");
-    return { visible: payload.config?.visible !== false, proactiveEnabled: payload.proactive?.enabled === true, available: true };
+    visible = payload.config?.visible !== false;
+    proactiveEnabled = payload.proactive?.enabled === true;
+    available = true;
   } catch {
-    return { visible: false, proactiveEnabled: false, available: false };
+    /* daemon 重启中：桌宠卡片保持最后已知状态 */
   }
+  const petSlots = (slots ?? []).filter((entry) => isPetAgentSlot(entry.slot));
+  const running = petSlots.filter((entry) => entry.running).length;
+  return { visible, proactiveEnabled, available, running: running > 0, activeSessions: running };
 }
 
 async function readProxyStatus(previousLatency: number | null, probeLatency: boolean): Promise<ControlCenterProxyStatus> {
@@ -243,11 +277,12 @@ export async function fetchControlCenterSnapshot(
   previous: ControlCenterSnapshot | null = null,
   options: { probeProxyLatency?: boolean } = {},
 ): Promise<ControlCenterSnapshot> {
-  const [ai, music, tuning, pet, proxy, items] = await Promise.all([
-    readAiStatus(), readMusicStatus(), readTuningStatus(), readPetStatus(),
+  const [slots, music, tuning, proxy, items] = await Promise.all([
+    readAgentSlots(), readMusicStatus(), readTuningStatus(),
     readProxyStatus(previous?.proxy.latencyMs ?? null, options.probeProxyLatency === true),
     listControlCenterDownloads(),
   ]);
+  const [ai, pet] = await Promise.all([readAiStatus(slots), readPetStatus(slots)]);
   return { ai, music, tuning, pet, proxy, downloads: summarizeDownloads(items) };
 }
 

@@ -1,22 +1,29 @@
 /**
  * 桌宠控制台「对话」页签。
  *
- * 从 daemon 读会话历史（与主聊天同源：`GET /api/chat/history` 列表 +
- * `GET /api/chat/history/:id` 单会话），优先只列桌宠会话，一条都认不出来时
- * 退回全部会话。样式全部复用 `styles/pet.css` 的深色卡片类，不新增 class。
+ * 只读桌宠的独立会话库（1 人格 1 会话，`state/pet-sessions/<personaId>.json`）：
+ * `GET /api/pet/personas` 拿人格清单与当前人格，逐个人格读
+ * `GET /api/pet/sessions?personaId=<id>` 算消息条数，选中后再读该人格的完整
+ * 「我 / 桌宠」对话记录；清空当前人格走 `POST /api/pet/sessions/clear`。
+ * 主聊天记录（`/api/chat/history`）与本页签没有任何关系，绝不回退到它。
  */
 
 import { useEffect, useState } from "react";
 
-import { daemonGetJson } from "../../api/daemonBridge";
+import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
 
-/** 「对话」页签里的一行会话。 */
+/** 「对话」页签里的一行会话（= 一个桌宠人格的独立会话）。 */
 export interface PetHistorySession {
+  /** 人格 id，同时是会话文件名。 */
   id: string;
+  /** 人格名称。 */
   title: string;
+  /** 最近一条对话的时间（毫秒，0 = 还没有对话）。 */
   updatedAt: number;
+  /** 该人格会话里的消息条数（我 + 桌宠）。 */
   messageCount: number;
-  workspace: string;
+  /** 是否为当前激活人格。 */
+  active: boolean;
 }
 
 /** 一条会话消息（只留展示用的角色 + 纯文本）。 */
@@ -25,71 +32,109 @@ export interface PetHistoryMessage {
   text: string;
 }
 
-/** 桌宠会话判定：id / 标题 / 工作区里带 `pet`（独立词）或中文「桌宠」。 */
-export function isPetHistorySession(session: {
-  id: string;
-  title: string;
-  workspace: string;
-}): boolean {
-  const hay = `${session.id} ${session.title} ${session.workspace}`;
-  return /(^|[^a-z])pet([^a-z]|$)|桌宠/i.test(hay);
+/** 落盘的一轮对话：`state/pet-sessions/<id>.json` 里的 `turns[]`。 */
+interface RawTurn {
+  user?: unknown;
+  answer?: unknown;
+  at?: unknown;
 }
 
-/** 把一条落盘消息的 `content`（字符串 / 块数组）展成纯文本。 */
-function historyMessageText(message: Record<string, unknown>): string {
-  const content = message.content;
-  if (typeof content === "string") {
-    return content;
+function normalizeTurns(value: unknown): RawTurn[] {
+  if (!Array.isArray(value)) {
+    return [];
   }
-  if (Array.isArray(content)) {
-    return content
-      .map((block) => {
-        if (typeof block === "string") {
-          return block;
-        }
-        if (block && typeof block === "object") {
-          const text = (block as Record<string, unknown>).text;
-          return typeof text === "string" ? text : "";
-        }
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
-  }
-  const fallback = message.text;
-  return typeof fallback === "string" ? fallback : "";
+  return value.filter((item): item is RawTurn => Boolean(item) && typeof item === "object");
 }
 
-/** 会话列表：优先只要桌宠会话；一条都认不出来时退回全部会话（宁可见错，不可空白）。 */
+/** 一轮对话展开成 `我` + `桌宠` 两条消息（空白的直接丢掉）。 */
+function turnsToMessages(turns: RawTurn[]): PetHistoryMessage[] {
+  const out: PetHistoryMessage[] = [];
+  for (const turn of turns) {
+    const user = typeof turn.user === "string" ? turn.user.trim() : "";
+    const answer = typeof turn.answer === "string" ? turn.answer.trim() : "";
+    if (user) {
+      out.push({ role: "user", text: user });
+    }
+    if (answer) {
+      out.push({ role: "assistant", text: answer });
+    }
+  }
+  return out;
+}
+
+function lastTurnAt(turns: RawTurn[]): number {
+  let latest = 0;
+  for (const turn of turns) {
+    if (typeof turn.at === "number" && turn.at > latest) {
+      latest = turn.at;
+    }
+  }
+  return latest;
+}
+
+/** 读一个人格的会话：先走 daemon 的查询参数路由，再兼容 RESTful 路径形态。 */
+async function petSessionsGet(personaId: string): Promise<RawTurn[]> {
+  const routes = [
+    `/api/pet/sessions?personaId=${encodeURIComponent(personaId)}`,
+    `/api/pet/sessions/${encodeURIComponent(personaId)}`,
+  ];
+  let last: unknown = null;
+  for (const route of routes) {
+    try {
+      const payload = await daemonGetJson<{ turns?: unknown }>(route);
+      return normalizeTurns(payload?.turns);
+    } catch (cause: unknown) {
+      last = cause;
+    }
+  }
+  throw last instanceof Error ? last : new Error("读取桌宠会话失败");
+}
+
+/** 人格清单 + 当前激活人格（`GET /api/pet/personas` 回 `{ ok, personas, activeId }`）。 */
+async function loadPetPersonas(): Promise<{
+  personas: Array<{ id: string; name: string }>;
+  activeId: string;
+}> {
+  const payload = await daemonGetJson<{ personas?: unknown; activeId?: unknown }>("/api/pet/personas");
+  const raw = Array.isArray(payload?.personas) ? payload.personas : [];
+  const personas = raw
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item, index) => {
+      const id = typeof item.id === "string" && item.id ? item.id : `persona-${index}`;
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
+      return { id, name };
+    });
+  const activeId = typeof payload?.activeId === "string" ? payload.activeId : "";
+  return { personas, activeId };
+}
+
+/** 会话列表：每个人格一行，消息条数按各自会话文件里的 `turns` 算。 */
 export async function loadPetHistorySessions(): Promise<PetHistorySession[]> {
-  const payload = await daemonGetJson<{ sessions?: Array<Record<string, unknown>> }>(
-    "/api/chat/history",
+  const { personas, activeId } = await loadPetPersonas();
+  return Promise.all(
+    personas.map(async (persona) => {
+      // 单个人格读失败不该拖垮整张列表：当空会话处理。
+      const turns = await petSessionsGet(persona.id).catch(() => [] as RawTurn[]);
+      return {
+        id: persona.id,
+        title: persona.name,
+        updatedAt: lastTurnAt(turns),
+        messageCount: turnsToMessages(turns).length,
+        active: activeId === persona.id,
+      };
+    }),
   );
-  const raw = Array.isArray(payload?.sessions) ? payload.sessions : [];
-  const all: PetHistorySession[] = raw.map((item, index) => ({
-    id: String(item.id ?? `session-${index}`),
-    title: String(item.title ?? "未命名会话"),
-    updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : 0,
-    messageCount: typeof item.messageCount === "number" ? item.messageCount : 0,
-    workspace: typeof item.workspace === "string" ? item.workspace : "",
-  }));
-  const petOnly = all.filter(isPetHistorySession);
-  return petOnly.length > 0 ? petOnly : all;
 }
 
-/** 选中会话的消息记录：`GET /api/chat/history/:id` 回答 `{ ok, session }`。 */
-export async function loadPetHistoryMessages(id: string): Promise<PetHistoryMessage[]> {
-  const payload = await daemonGetJson<{ session?: { messages?: unknown } }>(
-    `/api/chat/history/${encodeURIComponent(id)}`,
-  );
-  const raw = Array.isArray(payload?.session?.messages) ? payload.session.messages : [];
-  return raw
-    .map((entry) => {
-      const message = (entry ?? {}) as Record<string, unknown>;
-      const role: PetHistoryMessage["role"] = message.role === "user" ? "user" : "assistant";
-      return { role, text: historyMessageText(message) };
-    })
-    .filter((message) => message.text.trim().length > 0);
+/** 选中人格的完整对话记录。 */
+export async function loadPetHistoryMessages(personaId: string): Promise<PetHistoryMessage[]> {
+  const turns = await petSessionsGet(personaId);
+  return turnsToMessages(turns);
+}
+
+/** 清空当前人格的历史（daemon 的动作路由，body 带 `personaId`）。 */
+export async function clearPetHistorySession(personaId: string): Promise<void> {
+  await daemonPostJson("/api/pet/sessions/clear", { personaId });
 }
 
 export interface PetHistoryPanelProps {
@@ -105,7 +150,8 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
   const [activeId, setActiveId] = useState("");
   const [messages, setMessages] = useState<PetHistoryMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  /** 递增即重新拉一次会话列表（刷新按钮）。 */
+  const [confirmClear, setConfirmClear] = useState(false);
+  /** 递增即重新拉一次会话列表（刷新 / 清空之后）。 */
   const [nonce, setNonce] = useState(0);
 
   useEffect(() => {
@@ -118,9 +164,12 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
           return;
         }
         setSessions(list);
-        setActiveId((current) =>
-          current && list.some((item) => item.id === current) ? current : (list[0]?.id ?? ""),
-        );
+        setActiveId((current) => {
+          if (current && list.some((item) => item.id === current)) {
+            return current;
+          }
+          return list.find((item) => item.active)?.id ?? list[0]?.id ?? "";
+        });
       })
       .catch((cause: unknown) => {
         if (cancelled) {
@@ -128,7 +177,7 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
         }
         setSessions([]);
         setMessages([]);
-        setError(cause instanceof Error ? cause.message : "加载对话历史失败");
+        setError(cause instanceof Error ? cause.message : "读取桌宠会话失败");
       })
       .finally(() => {
         if (!cancelled) {
@@ -168,9 +217,18 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
     };
   }, [activeId, nonce]);
 
+  // 清空要二次确认：3 秒内不再点就自动退回普通态。
+  useEffect(() => {
+    if (!confirmClear) {
+      return undefined;
+    }
+    const timer = setTimeout(() => setConfirmClear(false), 3000);
+    return () => clearTimeout(timer);
+  }, [confirmClear]);
+
   const needle = query.trim().toLowerCase();
   const visibleSessions = needle
-    ? sessions.filter((item) => `${item.title} ${item.workspace}`.toLowerCase().includes(needle))
+    ? sessions.filter((item) => `${item.title} ${item.id}`.toLowerCase().includes(needle))
     : sessions;
   const activeSession = sessions.find((item) => item.id === activeId) ?? null;
 
@@ -189,6 +247,27 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
     );
   };
 
+  /** 清空当前人格的历史：第一次点击进入确认态，再点一次才真的删。 */
+  const clearActive = () => {
+    if (!activeId) {
+      return;
+    }
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setConfirmClear(false);
+    void clearPetHistorySession(activeId)
+      .then(() => {
+        onNotice?.(`已清空「${activeSession?.title ?? activeId}」的历史`);
+        setMessages([]);
+        setNonce((value) => value + 1);
+      })
+      .catch((cause: unknown) => {
+        onNotice?.(cause instanceof Error ? cause.message : "清空历史失败", true);
+      });
+  };
+
   return (
     <div className="lunac-pet-card" data-testid="pet-history-card">
       <div className="lunac-pet-card__head">
@@ -197,8 +276,8 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
       <div className="lunac-pet-toolbar">
         <input
           className="lunac-pet-input lunac-pet-input--search"
-          placeholder="搜索会话标题 / 工作区…"
-          aria-label="搜索对话历史"
+          placeholder="搜索人格名称…"
+          aria-label="搜索桌宠人格"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
@@ -219,16 +298,25 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
         >
           复制内容
         </button>
+        <button
+          type="button"
+          className="lunac-pet-btn lunac-pet-btn--danger"
+          data-testid="pet-history-clear"
+          disabled={!activeId}
+          onClick={clearActive}
+        >
+          {confirmClear ? "确认清空" : "清空当前人格历史"}
+        </button>
       </div>
       {error ? (
         <div className="lunac-pet-note" role="alert">
-          读取对话历史失败：{error}
+          读取桌宠会话失败：{error}
         </div>
       ) : null}
       <div className="lunac-pet-rows" data-testid="pet-history-list">
         {visibleSessions.length === 0 ? (
           <div className="lunac-pet-empty">
-            {loading ? "正在读取对话历史…" : "没有匹配的对话会话"}
+            {loading ? "正在读取桌宠会话…" : "没有匹配的桌宠人格"}
           </div>
         ) : (
           visibleSessions.map((item) => (
@@ -238,9 +326,15 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
               className="lunac-pet-row"
               data-active={item.id === activeId ? "true" : "false"}
               aria-pressed={item.id === activeId}
-              onClick={() => setActiveId(item.id)}
+              onClick={() => {
+                setActiveId(item.id);
+                setConfirmClear(false);
+              }}
             >
-              <span className="lunac-pet-row__name">{item.title}</span>
+              <span className="lunac-pet-row__name">
+                {item.title}
+                {item.active ? "（当前）" : ""}
+              </span>
               <span className="lunac-pet-note">
                 {item.messageCount} 条
                 {item.updatedAt > 0 ? ` · ${new Date(item.updatedAt).toLocaleString()}` : ""}
@@ -251,11 +345,11 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
       </div>
       <div className="lunac-pet-rows" data-testid="pet-history-messages">
         {!activeSession ? (
-          <div className="lunac-pet-empty">选择上方一条会话查看消息记录</div>
+          <div className="lunac-pet-empty">选择上方一个桌宠人格查看对话记录</div>
         ) : messagesLoading ? (
           <div className="lunac-pet-empty">正在读取消息记录…</div>
         ) : messages.length === 0 ? (
-          <div className="lunac-pet-empty">这条会话没有可展示的消息</div>
+          <div className="lunac-pet-empty">这个人格还没有对话记录</div>
         ) : (
           messages.map((message, index) => (
             <div
@@ -270,7 +364,7 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
         )}
       </div>
       <div className="lunac-pet-note">
-        对话历史与主聊天同源，优先只列桌宠会话；一条桌宠标记都认不出来时列出全部会话。
+        每个桌宠人格各自一份独立会话，与 AI 主聊天记录互不相通。
       </div>
     </div>
   );

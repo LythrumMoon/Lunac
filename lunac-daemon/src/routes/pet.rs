@@ -1053,6 +1053,18 @@ fn voice_download(root: &Path, body: &[u8]) -> Response {
     }
 }
 
+/// `POST /api/pet/voice/download/pause` — 暂停桌宠语音引擎下载（保持连接可续传）。
+fn voice_download_pause() -> Response {
+    let count = lunac_core::download_hub::pause_download();
+    Response::ok(json!({ "ok": true, "paused": count }))
+}
+
+/// `POST /api/pet/voice/download/resume` — 继续已暂停的桌宠语音引擎下载。
+fn voice_download_resume() -> Response {
+    let count = lunac_core::download_hub::resume_download();
+    Response::ok(json!({ "ok": true, "resumed": count }))
+}
+
 /// `POST /api/pet/voice/import-zip` — 解压用户本地已下载的 GPT-SoVITS 压缩包到 gsv 目录。
 fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
     let payload = match request_object(body) {
@@ -1369,6 +1381,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "voice") => voice_post(root, body),
         ("POST", "voice/service") => voice_service(root, body),
         ("POST", "voice/download") => voice_download(root, body),
+        ("POST", "voice/download/pause") => voice_download_pause(),
+        ("POST", "voice/download/resume") => voice_download_resume(),
         ("POST", "voice/import-zip") => voice_import_zip(root, body),
         ("GET", "persona") => {
             let state = load_state(root);
@@ -1392,6 +1406,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "ui-skin") => super::pet_v4::ui_skin_get(root),
         ("POST", "ui-skin") => super::pet_v4::ui_skin_save(root, body),
         ("GET", "ui-skin/asset") => super::pet_v4::ui_skin_asset(target),
+        ("GET", "touch-profile") => super::pet_v4::touch_profile_get(root),
+        ("POST", "touch-profile") => super::pet_v4::touch_profile_save(root, body),
 
         _ => Response::error("404 Not Found", "unknown pet action"),
     }

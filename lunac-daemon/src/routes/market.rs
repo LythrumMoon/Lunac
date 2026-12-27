@@ -438,6 +438,20 @@ fn pause(body: &[u8]) -> Response {
     Response::ok(json!({ "ok": true, "paused": paused }))
 }
 
+/// `POST /api/market/install/pause`：暂停当前安装（断连接、原地等继续）。
+fn install_pause() -> Response {
+    lunac_core::plugin_market::set_install_paused(true);
+    update_progress(|progress| progress.paused = true);
+    Response::ok(json!({ "ok": true, "paused": true }))
+}
+
+/// `POST /api/market/install/resume`：继续已暂停的安装（按已落盘字节 Range 续传）。
+fn install_resume() -> Response {
+    lunac_core::plugin_market::set_install_paused(false);
+    update_progress(|progress| progress.paused = false);
+    Response::ok(json!({ "ok": true, "paused": false }))
+}
+
 fn cancel() -> Response {
     lunac_core::plugin_market::cancel_dependency_install();
     update_progress(|progress| {
@@ -515,6 +529,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8
             Err(error) => Response::error("500 Internal Server Error", error.to_string()),
         },
         ("POST", "pause") => pause(body),
+        ("POST", "install/pause") => install_pause(),
+        ("POST", "install/resume") => install_resume(),
         ("POST", "cancel") => cancel(),
         ("GET", "resource-hub") => resource_sources(root),
         ("POST", "resource-hub/install") => install_source(root, body),

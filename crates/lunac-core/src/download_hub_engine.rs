@@ -14,6 +14,41 @@ pub(super) const CANCEL_MARK: &str = "__lunac_cancelled__";
 const THREADS: u64 = 8;
 const CHUNK: usize = 32 * 1024;
 
+/// 暂停时把条目状态切到 `paused`、速度清零，并按 150ms 轻量休眠等到继续或取消。
+fn wait_if_paused(
+    id: &str,
+    pause: &Arc<AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    if !pause.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    update_entry(id, |entry| {
+        entry.state = "paused".to_string();
+        entry.speed_bytes_per_sec = 0;
+    });
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCEL_MARK.to_string());
+        }
+        if !pause.load(Ordering::SeqCst) {
+            update_entry(id, |entry| {
+                entry.state = "downloading".to_string();
+            });
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn content_range_total(resp: &reqwest::blocking::Response) -> Option<u64> {
+    let raw = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())?;
+    raw.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
 fn build_client(url: &str) -> Result<reqwest::blocking::Client, String> {
     let loopback = url::Url::parse(url)
         .ok()
@@ -42,6 +77,7 @@ pub(super) fn run_download(
     part: &Path,
     save: &Path,
     cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let client = build_client(url)?;
     let mut ranges = false;
@@ -61,9 +97,9 @@ pub(super) fn run_download(
         return Err(CANCEL_MARK.to_string());
     }
     if ranges && total > 0 {
-        download_ranged(&client, id, url, part, total, cancel)?;
+        download_ranged(&client, id, url, part, total, cancel, pause)?;
     } else {
-        download_single(&client, id, url, part, cancel)?;
+        download_single(&client, id, url, part, cancel, pause)?;
     }
     if cancel.load(Ordering::SeqCst) {
         return Err(CANCEL_MARK.to_string());
@@ -81,6 +117,7 @@ fn download_ranged(
     part: &Path,
     total: u64,
     cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     if let Some(parent) = part.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
@@ -112,42 +149,73 @@ fn download_ranged(
         let url = url.to_string();
         let part = part.to_path_buf();
         let cancel = Arc::clone(cancel);
+        let pause = Arc::clone(pause);
+        let id = id.to_string();
         let received = Arc::clone(&received);
         let tx = tx.clone();
         thread::spawn(move || {
             let result = (|| -> Result<(), String> {
-                let mut response = client
-                    .get(&url)
-                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                    .send()
-                    .map_err(|e| format!("分片下载失败：{e}"))?;
-                if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                    return Err(format!(
-                        "服务器拒绝范围请求（HTTP {}）",
-                        response.status().as_u16()
-                    ));
-                }
                 let mut file = OpenOptions::new()
                     .write(true)
                     .open(&part)
                     .map_err(|e| format!("打开临时文件失败：{e}"))?;
                 let mut buffer = vec![0u8; CHUNK];
                 let mut position = start;
+                let mut response: Option<reqwest::blocking::Response> = None;
+                let mut retries = 0u32;
                 while position <= end {
                     if cancel.load(Ordering::SeqCst) {
                         return Err(CANCEL_MARK.to_string());
                     }
+                    wait_if_paused(&id, &pause, &cancel)?;
+                    if response.is_none() {
+                        let resp = client
+                            .get(&url)
+                            .header(reqwest::header::RANGE, format!("bytes={position}-{end}"))
+                            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                            .send()
+                            .map_err(|e| format!("分片下载失败：{e}"))?;
+                        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                            return Err(format!(
+                                "服务器拒绝范围请求（HTTP {}）",
+                                resp.status().as_u16()
+                            ));
+                        }
+                        response = Some(resp);
+                    }
                     let want = ((end - position + 1) as usize).min(buffer.len());
-                    let read = response
-                        .read(&mut buffer[..want])
-                        .map_err(|e| format!("读取分片失败：{e}"))?;
+                    let read_result = response
+                        .as_mut()
+                        .expect("response")
+                        .read(&mut buffer[..want]);
+                    let read = match read_result {
+                        Ok(0) => {
+                            response = None;
+                            retries += 1;
+                            if retries > 5 {
+                                return Err("分片提前结束".to_string());
+                            }
+                            continue;
+                        }
+                        Ok(n) => n,
+                        Err(e) => {
+                            // 连接断开（含暂停期间被对端超时断开）：恢复后按已落盘位置
+                            // 重新发 Range 续传。
+                            response = None;
+                            retries += 1;
+                            if retries > 5 {
+                                return Err(format!("读取分片失败：{e}"));
+                            }
+                            continue;
+                        }
+                    };
                     if read == 0 {
                         return Err("分片提前结束".to_string());
                     }
                     write_at(&mut file, &buffer[..read], position)
                         .map_err(|e| format!("写入分片失败：{e}"))?;
                     position += read as u64;
+                    retries = 0;
                     received.fetch_add(read as u64, Ordering::Relaxed);
                 }
                 Ok(())
@@ -174,7 +242,11 @@ fn download_ranged(
         }
         let bytes = received.load(Ordering::Relaxed);
         let elapsed = started.elapsed().as_secs_f64();
-        let speed = if elapsed >= 0.2 {
+        let speed = if pause.load(Ordering::SeqCst) {
+            started = Instant::now();
+            last_bytes = bytes;
+            0
+        } else if elapsed >= 0.2 {
             let instant = ((bytes.saturating_sub(last_bytes)) as f64 / elapsed).round() as u64;
             started = Instant::now();
             last_bytes = bytes;
@@ -199,38 +271,82 @@ fn download_single(
     url: &str,
     part: &Path,
     cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     if let Some(parent) = part.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
     let _ = fs::remove_file(part);
-    let mut response = client
-        .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|e| format!("下载失败：{e}"))?;
-    let total = response.content_length().unwrap_or(0);
     let mut file = File::create(part).map_err(|e| format!("创建临时文件失败：{e}"))?;
     let mut buffer = vec![0u8; CHUNK];
     let mut received = 0u64;
+    let mut total = 0u64;
+    let mut response: Option<reqwest::blocking::Response> = None;
+    let mut retries = 0u32;
     let mut speed = 0u64;
     let mut started = Instant::now();
     let mut last_bytes = 0u64;
-    set_progress(id, 0, total, 0);
+    set_progress(id, 0, 0, 0);
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(CANCEL_MARK.to_string());
         }
-        let read = response
-            .read(&mut buffer)
-            .map_err(|e| format!("读取下载流失败：{e}"))?;
-        if read == 0 {
-            break;
+        wait_if_paused(id, pause, cancel)?;
+        if response.is_none() {
+            let mut request = client
+                .get(url)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if received > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
+            }
+            let resp = request
+                .send()
+                .and_then(|response| response.error_for_status())
+                .map_err(|e| format!("下载失败：{e}"))?;
+            if received > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                if let Some(value) = content_range_total(&resp) {
+                    total = value;
+                }
+            } else {
+                if received > 0 {
+                    // 服务端不支持 Range：丢弃已下内容从头重来。
+                    received = 0;
+                    last_bytes = 0;
+                    file = File::create(part)
+                        .map_err(|e| format!("创建临时文件失败：{e}"))?;
+                }
+                total = resp.content_length().unwrap_or(0);
+            }
+            response = Some(resp);
         }
+        let read_result = response.as_mut().expect("response").read(&mut buffer);
+        let read = match read_result {
+            Ok(0) => {
+                response = None;
+                if total > 0 && received < total {
+                    retries += 1;
+                    if retries > 5 {
+                        return Err(format!("下载提前结束（{received}/{total} 字节）"));
+                    }
+                    continue;
+                }
+                break;
+            }
+            Ok(n) => n,
+            Err(e) => {
+                // 连接断开（含暂停期间被对端超时断开）：恢复后按已落盘字节 Range 续传。
+                response = None;
+                retries += 1;
+                if retries > 5 {
+                    return Err(format!("读取下载流失败：{e}"));
+                }
+                continue;
+            }
+        };
         file.write_all(&buffer[..read])
             .map_err(|e| format!("写入下载文件失败：{e}"))?;
         received += read as u64;
+        retries = 0;
         let elapsed = started.elapsed().as_secs_f64();
         if elapsed >= 0.25 {
             speed = ((received.saturating_sub(last_bytes)) as f64 / elapsed).round() as u64;

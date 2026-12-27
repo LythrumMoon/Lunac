@@ -76,9 +76,10 @@ pub struct PetConfig {
     #[serde(default = "yes")]
     pub visible: bool,
     /// 窗口左上角（**物理像素**）。`None` = 由宿主挑一个默认位置（右下角）。
-    #[serde(default)]
+    /// 对外字段名 `winX` / `winY`（旧 `posX` / `posY` 仍可读入）。
+    #[serde(default, rename = "winX", alias = "posX")]
     pub pos_x: Option<i32>,
-    #[serde(default)]
+    #[serde(default, rename = "winY", alias = "posY")]
     pub pos_y: Option<i32>,
     /// 窗口宽 / 高（逻辑像素）。
     #[serde(default = "default_win_w")]

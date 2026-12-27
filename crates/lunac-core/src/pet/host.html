@@ -27,7 +27,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overf
   background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);border-radius:10px;
   padding:8px 11px;word-break:break-word;white-space:pre-wrap;
   backdrop-filter:blur(12px);}
-#bubble.on{display:block;}
+/* V5 切片 3：顶部旧气泡停用（DOM 留给旧逻辑写入，永不显示），发言统一进下方 `#galBox`。 */
+#bubble.on{display:none;}
 #bubble.err{color:#ff9a9a;border-color:rgba(255,120,120,.45);}
 #bubble.thinking #bubbleText::after{content:'\2026';animation:bubbleBlink 1s steps(2,end) infinite;}
 @keyframes bubbleBlink{50%{opacity:.25}}
@@ -35,12 +36,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overf
 #bubbleMedia:empty{display:none;}
 #bubbleMedia img{max-width:100%;max-height:180px;border-radius:8px;object-fit:contain;
   display:block;margin-top:6px;}
-/* 气泡里的 AI 对话栏（CMD-035 Item 1）：跟随气泡底边，气泡长高它就往下让。 */
-#chatbar{position:fixed;left:8px;right:8px;bottom:8px;display:flex;gap:6px;align-items:center;
-  padding:5px 6px;background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);
-  border-radius:10px;backdrop-filter:blur(12px);font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;}
-#chatbar.on{display:flex;}
-#chatbar:not(.on){display:none;}
+/* AI 对话栏（V5 切片 3）：整体嵌进 `#galBox` 最底端，上方由 1px 柔和分割线隔开；
+   展开 / 收起用 max-height + opacity 过渡，底色与边框一律交给 `#galBox`。 */
+#chatbar{position:static;flex:none;display:flex;gap:6px;align-items:center;
+  max-height:0;padding:0;opacity:0;overflow:hidden;pointer-events:none;
+  font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;
+  transition:max-height .18s ease,opacity .18s ease,padding .18s ease;}
+#chatbar.on{max-height:48px;padding:7px 0 0;opacity:1;pointer-events:auto;}
 #chatIn{flex:1;min-width:0;appearance:none;background:rgba(255,255,255,.06);color:#f3f0ea;
   border:1px solid rgba(255,255,255,.14);border-radius:7px;padding:5px 8px;
   font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;outline:none;}
@@ -1142,6 +1144,12 @@ async function mountModelNow(c, token) {
   // 把这份模型的能力报给宿主：控制台的调试滑条 / 表情按钮都靠它生成
   // （控制台自己没有引擎实例，只能拿副本）。
   publishModelMeta(c.model);
+  // Pet V5 切片 5：切模型后重读该模型目录下的 `lunac-touch.json`（模型专属触碰规范）。
+  try {
+    if (typeof window.__lunacPetReloadTouchProfile === 'function') {
+      window.__lunacPetReloadTouchProfile(null);
+    }
+  } catch (e) {}
   // Pet V4 切片 D：模型挂好 + 首帧画出来之后才置 `modelReady`，再延迟 250ms
   // 按 `pet-state.json` 里记着的循环 ID 自动续播（`activeLoopMotionId` /
   // `activeLoopChainId`）。冷启动 / 刷新模型时「并发 applyModel + playMotion」
@@ -1149,8 +1157,37 @@ async function mountModelNow(c, token) {
   requestAnimationFrame(function () {
     if (token !== applySeq) return;
     modelReady = true;
+    restoreAuthoritativeTransform(token);
     scheduleLoopResume();
   });
+}
+
+/// Pet V5：冷启动 / 刷新模型挂好后，以 daemon 的 `GET /api/pet/config` 为唯一真源
+/// 还原缩放 / 旋转 / 偏移与循环动作（显示窗自己记的值与 daemon 漂移时以 daemon 为准）。
+function restoreAuthoritativeTransform(token) {
+  if (IS_CONSOLE || !cfg) return;
+  if (typeof fetch !== 'function') return;
+  fetch(petChatUrl('/api/pet/config'), { cache: 'no-store' })
+    .then(function (res) { return res && res.ok ? res.json() : null; })
+    .then(function (payload) {
+      if (token !== applySeq || !payload || !payload.config || !cfg) return;
+      var c = payload.config;
+      var num = function (v) { return typeof v === 'number' && isFinite(v); };
+      if (num(c.scale)) cfg.scale = c.scale;
+      if (num(c.rotation)) cfg.rotation = c.rotation;
+      if (num(c.offsetX)) cfg.offsetX = c.offsetX;
+      if (num(c.offsetY)) cfg.offsetY = c.offsetY;
+      if (typeof c.activeLoopMotionId === 'string') cfg.activeLoopMotionId = c.activeLoopMotionId;
+      if (typeof c.activeLoopChainId === 'string') cfg.activeLoopChainId = c.activeLoopChainId;
+      if (handle) {
+        try { handle.setScale(cfg.scale); } catch (e) {}
+        try { handle.setOffset(cfg.offsetX, cfg.offsetY); } catch (e) {}
+        try { handle.setRotation(cfg.rotation); } catch (e) {}
+      }
+      // 权威配置里可能带着上次记下的循环动作：再排一拍 250ms 续播。
+      scheduleLoopResume();
+    })
+    .catch(function () {});
 }
 
 /// 动作 id / 名字 → 动作条目（自动续播 `activeLoopMotionId` 用）。
@@ -1533,6 +1570,7 @@ window.addEventListener('mouseup', function () {
       offsetY: Number(cfg && cfg.offsetY) || 0,
       moved: true
     });
+    scheduleTransformCommit();
     return;
   }
   if (winResize) {
@@ -1655,7 +1693,44 @@ stage.addEventListener('wheel', function (ev) {
   }
   // scale 与 offset 都发（Alt 缩放时 offset 变了，只发 scale 会让下次 apply 回跳）。
   post({ type: 'scale', value: next, offsetX: ox, offsetY: oy, atPointer: !!ev.altKey });
+  scheduleTransformCommit();
 }, { passive: false });
+
+// ── Pet V5：变换回写（滚轮缩放 / Alt 拖拽挪模型结束后 300ms 防抖）──
+// 三端单一真源：页面先 `POST /api/pet/config` 落盘，再把同一份值通知宿主广播给控制台。
+var transformCommitTimer = 0;
+function hostEvent(o) {
+  if (window.__lunacPetHostEvent) {
+    try { window.__lunacPetHostEvent(o); return; } catch (e) {}
+  }
+  post(o);
+}
+function scheduleTransformCommit() {
+  if (IS_CONSOLE || !cfg) return;
+  if (transformCommitTimer) { clearTimeout(transformCommitTimer); transformCommitTimer = 0; }
+  transformCommitTimer = setTimeout(function () {
+    transformCommitTimer = 0;
+    commitTransformToDaemon();
+  }, 300);
+}
+function commitTransformToDaemon() {
+  if (IS_CONSOLE || !cfg) return;
+  var payload = {
+    scale: Number(cfg.scale) || 1,
+    rotation: Number(cfg.rotation) || 0,
+    offsetX: Number(cfg.offsetX) || 0,
+    offsetY: Number(cfg.offsetY) || 0
+  };
+  hostEvent({ type: 'transform-commit', payload: payload });
+  if (typeof fetch !== 'function') return;
+  try {
+    fetch(petChatUrl('/api/pet/config'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(function () {});
+  } catch (e) {}
+}
 
 // ── 气泡（AI 回复 / 主动搭话）：say / say-delta / say-done / say-error ──
 var bubbleText = '';
@@ -1673,27 +1748,19 @@ function typeDelay() {
 /// 气泡高度一变就上报 `pet-bubble-resize`，宿主据此把窗口**底边不动地向上长高**
 /// —— 多出来的顶部空间就是气泡的地盘，因此它永远不压在 Live2D 的脸 / 身体上。
 var bubblePostedHeight = -1;
-/// 气泡高度上限（与 CSS `#bubble{max-height}` 同值）：宿主窗口按它往上长，
-/// 超过这个高度就在气泡内部滚动，不再吃掉形象的高度。
-var BUBBLE_MAX_HEIGHT = 260;
+/// V5 切片 3：顶部旧气泡停用 —— 宿主窗口不再向上长高，`#stage` 也不再被压下去，
+/// 发言统一由下方唯一对话盒 `#galBox` 承载。这里只把「气泡高度 0」同步给宿主收尾。
 function bubbleLayout() {
-  var bubble = $('bubble');
   var bar = $('chatbar');
   if (bar) { bar.style.maxHeight = ''; }
-  if (!bubble) return;
-  var shown = bubble.classList.contains('on');
-  var h = shown ? Math.round(bubble.offsetHeight || 0) : 0;
-  if (h > BUBBLE_MAX_HEIGHT) { h = BUBBLE_MAX_HEIGHT; }
-  // 气泡出现时把 `#stage` 压到气泡**下方**（红框 / 模型区），否则窗口向上长高后
-  // `inset:0` 的 `#stage` 会跟着向上铺，Live2D 就会被气泡压住。
   var stage = $('stage');
-  if (stage) { stage.style.top = shown ? (8 + h + 8) + 'px' : ''; }
-  if (h !== bubblePostedHeight) {
-    bubblePostedHeight = h;
+  if (stage) { stage.style.top = ''; }
+  if (bubblePostedHeight !== 0) {
+    bubblePostedHeight = 0;
     if (window.__lunacPetHostEvent) {
-      window.__lunacPetHostEvent({ type: 'pet-bubble-resize', bubbleHeight: h });
+      window.__lunacPetHostEvent({ type: 'pet-bubble-resize', bubbleHeight: 0 });
     } else {
-      post({ type: 'pet-bubble-resize', bubbleHeight: h });
+      post({ type: 'pet-bubble-resize', bubbleHeight: 0 });
     }
   }
 }
@@ -2124,9 +2191,13 @@ window.__lunacPetAgentStop = petChatStop;
 // host.html，之前这条监听器也照样跑：宿主广播一条 `motion` / `chain`，控制台
 // 也跟着执行一遍（重复播动作、重复 `post` 回执引来第二条消息）。控制台自己有
 // `consPost` 那条通道，这里直接整段跳过。
-window.chrome.webview.addEventListener('message', function (ev) {
+/// 显示窗的页内消息分发。WebView2 走 `chrome.webview` 的 message 事件，
+/// Electron 走宿主 `executeJavaScript` 调的 `window.__lunacPetDispatchMessage`，
+/// 两条入口共用这一份实现（此前只有前者，Electron 显示窗收不到任何控制台消息）。
+function petHandleMessage(payload) {
   if (IS_CONSOLE) return;
-  var m = ev.data;
+  var m = payload;
+  if (m && typeof m === 'object' && m.type === undefined && m.data !== undefined) m = m.data;
   if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { return; } }
   if (!m) return;
   if (m.type === 'apply') {
@@ -2152,8 +2223,25 @@ window.chrome.webview.addEventListener('message', function (ev) {
   // （兼容 `ui-skin`）；显示窗重新拉一次皮肤配置并应用到 `#galBox`。
   // 消息里已带皮肤对象时直接用，省一次回源往返。
   if (m.type === 'ui-skin-updated' || m.type === 'ui-skin') {
+    var skinPayload = m.skin || m.config || null;
+    // Pet V5 切片 4：宿主 IPC 只透传 type / id / text，皮肤对象也可能被塞进 `text`（JSON）。
+    if (!skinPayload && typeof m.text === 'string' && m.text) {
+      try { skinPayload = JSON.parse(m.text); } catch (e) { skinPayload = null; }
+    }
     if (typeof window.__lunacPetReloadUiSkin === 'function') {
-      window.__lunacPetReloadUiSkin(m.skin || m.config || null);
+      window.__lunacPetReloadUiSkin(skinPayload);
+    }
+    return;
+  }
+  // Pet V5 切片 5：控制台「配置模型专属触碰」保存后宿主广播 `touch-profile-updated`，
+  // 显示窗重读当前模型的 `lunac-touch.json`（消息里已带规范时直接用）。
+  if (m.type === 'touch-profile-updated' || m.type === 'touch-profile') {
+    var touchPayload = m.profile || m.config || null;
+    if (!touchPayload && typeof m.text === 'string' && m.text) {
+      try { touchPayload = JSON.parse(m.text); } catch (e) { touchPayload = null; }
+    }
+    if (typeof window.__lunacPetReloadTouchProfile === 'function') {
+      window.__lunacPetReloadTouchProfile(touchPayload);
     }
     return;
   }
@@ -2359,7 +2447,11 @@ window.chrome.webview.addEventListener('message', function (ev) {
     return;
   }
   if (m.type === 'chains-stop') { stopMotionChain(); return; }
-});
+}
+window.__lunacPetDispatchMessage = function (msg) { petHandleMessage(msg); };
+if (window.chrome && window.chrome.webview && window.chrome.webview.addEventListener) {
+  window.chrome.webview.addEventListener('message', function (ev) { petHandleMessage(ev); });
+}
 
 // ── 动作链播放器（Item 7 / CMD-055 Item 4）──
 var chainToken = 0;
@@ -5604,17 +5696,25 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '@keyframes lp3Pulse{0%,100%{transform:scaleX(0.92);opacity:0.55;}50%{transform:scaleX(1.12);opacity:1;}}',
     'body[data-lp3-peek="true"] #stage{transform:translateX(62%);opacity:0.78;transition:transform 260ms ease,opacity 260ms ease;}',
     'body[data-lp3-peek="true"]:hover #stage{transform:translateX(0);opacity:1;}',
-    // Pet V4 切片 B：Galgame 风格底部回答框。固定在桌宠下半身、`#chatbar` 正上方，
-    // 对话正文永远落在窗内可见区，不再依赖容易被窗口边缘裁切的顶部气泡。
-    '#galBox{position:fixed;left:8px;right:8px;bottom:8px;display:none;z-index:30;flex-direction:column;gap:6px;padding:8px 10px 9px;background:rgba(20,22,28,0.92);border:1px solid rgba(255,255,255,0.16);border-radius:14px;backdrop-filter:blur(14px);font:12.5px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:rgba(243,240,234,0.96);box-shadow:0 8px 24px rgba(0,0,0,0.34);}',
+    // Pet V5 切片 3：唯一对话盒 `#galBox` 包住「名牌 + 分级滚动正文 + 内嵌输入栏」，
+    // 自定义皮肤整块盖住它；顶部旧气泡不再参与任何布局。
+    '#galBox{position:fixed;left:8px;right:8px;bottom:8px;display:none;z-index:30;flex-direction:column;gap:0;padding:8px 10px 9px;background:rgba(20,22,28,0.92);border:1px solid rgba(255,255,255,0.16);border-radius:14px;backdrop-filter:blur(14px);font:12.5px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:rgba(243,240,234,0.96);box-shadow:0 8px 24px rgba(0,0,0,0.34);}',
     '#galBox.on{display:flex;}',
-    '#chatbar.on ~ #galBox{bottom:52px;}',
-    '#galHead{display:flex;align-items:center;gap:6px;}',
+    '#galHead{display:flex;align-items:center;gap:6px;margin-bottom:6px;}',
     '#galName{flex:1;min-width:0;font-size:11.5px;font-weight:600;letter-spacing:0.02em;color:rgba(207,200,187,0.95);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-    '#galHead button{appearance:none;flex:none;height:20px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);color:rgba(243,240,234,0.9);font:11px/1 system-ui,"Microsoft YaHei",sans-serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}',
+    '#galHead button{appearance:none;flex:none;height:20px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);color:rgba(243,240,234,0.9);font:11px/1 system-ui,"Microsoft YaHei",sans-serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;width:auto;}',
     '#galHead button:hover{background:rgba(255,255,255,0.16);border-color:rgba(207,200,187,0.55);}',
     '#galClose{width:22px;padding:0;font-size:13px;}',
-    '#galText{max-height:132px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;color:rgba(243,240,234,0.98);}',
+    // 分级滚动：默认 112px（1-4 行紧凑贴合，绝不挡脸），点「展开」切 240px 阅读态。
+    '#galExpand{width:22px;padding:0;}',
+    '#galExpand svg{transition:transform 180ms ease;}',
+    '#galBox.expanded #galExpand svg{transform:rotate(180deg);}',
+    '#galText{max-height:112px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;color:rgba(243,240,234,0.98);transition:max-height 180ms ease;}',
+    '#galBox.expanded #galText{max-height:240px;}',
+    '#galText.gal-more{-webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,1) calc(100% - 22px),rgba(0,0,0,0));mask-image:linear-gradient(to bottom,rgba(0,0,0,1) calc(100% - 22px),rgba(0,0,0,0));}',
+    '#galFoot{flex:none;}',
+    '#galDivider{height:0;background:rgba(255,255,255,0.1);transition:height 180ms ease;}',
+    '#galBox.chat-open #galDivider{height:1px;}',
     '#galBox.thinking #galText::after{content:"\\2026";animation:bubbleBlink 1s steps(2,end) infinite;}',
     '#galBox.err #galText{color:rgba(255,154,154,0.96);}'
   ].join('');
@@ -5779,22 +5879,73 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   galBox.setAttribute('aria-live', 'polite');
   galBox.innerHTML = '<div id="galHead">' +
     '<span id="galName">桌宠</span>' +
+    '<button id="galExpand" type="button" title="展开 / 收起阅读区" aria-label="展开 / 收起阅读区" aria-pressed="false">' +
+    '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M4 6.5 8 10.5 12 6.5"/></svg></button>' +
     '<button id="galReply" type="button" title="展开 / 收起输入框">回复</button>' +
     '<button id="galClose" type="button" title="关闭回答框" aria-label="关闭回答框">×</button>' +
-    '</div><div id="galText"></div>';
+    '</div><div id="galText"></div><div id="galFoot"><div id="galDivider"></div></div>';
   document.body.appendChild(galBox);
   var galNameEl = galBox.querySelector('#galName');
   var galTextEl = galBox.querySelector('#galText');
+  var galExpandBtn = galBox.querySelector('#galExpand');
   var galReplyBtn = galBox.querySelector('#galReply');
   var galCloseBtn = galBox.querySelector('#galClose');
-  var galState = { timer: 0, round: { user: '', answer: '' } };
+  var galFootEl = galBox.querySelector('#galFoot');
+  // V5 切片 3：输入栏整块嵌进 `#galBox` 最底端（divider 已在它上方），皮肤自然包住输入栏。
+  var galChatBar = $('chatbar');
+  if (galChatBar && galFootEl) { galFootEl.appendChild(galChatBar); }
+  var galState = { timer: 0, round: { user: '', answer: '' }, pinned: true, expanded: false, chatOpen: false, persona: '' };
 
   function galPersonaId() {
     var fromCfg = cfg && (cfg.personaId || cfg.activePetPersonaId);
-    return String(fromCfg || 'gentle');
+    return String(fromCfg || galState.persona || 'gentle');
   }
+  /// 带 `Authorization: Bearer` 的请求头（daemon 的回环接口一律要令牌）。
+  function galAuthHeaders() {
+    var headers = { 'Content-Type': 'application/json' };
+    var token = '';
+    try { token = uiSkinToken(); } catch (e) {}
+    if (token) headers.Authorization = 'Bearer ' + token;
+    return headers;
+  }
+  /// `#galName` 回读 `/api/pet/personas`：显示当前人格名，拉不到就保留「桌宠」。
+  function galLoadPersona() {
+    try {
+      fetch(petChatUrl('/api/pet/personas'), { headers: galAuthHeaders(), cache: 'no-store' })
+        .then(function (res) { return res && res.ok ? res.json() : null; })
+        .then(function (data) {
+          if (!data || data.ok === false) return;
+          var activeId = String(data.activeId || galState.persona || '');
+          if (activeId) galState.persona = activeId;
+          var list = Array.isArray(data.personas) ? data.personas : [];
+          for (var i = 0; i < list.length; i++) {
+            var item = list[i] || {};
+            if (String(item.id || '') !== activeId) continue;
+            var label = String(item.name || '').trim();
+            if (label) galNameEl.textContent = label;
+            return;
+          }
+        })
+        .catch(function () {});
+    } catch (e) {}
+  }
+  galLoadPersona();
+  function galAtBottom() {
+    return galTextEl.scrollHeight - galTextEl.scrollTop - galTextEl.clientHeight <= 8;
+  }
+  /// 底部极淡渐变提示：还有下文可滚时才挂上，滚到底自动摘掉。
+  function galSyncFade() {
+    galTextEl.classList.toggle('gal-more', galTextEl.scrollHeight - galTextEl.scrollTop - galTextEl.clientHeight > 6);
+  }
+  galTextEl.addEventListener('scroll', function () {
+    // 用户手动上翻阅读时暂停自动滚底；滚回底部再恢复。
+    galState.pinned = galAtBottom();
+    galSyncFade();
+  });
   function galScrollEnd() {
-    galTextEl.scrollTop = galTextEl.scrollHeight;
+    if (galState.pinned) galTextEl.scrollTop = galTextEl.scrollHeight;
+    galSyncFade();
   }
   function galOpen() {
     galBox.classList.add('on');
@@ -5802,13 +5953,26 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   function galCancelType() {
     if (galState.timer) { clearTimeout(galState.timer); galState.timer = 0; }
   }
+  /// 盒子的类名统一从这里出（thinking / err / 展开态 / 输入栏展开态）。
+  function galClass(cls) {
+    var names = ['on'];
+    if (cls) names.push(cls);
+    if (galState.expanded) names.push('expanded');
+    if (galState.chatOpen) names.push('chat-open');
+    return names.join(' ');
+  }
   function galPaint(text, cls) {
-    galTextEl.textContent = String(text == null ? '' : text);
-    galBox.className = 'on' + (cls ? ' ' + cls : '');
+    var value = String(text == null ? '' : text);
+    // 正文被清空 = 新一轮发言开始：恢复自动滚底。
+    if (!value) galState.pinned = true;
+    galTextEl.textContent = value;
+    galBox.className = galClass(cls);
     galScrollEnd();
   }
   function galClose() {
     galCancelType();
+    galState.expanded = false;
+    if (galState.chatOpen) closeChatBar();
     galBox.className = '';
     galTextEl.textContent = '';
     galState.round.user = '';
@@ -5848,7 +6012,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     try {
       fetch(petChatUrl('/api/pet/sessions/append'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: galAuthHeaders(),
         body: JSON.stringify(body)
       }).catch(function () {});
     } catch (e) {}
@@ -5933,6 +6097,27 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (bar && bar.classList.contains('on')) closeChatBar();
     else openChatBar();
   });
+  galExpandBtn.addEventListener('click', function () {
+    galState.expanded = !galState.expanded;
+    galBox.classList.toggle('expanded', galState.expanded);
+    galExpandBtn.setAttribute('aria-pressed', galState.expanded ? 'true' : 'false');
+    galExpandBtn.title = galState.expanded ? '收起阅读区' : '展开 / 收起阅读区';
+    galSyncFade();
+  });
+  // 输入栏就住在 `#galBox` 里：开合时同步盒子的开合与那根 1px 分割线。
+  var galBaseOpenChatBar = openChatBar;
+  openChatBar = function () {
+    galOpen();
+    galState.chatOpen = true;
+    galBox.classList.add('chat-open');
+    return galBaseOpenChatBar.apply(this, arguments);
+  };
+  var galBaseCloseChatBar = closeChatBar;
+  closeChatBar = function () {
+    galState.chatOpen = false;
+    galBox.classList.remove('chat-open');
+    return galBaseCloseChatBar.apply(this, arguments);
+  };
   galCloseBtn.addEventListener('click', function () { galClose(); });
   window.__lunacPetSetGalName = function (name) {
     var label = String(name == null ? '' : name).trim();
@@ -5949,7 +6134,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     'background', 'backgroundColor', 'backgroundImage', 'backgroundSize', 'backgroundRepeat',
     'backdropFilter', 'webkitBackdropFilter', 'boxShadow', 'border', 'borderStyle', 'borderColor',
     'borderWidth', 'borderImageSource', 'borderImageSlice', 'borderImageWidth',
-    'borderImageRepeat', 'opacity', 'padding'
+    'borderImageRepeat', 'opacity', 'padding', 'boxSizing'
   ];
   var uiSkinBlobUrl = '';
   var uiSkinSeq = 0;
@@ -5991,6 +6176,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     return {
       enabled: src.enabled === true,
       imagePath: String(src.imagePath || src.frameImage || '').trim(),
+      // Pet V5 切片 4：`nine-slice` 九宫格拉伸 / `stretch` 整图铺满。
+      fitMode: src.fitMode === 'stretch' ? 'stretch' : 'nine-slice',
       sliceTop: Math.round(uiSkinNum(src.sliceTop, 36, 0, 240)),
       sliceRight: Math.round(uiSkinNum(src.sliceRight, 36, 0, 240)),
       sliceBottom: Math.round(uiSkinNum(src.sliceBottom, 36, 0, 240)),
@@ -6024,11 +6211,16 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     s.background = 'transparent';
     s.backgroundColor = 'transparent';
     s.backdropFilter = 'none';
+    s.webkitBackdropFilter = 'none';
     s.boxShadow = 'none';
+    // 内联 box-sizing 必须显式声明：`#galBox` 的盒模型被皮肤边距改写后不能错位。
+    s.boxSizing = 'border-box';
     s.padding = skin.paddingY + 'px ' + skin.paddingX + 'px';
     s.opacity = String(skin.opacity);
-    if (top + right + bottom + left > 0) {
+    if (skin.fitMode !== 'stretch' && top + right + bottom + left > 0) {
       // 九宫格：四边切片按像素保留，中段拉伸（`fill` 让中间也铺上皮肤图）。
+      // 三件套一起写死：`border-style: solid` + 透明边框色，否则 `#galBox` 的
+      // `border:1px solid …` 会把 border-image 顶掉。
       s.borderStyle = 'solid';
       s.borderColor = 'transparent';
       s.borderWidth = top + 'px ' + right + 'px ' + bottom + 'px ' + left + 'px';
@@ -6038,7 +6230,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       s.borderImageRepeat = 'stretch';
       return;
     }
-    // 四切片都是 0：border-image 没东西可切，退回整图拉伸当底图（与外观页签预览同口径）。
+    // 整图贴合（或四切片都是 0）：border-image 没东西可切，整图铺满 `#galBox`
+    // （与外观页签预览同口径）。
     s.border = '0';
     s.backgroundImage = 'url("' + assetUrl + '")';
     s.backgroundSize = '100% 100%';
@@ -6110,6 +6303,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     }
     if (tap.raf) { cancelAnimationFrame(tap.raf); tap.raf = 0; }
     tap.last = 0;
+    touchSilence();
   }
   /// 找到持有 cubism 参数方法的 coreModel。引擎句柄不导出它时返回 null。
   function tapFindCoreModel(h) {
@@ -6291,28 +6485,32 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     }
     return list;
   }
+  // ── Pet V5 切片 5：两层类人触碰入口 ────────────────────────────────────────
+  // 命中模型专属热区（`lunac-touch.json`）→ 直接播该模型绑定的真实动作 / 表情 / 台词；
+  // 没命中 → 走第一层通用触碰物理（两段式轻点 / 连点升级）。
   function tapAt(nx, ny) {
-    if (!tapEnabled || !handle) return;
-    if (tap.handleRef !== handle) tapResolve();
-    if (!tap.mode) return;
-    if (!(tapStrength > 0)) return;
-    var list = tapZoneImpulses(nx, ny, tapStrength);
-    var any = false;
-    for (var i = 0; i < list.length; i++) {
-      var id = list[i][0];
-      var amp = Number(list[i][1]) || 0;
-      if (!amp) continue;
-      var sp = tap.springs[id];
-      if (!sp) sp = tap.springs[id] = { x: 0, v: 0, prev: 0, addLast: null, active: false, cap: 0 };
-      // 增量叠加：连点直接叠在还没衰减完的弹簧上，手感更活泼。
-      sp.x += amp;
-      sp.v += amp * 2;
-      sp.cap = Math.max(sp.cap, Math.abs(amp) * 2.2);
-      if (Math.abs(sp.x) > sp.cap) sp.x = sp.x > 0 ? sp.cap : -sp.cap;
-      sp.active = true;
-      any = true;
+    if (!tapEnabled || !handle) return false;
+    if (tap.handleRef !== handle) touchTapResolve();
+    if (!tap.mode) return false;
+    if (!(tapStrength > 0)) return false;
+    var now = touchNow();
+    var zone = touchZoneAt(nx, ny);
+    var key = zone && zone.id ? ('z:' + zone.id) : ('r:' + touchRegionKey(nx, ny) + (nx < 0.5 ? '-l' : '-r'));
+    var count = touchComboBump(key, now);
+    if (zone) {
+      if (zone.combo3 && count >= 3) {
+        TOUCH.combo = { key: '', count: 0, at: 0 };
+        if (touchRunStep(zone.combo3, 'combo3')) return true;
+      }
+      if (zone.tap && touchRunStep(zone.tap, 'tap')) return true;
     }
-    if (any) tapEnsureLoop();
+    if (count >= 3) {
+      TOUCH.combo = { key: '', count: 0, at: 0 };
+      touchPushGesture('combo', nx, ny, now);
+    } else {
+      touchPushGesture('tap', nx, ny, now);
+    }
+    return true;
   }
 
   // 左键轻点 Live2D 画布：换算归一化坐标后触发对应区域的参数弹簧。
@@ -6345,8 +6543,559 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     tapAt(nx, ny);
   }, true);
 
+  // ── Pet V5 切片 5：两层类人触碰物理 ────────────────────────────────────────
+  // 第一层（没有 `lunac-touch.json` 或没命中热区时自动生效）：按住轻抚 / 两段式
+  // 轻点 / 连点升级；第二层（命中模型专属热区）：按手势直接播该模型绑定的真实
+  // `motion` / `expression` / `params` / `say`。
+  // 参数一律以「增量」交给同一个写入器（`tapWrite`）：每帧每个参数只写一次，
+  // 不会和引擎自己的呼吸 / 眨眼 / 物理打架。
+  var TOUCH_AREAS = {
+    head: [0.28, 0.00, 0.44, 0.24],
+    face: [0.30, 0.22, 0.40, 0.22],
+    shoulder: [0.18, 0.42, 0.64, 0.18],
+    body: [0.14, 0.58, 0.72, 0.40]
+  };
+  var TOUCH_STROKE_REGION = 0.46;
+  var TOUCH_COMBO_WINDOW = 2500;
+  var TOUCH = {
+    profile: { version: 1, zones: [] },
+    seq: 0,
+    handleRef: null,
+    prm: {},
+    active: [],
+    combo: { key: '', count: 0, at: 0 },
+    stroke: {
+      tracking: false, on: false, phase: 'idle', t0: 0, from: 0, ease: 0,
+      x: 0, want: 0, nx0: 0, travel: 0, box: null, lastX: 0, zoneStep: null
+    },
+    raf: 0,
+    last: 0
+  };
+
+  function touchNow() {
+    try {
+      if (window.performance && typeof performance.now === 'function') return performance.now();
+    } catch (e) {}
+    return Date.now();
+  }
+  function touchUnit(value) {
+    return value < 0 ? 0 : (value > 1 ? 1 : value);
+  }
+  /// 缓入缓出（smoothstep）：回正与淡出都走它，不再有机械抖动。
+  function touchSmooth(value) {
+    var u = touchUnit(value);
+    return u * u * (3 - 2 * u);
+  }
+  function touchAmp() {
+    return tapStrength > 0 ? tapStrength : 0;
+  }
+  function touchAdd(map, id, amp) {
+    if (!isFinite(amp) || Math.abs(amp) < 0.0004) return;
+    map[id] = (map[id] || 0) + amp;
+  }
+  function touchRegionKey(nx, ny) {
+    if (ny < 0.24) return 'head';
+    if (ny < 0.42) return 'face';
+    if (ny < 0.62) return 'shoulder';
+    return 'body';
+  }
+  function touchInRect(rect, nx, ny) {
+    if (!rect || rect.length < 4) return false;
+    var x = Number(rect[0]), y = Number(rect[1]);
+    var w = Number(rect[2]), h = Number(rect[3]);
+    if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) return false;
+    return nx >= x && nx <= x + w && ny >= y && ny <= y + h;
+  }
+
+  // ── 第二层：模型专属触碰规范（`lunac-touch.json`）────────────────────────
+  function touchStepNormalize(raw, keys) {
+    if (!raw || typeof raw !== 'object') return null;
+    var out = {};
+    var any = false;
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (key === 'params') {
+        var src = raw.params;
+        if (!src || typeof src !== 'object') continue;
+        var params = {};
+        var count = 0;
+        for (var id in src) {
+          if (!Object.prototype.hasOwnProperty.call(src, id)) continue;
+          var value = Number(src[id]);
+          if (!isFinite(value)) continue;
+          params[id] = value;
+          count += 1;
+        }
+        if (count) { out.params = params; any = true; }
+        continue;
+      }
+      if (key === 'followCursor') {
+        if (raw.followCursor === true) { out.followCursor = true; any = true; }
+        continue;
+      }
+      var text = String(raw[key] == null ? '' : raw[key]).trim();
+      if (text) { out[key] = text; any = true; }
+    }
+    return any ? out : null;
+  }
+  function touchProfileNormalize(raw) {
+    var src = raw && typeof raw === 'object' ? raw : {};
+    if (src.profile && typeof src.profile === 'object') src = src.profile;
+    var zones = Array.isArray(src.zones) ? src.zones : [];
+    var out = [];
+    for (var i = 0; i < zones.length && out.length < 48; i++) {
+      var z = zones[i];
+      if (!z || typeof z !== 'object') continue;
+      var id = String(z.id == null ? '' : z.id).trim() || ('zone-' + (out.length + 1));
+      var rect = Array.isArray(z.rect) ? z.rect : [];
+      out.push({
+        id: id,
+        label: String(z.label == null ? '' : z.label).trim() || id,
+        hitArea: String(z.hitArea == null ? '' : z.hitArea).trim(),
+        rect: [
+          uiSkinNum(rect[0], 0.3, 0, 1),
+          uiSkinNum(rect[1], 0, 0, 1),
+          uiSkinNum(rect[2], 0.4, 0.02, 1),
+          uiSkinNum(rect[3], 0.24, 0.02, 1)
+        ],
+        tap: touchStepNormalize(z.tap, ['motion', 'expression', 'params', 'say']),
+        stroke: touchStepNormalize(z.stroke, ['say', 'expression', 'params', 'followCursor']),
+        combo3: touchStepNormalize(z.combo3, ['motion', 'expression', 'say'])
+      });
+    }
+    return { version: 1, zones: out };
+  }
+  function touchZoneBound(zone) {
+    return !!(zone && (zone.tap || zone.stroke || zone.combo3));
+  }
+  /// 热区命中：先按命名 `hitArea`（头顶 / 脸 / 肩 / 身体），再退回归一化 `rect`。
+  function touchZoneAt(nx, ny) {
+    var zones = (TOUCH.profile && TOUCH.profile.zones) || [];
+    var i;
+    for (i = 0; i < zones.length; i++) {
+      var named = zones[i];
+      if (!touchZoneBound(named)) continue;
+      var area = TOUCH_AREAS[String(named.hitArea || '').trim()];
+      if (area && touchInRect(area, nx, ny)) return named;
+    }
+    for (i = 0; i < zones.length; i++) {
+      var boxed = zones[i];
+      if (!touchZoneBound(boxed)) continue;
+      if (touchInRect(boxed.rect, nx, ny)) return boxed;
+    }
+    return null;
+  }
+  function touchProfileApply(raw) {
+    TOUCH.profile = touchProfileNormalize(raw);
+    TOUCH.stroke.zoneStep = null;
+    TOUCH.combo = { key: '', count: 0, at: 0 };
+  }
+  /// 拉一次当前模型的 `lunac-touch.json`（`GET /api/pet/touch-profile`）。
+  /// `payload` 是宿主消息里带来的规范对象，带了就不再回源。
+  function touchProfileReload(payload) {
+    var seq = ++TOUCH.seq;
+    if (payload && typeof payload === 'object' && (payload.zones || payload.profile)) {
+      touchProfileApply(payload);
+      return;
+    }
+    fetch(petChatUrl('/api/pet/touch-profile'), { headers: uiSkinHeader(), cache: 'no-store' })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error('touch-profile ' + (res && res.status));
+        return res.json();
+      })
+      .then(function (data) {
+        if (seq !== TOUCH.seq) return;
+        // 没有 `lunac-touch.json` 时 daemon 回 `{ ok, exists: false, profile: { version: 1, zones: [] } }`
+        // —— 空表就是「只走第一层通用触碰物理」。
+        touchProfileApply((data && data.profile) || null);
+      })
+      .catch(function () {
+        // 拉取失败（daemon 刚重启 / 宿主不提供该接口）：保留当前规范，别把热区清空。
+      });
+  }
+  window.__lunacPetReloadTouchProfile = function (payload) { touchProfileReload(payload); };
+
+  // ── 第二层：命中热区后按手势触发真实动作 / 表情 / 参数 / 台词 ───────────
+  function touchSay(text) {
+    var line = String(text == null ? '' : text).trim();
+    if (!line) return;
+    try {
+      if (typeof galOpen === 'function' && typeof galType === 'function') {
+        galOpen();
+        galType(line);
+        return;
+      }
+    } catch (e) {}
+    bubbleShow(line, '');
+  }
+  function touchPlayMotion(name) {
+    var entry = findMotionByName(name);
+    if (!entry) return;
+    stopMotionChain();
+    playMotionEntry(entry, false);
+  }
+  function touchSetExpression(name) {
+    var expr = String(name == null ? '' : name).trim();
+    if (!expr || !handle || typeof handle.setExpression !== 'function') return;
+    try { handle.setExpression(expr); } catch (e) {}
+  }
+  function touchStepParams(step) {
+    var list = [];
+    var params = step && step.params;
+    if (!params || typeof params !== 'object') return list;
+    for (var id in params) {
+      if (!Object.prototype.hasOwnProperty.call(params, id)) continue;
+      var value = Number(params[id]);
+      if (isFinite(value) && value) list.push([id, value]);
+    }
+    return list;
+  }
+  /// 播一条热区手势：`motion` 走真实动作播放，`expression` 切表情，`params` 叠加，
+  /// `say` 交给一体化对话盒 `#galBox`。
+  function touchRunStep(step, kind) {
+    if (!step || typeof step !== 'object') return false;
+    var hit = false;
+    var motion = String(step.motion == null ? '' : step.motion).trim();
+    if (motion) { touchPlayMotion(motion); hit = true; }
+    var expr = String(step.expression == null ? '' : step.expression).trim();
+    if (expr) { touchSetExpression(expr); hit = true; }
+    var params = touchStepParams(step);
+    if (params.length) {
+      TOUCH.active.push({
+        kind: kind === 'combo3' ? 'combo' : 'step',
+        t0: touchNow(),
+        dur: 1100,
+        trans: params,
+        hold: []
+      });
+      touchEnsureLoop();
+      hit = true;
+    }
+    var say = String(step.say == null ? '' : step.say).trim();
+    if (say) { touchSay(say); hit = true; }
+    return hit;
+  }
+
+  // ── 第一层：手势轨道（两段式轻点 / 连点升级 / 按住轻抚）──────────────────
+  function touchEnvelope(gesture, now) {
+    var t = now - gesture.t0;
+    if (t < 0) t = 0;
+    if (gesture.kind === 'tap') {
+      // 0–150ms 瞬态瞄向点击点 + 微惊；150–800ms 情绪保持；800–1400ms 柔和消退。
+      return {
+        trans: touchSmooth(t / 70) * (1 - touchSmooth((t - 150) / 270)),
+        hold: touchSmooth((t - 110) / 190) * (1 - touchSmooth((t - 800) / 600)),
+        done: t >= 1420
+      };
+    }
+    var rise = touchSmooth(t / 80);
+    var fall = 1 - touchSmooth((t - gesture.dur * 0.55) / (gesture.dur * 0.45));
+    return { trans: rise * fall, hold: 0, done: t >= gesture.dur };
+  }
+  /// 情绪保持阶段（轻点 150–800ms）：微笑 / 害羞 / 微偏头，与瞬态分开计时。
+  function touchHoldImpulses(nx, ny, strength) {
+    var list = [];
+    var s = strength;
+    var sway = (nx - 0.5) * 2;
+    if (sway >= 0) sway = Math.max(0.3, sway); else sway = Math.min(-0.3, sway);
+    if (ny < 0.24) {
+      list.push(['ParamEyeLSmile', 0.3 * s]);
+      list.push(['ParamEyeRSmile', 0.3 * s]);
+      list.push(['ParamCheek', 0.35 * s]);
+      list.push(['ParamAngleZ', 3 * sway * s]);
+    } else if (ny < 0.42) {
+      list.push(['ParamEyeLSmile', 0.25 * s]);
+      list.push(['ParamEyeRSmile', 0.25 * s]);
+      list.push(['ParamCheek', 0.4 * s]);
+      list.push(['ParamAngleX', 4 * (nx < 0.5 ? -1 : 1) * s]);
+    } else if (ny < 0.62) {
+      list.push(['ParamEyeLSmile', 0.18 * s]);
+      list.push(['ParamEyeRSmile', 0.18 * s]);
+      list.push(['ParamBodyAngleZ', 3 * sway * s]);
+    } else {
+      list.push(['ParamAngleY', -3 * s]);
+      list.push(['ParamCheek', 0.2 * s]);
+    }
+    return list;
+  }
+  /// 连点升级（同一部位 2.5s 内第 3 次）：害羞转头 / 开心眯眼。
+  function touchComboImpulses(nx, ny, strength) {
+    var s = strength;
+    var side = nx < 0.5 ? -1 : 1;
+    var list = [];
+    list.push(['ParamAngleX', 10 * side * s]);
+    list.push(['ParamAngleZ', -7 * side * s]);
+    list.push(['ParamEyeLOpen', -0.45 * s]);
+    list.push(['ParamEyeROpen', -0.45 * s]);
+    list.push(['ParamEyeLSmile', 0.7 * s]);
+    list.push(['ParamEyeRSmile', 0.7 * s]);
+    list.push(['ParamCheek', 0.75 * s]);
+    list.push(['ParamMouthForm', 0.6 * s]);
+    return list;
+  }
+  function touchComboBump(key, now) {
+    var combo = TOUCH.combo;
+    if (!combo || combo.key !== key || now - combo.at > TOUCH_COMBO_WINDOW) {
+      combo = TOUCH.combo = { key: key, count: 0, at: now };
+    }
+    combo.count += 1;
+    combo.at = now;
+    return combo.count;
+  }
+  function touchPushGesture(kind, nx, ny, now) {
+    var strength = touchAmp();
+    if (!(strength > 0)) return;
+    var gesture = { kind: kind, t0: now, dur: 1700, trans: [], hold: [] };
+    if (kind === 'combo') {
+      gesture.trans = touchComboImpulses(nx, ny, strength);
+    } else {
+      gesture.trans = tapZoneImpulses(nx, ny, strength);
+      gesture.hold = touchHoldImpulses(nx, ny, strength);
+    }
+    TOUCH.active.push(gesture);
+    if (TOUCH.active.length > 8) TOUCH.active.shift();
+    touchEnsureLoop();
+  }
+
+  /// 第一层：按住轻抚（摸头 / 蹭脸）——头部跟随指针倾斜、眼睛缓缓半眯带笑、
+  /// 脸颊泛红；松手后 1.2s 缓入缓出回正。
+  function touchStrokeImpulses(st) {
+    var s = touchAmp() * st.ease;
+    if (!(s > 0.0006)) return [];
+    var x = st.x;
+    var step = st.zoneStep;
+    var list = [];
+    if (step && step.followCursor === true) {
+      list.push(['ParamEyeBallX', Math.max(-0.8, Math.min(0.8, x * 1.1 * s))]);
+      list.push(['ParamAngleX', 11 * x * s]);
+    }
+    list.push(['ParamAngleZ', 14 * x * s]);
+    list.push(['ParamAngleX', 7 * x * s]);
+    list.push(['ParamBodyAngleZ', 4 * x * s]);
+    list.push(['ParamEyeLOpen', -0.55 * s]);
+    list.push(['ParamEyeROpen', -0.55 * s]);
+    list.push(['ParamEyeLSmile', 0.7 * s]);
+    list.push(['ParamEyeRSmile', 0.7 * s]);
+    list.push(['ParamCheek', 0.8 * s]);
+    if (step) {
+      var extra = touchStepParams(step);
+      for (var i = 0; i < extra.length; i++) list.push([extra[i][0], extra[i][1] * s]);
+    }
+    return list;
+  }
+  function touchStrokeBegin() {
+    var st = TOUCH.stroke;
+    if (!touchTapResolve() || !(touchAmp() > 0)) { st.tracking = false; return; }
+    st.on = true;
+    st.phase = 'in';
+    st.t0 = touchNow();
+    st.from = st.ease;
+    st.want = 0;
+    st.x = 0;
+    if (st.zoneStep) {
+      var expr = String(st.zoneStep.expression == null ? '' : st.zoneStep.expression).trim();
+      if (expr) touchSetExpression(expr);
+      var say = String(st.zoneStep.say == null ? '' : st.zoneStep.say).trim();
+      if (say) touchSay(say);
+    }
+    touchEnsureLoop();
+  }
+  function touchStrokeEnd() {
+    var st = TOUCH.stroke;
+    st.tracking = false;
+    st.on = false;
+    st.zoneStep = null;
+    if (st.phase !== 'in' && st.phase !== 'out') { st.phase = 'idle'; return; }
+    // 松手：从当前进度起 1.2s 缓入缓出回正（不瞬间归零，也没有机械抖动）。
+    st.phase = st.ease > 0.002 ? 'out' : 'idle';
+    st.from = st.ease;
+    st.t0 = touchNow();
+    st.want = 0;
+    if (st.phase === 'out') touchEnsureLoop();
+  }
+  function touchStrokeEase(st, now) {
+    if (st.phase === 'idle') { st.ease = 0; return 0; }
+    var span = st.phase === 'in' ? 260 : 1200;
+    var u = touchUnit((now - st.t0) / span);
+    st.ease = st.phase === 'in'
+      ? st.from + (1 - st.from) * touchSmooth(u)
+      : st.from * (1 - touchSmooth(u));
+    if (u >= 1) {
+      if (st.phase === 'in') {
+        st.from = 1;
+      } else {
+        st.phase = 'idle';
+        st.from = 0;
+        st.ease = 0;
+      }
+    }
+    return st.ease;
+  }
+
+  // ── 单一写入器：每帧每个参数只写一次增量 ────────────────────────────────
+  function touchTapResolve() {
+    var mode = tapResolve();
+    if (TOUCH.handleRef !== handle) {
+      // 换挂模型：上一份增量与手势全部作废（新实例的基值不能带着旧偏移）。
+      TOUCH.handleRef = handle;
+      TOUCH.prm = {};
+      TOUCH.active.length = 0;
+      TOUCH.combo = { key: '', count: 0, at: 0 };
+      TOUCH.stroke.zoneStep = null;
+    }
+    return mode;
+  }
+  function touchEmit(acc) {
+    if (!tap.mode) return;
+    var id;
+    for (id in acc) {
+      if (!Object.prototype.hasOwnProperty.call(acc, id)) continue;
+      var sp = TOUCH.prm[id];
+      if (!sp) sp = TOUCH.prm[id] = { prev: 0, addLast: null };
+      tapWrite(id, acc[id], sp);
+    }
+    // 上一帧写过、这一帧已经归零的参数：把增量撤回去（释放）。
+    for (id in TOUCH.prm) {
+      if (!Object.prototype.hasOwnProperty.call(TOUCH.prm, id)) continue;
+      if (Object.prototype.hasOwnProperty.call(acc, id)) continue;
+      var idle = TOUCH.prm[id];
+      if (idle && idle.prev) tapWrite(id, 0, idle);
+    }
+  }
+  function touchEnsureLoop() {
+    if (TOUCH.raf) return;
+    TOUCH.last = 0;
+    TOUCH.raf = requestAnimationFrame(touchTick);
+  }
+  function touchSilence() {
+    if (!TOUCH) return;
+    TOUCH.active.length = 0;
+    var st = TOUCH.stroke;
+    st.tracking = false;
+    st.on = false;
+    st.phase = 'idle';
+    st.ease = 0; st.from = 0; st.x = 0; st.want = 0; st.zoneStep = null;
+    if (tap.mode) {
+      for (var id in TOUCH.prm) {
+        if (!Object.prototype.hasOwnProperty.call(TOUCH.prm, id)) continue;
+        var sp = TOUCH.prm[id];
+        if (sp && sp.prev) tapWrite(id, 0, sp);
+      }
+    }
+    TOUCH.prm = {};
+    if (TOUCH.raf) { cancelAnimationFrame(TOUCH.raf); TOUCH.raf = 0; }
+    TOUCH.last = 0;
+  }
+  function touchTick(now) {
+    TOUCH.raf = 0;
+    if (!handle) {
+      // 模型被卸了：停表并清空手势（留着会让下一次挂载带着旧偏移）。
+      TOUCH.active.length = 0;
+      var dead = TOUCH.stroke;
+      dead.tracking = false; dead.on = false; dead.phase = 'idle';
+      dead.ease = 0; dead.from = 0; dead.x = 0; dead.want = 0;
+      TOUCH.last = 0;
+      return;
+    }
+    touchTapResolve();
+    var last = TOUCH.last || now;
+    var dt = (now - last) / 1000;
+    TOUCH.last = now;
+    if (!isFinite(dt) || dt <= 0) dt = 1 / 60;
+    if (dt > 0.05) dt = 0.05;
+    var acc = {};
+    var alive = 0;
+    var i;
+    for (i = TOUCH.active.length - 1; i >= 0; i--) {
+      var gesture = TOUCH.active[i];
+      var weight = touchEnvelope(gesture, now);
+      if (weight.done) { TOUCH.active.splice(i, 1); continue; }
+      var trans = gesture.trans || [];
+      for (var a = 0; a < trans.length; a++) touchAdd(acc, trans[a][0], trans[a][1] * weight.trans);
+      if (weight.hold > 0) {
+        var hold = gesture.hold || [];
+        for (var b = 0; b < hold.length; b++) touchAdd(acc, hold[b][0], hold[b][1] * weight.hold);
+      }
+      alive += 1;
+    }
+    var st = TOUCH.stroke;
+    if (st.phase !== 'idle') {
+      touchStrokeEase(st, now);
+      st.x += (st.want - st.x) * Math.min(1, dt * 7);
+      var strokeList = touchStrokeImpulses(st);
+      for (var c = 0; c < strokeList.length; c++) touchAdd(acc, strokeList[c][0], strokeList[c][1]);
+      if (st.phase !== 'idle') alive += 1;
+    } else if (st.x || st.want) {
+      st.x += (0 - st.x) * Math.min(1, dt * 7);
+      st.want = 0;
+    }
+    touchEmit(acc);
+    if (alive > 0 || st.phase !== 'idle') TOUCH.raf = requestAnimationFrame(touchTick);
+    else TOUCH.last = 0;
+  }
+
+  // ── 手势输入：按下记录 → 按住左右轻抚 / 松手轻点 ────────────────────────
+  stage.addEventListener('mousedown', function (ev) {
+    var st = TOUCH.stroke;
+    st.tracking = false;
+    st.zoneStep = null;
+    if (ev.button !== 0 || ev.altKey) return;
+    if (!tapEnabled || !handle) return;
+    var l2d = $('l2d');
+    if (!l2d || !ev.target || !l2d.contains(ev.target)) return;
+    if (ev.target.closest && ev.target.closest('.resize-edge, #resize')) return;
+    var box = (l2d.querySelector('canvas') || l2d).getBoundingClientRect();
+    if (!box || box.width <= 0 || box.height <= 0) return;
+    var nx = (ev.clientX - box.left) / box.width;
+    var ny = (ev.clientY - box.top) / box.height;
+    if (!isFinite(nx) || !isFinite(ny)) return;
+    // 只有头顶 / 脸部起手才算「按住轻抚」；身体区域照旧拖窗。
+    if (ny > TOUCH_STROKE_REGION) return;
+    var zone = touchZoneAt(nx, ny);
+    st.tracking = true;
+    st.box = box;
+    st.nx0 = touchUnit(nx);
+    st.travel = 0;
+    st.lastX = ev.clientX;
+    st.zoneStep = zone && zone.stroke ? zone.stroke : null;
+  });
+  // 捕获阶段先跑：按住轻抚要接管这次拖动（否则一动就成了拖窗），
+  // 且必须赶在舞台自己的 mousemove 把 `winDrag` 点起来之前。
+  window.addEventListener('mousemove', function (ev) {
+    var st = TOUCH.stroke;
+    if (!st.tracking) return;
+    if (typeof ev.buttons === 'number' && ev.buttons === 0) { touchStrokeEnd(); return; }
+    if (ev.altKey || shapeDrag || winResize) { touchStrokeEnd(); return; }
+    if (!handle || !tapEnabled) { touchStrokeEnd(); return; }
+    var box = st.box;
+    var nx = (ev.clientX - box.left) / box.width;
+    var ny = (ev.clientY - box.top) / box.height;
+    if (!isFinite(nx) || !isFinite(ny)) return;
+    if (!st.on) {
+      // 还没进入轻抚：走出脸部区域就放手，让窗口拖拽照旧生效。
+      if (ny > TOUCH_STROKE_REGION + 0.06) { st.tracking = false; return; }
+      st.travel += Math.abs(ev.clientX - st.lastX);
+      st.lastX = ev.clientX;
+      if (st.travel > 4) downAt = null;
+      if (st.travel >= 14) touchStrokeBegin();
+      return;
+    }
+    downAt = null;
+    st.travel += Math.abs(ev.clientX - st.lastX);
+    st.lastX = ev.clientX;
+    st.want = Math.max(-1, Math.min(1, (nx - st.nx0) * 2.6));
+  }, true);
+  window.addEventListener('mouseup', function (ev) {
+    if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+    if (TOUCH.stroke.tracking || TOUCH.stroke.on) touchStrokeEnd();
+  }, true);
+  window.addEventListener('blur', function () {
+    if (TOUCH.stroke.tracking || TOUCH.stroke.on) touchStrokeEnd();
+  });
+
   // 首个渲染前就把皮肤拉起来（取不到时是默认深色毛玻璃，不影响别的功能）。
   uiSkinReload(null);
+  touchProfileReload(null);
 })();
 </script>
 </body></html>

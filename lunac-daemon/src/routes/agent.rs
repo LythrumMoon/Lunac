@@ -743,7 +743,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             "running": agent::running_slot(&slot),
         })),
         ("POST", "start") => start_slot_route(root, &slot, body),
-        ("POST", "stop") => {
+        // `interrupt` 是 `stop` 的同义动作（桌宠隐藏 / 退出时要停掉活跃会话）。
+        ("POST", "stop") | ("POST", "interrupt") => {
             agent::stop_slot(&slot);
             // A killed agent emits no terminal frame, so nothing else would
             // clear the row: without this the session stayed `running` in
@@ -1242,7 +1243,9 @@ fn slots() -> Response {
         .into_iter()
         .map(|slot| {
             let running = agent::running_slot(&slot);
-            json!({ "slot": slot, "running": running })
+            // 控制中心靠 `sessionId` 把活跃会话归到桌宠 / AI 助手各自的卡片上。
+            let session_id = bound_session_id(&slot).unwrap_or_default();
+            json!({ "slot": slot, "running": running, "sessionId": session_id })
         })
         .collect();
     Response::ok(json!({ "ok": true, "slots": items }))

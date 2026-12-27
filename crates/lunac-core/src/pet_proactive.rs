@@ -67,6 +67,10 @@ pub struct ProactiveState {
     enabled: bool,
     cooldown_secs: u64,
     last_fired_at: Option<u64>,
+    /// 计时起点：引擎实例创建时的 unix 秒，`last_fired_at` 为空时由它兜底算倒计时。
+    pub started_at: u64,
+    /// 最近一次触发的原因（事件种类，或心跳固定 `"heartbeat"`）。
+    pub last_reason: String,
     next_id: u64,
     events: VecDeque<ProactiveEvent>,
 }
@@ -77,6 +81,8 @@ impl Default for ProactiveState {
             enabled: true,
             cooldown_secs: DEFAULT_COOLDOWN_SECS,
             last_fired_at: None,
+            started_at: now_secs(),
+            last_reason: String::new(),
             next_id: 1,
             events: VecDeque::new(),
         }
@@ -98,6 +104,16 @@ impl ProactiveState {
             Some(last) => self.cooldown_secs.saturating_sub(now.saturating_sub(last)),
             None => 0,
         }
+    }
+
+    /// 倒计时口径（实时）：从 `last_fired_at` 或 `started_at` 起算，距下一次
+    /// 允许发起还差多少秒。关闭开关时为 `None`（前端显示「已暂停」）。
+    pub fn next_trigger_in_secs(&self, now: u64) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        let base = self.last_fired_at.unwrap_or(self.started_at);
+        Some(self.cooldown_secs.saturating_sub(now.saturating_sub(base)))
     }
 
     pub fn has_pending(&self) -> bool {
@@ -128,11 +144,12 @@ impl ProactiveState {
             id,
             title: title_for(&kind),
             message: template_message(&kind, summary),
-            kind,
+            kind: kind.clone(),
             at: now,
             delivered: false,
         };
         self.last_fired_at = Some(now);
+        self.last_reason = kind;
         self.events.push_back(event.clone());
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
@@ -152,11 +169,10 @@ impl ProactiveState {
         taken
     }
 
-    /// 取走已有真实事件；若一条都没有且开关打开、冷却已满，就自己产出一条
-    /// `"idle"` 空闲陪伴（0 token 本地模板）并立即标成已投递。
-    ///
-    /// 首次调用（`last_fired_at` 为空）只把 `now` 记成计时起点、返回空数组 ——
-    /// 避免一打开桌宠就立刻开口，等满一个用户设定的冷却周期才搭话。
+    /// 取走已有真实事件；若一条都没有且开关打开、距 `last_fired_at`（没有则
+    /// `started_at`）已满一个 `cooldown_secs`，就真实产出一条自然口语的陪伴
+    /// 心跳（0 token 本地模板）并立即标成已投递，同时把 `last_reason` 记成
+    /// `"heartbeat"`。
     pub fn drain_or_idle(&mut self, now: u64) -> Vec<ProactiveEvent> {
         let taken = self.drain_pending();
         if !taken.is_empty() {
@@ -165,18 +181,27 @@ impl ProactiveState {
         if !self.enabled {
             return Vec::new();
         }
-        if self.last_fired_at.is_none() {
-            self.last_fired_at = Some(now);
+        let base = self.last_fired_at.unwrap_or(self.started_at);
+        if now.saturating_sub(base) < self.cooldown_secs {
             return Vec::new();
         }
-        if self.cooldown_remaining(now) > 0 {
-            return Vec::new();
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let event = ProactiveEvent {
+            id,
+            kind: "idle".to_string(),
+            title: title_for("idle"),
+            message: heartbeat_message(now),
+            at: now,
+            delivered: true,
+        };
+        self.last_fired_at = Some(now);
+        self.last_reason = "heartbeat".to_string();
+        self.events.push_back(event.clone());
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
         }
-        if self.record("idle", "", now).is_none() {
-            return Vec::new();
-        }
-        // `record` 已把 `last_fired_at` 推进到 `now`；紧接着取走这条 idle 并标记已投递。
-        self.drain_pending()
+        vec![event]
     }
 
     pub fn status_json(&self, now: u64) -> String {
@@ -186,6 +211,9 @@ impl ProactiveState {
             "enabled": self.enabled,
             "cooldownSecs": self.cooldown_secs,
             "cooldownRemaining": self.cooldown_remaining(now),
+            "nextTriggerInSecs": self.next_trigger_in_secs(now),
+            "lastFiredAt": self.last_fired_at,
+            "lastReason": self.last_reason,
             "pending": self.has_pending(),
             "events": events,
         })
@@ -235,6 +263,21 @@ fn now_secs() -> u64 {
 /// 把任意输入收敛成合法冷却值（clamp 到 `15..=3600`）。
 pub fn clamp_cooldown(value: u64) -> u64 {
     value.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS)
+}
+
+/// 心跳陪伴语料 —— 自然口语，按时间轮换，零 emoji。
+const HEARTBEAT_LINES: [&str; 5] = [
+    "我在这儿呢，需要搭把手就叫我。",
+    "忙你的，我安静陪着。",
+    "歇口气喝口水再继续也不迟。",
+    "这会儿还顺利吗？卡住了就跟我说。",
+    "有需要随时喊我一声。",
+];
+
+/// 心跳陪伴文案（0 token，本地轮换）。
+fn heartbeat_message(now: u64) -> String {
+    let index = (now as usize) % HEARTBEAT_LINES.len();
+    HEARTBEAT_LINES[index].to_string()
 }
 
 /// 事件种类归一：只认白名单里的值，其余一律 `"test"`。
@@ -343,8 +386,11 @@ mod tests {
     use super::*;
 
     /// 每个用例一个独立实例 —— 不碰进程级单例，并行跑不会互相干扰。
+    /// `started_at` 置 0，由用例自己指定计时起点。
     fn fresh() -> ProactiveState {
-        ProactiveState::default()
+        let mut state = ProactiveState::default();
+        state.started_at = 0;
+        state
     }
 
     #[test]
@@ -448,11 +494,12 @@ mod tests {
     fn drain_or_idle_first_poll_only_starts_the_clock() {
         let mut state = fresh();
         let t0 = 5_000;
+        state.started_at = t0;
         assert!(
             state.drain_or_idle(t0).is_empty(),
-            "首次 poll 只记计时起点，不立刻刷屏"
+            "刚起钟时冷却未满，不该立刻刷屏"
         );
-        assert_eq!(state.last_fired_at, Some(t0));
+        assert_eq!(state.last_fired_at, None, "不应提前写 last_fired_at");
         assert!(!state.has_pending(), "不应留下未投递事件");
     }
 
@@ -471,7 +518,8 @@ mod tests {
     fn drain_or_idle_waits_for_cooldown_then_emits_idle() {
         let mut state = fresh();
         let t0 = 2_000;
-        assert!(state.drain_or_idle(t0).is_empty(), "首次 poll 起钟");
+        state.started_at = t0;
+        assert!(state.drain_or_idle(t0).is_empty(), "冷却未满不该开口");
         assert!(
             state.drain_or_idle(t0 + 10).is_empty(),
             "冷却未满时不该产出 idle"
@@ -481,6 +529,10 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].kind, "idle");
         assert!(taken[0].delivered);
+        assert_eq!(
+            state.last_reason, "heartbeat",
+            "心跳触发要把原因记成 heartbeat"
+        );
         assert_eq!(
             state.last_fired_at,
             Some(ready_at),
@@ -521,5 +573,34 @@ mod tests {
             DEFAULT_COOLDOWN_SECS - 10,
             "剩余冷却 = 冷却值 - 已过去的时间"
         );
+        assert_eq!(
+            parsed["nextTriggerInSecs"],
+            DEFAULT_COOLDOWN_SECS - 10,
+            "实时倒计时与剩余冷却同口径"
+        );
+        assert_eq!(parsed["lastFiredAt"], 1_000);
+        assert_eq!(parsed["lastReason"], "test");
+    }
+
+    #[test]
+    fn status_json_turns_the_countdown_off_when_disabled() {
+        let mut state = fresh();
+        state.started_at = 1_000;
+        state.set_enabled(false);
+        let raw = state.status_json(1_010);
+        let parsed: Value = serde_json::from_str(&raw).expect("status_json 是合法 JSON");
+        assert!(parsed["nextTriggerInSecs"].is_null(), "关闭时倒计时为 null");
+        assert!(parsed["lastFiredAt"].is_null(), "还没触发过时为 null");
+    }
+
+    #[test]
+    fn countdown_counts_from_started_at_before_the_first_fire() {
+        let mut state = fresh();
+        state.started_at = 4_000;
+        assert_eq!(
+            state.next_trigger_in_secs(4_100),
+            Some(DEFAULT_COOLDOWN_SECS - 100)
+        );
+        assert_eq!(state.next_trigger_in_secs(9_999), Some(0));
     }
 }

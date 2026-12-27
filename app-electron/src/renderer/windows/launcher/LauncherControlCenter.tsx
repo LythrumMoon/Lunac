@@ -12,6 +12,7 @@ import {
   countActiveControlCenterPlugins,
   fetchControlCenterSnapshot,
   formatCompactSpeed,
+  isPetAgentSlot,
   runDownloadAction,
   setPetVisible,
   subscribeDownloadUpdates,
@@ -86,6 +87,11 @@ export function useControlCenterStatus(expanded: boolean) {
         setStatus((current) => (current ? { ...current, pet: { ...current.pet, visible: next, available: true } } : current));
       }
     });
+    // Pet V5：主进程状态单一真源广播 —— 显隐与真实显示窗同步，不等下一轮轮询。
+    const offPetState = window.lunac?.onPetStateSync?.((payload) => {
+      const visible = payload?.visible !== false;
+      setStatus((current) => (current ? { ...current, pet: { ...current.pet, visible, available: true } } : current));
+    });
     const offDownloads = subscribeDownloadUpdates((entries) => {
       const downloads = summarizeDownloads(entries);
       setStatus((current) => (current ? { ...current, downloads } : current));
@@ -94,6 +100,7 @@ export function useControlCenterStatus(expanded: boolean) {
       cancelled = true;
       clear();
       offWindow?.();
+      offPetState?.();
       offDownloads?.();
     };
   }, [expanded, windowActive]);
@@ -324,13 +331,14 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
     if (busy) return;
     setBusy(key);
     try { await action(); } catch { /* offline plugin / daemon: keep last snapshot */ }
-    setBusy("");
-    onRefresh();
+    // 无论成功 / 失败都必须释放 busy，否则「显示桌宠」这类按钮会永久锁死。
+    finally { setBusy(""); onRefresh(); }
   };
   const aiActive = (ai?.runningCount ?? 0) > 0;
   const musicActive = music?.playing === true;
   const tuningActive = tuning?.enabled === true || tuning?.globalEnabled === true;
   const petActive = pet?.visible === true;
+  const petSession = pet?.running === true;
   const proxyActive = proxy?.enabled === true;
   const downloadsActive = (downloads?.activeCount ?? 0) > 0;
   const progress = downloads?.overallProgress;
@@ -338,9 +346,13 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
 
   const stopAi = () => run("ai-stop", async () => {
     const payload = await controlCenterRequest<{ slots?: Array<{ slot?: string; running?: boolean }> }>("/api/agent/slots");
-    const running = (payload.slots ?? []).filter((slot) => slot.running && slot.slot).map((slot) => String(slot.slot));
+    // 桌宠会话归「桌宠」卡片，AI 助手的停止按钮不碰它。
+    const running = (payload.slots ?? [])
+      .filter((slot) => slot.running && slot.slot && !isPetAgentSlot(String(slot.slot)))
+      .map((slot) => String(slot.slot));
     await Promise.all(running.map((slot) => controlCenterRequest(`/api/agent/${encodeURIComponent(slot)}/stop`, "POST", {})));
   });
+  const stopPet = () => run("pet-stop", () => controlCenterRequest("/api/agent/pet/interrupt", "POST", {}));
   const toggleMusic = () => run("music", async () => {
     if (musicActive) { await controlCenterRequest("/api/music/pause", "POST", {}); return; }
     try { await controlCenterRequest("/api/music/resume", "POST", {}); return; } catch { /* nothing loaded */ }
@@ -416,11 +428,12 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
           </div>
         </Tile>
 
-        <Tile id="pet" icon={<IconPaw />} title="桌宠" state={petActive ? "显示中" : "已隐藏"} active={petActive} available={pet?.available === true}>
+        <Tile id="pet" icon={<IconPaw />} title="桌宠" state={petSession ? "运行中" : petActive ? "显示中" : "已隐藏"} active={petActive || petSession} available={pet?.available === true}>
           <div className="lunac-cc-tile__body">
-            <span className="lunac-cc-tile__meta">{pet?.proactiveEnabled ? "主动搭话已开启" : "主动搭话已关闭"}</span>
+            <span className="lunac-cc-tile__meta">{petSession ? `桌宠会话 ${pet?.activeSessions ?? 1} 个运行中` : pet?.proactiveEnabled ? "主动搭话已开启" : "主动搭话已关闭"}</span>
             <span className="lunac-cc-tile__actions">
               <Switch checked={petActive} label={petActive ? "隐藏桌宠" : "显示桌宠"} testId="control-center-pet-toggle" onClick={() => void run("pet", () => setPetVisible(!petActive))} />
+              {petSession ? <Btn testId="control-center-pet-stop" danger disabled={busy === "pet-stop"} onClick={() => void stopPet()}><IconStop />停止</Btn> : null}
               <Btn testId="control-center-pet-console" onClick={() => openPlugin("pet-console")}>桌宠控制台</Btn>
             </span>
           </div>

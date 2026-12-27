@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::{query_param, Response};
+use lunac_core::pet;
 
 fn safe_id(raw: &str) -> String {
     let cleaned: String = raw
@@ -349,5 +350,209 @@ pub fn ui_skin_asset(target: &str) -> Response {
     match fs::read(p) {
         Ok(bytes) => Response::bytes("200 OK", mime, bytes),
         Err(_) => Response::error("500 Internal Server Error", "failed to read skin asset"),
+    }
+}
+
+// ── Model-specific touch profile (`lunac-touch.json` beside `*.model3.json`) ──
+
+fn default_touch_profile() -> Value {
+    json!({ "version": 1, "zones": [] })
+}
+
+/// 归一化到归一化坐标：非数字 / NaN 回落到 `fallback`。
+fn touch_unit(raw: Option<&Value>, fallback: f64, min: f64) -> f64 {
+    match raw.and_then(Value::as_f64) {
+        Some(value) if value.is_finite() => value.max(min).min(1.0),
+        _ => fallback,
+    }
+}
+
+fn touch_rect(raw: Option<&Value>) -> Value {
+    let list = raw.and_then(Value::as_array);
+    let at = |index: usize| list.and_then(|items| items.get(index));
+    json!([
+        touch_unit(at(0), 0.3, 0.0),
+        touch_unit(at(1), 0.0, 0.0),
+        touch_unit(at(2), 0.4, 0.02),
+        touch_unit(at(3), 0.24, 0.02),
+    ])
+}
+
+/// 单个手势（`tap` / `stroke` / `combo3`）只保留该手势认得的字段。
+fn touch_step(raw: Option<&Value>, keys: &[&str]) -> Option<Value> {
+    let source = raw.and_then(Value::as_object)?;
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        match *key {
+            "params" => {
+                let Some(map) = source.get("params").and_then(Value::as_object) else {
+                    continue;
+                };
+                let mut params = serde_json::Map::new();
+                for (id, value) in map {
+                    if let Some(number) = value.as_f64() {
+                        if number.is_finite() {
+                            params.insert(id.clone(), json!(number));
+                        }
+                    }
+                }
+                if !params.is_empty() {
+                    out.insert("params".to_string(), Value::Object(params));
+                }
+            }
+            "followCursor" => {
+                if source.get("followCursor").and_then(Value::as_bool) == Some(true) {
+                    out.insert("followCursor".to_string(), json!(true));
+                }
+            }
+            other => {
+                let text = source
+                    .get(other)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !text.is_empty() {
+                    out.insert(other.to_string(), json!(text));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn touch_zone_id(raw: &str, index: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        format!("zone-{}", index + 1)
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_touch_profile(raw: &Value) -> Value {
+    let source = raw.get("profile").unwrap_or(raw);
+    let items = source
+        .get("zones")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut zones = Vec::new();
+    for (index, item) in items.iter().take(48).enumerate() {
+        let Some(zone_src) = item.as_object() else {
+            continue;
+        };
+        let id = touch_zone_id(
+            zone_src.get("id").and_then(Value::as_str).unwrap_or(""),
+            index,
+        );
+        let label = zone_src
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut zone = serde_json::Map::new();
+        zone.insert("id".to_string(), json!(id));
+        zone.insert(
+            "label".to_string(),
+            json!(if label.is_empty() { id } else { label }),
+        );
+        let hit_area = zone_src
+            .get("hitArea")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !hit_area.is_empty() {
+            zone.insert("hitArea".to_string(), json!(hit_area));
+        }
+        zone.insert("rect".to_string(), touch_rect(zone_src.get("rect")));
+        if let Some(step) = touch_step(zone_src.get("tap"), &["motion", "expression", "params", "say"]) {
+            zone.insert("tap".to_string(), step);
+        }
+        if let Some(step) =
+            touch_step(zone_src.get("stroke"), &["say", "expression", "params", "followCursor"])
+        {
+            zone.insert("stroke".to_string(), step);
+        }
+        if let Some(step) = touch_step(zone_src.get("combo3"), &["motion", "expression", "say"]) {
+            zone.insert("combo3".to_string(), step);
+        }
+        zones.push(Value::Object(zone));
+    }
+    json!({ "version": 1, "zones": zones })
+}
+
+fn touch_profile_path(dir: &Path) -> PathBuf {
+    dir.join("lunac-touch.json")
+}
+
+fn active_model_dir(root: &Path) -> Option<PathBuf> {
+    let cfg = pet::load_config(root);
+    if cfg.model.trim().is_empty() {
+        return None;
+    }
+    pet::pet_model_dir_from_path(&cfg.model).ok()
+}
+
+pub fn touch_profile_get(root: &Path) -> Response {
+    let Some(dir) = active_model_dir(root) else {
+        return Response::ok(json!({
+            "ok": true,
+            "exists": false,
+            "profile": default_touch_profile(),
+        }));
+    };
+    let path = touch_profile_path(&dir);
+    let parsed = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|value| sanitize_touch_profile(&value));
+    match parsed {
+        Some(profile) => Response::ok(json!({
+            "ok": true,
+            "exists": true,
+            "profile": profile,
+            "path": path.to_string_lossy(),
+        })),
+        None => Response::ok(json!({
+            "ok": true,
+            "exists": false,
+            "profile": default_touch_profile(),
+            "path": path.to_string_lossy(),
+        })),
+    }
+}
+
+pub fn touch_profile_save(root: &Path, body: &[u8]) -> Response {
+    let Some(dir) = active_model_dir(root) else {
+        return Response::error("400 Bad Request", "no active pet model");
+    };
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return Response::error("400 Bad Request", "invalid json"),
+    };
+    let profile = sanitize_touch_profile(payload.get("profile").unwrap_or(&payload));
+    let path = touch_profile_path(&dir);
+    let text = serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".to_string());
+    match fs::write(&path, text) {
+        Ok(()) => Response::ok(json!({
+            "ok": true,
+            "exists": true,
+            "profile": profile,
+            "path": path.to_string_lossy(),
+        })),
+        Err(err) => Response::ok(json!({
+            "ok": false,
+            "error": format!("保存触碰规范失败：{err}"),
+        })),
     }
 }
