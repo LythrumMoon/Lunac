@@ -10,6 +10,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import "../../styles/pet.css";
+import "./PetConsole.css";
 
 import { daemonGetJson, daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
 import { useWindowActive } from "../../hooks/useWindowActive";
@@ -600,10 +601,12 @@ const CaretIcon = () => (
 function ToggleSwitch({
   on,
   label,
+  hideLabel = false,
   onChange,
 }: {
   on: boolean;
   label?: string;
+  hideLabel?: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
@@ -619,7 +622,7 @@ function ToggleSwitch({
       <span className="lunac-pet-switch__track" aria-hidden="true">
         <span className="lunac-pet-switch__knob" />
       </span>
-      {label ? <span className="lunac-pet-switch__text">{label}</span> : null}
+      {label && !hideLabel ? <span className="lunac-pet-switch__text">{label}</span> : null}
     </button>
   );
 }
@@ -2555,6 +2558,7 @@ export function PetConsole({
                     <ToggleSwitch
                       on={proactiveScenes[scene.id] !== false}
                       label={scene.label}
+                      hideLabel
                       onChange={(next) => {
                         setProactiveScenes((prev) => ({ ...prev, [scene.id]: next }));
                         flash(`${scene.label}已${next ? "开启" : "关闭"}`);
@@ -2893,7 +2897,10 @@ export function PetConsole({
                   data-active={personaId === card.id ? "true" : "false"}
                   onClick={() => commitPersona(card.id)}
                 >
-                  <span className="lunac-pet-persona-card__title">{card.title}</span>
+                  <span className="lunac-pet-persona-card__head">
+                    <span className="lunac-pet-persona-card__title">{card.title}</span>
+                    <span className="lunac-pet-persona-card__dot" aria-hidden="true" />
+                  </span>
                   <span className="lunac-pet-persona-card__desc">{card.desc}</span>
                 </button>
               ))}

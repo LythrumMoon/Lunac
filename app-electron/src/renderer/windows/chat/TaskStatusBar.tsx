@@ -97,8 +97,16 @@ export function TaskStatusBar({
   const progress = todoProgress(todos);
   const hasTodoList = todos.length > 0;
   const hasCommands = commands.length > 0;
-  const open = override ?? (hasTodoList && todos.length <= AUTO_EXPAND_LIMIT);
-  const heading = hasTodoList ? progress.current || "任务清单" : "后台命令";
+  const hasAnyCommand = hasCommands || Boolean(command);
+  const open =
+    override ??
+    ((hasTodoList && todos.length <= AUTO_EXPAND_LIMIT) || hasAnyCommand);
+  const heading =
+    hasTodoList && hasAnyCommand
+      ? "任务与后台命令"
+      : hasTodoList
+        ? progress.current || "任务清单"
+        : "后台命令运行中";
 
   return (
     <section

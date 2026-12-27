@@ -64,3 +64,35 @@
 .lunac-task-status-bar__commands .lunac-task-status-bar__stop {
   margin-left: 2px;
 }
+
+/* Unified Prominent Todo + Background Command Dock */
+.lunac-task-status-bar[data-running="true"] {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-2);
+}
+
+.lunac-task-status-bar__commands-count {
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  color: var(--lunac-accent);
+  font-weight: 600;
+}
+
+.lunac-task-status-bar__commands {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--lunac-border);
+}
+
+.lunac-task-status-bar__stop {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--lunac-danger);
+  color: var(--lunac-danger);
+  background: transparent;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-task-status-bar__stop:hover {
+  background: var(--lunac-surface-hover);
+}

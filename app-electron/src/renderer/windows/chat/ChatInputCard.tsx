@@ -21,9 +21,11 @@ import {
 } from "react";
 import { daemonPostJson } from "../../api/daemonBridge";
 import { anchorRectOf, fixedPopoverStyle } from "./inlineRefAnchor";
-import { DesktopContextChips } from "./DesktopContextChips";
 import { WalkieTalkieButton } from "./WalkieTalkieButton";
-import { SlashWorkflowChip } from "./SlashWorkflowChip";
+import {
+  allSlashWorkflows,
+  runEcosystemWorkflowAction,
+} from "./slashWorkflows";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -650,6 +652,10 @@ export interface ChatInputCardProps {
   running?: boolean;
   attachments?: readonly InputAttachment[];
   onAddAttachment?: () => void;
+  onAddProject?: () => void;
+  onOpenArena?: () => void;
+  onOpenKnowledge?: () => void;
+  onOpenMemory?: () => void;
   onRemoveAttachment?: (id: string) => void;
   /**
    * Batch 5：点击附件卡片「在文件管理器中打开」。缺省时走
@@ -781,6 +787,9 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "/mode", description: "切换审批方式 手动 / 白名单 / 自动" },
   { name: "/think", description: "切换思考力度 关 / 低 / 中 / 高" },
   { name: "/undo", description: "撤销上一轮" },
+  { name: "/arena", description: "打开双模型同题对照（Arena Split Mode）" },
+  { name: "/memory", description: "查看、修正或遗忘当前长期记忆" },
+  { name: "/kb", description: "打开本地知识空间（离线挂载资料）" },
 ];
 
 const IMAGE_EXTENSIONS = new Set([
@@ -1996,6 +2005,10 @@ export function ChatInputCard({
   running = false,
   attachments = [],
   onAddAttachment,
+  onAddProject,
+  onOpenArena,
+  onOpenKnowledge,
+  onOpenMemory,
   onRemoveAttachment,
   onRevealAttachment,
   onAttachFiles,
@@ -2051,7 +2064,14 @@ export function ChatInputCard({
   );
   const usageSlotRef = useRef<HTMLDivElement | null>(null);
   const usageCapsuleRef = useRef<HTMLButtonElement | null>(null);
-  const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
+  const [addContextOpen, setAddContextOpen] = useState(false);
+  const slashMatches = useMemo(() => {
+    const workflows = allSlashWorkflows().map((wf) => ({
+      name: wf.command,
+      description: wf.description,
+    }));
+    return matchSlashCommands(value, [...SLASH_COMMANDS, ...workflows]);
+  }, [value]);
   const palette = useMemo(() => findSlashPalette(value), [value]);
   /**
    * 2.5-A：正文区是 contentEditable 富文本，文字与代码蓝 `@` 芯片同行混排。
@@ -2315,33 +2335,6 @@ export function ChatInputCard({
             {attachNotice}
           </span>
         ) : null}
-        <DesktopContextChips
-          compact={compactSide}
-          onInsertContext={(snippet) => {
-            const next = value ? `${value}${snippet}` : snippet.trimStart();
-            onChange(next);
-          }}
-          onAttachFile={
-            onAttachFiles
-              ? (filePath) => onAttachFiles([filePath])
-              : undefined
-          }
-        />
-        {compactSide ? null : (
-          <>
-            <WalkieTalkieButton
-              disabled={running}
-              onTranscript={(text) => {
-                const next = value ? `${value} ${text}` : text;
-                onChange(next);
-              }}
-            />
-            <SlashWorkflowChip
-              currentText={value}
-              onApply={(template) => onChange(template)}
-            />
-          </>
-        )}
         <span className="lunac-input-card__spacer" />
         {compactSide ? null : (
         <div className="lunac-input-card__menu-wrap">
@@ -2495,7 +2488,11 @@ export function ChatInputCard({
       ) : null}
 
       {slashMatches.length > 0 ? (
-        <div className="lunac-input-card__slash" role="listbox" aria-label="斜杠命令">
+        <div
+          className="lunac-input-card__slash lunac-input-card__slash--floating"
+          role="listbox"
+          aria-label="斜杠命令"
+        >
           {slashMatches.map((command) => {
             return (
               <button
@@ -2503,7 +2500,34 @@ export function ChatInputCard({
                 type="button"
                 role="option"
                 aria-selected="false"
-                onClick={() => onChange(`${value.slice(0, slashStart)}${command.name} `)}
+                onClick={() => {
+                  if (command.name === "/arena") {
+                    onChange(value.slice(0, slashStart));
+                    onOpenArena?.();
+                    return;
+                  }
+                  if (command.name === "/memory") {
+                    onChange(value.slice(0, slashStart));
+                    onOpenMemory?.();
+                    return;
+                  }
+                  if (command.name === "/kb") {
+                    onChange(value.slice(0, slashStart));
+                    onOpenKnowledge?.();
+                    return;
+                  }
+                  const wf = allSlashWorkflows().find((item) => item.command === command.name);
+                  if (wf?.ecosystem) {
+                    onChange(value.slice(0, slashStart));
+                    void runEcosystemWorkflowAction(wf.ecosystem);
+                    return;
+                  }
+                  if (wf) {
+                    onChange(`${value.slice(0, slashStart)}${wf.template}`);
+                    return;
+                  }
+                  onChange(`${value.slice(0, slashStart)}${command.name} `);
+                }}
               >
                 <span className="lunac-input-card__slash-name">{command.name}</span>
                 <span className="lunac-input-card__slash-desc">{command.description}</span>
@@ -2810,27 +2834,179 @@ export function ChatInputCard({
       )}
 
       <div className="lunac-input-card__toolbar">
-        <button
-          type="button"
-          className="lunac-input-card__icon-button"
-          aria-label="添加附件"
-          title="添加附件"
-          onClick={onAddAttachment}
-        >
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            aria-hidden="true"
+        <div className="lunac-input-card__menu-wrap">
+          <button
+            type="button"
+            className="lunac-input-card__icon-button"
+            data-active={addContextOpen ? "true" : "false"}
+            aria-label="添加上下文"
+            aria-expanded={addContextOpen}
+            title="添加上下文（文件 / 文件夹 / 最近下载 / 屏幕 / 知识空间 / 记忆 / 对照）"
+            onClick={() => {
+              closeAll();
+              setAddContextOpen((open) => !open);
+            }}
           >
-            <path d="M12 5v14" />
-            <path d="M5 12h14" />
-          </svg>
-        </button>
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+          </button>
+          {addContextOpen ? (
+            <div className="lunac-add-ctx-menu" role="menu" aria-label="添加上下文">
+              <div className="lunac-add-ctx-menu__title">添加上下文</div>
+              <button
+                type="button"
+                role="menuitem"
+                className="lunac-add-ctx-menu__item"
+                onClick={() => {
+                  setAddContextOpen(false);
+                  onAddAttachment?.();
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                </svg>
+                <span>文件</span>
+              </button>
+              {onAddProject ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="lunac-add-ctx-menu__item"
+                  onClick={() => {
+                    setAddContextOpen(false);
+                    onAddProject();
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M3 6h7l2 2h9v11H3z" />
+                  </svg>
+                  <span>文件夹</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="lunac-add-ctx-menu__item"
+                onClick={async () => {
+                  setAddContextOpen(false);
+                  try {
+                    const list = (await window.lunac?.downloads?.list?.()) ?? [];
+                    const latest = list.find((item) => item.savePath) ?? list[0];
+                    if (latest?.savePath && onAttachFiles) {
+                      onAttachFiles([latest.savePath]);
+                    } else if (latest) {
+                      onChange(`${value ? `${value}\n` : ""}[最近下载] ${latest.filename}\n`);
+                    }
+                  } catch {
+                    // Ignore when downloads API is unavailable.
+                  }
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="M7 10l5 5l5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>最近下载</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="lunac-add-ctx-menu__item"
+                onClick={async () => {
+                  setAddContextOpen(false);
+                  try {
+                    const handshake = await window.lunac?.getDaemon?.();
+                    if (handshake?.port) {
+                      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/screenshot/active-window`, {
+                        headers: handshake.token ? { Authorization: `Bearer ${handshake.token}` } : undefined,
+                      });
+                      if (res.ok) {
+                        const cap = (await res.json()) as { path?: string; title?: string };
+                        if (cap?.path && onAttachFiles) {
+                          onAttachFiles([cap.path]);
+                          return;
+                        }
+                      }
+                    }
+                  } catch {
+                    // Fallback to text prompt.
+                  }
+                  onChange(`${value ? `${value}\n` : ""}[请查看当前屏幕窗口并结合视觉模型分析]\n`);
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2" />
+                  <path d="M8 21h8M12 17v4" />
+                </svg>
+                <span>当前窗口</span>
+              </button>
+              <div className="lunac-add-ctx-menu__sep" />
+              {onOpenKnowledge ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="lunac-add-ctx-menu__item"
+                  onClick={() => {
+                    setAddContextOpen(false);
+                    onOpenKnowledge();
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                  </svg>
+                  <span>知识空间</span>
+                </button>
+              ) : null}
+              {onOpenMemory ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="lunac-add-ctx-menu__item"
+                  onClick={() => {
+                    setAddContextOpen(false);
+                    onOpenMemory();
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+                  </svg>
+                  <span>长期记忆</span>
+                </button>
+              ) : null}
+              {onOpenArena ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="lunac-add-ctx-menu__item"
+                  onClick={() => {
+                    setAddContextOpen(false);
+                    onOpenArena();
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="7" height="16" rx="1.5" />
+                    <rect x="14" y="4" width="7" height="16" rx="1.5" />
+                  </svg>
+                  <span>双模型对照</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
 
         <div className="lunac-input-card__menu-wrap">
           <button
@@ -3005,6 +3181,17 @@ export function ChatInputCard({
         )}
 
         {trailingSlot}
+
+        {compactSide ? null : (
+          <WalkieTalkieButton
+            iconOnly
+            disabled={running}
+            onTranscript={(text) => {
+              const next = value ? `${value} ${text}` : text;
+              onChange(next);
+            }}
+          />
+        )}
 
         {running ? (
           <button

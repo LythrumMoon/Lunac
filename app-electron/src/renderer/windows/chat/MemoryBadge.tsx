@@ -18,6 +18,9 @@ export interface MemoryItem {
 
 export interface MemoryBadgeProps {
   onCorrectMemory?: (prompt: string) => void;
+  /** Controlled open state when opened from `+` Add Context menu or `/memory`. */
+  open?: boolean;
+  onClose?: () => void;
 }
 
 const FORGOTTEN_KEY = "lunac.forgottenMemories.v1";
@@ -41,8 +44,20 @@ function markForgotten(id: string): void {
   }
 }
 
-export function MemoryBadge({ onCorrectMemory }: MemoryBadgeProps) {
-  const [open, setOpen] = useState(false);
+export function MemoryBadge({
+  onCorrectMemory,
+  open: controlledOpen,
+  onClose,
+}: MemoryBadgeProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen !== undefined) {
+      if (!next) onClose?.();
+    } else {
+      setInternalOpen(next);
+    }
+  };
   const [loading, setLoading] = useState(false);
   const [items, setItems] = useState<MemoryItem[]>([]);
 
@@ -92,6 +107,62 @@ export function MemoryBadge({ onCorrectMemory }: MemoryBadgeProps) {
     markForgotten(id);
     setItems((prev) => prev.filter((item) => item.id !== id));
   };
+
+  if (controlledOpen !== undefined) {
+    if (!open) return null;
+    return (
+      <div className="lunac-kb-drawer" role="dialog" aria-label="长期记忆溯源">
+        <div className="lunac-kb-drawer__head">
+          <span className="lunac-kb-drawer__title">当前生效的长期记忆</span>
+          <div className="lunac-kb-drawer__head-actions">
+            <button type="button" className="lunac-mem-popover__btn" onClick={() => void loadMemories()}>
+              刷新
+            </button>
+            <button type="button" className="lunac-mem-popover__close" onClick={() => setOpen(false)}>
+              关闭
+            </button>
+          </div>
+        </div>
+        {loading ? (
+          <div className="lunac-mem-popover__empty">正在读取记忆图谱…</div>
+        ) : items.length === 0 ? (
+          <div className="lunac-mem-popover__empty">暂无可展示的记忆节点（点击右上角刷新同步）</div>
+        ) : (
+          <div className="lunac-mem-popover__list">
+            {items.map((item) => (
+              <div key={item.id} className="lunac-mem-popover__row">
+                <div className="lunac-mem-popover__meta">
+                  <span className="lunac-mem-popover__title">{item.title}</span>
+                  {item.content && item.content !== item.title ? (
+                    <span className="lunac-mem-popover__desc">{item.content}</span>
+                  ) : null}
+                </div>
+                <div className="lunac-mem-popover__actions">
+                  <button
+                    type="button"
+                    className="lunac-mem-popover__btn"
+                    onClick={() => {
+                      setOpen(false);
+                      onCorrectMemory?.(`请修正这条长期记忆「${item.title}」：`);
+                    }}
+                  >
+                    修正
+                  </button>
+                  <button
+                    type="button"
+                    className="lunac-mem-popover__btn lunac-mem-popover__btn--danger"
+                    onClick={() => forget(item.id)}
+                  >
+                    遗忘
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <span className="lunac-mem-wrap">

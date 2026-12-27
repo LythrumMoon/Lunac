@@ -501,6 +501,7 @@ export function SessionSidebar({
   /** Session waiting for the delete confirmation; `null` = no modal. */
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => readPinnedSessionIds());
   const togglePinSession = (id: string) => {
     setPinnedIds((prev) => {
@@ -538,6 +539,36 @@ export function SessionSidebar({
       >
       <header className="lunac-session-rail__header">
         <span className="lunac-session-rail__header-title">会话</span>
+        {sessions.length > 0 ? (
+          <button
+            type="button"
+            className="lunac-session-rail__header-button lunac-session-rail__search-toggle"
+            data-active={searchOpen ? "true" : "false"}
+            aria-pressed={searchOpen}
+            aria-label={searchOpen ? "收起会话搜索" : "搜索会话"}
+            title={searchOpen ? "收起会话搜索" : "搜索会话"}
+            onClick={() => {
+              setSearchOpen((prev) => {
+                if (prev) setSearchQuery("");
+                return !prev;
+              });
+            }}
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="M16.5 16.5L21 21" />
+            </svg>
+          </button>
+        ) : null}
         <span className="lunac-session-rail__spacer" />
         {onAddProject ? (
           <button
@@ -592,7 +623,7 @@ export function SessionSidebar({
 
       <div className="lunac-session-rail__divider" />
 
-      {sessions.length > 0 ? (
+      {sessions.length > 0 && searchOpen ? (
         <div className="lunac-session-rail__search">
           <svg
             className="lunac-session-rail__search-icon"
@@ -610,12 +641,19 @@ export function SessionSidebar({
           </svg>
           <input
             type="text"
+            autoFocus
             className="lunac-session-rail__search-input"
             aria-label="搜索历史会话"
             placeholder="搜索会话…"
             spellCheck={false}
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                setSearchQuery("");
+                setSearchOpen(false);
+              }
+            }}
           />
           {searchQuery ? (
             <button

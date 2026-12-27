@@ -11,6 +11,8 @@ import { useCallback, useRef, useState } from "react";
 export interface WalkieTalkieButtonProps {
   onTranscript: (text: string) => void;
   disabled?: boolean;
+  /** Compact linear-icon-only mode for the composer send row. */
+  iconOnly?: boolean;
 }
 
 interface SpeechRecognitionLike {
@@ -38,7 +40,11 @@ function createRecognition(): SpeechRecognitionLike | null {
   return rec;
 }
 
-export function WalkieTalkieButton({ onTranscript, disabled = false }: WalkieTalkieButtonProps) {
+export function WalkieTalkieButton({
+  onTranscript,
+  disabled = false,
+  iconOnly = false,
+}: WalkieTalkieButtonProps) {
   const [listening, setListening] = useState(false);
   const [hint, setHint] = useState("");
   const recRef = useRef<SpeechRecognitionLike | null>(null);
@@ -99,7 +105,11 @@ export function WalkieTalkieButton({ onTranscript, disabled = false }: WalkieTal
     <span className="lunac-walkie">
       <button
         type="button"
-        className="lunac-desktop-chips__btn lunac-walkie__btn"
+        className={
+          iconOnly
+            ? "lunac-input-card__icon-button lunac-walkie__btn"
+            : "lunac-desktop-chips__btn lunac-walkie__btn"
+        }
         data-listening={listening ? "true" : "false"}
         aria-pressed={listening}
         aria-label={listening ? "停止语音输入" : "语音对讲输入"}
@@ -108,8 +118,8 @@ export function WalkieTalkieButton({ onTranscript, disabled = false }: WalkieTal
         onClick={toggle}
       >
         <svg
-          width="12"
-          height="12"
+          width="14"
+          height="14"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -123,7 +133,7 @@ export function WalkieTalkieButton({ onTranscript, disabled = false }: WalkieTal
           <path d="M12 17v5" />
           <path d="M8 22h8" />
         </svg>
-        <span>{listening ? "聆听中…" : "语音"}</span>
+        {iconOnly ? null : <span>{listening ? "聆听中…" : "语音"}</span>}
       </button>
       {hint ? (
         <span className="lunac-desktop-chips__notice" role="status">
