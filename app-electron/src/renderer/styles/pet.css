@@ -1239,22 +1239,42 @@
 .lunac-pet-skin {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
+  gap: 14px;
+  align-items: stretch;
 }
 
 .lunac-pet-skin__col {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
+}
+
+.lunac-pet-skin .lunac-pet-card {
+  gap: 10px;
+  padding: 12px 14px 14px;
+}
+
+.lunac-pet-skin .lunac-pet-field {
+  gap: 8px;
+}
+
+.lunac-pet-skin .lunac-pet-field .lunac-pet-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-pet-skin .lunac-pet-toolbar {
+  gap: 8px;
 }
 
 .lunac-pet-skin__actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+  padding-top: 2px;
 }
 
 .lunac-pet-skin .lunac-pet-note[data-error="true"] {
@@ -1340,6 +1360,7 @@
 .lunac-pet-seg {
   display: inline-flex;
   align-items: center;
+  align-self: flex-start;
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--lunac-pet-border);
@@ -1349,13 +1370,13 @@
 
 .lunac-pet-seg__btn {
   appearance: none;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border: 0;
   border-radius: var(--lunac-pet-radius-sm);
   background: transparent;
   color: var(--lunac-pet-muted);
   cursor: pointer;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.4;
 }
 
@@ -1377,6 +1398,10 @@
 
 .lunac-pet-skin-crop__stage {
   position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 240px;
   overflow: hidden;
   border: 1px solid var(--lunac-pet-border);
   border-radius: var(--lunac-pet-radius-sm);
@@ -1401,10 +1426,17 @@
   background-size: 14px 14px;
 }
 
+.lunac-pet-skin-crop__frame {
+  position: relative;
+  flex: 0 0 auto;
+}
+
 .lunac-pet-skin-crop__image {
   display: block;
   width: 100%;
-  height: auto;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
   user-select: none;
 }
 
@@ -1495,6 +1527,13 @@
   gap: 6px;
 }
 
+.lunac-pet-touch__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .lunac-pet-touch__board {
   position: relative;
   height: 190px;
@@ -1505,8 +1544,20 @@
   touch-action: none;
 }
 
+.lunac-pet-touch__shot {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0.92;
+}
+
 .lunac-pet-touch__zone {
   position: absolute;
+  z-index: 1;
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;

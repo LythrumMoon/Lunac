@@ -1475,7 +1475,7 @@ async function drainPetProactiveEvents(): Promise<void> {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-lunac-token": handshake.token,
+        Authorization: `Bearer ${handshake.token}`,
       },
       body: JSON.stringify({}),
     });
@@ -2522,6 +2522,31 @@ async function bootstrap(): Promise<void> {
     updatePetWindow(patch),
   );
   ipcMain.handle("lunac:pet-get-live-state", (): PetLiveState => petLiveSnapshot());
+  ipcMain.handle("lunac:pet-capture-preview", async (): Promise<string | null> => {
+    const win = petRawWindow;
+    if (!petController?.isOpen || !win || win.isDestroyed()) {
+      return null;
+    }
+    try {
+      const image = await win.webContents.capturePage();
+      if (!image || image.isEmpty()) {
+        return null;
+      }
+      const { width, height } = image.getSize();
+      const targetWidth = 320;
+      const scaled =
+        width > targetWidth && height > 0
+          ? image.resize({
+              width: targetWidth,
+              height: Math.max(1, Math.round((height * targetWidth) / width)),
+              quality: "good",
+            })
+          : image;
+      return scaled.toDataURL();
+    } catch {
+      return null;
+    }
+  });
   ipcMain.handle("lunac:pet-incremental", (_event, message?: unknown): boolean => {
     if (!message || typeof message !== "object") {
       return false;

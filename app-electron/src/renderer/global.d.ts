@@ -323,6 +323,8 @@ declare global {
       dispatchPetMessage?(message: { type: string; id?: string; text?: string }): Promise<boolean>;
       /** B-PET-3: open / focus the in-pet chatbar. */
       openPetChat?(): Promise<boolean>;
+      /** Pet V5：截取桌宠显示窗当前画面，未开窗返回 null。 */
+      capturePetPreview?(): Promise<string | null>;
       /**
        * Phase 8: transparent collaboration overlay. The window is created
        * lazily on the first highlight and always hides itself again.

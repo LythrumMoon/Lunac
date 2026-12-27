@@ -115,6 +115,7 @@ interface UiSkinBridge {
     text?: string;
     skin?: unknown;
   }) => Promise<boolean>;
+  capturePetPreview?: () => Promise<string | null>;
 }
 
 function uiSkinBridge(): UiSkinBridge | undefined {
@@ -315,15 +316,15 @@ function TouchPick({
 }
 
 /**
- * 皮肤图的原图地址：`/api/pet/ui-skin/asset?path=...`。
+ * 解析皮肤图的原图地址与回环令牌：`/api/pet/ui-skin/asset?path=...`。
  *
- * 图片是 CSS `url(...)` / `<img src>` 取的，带不上 `Authorization` 头，所以按
- * daemon 支持的 `?token=` 方式带上回环令牌（与 `petChatUrl` 同口径）。
+ * 图片必须用 `fetch(..., { headers: { Authorization: "Bearer ..." } })` 拉成
+ * blob 再显示，直链裸取会吃 401 破图。
  */
-export async function petUiSkinAssetUrl(path: string): Promise<string> {
+async function resolvePetUiSkinAsset(path: string): Promise<{ url: string; token: string }> {
   const raw = path.trim();
   if (!raw) {
-    return "";
+    return { url: "", token: "" };
   }
   const query = `path=${encodeURIComponent(raw)}`;
   const getDaemon = uiSkinBridge()?.getDaemon;
@@ -335,17 +336,19 @@ export async function petUiSkinAssetUrl(path: string): Promise<string> {
           typeof handshake.url === "string" && handshake.url
             ? handshake.url.replace(/\/$/, "")
             : `http://127.0.0.1:${handshake.port}`;
-        const token =
-          typeof handshake.token === "string" && handshake.token
-            ? `&token=${encodeURIComponent(handshake.token)}`
-            : "";
-        return `${base}/api/pet/ui-skin/asset?${query}${token}`;
+        const token = typeof handshake.token === "string" ? handshake.token : "";
+        return { url: `${base}/api/pet/ui-skin/asset?${query}`, token };
       }
     } catch {
       // 退回相对地址：开发态浏览器标签没有 preload 桥。
     }
   }
-  return `/api/pet/ui-skin/asset?${query}`;
+  return { url: `/api/pet/ui-skin/asset?${query}`, token: "" };
+}
+
+export async function petUiSkinAssetUrl(path: string): Promise<string> {
+  const resolved = await resolvePetUiSkinAsset(path);
+  return resolved.url;
 }
 
 /**
@@ -503,21 +506,39 @@ function patchEdge(edge: GuideEdge, value: number): Partial<SliceBox> {
 interface SkinCropCanvasProps {
   /** 同源 blob: 地址：既能显示也能被 canvas 读像素。 */
   blobUrl: string;
-  /** 兜底显示地址（跨域直连时只能显示、不能读像素）。 */
-  displayUrl: string;
   skin: PetUiSkin;
   onPatch: (next: Partial<PetUiSkin>) => void;
 }
 
 /** 可视化九宫格裁剪画布：原图 + 4 条可拖拽虚线参考线 + 文本安全区高亮。 */
-function SkinCropCanvas({ blobUrl, displayUrl, skin, onPatch }: SkinCropCanvasProps) {
+function SkinCropCanvas({ blobUrl, skin, onPatch }: SkinCropCanvasProps) {
   const [size, setSize] = useState({ w: 0, h: 0 });
+  const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<GuideEdge | "">("");
 
-  const shown = displayUrl || blobUrl;
+  const shown = blobUrl;
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) {
+      return;
+    }
+    const update = () => {
+      setStageBox({ w: stage.clientWidth, h: stage.clientHeight });
+    };
+    update();
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(update);
+      observer.observe(stage);
+      return () => observer.disconnect();
+    }
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -544,13 +565,23 @@ function SkinCropCanvas({ blobUrl, displayUrl, skin, onPatch }: SkinCropCanvasPr
   }, [shown]);
 
   const ready = size.w > 0 && size.h > 0;
+  const fit =
+    ready && stageBox.w > 0 && stageBox.h > 0
+      ? (() => {
+          const scale = Math.min(stageBox.w / size.w, stageBox.h / size.h);
+          return {
+            w: Math.max(1, Math.round(size.w * scale)),
+            h: Math.max(1, Math.round(size.h * scale)),
+          };
+        })()
+      : null;
 
   const applyEdge = (edge: GuideEdge, clientX: number, clientY: number) => {
-    const stage = stageRef.current;
-    if (!stage || !ready) {
+    const frame = frameRef.current;
+    if (!frame || !ready) {
       return;
     }
-    const box = stage.getBoundingClientRect();
+    const box = frame.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) {
       return;
     }
@@ -640,51 +671,62 @@ function SkinCropCanvas({ blobUrl, displayUrl, skin, onPatch }: SkinCropCanvasPr
   return (
     <div className="lunac-pet-skin-crop">
       <div className="lunac-pet-skin-crop__stage" ref={stageRef}>
-        {shown ? (
-          <img className="lunac-pet-skin-crop__image" src={shown} alt="皮肤框图原图" draggable={false} />
-        ) : null}
-        {ready ? (
-          <span
-            className="lunac-pet-skin-crop__safe"
-            aria-hidden="true"
-            style={{
-              top: pct(skin.sliceTop, size.h),
-              bottom: pct(skin.sliceBottom, size.h),
-              left: pct(skin.sliceLeft, size.w),
-              right: pct(skin.sliceRight, size.w),
-            }}
-          />
-        ) : null}
-        {ready
-          ? guides.map((guide) => (
-              <div
-                key={guide.edge}
-                className={`lunac-pet-skin-crop__guide lunac-pet-skin-crop__guide--${guide.className}`}
-                style={guide.style}
-                role="slider"
-                aria-label={`${guide.edge} 切片参考线`}
-                aria-valuenow={skin[edgeSliceKey(guide.edge)]}
-                aria-valuemin={0}
-                aria-valuemax={SLICE_MAX}
-                tabIndex={0}
-                onPointerDown={startDrag(guide.edge)}
-                onPointerMove={onMove}
-                onPointerUp={endDrag}
-                onPointerCancel={endDrag}
-                onKeyDown={(event) => {
-                  const key = edgeSliceKey(guide.edge);
-                  const step = event.shiftKey ? 1 : 4;
-                  if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-                    event.preventDefault();
-                    onPatch(patchEdge(guide.edge, skin[key] - step));
-                  } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-                    event.preventDefault();
-                    onPatch(patchEdge(guide.edge, skin[key] + step));
-                  }
+        {shown && fit ? (
+          <div
+            className="lunac-pet-skin-crop__frame"
+            ref={frameRef}
+            style={{ width: `${fit.w}px`, height: `${fit.h}px` }}
+          >
+            <img
+              className="lunac-pet-skin-crop__image"
+              src={shown}
+              alt="皮肤框图原图"
+              draggable={false}
+            />
+            {ready ? (
+              <span
+                className="lunac-pet-skin-crop__safe"
+                aria-hidden="true"
+                style={{
+                  top: pct(skin.sliceTop, size.h),
+                  bottom: pct(skin.sliceBottom, size.h),
+                  left: pct(skin.sliceLeft, size.w),
+                  right: pct(skin.sliceRight, size.w),
                 }}
               />
-            ))
-          : null}
+            ) : null}
+            {ready
+              ? guides.map((guide) => (
+                  <div
+                    key={guide.edge}
+                    className={`lunac-pet-skin-crop__guide lunac-pet-skin-crop__guide--${guide.className}`}
+                    style={guide.style}
+                    role="slider"
+                    aria-label={`${guide.edge} 切片参考线`}
+                    aria-valuenow={skin[edgeSliceKey(guide.edge)]}
+                    aria-valuemin={0}
+                    aria-valuemax={SLICE_MAX}
+                    tabIndex={0}
+                    onPointerDown={startDrag(guide.edge)}
+                    onPointerMove={onMove}
+                    onPointerUp={endDrag}
+                    onPointerCancel={endDrag}
+                    onKeyDown={(event) => {
+                      const key = edgeSliceKey(guide.edge);
+                      const step = event.shiftKey ? 1 : 4;
+                      if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+                        event.preventDefault();
+                        onPatch(patchEdge(guide.edge, skin[key] - step));
+                      } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+                        event.preventDefault();
+                        onPatch(patchEdge(guide.edge, skin[key] + step));
+                      }
+                    }}
+                  />
+                ))
+              : null}
+          </div>
+        ) : null}
       </div>
       <div className="lunac-pet-skin-crop__bar">
         <button type="button" className="lunac-pet-btn" disabled={busy} onClick={() => void detect()}>
@@ -790,10 +832,12 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [assetUrl, setAssetUrl] = useState("");
   const [blobUrl, setBlobUrl] = useState("");
+  const [assetError, setAssetError] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [touchOpen, setTouchOpen] = useState(false);
+  const [petPreview, setPetPreview] = useState("");
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [profile, setProfile] = useState<PetTouchProfile>({ version: 1, zones: [] });
   const [zoneId, setZoneId] = useState("");
   const [motionNames, setMotionNames] = useState<string[]>([]);
@@ -896,32 +940,33 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
     };
   }, []);
 
-  // 框图路径一变就重新解析一次预览地址（实时预览，不必等保存）；
-  // 顺手把图取成 blob: —— 同源地址 canvas 才读得到像素（自动识别安全区要用）。
+  // 框图路径一变就把图用 Authorization 头拉成 blob: —— 既不会 401 破图，也能让
+  // 裁剪画布 / 自动识别安全区 / 实时预览共用同一份同源地址读像素。
   const framePath = skin.frameImage;
   useEffect(() => {
     let cancelled = false;
     let ownUrl = "";
-    setAssetUrl("");
     setBlobUrl("");
+    setAssetError("");
     const raw = framePath.trim();
     if (!raw) {
       return;
     }
     void (async () => {
-      let resolved = "";
-      try {
-        resolved = await petUiSkinAssetUrl(raw);
-      } catch {
-        resolved = "";
-      }
-      if (cancelled || !resolved) {
+      const resolved = await resolvePetUiSkinAsset(raw);
+      if (cancelled || !resolved.url) {
         return;
       }
-      setAssetUrl(resolved);
       try {
-        const res = await fetch(resolved, { cache: "no-store" });
+        const headers: Record<string, string> = {};
+        if (resolved.token) {
+          headers.Authorization = `Bearer ${resolved.token}`;
+        }
+        const res = await fetch(resolved.url, { headers, cache: "no-store" });
         if (!res.ok) {
+          if (!cancelled) {
+            setAssetError("图片读取失败");
+          }
           return;
         }
         const blob = await res.blob();
@@ -931,7 +976,9 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
         ownUrl = URL.createObjectURL(blob);
         setBlobUrl(ownUrl);
       } catch {
-        // 直连地址取不到 blob 时仍能显示，只是不能读像素。
+        if (!cancelled) {
+          setAssetError("图片读取失败");
+        }
       }
     })();
     return () => {
@@ -967,6 +1014,31 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
 
   const activeZone = profile.zones.find((zone) => zone.id === zoneId) ?? null;
   const motionOptions = useMemo(() => ["", ...motionNames], [motionNames]);
+
+  /** 抓一张桌宠显示窗当前画面，作为热区画布的底图。 */
+  const refreshPetPreview = async () => {
+    const capture = uiSkinBridge()?.capturePetPreview;
+    if (typeof capture !== "function") {
+      setPetPreview("");
+      return;
+    }
+    setPreviewBusy(true);
+    try {
+      const shot = await capture();
+      setPetPreview(typeof shot === "string" ? shot : "");
+    } catch {
+      setPetPreview("");
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!touchOpen) {
+      return;
+    }
+    void refreshPetPreview();
+  }, [touchOpen]);
 
   const addZone = (preset: { id: string; label: string; rect: [number, number, number, number] }) => {
     const used = new Set(profile.zones.map((zone) => zone.id));
@@ -1089,7 +1161,7 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
     }
   };
 
-  const displayUrl = blobUrl || assetUrl;
+  const displayUrl = blobUrl;
 
   const frameStyle = useMemo(
     () => (skin.enabled && displayUrl ? petUiSkinFrameStyle(skin, displayUrl) : {}),
@@ -1187,13 +1259,17 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
           {skin.frameImage.trim() ? (
             <SkinCropCanvas
               blobUrl={blobUrl}
-              displayUrl={displayUrl}
               skin={skin}
               onPatch={patch}
             />
           ) : (
             <p className="lunac-pet-note">先选一张框图，再拖参考线裁剪。</p>
           )}
+          {assetError ? (
+            <p className="lunac-pet-note" data-error="true">
+              {assetError}
+            </p>
+          ) : null}
           <SkinSlider
             label="不透明度"
             value={skin.opacity}
@@ -1248,7 +1324,28 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
                   </button>
                 ))}
               </div>
+              <div className="lunac-pet-touch__bar">
+                <span className="lunac-pet-note lunac-pet-note--inline">
+                  {petPreview ? "对着模型画面拖拽热区方框" : "打开桌宠显示窗后可截取实时画面"}
+                </span>
+                <button
+                  type="button"
+                  className="lunac-pet-btn lunac-pet-btn--mini"
+                  disabled={previewBusy}
+                  onClick={() => void refreshPetPreview()}
+                >
+                  {previewBusy ? "截取中…" : "刷新画面"}
+                </button>
+              </div>
               <div className="lunac-pet-touch__board" ref={boardRef} aria-label="热区预览">
+                {petPreview ? (
+                  <img
+                    className="lunac-pet-touch__shot"
+                    src={petPreview}
+                    alt="模型实时画面"
+                    draggable={false}
+                  />
+                ) : null}
                 {profile.zones.map((zone) => (
                   <button
                     key={zone.id}

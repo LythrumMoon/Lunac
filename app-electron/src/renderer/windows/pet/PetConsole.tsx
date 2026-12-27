@@ -999,9 +999,8 @@ export function PetConsole({
   // 用户自己点了取消：收尾时不能再把「仍然没就绪」当成失败摆在脸上。
   const voiceCancelledByUser = useRef(false);
   const live = useMarketInstallProgress(daemon && windowActive);
-  const [params, setParams] = useState<ParamRow[]>(() =>
-    FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })),
-  );
+  const [params, setParams] = useState<ParamRow[]>([]);
+  const [modelScanTick, setModelScanTick] = useState(0);
   const [aliases, setAliases] = useState<Record<string, ParamAlias>>({});
   const [aliasEditing, setAliasEditing] = useState<string | null>(null);
   const [paramQuery, setParamQuery] = useState("");
@@ -1023,6 +1022,8 @@ export function PetConsole({
   const [voiceDeviceOpen, setVoiceDeviceOpen] = useState(false);
   const [voiceMirror, setVoiceMirror] = useState<"hf" | "hf-mirror">("hf");
   const [voiceImporting, setVoiceImporting] = useState(false);
+  const modelPath = (localConfig.model ?? "").trim();
+  const hasModel = modelPath.length > 0;
   const [proactiveDnd, setProactiveDnd] = useState(true);
   const [proactiveScenes, setProactiveScenes] = useState<Record<string, boolean>>({
     buildDone: true,
@@ -1314,6 +1315,9 @@ export function PetConsole({
           ...(resolved && !payload?.config?.model ? { model: resolved } : {}),
         };
         setLocalConfig((current) => ({ ...current, ...nextConfig }));
+        if (hasOwn(patch, "model")) {
+          setModelScanTick((tick) => tick + 1);
+        }
         if (payload?.valid !== false) {
           syncPetWindow(nextConfig);
         }
@@ -1804,8 +1808,7 @@ export function PetConsole({
       .catch(() => undefined);
   };
 
-  // Params/aliases/hotkeys/motions/chains: one best-effort read per route. A
-  // daemon without a model answers empty, so the fallback stays on screen.
+  // Personas / param aliases: one best-effort read per route.
   useEffect(() => {
     if (!daemon) {
       return;
@@ -1835,28 +1838,11 @@ export function PetConsole({
           setDaemonPersonas(list);
         }
       }
-      const [paramPayload, aliasPayload] = await Promise.all([
-        read<{ params?: Array<{ id?: string; name?: string; value?: number; def?: number }> }>(
-          "/api/pet/params",
-        ),
-        read<{ aliases?: Record<string, ParamAlias> }>("/api/pet/param-aliases"),
-      ]);
+      const aliasPayload = await read<{ aliases?: Record<string, ParamAlias> }>(
+        "/api/pet/param-aliases",
+      );
       if (cancelled || !mounted.current) {
         return;
-      }
-      if (Array.isArray(paramPayload?.params) && paramPayload.params.length > 0) {
-        setParams(
-          paramPayload.params.map((param, index) => {
-            const id = param.id ?? param.name ?? `param-${index}`;
-            const value = Number(param.value ?? 0);
-            return {
-              id,
-              name: param.name ?? id,
-              value,
-              def: Number(param.def ?? value),
-            };
-          }),
-        );
       }
       if (aliasPayload?.aliases && typeof aliasPayload.aliases === "object") {
         setAliases(aliasPayload.aliases);
@@ -1867,54 +1853,128 @@ export function PetConsole({
     };
   }, [daemon]);
 
+  // Debug params follow the selected model: no model → empty list, never stale
+  // default sliders; a fresh import (path or scan tick) re-reads the params.
+  useEffect(() => {
+    if (!modelPath) {
+      setParams([]);
+      return;
+    }
+    if (!daemon) {
+      setParams(FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })));
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      petGet<{ params?: Array<{ id?: string; name?: string; value?: number; def?: number }> }>(
+        "/api/pet/params",
+      )
+        .then((paramPayload) => {
+          if (cancelled || !mounted.current) {
+            return;
+          }
+          if (Array.isArray(paramPayload?.params) && paramPayload.params.length > 0) {
+            setParams(
+              paramPayload.params.map((param, index) => {
+                const id = param.id ?? param.name ?? `param-${index}`;
+                const value = Number(param.value ?? 0);
+                return {
+                  id,
+                  name: param.name ?? id,
+                  value,
+                  def: Number(param.def ?? value),
+                };
+              }),
+            );
+          } else {
+            setParams([]);
+          }
+        })
+        .catch(() => {
+          if (!cancelled && mounted.current) {
+            setParams(FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })));
+          }
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [daemon, modelPath, modelScanTick]);
+
+  // Hotkeys / motions rescanned whenever the model path or import tick changes.
   useEffect(() => {
     if (!daemon) {
       return;
     }
+    if (!modelPath) {
+      setHotkeyRows([]);
+      return;
+    }
     let cancelled = false;
-    petGet<{ hotkeys?: PetHotkeyEntry[] }>("/api/pet/hotkeys")
-      .then((payload) => {
-        if (!cancelled && mounted.current && Array.isArray(payload?.hotkeys)) {
-          setHotkeyRows(payload.hotkeys);
-        }
-      })
-      .catch(() => undefined);
+    const timer = window.setTimeout(() => {
+      petGet<{ hotkeys?: PetHotkeyEntry[] }>("/api/pet/hotkeys")
+        .then((payload) => {
+          if (!cancelled && mounted.current) {
+            setHotkeyRows(Array.isArray(payload?.hotkeys) ? payload.hotkeys : []);
+          }
+        })
+        .catch(() => undefined);
+    }, 200);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [daemon]);
+  }, [daemon, modelPath, modelScanTick]);
+
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    if (!modelPath) {
+      setDaemonMotions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      // Batch 27：`/api/pet/motions` 回的是 `{ ok, files: [{ path, name }] }`
+      // （`pet::motion_files_json`），不是 `{ motions: [...] }`。以前只读 `motions`
+      // 字段，`Array.isArray(undefined)` 恒假，动作页永远停在「还没有动作」。
+      petGet<{ motions?: PetMotionEntry[]; files?: Array<{ path?: string; name?: string }> }>(
+        "/api/pet/motions",
+      )
+        .then((payload) => {
+          if (cancelled || !mounted.current) {
+            return;
+          }
+          if (Array.isArray(payload?.motions)) {
+            setDaemonMotions(payload.motions);
+            return;
+          }
+          if (Array.isArray(payload?.files)) {
+            setDaemonMotions(
+              payload.files
+                .map((file) => ({
+                  id: file.path ?? file.name ?? "",
+                  name: file.name ?? file.path ?? "",
+                }))
+                .filter((entry) => entry.id.length > 0),
+            );
+          }
+        })
+        .catch(() => undefined);
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [daemon, modelPath, modelScanTick]);
 
   useEffect(() => {
     if (!daemon) {
       return;
     }
     let cancelled = false;
-    // Batch 27：`/api/pet/motions` 回的是 `{ ok, files: [{ path, name }] }`
-    // （`pet::motion_files_json`），不是 `{ motions: [...] }`。以前只读 `motions`
-    // 字段，`Array.isArray(undefined)` 恒假，动作页永远停在「还没有动作」。
-    petGet<{ motions?: PetMotionEntry[]; files?: Array<{ path?: string; name?: string }> }>(
-      "/api/pet/motions",
-    )
-      .then((payload) => {
-        if (cancelled || !mounted.current) {
-          return;
-        }
-        if (Array.isArray(payload?.motions)) {
-          setDaemonMotions(payload.motions);
-          return;
-        }
-        if (Array.isArray(payload?.files)) {
-          setDaemonMotions(
-            payload.files
-              .map((file) => ({
-                id: file.path ?? file.name ?? "",
-                name: file.name ?? file.path ?? "",
-              }))
-              .filter((entry) => entry.id.length > 0),
-          );
-        }
-      })
-      .catch(() => undefined);
     petGet<{ chains?: PetChainEntry[] }>("/api/pet/chains")
       .then((payload) => {
         if (!cancelled && mounted.current && Array.isArray(payload?.chains)) {
@@ -2287,6 +2347,8 @@ export function PetConsole({
                 参数（双击参数名恢复默认；点铅笔写别名 / 说明）
               </h3>
             </div>
+            {hasModel ? (
+              <>
             <div className="lunac-pet-toolbar">
               <input
                 className="lunac-pet-input lunac-pet-input--search"
@@ -2405,6 +2467,10 @@ export function PetConsole({
                 })
               )}
             </div>
+              </>
+            ) : (
+              <div className="lunac-pet-empty">未选择模型</div>
+            )}
           </div>
         ) : null}
         {tab === "hotkey" ? (

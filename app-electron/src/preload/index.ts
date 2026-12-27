@@ -457,6 +457,9 @@ contextBridge.exposeInMainWorld("lunac", {
   /** Pet V5：主动查询实时状态（控制台挂载 / 获焦时校准自身显示）。 */
   getPetLiveState: (): Promise<PetLiveState | null> =>
     ipcRenderer.invoke("lunac:pet-get-live-state"),
+  /** Pet V5：截取桌宠显示窗当前画面（「配置模型专属触碰」底图）。 */
+  capturePetPreview: (): Promise<string | null> =>
+    ipcRenderer.invoke("lunac:pet-capture-preview"),
   openWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "open", kind),
   closeWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "close", kind),
   // Item 3: launcher auto-hide into the tray after a plugin / app / file launch.
