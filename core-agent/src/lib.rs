@@ -2783,6 +2783,18 @@ pub(crate) fn thinking_replay_related_error(detail: &str) -> bool {
                 || d.contains("tool")))
 }
 
+// ── 只读漂移阶梯提醒（V2）──────────────────────────────────────────────
+// 第 10 轮轻提醒（stage 0→1）：把剩余查询合并成单轮并行只读调用，已定位就落盘；
+// 第 16 轮强提醒（stage 1→2）：逼近第 20 轮软天花板，下一轮必须动手改或回报阻塞。
+// 任一写类工具成功（`round_wrote`）⇒ 阶段复位为 0。
+const READ_ONLY_NUDGE_LIGHT_ROUNDS: usize = 10;
+/// 强提醒阈值：落在旧「第 15 轮收敛提醒」之后一轮（`READ_ONLY_NUDGE_ROUNDS + 1` = 第 16 轮）。
+const READ_ONLY_NUDGE_STRONG_ROUNDS: usize = READ_ONLY_NUDGE_ROUNDS + 1;
+/// 第 10 轮轻提醒文案（`{rounds}` 换成真实轮数）。
+const READ_ONLY_NUDGE_LIGHT_HINT: &str = "[收敛提醒] 已连续 {rounds} 轮只读探索且尚未修改\
+任何文件。请把剩余查询合并成单轮并行 Read/Grep（单次读 400-800 行），已定位就立刻开始 \
+Edit / ApplyPatch 落盘第一处改动。";
+
 fn run_query(
     cfg: &Cfg,
     history: &mut Vec<Value>,
@@ -3022,8 +3034,9 @@ fn run_query(
     // U1-A：连续「没有成功写文件」的轮数（硬闸依据）。新用户回合从 0 起算；
     // 任何写类工具成功 ⇒ 立即清零（见 `read_only_rounds_progress`）。
     let mut read_only_rounds: usize = 0;
-    // 第 15 轮那一次收敛提醒是否已经发过（整回合硬幂等 —— 只提一次）
-    let mut read_only_nudge_sent = false;
+    // V2：只读漂移阶梯提醒阶段（0 = 未提醒 / 1 = 第 10 轮轻提醒已发 / 2 = 第 16 轮强提醒已发）。
+    // 写类工具成功 ⇒ 复位为 0（见下方 `round_wrote` 分支）。
+    let mut read_only_nudge_stage: u8 = 0;
     // Batch V4-1：信息增益护栏 + 意图自动豁免（只读 Q&A / 审查 / 解释 / 日志诊断）。
     let read_only_intent = is_read_only_user_intent(prompt);
     let mut info_gain = InfoGainGuard::new();
@@ -6044,7 +6057,7 @@ fn run_query(
         };
         no_edit_streak = next_streak;
         no_edit_hint_sent = next_hint;
-        // ── 只读漂移计数与第 15 轮收敛提醒（硬闸已由 info_gain_guard 取代）─────
+        // ── 只读漂移计数与阶梯收敛提醒（硬闸已由 info_gain_guard 取代）─────────
         // 只看「本轮有没有**成功**写类工具」：写成功 ⇒ 清零；否则 +1。拦截在执行工具
         // 之前（见 `info_gain.decide_round`），这里负责记账与软提醒。
         let round_wrote = calls.len() == results.len()
@@ -6061,10 +6074,18 @@ fn run_query(
         if info_gain_exempt {
             info_gain.reset();
         } else {
+            // V2：只读探查工具 **或** 只读 `PowerShell`（`bash_safety` 可证只读）都算只读轮；
+            // 执行 / 构建类 `PowerShell`（`cargo test` / `npm run build`）不算 ⇒ 那一轮只暂停计数。
             let read_only_round = !calls.is_empty()
-                && calls
-                    .iter()
-                    .all(|(_, name, _)| is_read_only_tool(name.as_str()));
+                && calls.iter().all(|(_, name, input)| {
+                    is_read_only_tool(name.as_str())
+                        || (matches!(name.as_str(), "PowerShell" | "Bash" | "Shell" | "Cmd")
+                            && input
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .map(|cmd| bash_safety::analyze(cmd).readonly)
+                                .unwrap_or(false))
+                });
             let _novelty =
                 info_gain.observe_round(&calls, &slots_failed, read_only_round, round_wrote);
             if info_gain.zero_novelty_streak() >= ZERO_NOVELTY_HARD_GATE_ROUNDS {
@@ -6076,25 +6097,53 @@ fn run_query(
             }
         }
         read_only_rounds = read_only_rounds_progress(read_only_rounds, round_wrote);
-        if read_only_nudge_due(read_only_rounds, read_only_nudge_sent)
-            && !info_gain_exempt
-            && !stuck_now
-            && !interrupted
-            && append_hint_to_last_tool_result(
-                history,
-                &READ_ONLY_NUDGE_HINT.replace("{rounds}", &read_only_rounds.to_string()),
-            )
+        // V2：写文件成功 ⇒ 阶梯阶段同步复位（原先的布尔只发一次，写完也不复位）。
+        if round_wrote {
+            read_only_nudge_stage = 0;
+        }
+        // 该发哪一级：1 = 第 10 轮轻提醒；2 = 第 16 轮强提醒。`read_only_nudge_due`
+        // （>= 15 轮且尚未送达）作为兜底：轻提醒被 stuck / interrupted 压掉时，第 15 轮起
+        // 直接发强提醒。
+        let nudge_stage_due: u8 = if read_only_nudge_stage >= 2 {
+            0
+        } else if read_only_rounds >= READ_ONLY_NUDGE_STRONG_ROUNDS
+            || read_only_nudge_due(read_only_rounds, read_only_nudge_stage >= 1)
         {
-            read_only_nudge_sent = true;
-            emit(json!({
-                "type": "system",
-                "subtype": "read_only_convergence_nudge",
-                "rounds": read_only_rounds,
-            }));
-            log::warn(format!(
-                "只读漂移：连续 {} 轮没有写文件，已发收敛提醒（15 轮）",
-                read_only_rounds
-            ));
+            2
+        } else if read_only_nudge_stage == 0 && read_only_rounds >= READ_ONLY_NUDGE_LIGHT_ROUNDS {
+            1
+        } else {
+            0
+        };
+        if nudge_stage_due > 0 && !info_gain_exempt && !stuck_now && !interrupted {
+            let hint = if nudge_stage_due == 1 {
+                READ_ONLY_NUDGE_LIGHT_HINT.replace("{rounds}", &read_only_rounds.to_string())
+            } else {
+                format!(
+                    "{} （强提醒：已连续 {} 轮未写文件，逼近第 {} 轮只读软上限。下一轮必须执行 \
+                     Edit / ApplyPatch / Write，或明确回报阻塞原因。）",
+                    READ_ONLY_NUDGE_HINT.replace("{rounds}", &read_only_rounds.to_string()),
+                    read_only_rounds,
+                    SOFT_CONSECUTIVE_READ_ROUNDS
+                )
+            };
+            if append_hint_to_last_tool_result(history, &hint) {
+                read_only_nudge_stage = nudge_stage_due;
+                emit(json!({
+                    "type": "system",
+                    "subtype": "read_only_convergence_nudge",
+                    "rounds": read_only_rounds,
+                    "stage": read_only_nudge_stage,
+                }));
+                log::warn(format!(
+                    "只读漂移：连续 {} 轮没有写文件，已发第 {} 级收敛提醒（轻 {} 轮 / 强 {} 轮 / 软天花板 {} 轮）",
+                    read_only_rounds,
+                    read_only_nudge_stage,
+                    READ_ONLY_NUDGE_LIGHT_ROUNDS,
+                    READ_ONLY_NUDGE_STRONG_ROUNDS,
+                    SOFT_CONSECUTIVE_READ_ROUNDS
+                ));
+            }
         }
         // ── Batch 5：模糊需求先收敛（比 `no_edit_drift` 第 6 轮更早一次）──────
         // 只在用户提示本身没有落点时启用，整回合**最多 1 次**；`no_edit_streak`

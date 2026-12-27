@@ -16,7 +16,9 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
                 function/struct/class/interface/impl/const by exact name (with surrounding \
                 context). Optional `targets` reads up to 6 files/slices concurrently in one \
                 call. Large code files (> 500 lines) read without offset/limit/symbol return a \
-                compact top-level skeleton first.",
+                compact top-level skeleton first. Prefer one 400-800 line read per target file \
+                over repeated 50-100 line micro-window stepping; up to 6 read-only tools can run \
+                in parallel in one round.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -170,7 +172,9 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
             "description": "Search file contents with a Rust regular expression. Returns \
                 path:line:content for every match. Use compact=true (or max_per_file) to \
                 cap per-file hits and group them by file without spilling 30KB logs; use \
-                files_only=true to list only matching file paths.",
+                files_only=true to list only matching file paths. When you need the surrounding \
+                lines of a hit, read that narrow line range directly instead of re-reading the \
+                whole file; issue independent searches in parallel in the same round.",
             "input_schema": {
                 "type": "object",
                 "properties": {
