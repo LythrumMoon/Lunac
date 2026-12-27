@@ -1601,12 +1601,13 @@ export function FilePickerModal({
 
   const confirmMkdir = useCallback(async () => {
     const trimmed = mkdirName.trim();
-    if (!trimmed || !displayPath) {
+    const targetDir = normalizeDisplayPath(path);
+    if (!trimmed || !targetDir) {
       setMkdirOpen(false);
       return;
     }
     try {
-      await postDaemon("/api/core/fs/mkdir", { parentDir: displayPath, name: trimmed });
+      await postDaemon("/api/core/fs/mkdir", { parentDir: targetDir, name: trimmed });
       setMkdirOpen(false);
       setMkdirName("新建文件夹");
       setNotice(`已创建文件夹「${trimmed}」`);
@@ -1615,7 +1616,7 @@ export function FilePickerModal({
       console.error("[file-picker] mkdir failed", err);
       setNotice("新建文件夹失败");
     }
-  }, [displayPath, mkdirName]);
+  }, [path, mkdirName]);
 
   /** Clicking the active field flips the direction; a new field starts ascending. */
   const applySort = useCallback((field: FilePickerSortField) => {
