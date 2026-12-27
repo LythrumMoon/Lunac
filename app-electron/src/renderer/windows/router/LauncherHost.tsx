@@ -465,20 +465,16 @@ export function LauncherHost() {
         return;
       }
       if (item.path && client) {
+        // 乐观秒收主搜索窗 + 清空搜索词，后台异步拉起目标应用（0ms 体感卡顿）。
+        clearLauncherQuery();
+        hideLauncherWindow();
         client
           .coreLaunch(item.path, recencyId)
           .then(() => {
             loadRecency();
-            // 打开应用后清空搜索词（与打开内置插件一致）：否则下次 Alt+Space
-            // 唤出仍卡在旧词 / 旧空结果上。
-            clearLauncherQuery();
           })
           .catch((error: unknown) => {
             console.error("[launcher] 启动失败", item.path, error);
-          })
-          // Item 3: launching an app or opening a file dismisses the launcher.
-          .finally(() => {
-            hideLauncherWindow();
           });
       }
     },
@@ -515,18 +511,15 @@ export function LauncherHost() {
       if (!client || !command.trim()) {
         return;
       }
+      clearLauncherQuery();
+      hideLauncherWindow();
       client
         .coreLaunch(command, entry.id)
         .then(() => {
           loadRecency();
-          // 与普通应用启动保持一致：成功启动后清空搜索词。
-          clearLauncherQuery();
         })
         .catch((error: unknown) => {
           console.error("[launcher] 启动失败", command, error);
-        })
-        .finally(() => {
-          hideLauncherWindow();
         });
     },
     [client, loadRecency, clearLauncherQuery],

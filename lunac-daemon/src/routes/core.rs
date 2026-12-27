@@ -250,16 +250,16 @@ pub fn launch(body: &[u8]) -> Response {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    match app_indexer::launch_app(path) {
-        Ok(()) => {
-            // Keep the launcher's recency table in sync with what the user
-            // actually opened (the Flutter path used to own this via FFI).
-            let key = recent_id.unwrap_or_else(|| format!("app:{path}"));
-            recency::record(&key);
-            Response::ok(json!({ "ok": true, "path": path, "id": key }))
+    let key = recent_id.unwrap_or_else(|| format!("app:{path}"));
+    recency::record(&key);
+    let path_owned = path.to_string();
+    // 非阻塞后台派发启动，避免 Windows ShellExecuteW 卡住 HTTP 返回导致前端收窗卡顿。
+    std::thread::spawn(move || {
+        if let Err(error) = app_indexer::launch_app(&path_owned) {
+            lunac_core::log::warn(format!("[core/launch] 启动失败 {path_owned}: {error}"));
         }
-        Err(error) => Response::error("500 Internal Server Error", error),
-    }
+    });
+    Response::ok(json!({ "ok": true, "path": path, "id": key }))
 }
 
 /// Home directory without pulling in a platform crate.

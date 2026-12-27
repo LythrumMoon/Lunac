@@ -1440,8 +1440,10 @@ export interface AttachmentStackProps {
 }
 
 /**
- * Batch 5：同类型多附件 → 微错位叠卡 + 右下角 `×N` 角标。
- * 鼠标悬浮（或键盘聚焦）时在正上方弹出同款卡片展开窗，逐项可移除 / 定位。
+ * Batch 5 + Matrix Overhaul：同类型多附件 → 微错位叠卡 + 右下角 `×N` 角标。
+ * - 悬浮预览带 160ms 防抖关闭 + 底部透明桥接区，鼠标上移进浮窗绝不闪消；
+ * - 点击触发器切换「固定展开态（pinned）」，与悬浮彻底解耦，点外部或 Esc 收起；
+ * - 多图采用 1×2 / 2×2 / 3×2 / 3×3 自适应矩阵网格，不再竖向死堆。
  */
 export function AttachmentStack({
   items,
@@ -1450,23 +1452,68 @@ export function AttachmentStack({
   onReveal,
   variant = "composer",
 }: AttachmentStackProps) {
-  const [open, setOpen] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const rootRef = useRef<HTMLSpanElement | null>(null);
+  const open = pinnedOpen || hoverOpen;
   const count = items.length;
   const preview = items.slice(0, 3);
+  const matrixCols = count <= 1 ? 1 : count <= 4 ? 2 : 3;
+
+  const cancelClose = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const scheduleHoverClose = () => {
+    cancelClose();
+    if (pinnedOpen) return;
+    closeTimerRef.current = window.setTimeout(() => {
+      setHoverOpen(false);
+      closeTimerRef.current = null;
+    }, 180);
+  };
+
+  useEffect(() => {
+    if (!pinnedOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(ev.target as Node | null)) {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [pinnedOpen]);
+
+  useEffect(() => () => cancelClose(), []);
+
   return (
     <span
+      ref={rootRef}
       className="lunac-attachment-stack"
       data-testid="attachment-stack"
       data-count={count}
       data-variant={variant}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          setOpen(false);
-        }
+      data-pinned={pinnedOpen ? "true" : "false"}
+      onMouseEnter={() => {
+        cancelClose();
+        setHoverOpen(true);
       }}
+      onMouseLeave={scheduleHoverClose}
     >
       <button
         type="button"
@@ -1474,7 +1521,15 @@ export function AttachmentStack({
         data-testid="attachment-stack-trigger"
         aria-label={`展开 ${count} 个同类附件`}
         aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          cancelClose();
+          setPinnedOpen((prev) => {
+            const next = !prev;
+            if (!next) setHoverOpen(false);
+            return next;
+          });
+        }}
       >
         {preview.map((attachment, index) => (
           <span
@@ -1495,7 +1550,16 @@ export function AttachmentStack({
         </span>
       </button>
       {open ? (
-        <span className="lunac-attachment-stack__popover" data-testid="attachment-stack-popover">
+        <span
+          className="lunac-attachment-stack__popover lunac-attachment-stack__popover--matrix"
+          data-testid="attachment-stack-popover"
+          data-cols={matrixCols}
+          onMouseEnter={() => {
+            cancelClose();
+            setHoverOpen(true);
+          }}
+          onMouseLeave={scheduleHoverClose}
+        >
           {items.map((attachment, index) => (
             <ComposerAttachmentCard
               key={attachment.id ?? `${attachment.path}:${index}`}

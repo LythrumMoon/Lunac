@@ -299,22 +299,13 @@ export function SettingsHost({ onClose }: { onClose?: () => void }) {
         <div className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">
             开机自启
-            {autoStart && autoStartMechanism === "run" ? (
-              <span className="lunac-settings-row__hint">Run 兜底</span>
-            ) : autoStart && (autoStartMechanism === "task" || autoStartMechanism === "both") ? (
-              <span className="lunac-settings-row__hint">计划任务</span>
+            {autoStart && (autoStartMechanism === "task" || autoStartMechanism === "both") ? (
+              <span className="lunac-settings-row__hint">无提权计划任务</span>
+            ) : autoStart && autoStartMechanism === "run" ? (
+              <span className="lunac-settings-row__hint">用户级 Run</span>
             ) : null}
           </span>
           <span className="lunac-settings-row__actions">
-            {autoStart && autoStartMechanism === "run" ? (
-              <button
-                type="button"
-                className="lunac-settings-pill-btn"
-                onClick={upgradeAutoStartTask}
-              >
-                升级提速
-              </button>
-            ) : null}
             <label className="lunac-switch" data-checked={autoStart ? "true" : "false"}>
               <input type="checkbox" checked={autoStart} onChange={toggleAutoStart} />
               <span className="lunac-switch__thumb" />

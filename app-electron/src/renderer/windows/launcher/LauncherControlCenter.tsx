@@ -360,9 +360,23 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
     await controlCenterRequest("/api/music/play", "POST", { path: tracks[(index + 1 + tracks.length) % tracks.length] ?? tracks[0] });
   });
   const openDownloads = (entry: DownloadEntry, action: DownloadAction) => run(`download-${entry.id}-${action}`, () => runDownloadAction(entry.id, action));
+  const openPlugin = (target: string) => {
+    onClose();
+    onOpenWindow(target);
+  };
 
   return (
-    <section className="lunac-cc-drawer" data-testid="launcher-control-center-drawer" aria-label="控制中心">
+    <div
+      className="lunac-cc-overlay"
+      data-testid="launcher-control-center-overlay"
+      onClick={onClose}
+    >
+    <section
+      className="lunac-cc-drawer"
+      data-testid="launcher-control-center-drawer"
+      aria-label="控制中心"
+      onClick={(ev) => ev.stopPropagation()}
+    >
       <header className="lunac-cc-drawer__head">
         <span className="lunac-cc-drawer__title"><IconGrid size={15} />控制中心</span>
         <span className="lunac-cc-drawer__summary" data-testid="control-center-summary">{status ? (activeCount > 0 ? `${activeCount} 项运行中` : "全部空闲") : "正在读取状态…"}</span>
@@ -375,13 +389,13 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
           <div className="lunac-cc-tile__body">
             <span className="lunac-cc-tile__meta">{(ai?.activeSessions ?? 0) > 0 ? `${ai?.activeSessions} 个活跃会话` : "暂无活跃会话"}</span>
             <span className="lunac-cc-tile__actions">
-              <Btn testId="control-center-ai-open" onClick={() => onOpenWindow("chat")}>打开</Btn>
+              <Btn testId="control-center-ai-open" onClick={() => openPlugin("chat")}>打开</Btn>
               {aiActive ? <Btn testId="control-center-ai-stop" danger disabled={busy === "ai-stop"} onClick={() => void stopAi()}><IconStop />停止</Btn> : null}
             </span>
           </div>
         </Tile>
 
-        <Tile id="music" icon={<IconMusic />} title="音乐" state={musicActive ? "播放中" : "已暂停"} active={musicActive} available={music?.available === true} onHead={() => onOpenWindow("music")} headLabel="打开音乐插件">
+        <Tile id="music" icon={<IconMusic />} title="音乐" state={musicActive ? "播放中" : "已暂停"} active={musicActive} available={music?.available === true} onHead={() => openPlugin("music")} headLabel="打开音乐插件">
           <div className="lunac-cc-tile__body">
             <span className="lunac-cc-tile__primary" title={music?.title || "未在播放"}>{musicActive ? music?.title || "未在播放" : "未在播放"}</span>
             <span className="lunac-cc-tile__meta" title={music?.artist || ""}>{musicActive && music?.artist ? music.artist : music?.available ? "音乐插件就绪" : "音乐插件离线"}</span>
@@ -392,7 +406,7 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
           </div>
         </Tile>
 
-        <Tile id="tuning" icon={<IconSliders />} title="音频调音" state={tuningActive ? "已开启" : "未开启"} active={tuningActive} available={tuning?.available === true} onHead={() => onOpenWindow("plugin:tuning")} headLabel="打开音频调音插件">
+        <Tile id="tuning" icon={<IconSliders />} title="音频调音" state={tuningActive ? "已开启" : "未开启"} active={tuningActive} available={tuning?.available === true} onHead={() => openPlugin("plugin:tuning")} headLabel="打开音频调音插件">
           <div className="lunac-cc-tile__body">
             <span className="lunac-cc-tile__primary" title={tuning?.deviceName || ""}>{tuning?.deviceName || (tuning?.globalEnabled ? "全局输出" : "系统默认设备")}</span>
             <span className="lunac-cc-tile__meta">{tuning?.globalEnabled ? "全局路由" : tuning?.enabled ? "DSP 已开启" : "DSP 已关闭"}</span>
@@ -407,12 +421,12 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
             <span className="lunac-cc-tile__meta">{pet?.proactiveEnabled ? "主动搭话已开启" : "主动搭话已关闭"}</span>
             <span className="lunac-cc-tile__actions">
               <Switch checked={petActive} label={petActive ? "隐藏桌宠" : "显示桌宠"} testId="control-center-pet-toggle" onClick={() => void run("pet", () => setPetVisible(!petActive))} />
-              <Btn testId="control-center-pet-console" onClick={() => onOpenWindow("pet-console")}>桌宠控制台</Btn>
+              <Btn testId="control-center-pet-console" onClick={() => openPlugin("pet-console")}>桌宠控制台</Btn>
             </span>
           </div>
         </Tile>
 
-        <Tile id="proxy" icon={<IconGlobe />} title="网络代理" state={proxyActive ? "已开启" : "已关闭"} active={proxyActive} available={proxy?.available === true} onHead={() => onOpenWindow("plugin:proxy")} headLabel="打开网络代理插件">
+        <Tile id="proxy" icon={<IconGlobe />} title="网络代理" state={proxyActive ? "已开启" : "已关闭"} active={proxyActive} available={proxy?.available === true} onHead={() => openPlugin("plugin:proxy")} headLabel="打开网络代理插件">
           <div className="lunac-cc-tile__body">
             <span className="lunac-cc-tile__primary" title={proxy?.nodeName || ""}>{proxyActive ? `${proxy?.nodeName || "代理节点"}${proxy?.latencyMs !== null && proxy?.latencyMs !== undefined ? ` · ${Math.round(proxy.latencyMs)} ms` : ""}` : "直连"}</span>
             <span className="lunac-cc-tile__meta">{proxyActive ? "代理已启用" : "代理已停用"}</span>
@@ -445,5 +459,6 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
         />
       ) : null}
     </section>
+    </div>
   );
 }

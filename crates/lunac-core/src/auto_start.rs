@@ -381,18 +381,32 @@ mod imp {
             .replace('\'', "&apos;")
     }
 
-    /// 生成 Task Scheduler 1.2 XML：登录即启、零延迟、不受电池限制、较高优先级。
+    /// 生成无提权用户级 Task Scheduler 1.2 XML：当前用户登录即启（`/RL LIMITED` /
+    /// `LeastPrivilege` + 显式 `<UserId>`），无需 UAC 提权即可绕开 HKCU\Run 的 10~20s 延迟。
     pub(crate) fn build_logon_task_xml(exe: &str, working_dir: &str) -> String {
         let cmd = xml_escape(exe);
         let wd = xml_escape(working_dir);
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let user_tag = if user.trim().is_empty() {
+            String::new()
+        } else {
+            let escaped_user = xml_escape(user.trim());
+            format!("      <UserId>{escaped_user}</UserId>\r\n")
+        };
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
   <Triggers>\r\n\
     <LogonTrigger>\r\n\
       <Enabled>true</Enabled>\r\n\
-    </LogonTrigger>\r\n\
+{user_tag}    </LogonTrigger>\r\n\
   </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+{user_tag}      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
   <Settings>\r\n\
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
@@ -401,7 +415,7 @@ mod imp {
     <StartWhenAvailable>true</StartWhenAvailable>\r\n\
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
-    <Priority>4</Priority>\r\n\
+    <Priority>7</Priority>\r\n\
   </Settings>\r\n\
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
