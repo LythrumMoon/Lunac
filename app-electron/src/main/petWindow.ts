@@ -184,6 +184,8 @@ const BUBBLE_RESIZE_DEBOUNCE_MS = 80;
 const BUBBLE_RESIZE_MIN_DELTA_STABLE = Math.max(BUBBLE_RESIZE_MIN_DELTA, 12);
 /** 渲染进程崩溃后最多自动重载几次，避免崩溃循环打死主进程。 */
 const MAX_RENDER_GONE_RELOADS = 2;
+/** 一次崩溃自愈后撑过这段时间，就把崩溃计数清零（只挡连续崩溃循环）。 */
+const RENDER_GONE_RELOAD_WINDOW_MS = 60_000;
 
 export function positionPetWindow(
   config: PetWindowConfig,
@@ -276,7 +278,15 @@ export interface PetWindowControllerOptions {
 export type PetIncrementalKind = "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
 
 export interface PetHostAction {
-  type: "context-menu" | "bounds-commit" | "voice-request" | "voice-download";
+  type:
+    | "context-menu"
+    | "bounds-commit"
+    | "voice-request"
+    | "voice-download"
+    | "open-console"
+    | "chat-open"
+    | "skydive-look-screen"
+    | "voice-mute-toggle";
   bounds?: PetWindowBounds;
   action?: string;
   payload?: Record<string, unknown>;
@@ -310,6 +320,10 @@ export class PetWindowController {
   private pendingBubbleHeight: number | null = null;
   /** Batch A: how many times we already reloaded after `render-process-gone`. */
   private renderGoneReloads = 0;
+  /** Batch A+: pending "page stayed healthy after a crash reload" timer. */
+  private renderGoneResetTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Last daemon URL loaded into the window; reused when rebuilding after a crash. */
+  private lastLoadUrl: string | null = null;
   /** Batch A: set while `close()` is tearing the window down (no auto reload). */
   private closing = false;
   /** Last visibility this controller pushed; hidden → shown triggers a rebind. */
@@ -410,6 +424,9 @@ export class PetWindowController {
    * Live2D model and the token-guarded assets stay in one place.
    */
   open(loadUrl?: string | null): PetWindowLike {
+    if (loadUrl) {
+      this.lastLoadUrl = loadUrl;
+    }
     if (this.window && !this.window.isDestroyed()) {
       if (loadUrl && this.pendingLoadUrl !== loadUrl) {
         this.loadInto(this.window, loadUrl);
@@ -433,7 +450,11 @@ export class PetWindowController {
       window.loadFile(this.hostPath);
     }
     window.on("closed", () => {
-      this.window = null;
+      // 只在关闭的确实是当前窗口时清引用：崩溃重建路径里旧窗的 closed
+      // 可能晚于新窗创建到达，不能把新窗的引用抹成 null。
+      if (this.window === window) {
+        this.window = null;
+      }
       this.onClosed?.();
     });
     this.watchRenderProcessGone(window);
@@ -459,6 +480,10 @@ export class PetWindowController {
   close(): void {
     this.cancelRebind();
     this.closing = true;
+    if (this.renderGoneResetTimer !== null) {
+      clearTimeout(this.renderGoneResetTimer);
+      this.renderGoneResetTimer = null;
+    }
     this.clearBubbleResizeTimer();
     this.shown = false;
     const window = this.window;
@@ -724,6 +749,15 @@ export class PetWindowController {
       this.onHostAction?.({ type: "context-menu" });
       return;
     }
+    if (
+      type === "open-console" ||
+      type === "chat-open" ||
+      type === "skydive-look-screen" ||
+      type === "voice-mute-toggle"
+    ) {
+      this.onHostAction?.({ type });
+      return;
+    }
     if (type === "alt-down") {
       this.setClickThroughBypass(true);
       return;
@@ -900,21 +934,55 @@ export class PetWindowController {
         return;
       }
       this.renderGoneReloads += 1;
+      if (this.renderGoneResetTimer !== null) {
+        clearTimeout(this.renderGoneResetTimer);
+      }
+      // 崩溃计数只用于挡「连续崩溃循环」。窗口在聚焦切换等场景下偶发崩一次、
+      // 重载后能正常跑，就把计数清零；否则两次偶发崩溃（相隔几分钟）就把
+      // 次数用光，之后再崩就直接不重载 —— 用户看到的就是窗口没了。
+      this.renderGoneResetTimer = setTimeout(() => {
+        this.renderGoneResetTimer = null;
+        this.renderGoneReloads = 0;
+      }, RENDER_GONE_RELOAD_WINDOW_MS);
       setTimeout(() => {
         if (this.closing || window.isDestroyed()) {
           return;
         }
-        try {
-          if (typeof window.reload === "function") {
-            window.reload();
-          } else if (typeof contents.reload === "function") {
-            contents.reload();
-          }
-        } catch (error) {
-          console.warn("[pet] reload after crash failed:", error);
-        }
+        this.reloadAfterRenderGone(window, contents);
       }, 500);
     });
+  }
+
+  /**
+   * 崩溃后的自愈：优先原地 reload；reload 不可用或抛错时退到「销毁重建」。
+   * 之前只在 reload 抛错时打日志，窗口就永远停在空白上，看起来就是闪退。
+   */
+  private reloadAfterRenderGone(
+    window: PetWindowLike,
+    contents: NonNullable<PetWindowLike["webContents"]>,
+  ): void {
+    try {
+      if (typeof window.reload === "function") {
+        window.reload();
+        return;
+      }
+      if (typeof contents.reload === "function") {
+        contents.reload();
+        return;
+      }
+    } catch (error) {
+      console.warn("[pet] reload after crash failed:", error);
+    }
+    // reload 走不通：重建整个显示窗（保留当前配置 / 位置 / 可见性）。
+    if (this.closing || this.window !== window) {
+      return;
+    }
+    const config = this.currentConfig;
+    this.close();
+    if (config.visible !== false) {
+      this.updateConfig(config);
+      this.open(this.lastLoadUrl);
+    }
   }
 
   /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */

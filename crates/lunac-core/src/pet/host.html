@@ -1760,7 +1760,15 @@ window.addEventListener('resize', bubbleLayout);
 // 点到菜单项后宿主直接把对应消息投回这个页面（`reload-model` / `reset-shape` …）。
 stage.addEventListener('contextmenu', function (ev) {
   ev.preventDefault();
-  post({ type: 'context-menu' });
+  if (ev.shiftKey) {
+    post({ type: 'context-menu' });
+    return;
+  }
+  if (typeof window.__lunacPetOpenRadial === 'function') {
+    window.__lunacPetOpenRadial(ev.clientX, ev.clientY);
+  } else {
+    post({ type: 'context-menu' });
+  }
 });
 document.addEventListener('mousedown', function (ev) {
   // 菜单是宿主画的原生菜单，页面里没有可点的东西；这里只保证点舞台时不残留旧气泡计时。
@@ -5542,9 +5550,11 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     b.addEventListener('click', function (ev) {
       ev.stopPropagation();
       radial.classList.remove('open');
-      if (item.id === 'chat') post({ type: 'chat-open' });
-      else if (item.id === 'vision') {
-        window.__lunacPetSubtitle('正在查看当前屏幕窗口…', 3000);
+      if (item.id === 'chat') {
+        if (typeof openChatBar === 'function') openChatBar();
+        post({ type: 'chat-open' });
+      } else if (item.id === 'vision') {
+        window.__lunacPetSubtitle('正在查看当前屏幕窗口…', 3200);
         post({ type: 'skydive-look-screen' });
       } else if (item.id === 'mute') {
         post({ type: 'voice-mute-toggle' });

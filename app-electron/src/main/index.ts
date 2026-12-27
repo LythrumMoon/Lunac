@@ -1365,6 +1365,26 @@ function getPetController(): PetWindowController {
         showPetContextMenu();
         return;
       }
+      if (action.type === "open-console") {
+        pool?.open("pet-console");
+        return;
+      }
+      if (action.type === "chat-open") {
+        openPetChat();
+        return;
+      }
+      if (action.type === "skydive-look-screen") {
+        pool?.open("chat");
+        void postPetRoute("/api/pet/proactive/test", {
+          kind: "skydive",
+          text: "已切换到 AI 助手，点击 @当前窗口 即可结合视觉模型分析屏幕",
+        });
+        return;
+      }
+      if (action.type === "voice-mute-toggle") {
+        void postPetRoute("/api/pet/voice", { enabled: false });
+        return;
+      }
       if (action.type === "bounds-commit" && action.bounds) {
         const bounds = action.bounds;
         void postPetConfig({
