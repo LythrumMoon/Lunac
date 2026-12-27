@@ -461,7 +461,9 @@ export function WorkspaceTree({
   viewRequest = null,
   embedded = false,
 }: WorkspaceTreeProps) {
-  const [view, setView] = useState<WorkspaceTreeView>(readStoredView);
+  const [view, setView] = useState<WorkspaceTreeView>(() =>
+    embedded && viewRequest?.view ? viewRequest.view : readStoredView(),
+  );
   const [collapsed, setCollapsed] = useState<Set<string>>(readStoredCollapsed);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [folderChildren, setFolderChildren] = useState<Record<string, WorkspaceDirectoryEntry[]>>({});
@@ -498,19 +500,28 @@ export function WorkspaceTree({
     setExpandedFolders(new Set());
     setFolderChildren({});
     setLoadingFolders(new Set());
+    setFailedFolders(new Set());
     setHighlightedPath("");
     setDrillPath("");
   }, [root]);
 
   /** Harness requests (`挂载到额外` / typed directory nav) force a view. */
   useEffect(() => {
-    const nonce = viewRequest?.nonce ?? 0;
-    if (!viewRequest || nonce <= viewRequestRef.current) {
+    if (!viewRequest) {
+      return;
+    }
+    const nonce = viewRequest.nonce ?? 0;
+    if (embedded && viewRequest.view !== view) {
+      viewRequestRef.current = Math.max(viewRequestRef.current, nonce);
+      setView(viewRequest.view);
+      return;
+    }
+    if (nonce <= viewRequestRef.current) {
       return;
     }
     viewRequestRef.current = nonce;
     setView(viewRequest.view);
-  }, [viewRequest]);
+  }, [embedded, view, viewRequest]);
 
   /** `额外` must disappear the moment the last mounted item is cleared. */
   useEffect(() => {

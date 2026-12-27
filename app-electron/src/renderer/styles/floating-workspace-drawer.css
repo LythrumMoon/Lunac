@@ -120,11 +120,11 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* F2：严格限制在预览编辑容器内，只有文件树内部列表滚动，
-     绝不把外层预览工作区顶出滚动条。 */
+  /* F2：严格限制在预览编辑容器内，内部列表滚动由 __body 负责；
+     抽屉本身保留 overflow: visible，确保顶部胶囊下拉搜索面板在抽屉较矮时绝不被截断。 */
   max-height: calc(100% - 24px);
   box-sizing: border-box;
-  overflow: hidden;
+  overflow: visible;
   border: 1px solid var(--lunac-divider);
   border-radius: 12px;
   background: var(--lunac-surface-raised);
@@ -140,6 +140,7 @@
   gap: 8px;
   flex: 0 0 auto;
   padding: 8px 8px 6px;
+  border-radius: 12px 12px 0 0;
   border-bottom: 1px solid var(--lunac-divider);
   background: var(--lunac-surface-raised);
   /* F2：整条顶栏即拖拽手柄（按钮内部 stopPropagation 保持可点）。
