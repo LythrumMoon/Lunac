@@ -718,11 +718,30 @@ export function spawnDetachedAppAsarSwapper(options: AppAsarSwapScriptOptions): 
     if (!/^[\x00-\x7F]*$/.test(script)) {
       return false;
     }
-    const scriptPath = path.join(
-      os.tmpdir(),
-      `lunac-asar-swap-${process.pid}-${Date.now()}.ps1`,
-    );
+    const stamp = `${process.pid}-${Date.now()}`;
+    const scriptPath = path.join(os.tmpdir(), `lunac-asar-swap-${stamp}.ps1`);
     fs.writeFileSync(scriptPath, script, "ascii");
+    if (process.platform === "win32") {
+      // Spawning `powershell.exe` directly with `detached: true` + `app.exit(0)`
+      // dies before PowerShell finishes CLR startup on Windows. Launching via
+      // GUI-subsystem `wscript.exe` (windowStyle=0, waitOnReturn=False) cleanly
+      // detaches from Electron's process tree with zero console flash.
+      const vbsPath = path.join(os.tmpdir(), `lunac-asar-swap-${stamp}.vbs`);
+      const psCmd = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "${scriptPath}"`;
+      const vbsBody = [
+        `CreateObject("WScript.Shell").Run "${psCmd.replace(/"/g, '""')}", 0, False`,
+        `On Error Resume Next`,
+        `CreateObject("Scripting.FileSystemObject").DeleteFile WScript.ScriptFullName, True`,
+        ``,
+      ].join("\r\n");
+      fs.writeFileSync(vbsPath, vbsBody, "ascii");
+      spawn("wscript.exe", ["//B", "//Nologo", vbsPath], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      }).unref();
+      return true;
+    }
     spawn(
       "powershell.exe",
       [
