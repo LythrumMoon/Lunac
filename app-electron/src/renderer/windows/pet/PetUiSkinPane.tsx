@@ -843,6 +843,10 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
   const [motionNames, setMotionNames] = useState<string[]>([]);
   const [touchSaving, setTouchSaving] = useState(false);
   const boardRef = useRef<HTMLDivElement | null>(null);
+  /** 切片 1：最新一份皮肤状态。“自动落盘”稳压计时器读它，不依赖闭包。 */
+  const skinRef = useRef<PetUiSkin>(skin);
+  /** 切片 1：选图 / 开关 / 参考线 / 自动识别 / 贴合模式 / 不透明度改动后的稳压计时器。 */
+  const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef<{
     zoneId: string;
     x: number;
@@ -991,7 +995,63 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
 
   const patch = (next: Partial<PetUiSkin>) => {
     setSkin((current) => ({ ...current, ...next }));
+    // 切片 1：任何皮肤改动都稳压 300ms 后自动 `POST /api/pet/ui-skin` 落盘，
+    // 切页签 / 重启后配置不会再消失。
+    scheduleSkinAutoSave();
   };
+
+  /** 把整份皮肤推给桌宠显示窗（`ui-skin-updated`），返回是否送达。 */
+  const pushUiSkinToPet = async (next: PetUiSkin): Promise<boolean> => {
+    const bridge = uiSkinBridge();
+    // 宿主 IPC 目前只透传 type / id / text：皮肤对象同时塞进 `text`（JSON）。
+    // 显示窗优先读 `skin` 字段，读不到再解析 `text`，都没有才回源 daemon。
+    const dispatched = await (
+      bridge?.dispatchPetMessage?.({
+        type: "ui-skin-updated",
+        text: JSON.stringify(next),
+        skin: next,
+      }) ?? Promise.resolve(false)
+    ).catch(() => false);
+    return Boolean(dispatched);
+  };
+
+  const persistSkinSilently = async (next: PetUiSkin) => {
+    try {
+      const saved = await savePetUiSkin(next);
+      await pushUiSkinToPet(saved);
+      setError("");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "保存皮肤配置失败");
+    }
+  };
+
+  const scheduleSkinAutoSave = () => {
+    if (autoSaveTimer.current !== null) {
+      clearTimeout(autoSaveTimer.current);
+      autoSaveTimer.current = null;
+    }
+    autoSaveTimer.current = setTimeout(() => {
+      autoSaveTimer.current = null;
+      void persistSkinSilently(skinRef.current);
+    }, 300);
+  };
+
+  // 切片 1：皮肤状态一变就把最新值记到 ref，稳压计时器到点读的就是它。
+  useEffect(() => {
+    skinRef.current = skin;
+  }, [skin]);
+
+  // 切片 1：切页签 / 关窗卸掉组件前，把还没等到的稳压落盘立刻补发。
+  useEffect(
+    () => () => {
+      if (autoSaveTimer.current !== null) {
+        clearTimeout(autoSaveTimer.current);
+        autoSaveTimer.current = null;
+        void savePetUiSkin(skinRef.current).catch(() => undefined);
+      }
+    },
+    [],
+  );
 
   /** 选中框图：自动打开皮肤开关，免去选完图忘开开关导致不生效。 */
   const setFrameImage = (path: string) => {
@@ -1169,21 +1229,16 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
   );
 
   const save = async () => {
+    if (autoSaveTimer.current !== null) {
+      clearTimeout(autoSaveTimer.current);
+      autoSaveTimer.current = null;
+    }
     setSaving(true);
     setError("");
     try {
       const next = await savePetUiSkin(skin);
       setSkin(next);
-      // 宿主 IPC 目前只透传 type / id / text：皮肤对象同时塞进 `text`（JSON）。
-      // 显示窗优先读 `skin` 字段，读不到再解析 `text`，都没有才回源 daemon。
-      const bridge = uiSkinBridge();
-      const dispatched = await (
-        bridge?.dispatchPetMessage?.({
-          type: "ui-skin-updated",
-          text: JSON.stringify(next),
-          skin: next,
-        }) ?? Promise.resolve(false)
-      ).catch(() => false);
+      const dispatched = await pushUiSkinToPet(next);
       onNotice?.(
         dispatched ? "已保存并应用到桌宠" : "已保存（桌宠显示窗未打开，下次启动生效）",
       );

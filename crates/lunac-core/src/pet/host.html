@@ -1490,12 +1490,14 @@ var winDrag = null;
 var winResize = null;
 var stage = $('stage');
 function edgeDelta(edge, dx, dy) {
-  var dw = 0, dh = 0;
+  var dw = 0, dh = 0, mx = 0, my = 0;
   if (edge.indexOf('e') >= 0) dw += dx;
-  if (edge.indexOf('w') >= 0) dw -= dx;
+  // 左 / 上边缘：宽高按反向增长，同时把**位移**一起报给宿主，让被拖的那条边跟着
+  // 光标走、对边不动（只报 dw / dh 的话宿主只能往右下扩）。
+  if (edge.indexOf('w') >= 0) { dw -= dx; mx = dx; }
   if (edge.indexOf('s') >= 0) dh += dy;
-  if (edge.indexOf('n') >= 0) dh -= dy;
-  return { dw: dw, dh: dh };
+  if (edge.indexOf('n') >= 0) { dh -= dy; my = dy; }
+  return { dw: dw, dh: dh, dx: mx, dy: my };
 }
 stage.addEventListener('mousedown', function (ev) {
   if (ev.button !== 0) return;
@@ -1534,7 +1536,7 @@ window.addEventListener('mousemove', function (ev) {
     var dyr = ev.screenY - winResize.y;
     if (dxr || dyr) {
       var d = edgeDelta(winResize.edge, dxr, dyr);
-      post({ type: 'resize-move', dw: d.dw, dh: d.dh });
+      post({ type: 'resize-move', dw: d.dw, dh: d.dh, dx: d.dx, dy: d.dy });
       winResize.x = ev.screenX;
       winResize.y = ev.screenY;
     }

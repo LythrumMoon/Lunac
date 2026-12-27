@@ -215,11 +215,36 @@ fn apply_config_patch(current: &pet::PetConfig, patch: &Map<String, Value>) -> p
         for key in COMPUTED_CONFIG_KEYS {
             map.remove(key);
         }
-        merge_object(map, patch);
+        merge_object(map, &guard_config_patch(patch));
     }
     serde_json::from_value::<pet::PetConfig>(base)
         .map(pet::PetConfig::normalize)
         .unwrap_or_else(|_| current.clone())
+}
+
+/// 切片 1：防清空守卫。
+///
+/// 隐藏 / 退出 / 拖动落盘都是**增量**补丁：没显式 `clearModel: true` 时，空
+/// `model` 绝不覆盖已有的非空值；补丁里没出现的字段根本不进 `merge_object`，
+/// 所以 `params` / `hotkeys` / `motions` / `chains` / `activeLoopMotionId` /
+/// `activeLoopChainId` / `scale` / `rotation` / `offsetX` / `offsetY` /
+/// `winX..winH` 一律完整保留。`clearModel` 只是本次请求的控制开关，不写进配置。
+fn guard_config_patch(patch: &Map<String, Value>) -> Map<String, Value> {
+    let clear_model = patch
+        .get("clearModel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    patch
+        .iter()
+        .filter(|(key, value)| match key.as_str() {
+            "clearModel" => false,
+            "model" => {
+                clear_model || !value.as_str().map(str::trim).unwrap_or("").is_empty()
+            }
+            _ => true,
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 // ── status / config ─────────────────────────────────────────────
@@ -320,7 +345,10 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
     if let Some(model_value) = clean.get("model").and_then(Value::as_str) {
         let model = model_value.trim();
         if model.is_empty() {
-            cfg.model.clear();
+            // 切片 1：没显式 `clearModel: true` 就不清空已配好的形象。
+            if clean.get("clearModel").and_then(Value::as_bool).unwrap_or(false) {
+                cfg.model.clear();
+            }
         } else {
             let path = Path::new(model);
             if path.is_dir() {
@@ -410,7 +438,8 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
     // representations such as `winW: 420` survive unchanged.
     let mut state = read_state(root);
     if let Some(map) = state.get_mut("config").and_then(Value::as_object_mut) {
-        merge_object(map, &clean);
+        // 同一份守卫：`clearModel` 控制开关不入盘，空 `model` 不覆盖已有值。
+        merge_object(map, &guard_config_patch(&clean));
         map.insert("model".to_string(), json!(cfg.model));
         map.insert("image".to_string(), json!(cfg.image));
         // 存的是**收敛后**的值，不是客户端原样传来的那个。
@@ -1065,50 +1094,45 @@ fn voice_download_resume() -> Response {
     Response::ok(json!({ "ok": true, "resumed": count }))
 }
 
-/// `POST /api/pet/voice/import-zip` — 解压用户本地已下载的 GPT-SoVITS 压缩包到 gsv 目录。
+/// `POST /api/pet/voice/import-zip` — 后台流式解压本地 GPT-SoVITS 大包到 gsv 目录。
+///
+/// 入参可用 `zipPath` 或 `archivePath` 指定包；两者都没有时自动选用 gsv 目录下
+/// 扫描到的完整包（与 `/api/pet/status` 的 `archivePath` 同一套判定）。
 fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
     let payload = match request_object(body) {
         Ok(map) => Value::Object(map),
         Err(response) => return response,
     };
-    let zip_path_str = payload
-        .get("zipPath")
-        .and_then(Value::as_str)
+    let requested = ["zipPath", "archivePath"]
+        .iter()
+        .find_map(|key| payload.get(*key).and_then(Value::as_str))
         .map(str::trim)
-        .unwrap_or("");
-    if zip_path_str.is_empty() {
-        return Response::ok(json!({ "ok": false, "error": "请先选择本地压缩包（.zip）" }));
-    }
-    let zip_path = Path::new(zip_path_str);
+        .filter(|s| !s.is_empty());
+    let gsv_dir = root.join("extensions").join("market").join("pet").join("gsv");
+    let zip_path = match requested {
+        Some(path) => PathBuf::from(path),
+        None => match pet_voice::find_archive(&gsv_dir) {
+            Some(archive) => archive.path,
+            None => {
+                return Response::ok(json!({ "ok": false, "error": "请先选择本地压缩包（.zip）" }))
+            }
+        },
+    };
     if !zip_path.is_file() {
         return Response::ok(json!({ "ok": false, "error": "所选压缩包文件不存在" }));
     }
-    let gsv_dir = root.join("extensions").join("market").join("pet").join("gsv");
     if let Err(err) = std::fs::create_dir_all(&gsv_dir) {
         return Response::ok(json!({ "ok": false, "error": format!("创建目标目录失败：{err}") }));
     }
-    let src_escaped = zip_path_str.replace('\'', "''");
-    let dst_escaped = gsv_dir.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "Expand-Archive -LiteralPath '{src_escaped}' -DestinationPath '{dst_escaped}' -Force"
-    );
-    match std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
-    {
-        Ok(status) if status.success() => Response::ok(json!({
+    match pet_voice::start_extract(&zip_path, &gsv_dir) {
+        Ok(()) => Response::ok(json!({
             "ok": true,
+            "started": true,
             "saveDir": gsv_dir.to_string_lossy(),
+            "archivePath": zip_path.to_string_lossy(),
             "status": voice_status(root),
         })),
-        Ok(status) => Response::ok(json!({
-            "ok": false,
-            "error": format!("解压失败（退出码 {status}），请确认压缩包完整"),
-        })),
-        Err(err) => Response::ok(json!({
-            "ok": false,
-            "error": format!("无法启动解压进程：{err}"),
-        })),
+        Err(err) => Response::ok(json!({ "ok": false, "error": err })),
     }
 }
 

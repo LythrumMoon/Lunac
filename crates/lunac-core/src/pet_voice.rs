@@ -357,6 +357,195 @@ fn find_models_dir(dir: &Path, depth: u8) -> Option<PathBuf> {
     None
 }
 
+// ── 本地完整压缩包检测 ─────────────────────────────────────────────
+
+/// 有效运行包的最小体积：低于 100 MB 的 `.zip` 基本都是中断下载的残片。
+const ARCHIVE_MIN_BYTES: u64 = 100 * 1024 * 1024;
+/// ZIP 中央目录尾标记（EOCD）。
+const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+/// 从文件尾回溯的窗口：ZIP 注释最长 64 KB，EOCD 必落在这段里。
+const EOCD_WINDOW: u64 = 64 * 1024;
+
+/// 目录里扫到的完整 `.zip`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceArchive {
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// 末尾 64 KB 内是否有 EOCD 尾标记（`u64` 偏移，> 2 GB 的大包也能定位）。
+fn has_eocd(path: &Path, size: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let window = EOCD_WINDOW.min(size);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(size - window)).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; window as usize];
+    let mut read = 0usize;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return false,
+        }
+    }
+    buf[..read]
+        .windows(EOCD_SIGNATURE.len())
+        .any(|w| w == EOCD_SIGNATURE)
+}
+
+/// 扫描 `dir` 下的 `*.zip`：体积 > 100 MB 且带 EOCD 尾标记才算完整包，多个候选取最大。
+pub fn find_archive(dir: &Path) -> Option<VoiceArchive> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<VoiceArchive> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_zip = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        if !is_zip {
+            continue;
+        }
+        let Ok(meta) = path.metadata() else {
+            continue;
+        };
+        let bytes = meta.len();
+        if bytes <= ARCHIVE_MIN_BYTES || !has_eocd(&path, bytes) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let candidate = VoiceArchive { path, name, bytes };
+        let larger = best.as_ref().is_none_or(|cur| candidate.bytes > cur.bytes);
+        if larger {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// 后台解压任务（同一时间只跑一个）。
+#[derive(Clone, Default)]
+struct ExtractJob {
+    running: bool,
+    name: String,
+    total_bytes: u64,
+    done_bytes: u64,
+    error: Option<String>,
+}
+
+fn extract_job() -> &'static Mutex<Option<ExtractJob>> {
+    static JOB: OnceLock<Mutex<Option<ExtractJob>>> = OnceLock::new();
+    JOB.get_or_init(|| Mutex::new(None))
+}
+
+/// 递归统计目录体积（解压进度用；只在任务运行期间调用）。
+fn dir_bytes(dir: &Path, depth: u8) -> u64 {
+    if depth == 0 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            total += dir_bytes(&path, depth - 1);
+        } else if let Ok(meta) = path.metadata() {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// 后台流式解压大包到 `dest`（16 GiB / 20000 条目上限，足够覆盖 GSV.CPP）。
+///
+/// 立即返回；进度由 [`status_json`] 的 `extractRunning` / `extractBytes` 回传。
+pub fn start_extract(archive: &Path, dest: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(archive).map_err(|e| format!("读取压缩包失败：{e}"))?;
+    if !meta.is_file() {
+        return Err("所选压缩包文件不存在".to_string());
+    }
+    {
+        let mut guard = extract_job().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|job| job.running) {
+            return Err("已有解压任务在运行，请稍候".to_string());
+        }
+        *guard = Some(ExtractJob {
+            running: true,
+            name: archive
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            total_bytes: meta.len(),
+            done_bytes: 0,
+            error: None,
+        });
+    }
+    let archive = archive.to_path_buf();
+    let dest = dest.to_path_buf();
+    std::thread::spawn(move || {
+        let worker_dest = dest.clone();
+        let worker = std::thread::spawn(move || -> Result<(), String> {
+            let file = std::fs::File::open(&archive)
+                .map_err(|e| format!("打开压缩包失败：{e}"))?;
+            crate::plugin_market::extract_zip(
+                std::io::BufReader::new(file),
+                &worker_dest,
+                crate::plugin_market::MAX_DEP_EXTRACT_BYTES,
+                crate::plugin_market::MAX_DEP_EXTRACT_ENTRIES,
+            )
+        });
+        // 解压期间每 500 ms 量一次目标目录体积，给状态端点报进度。
+        while !worker.is_finished() {
+            std::thread::sleep(Duration::from_millis(500));
+            let done = dir_bytes(&dest, 6);
+            if let Some(job) = extract_job()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                job.done_bytes = done;
+            }
+        }
+        let result = worker
+            .join()
+            .unwrap_or_else(|_| Err("解压线程异常退出".to_string()));
+        let mut guard = extract_job().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = guard.as_mut() {
+            job.running = false;
+            job.error = result.err();
+        }
+    });
+    Ok(())
+}
+
+/// 当前解压任务快照 `(running, name, totalBytes, doneBytes, error)`。
+fn extract_snapshot() -> (bool, String, u64, u64, Option<String>) {
+    let guard = extract_job().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(job) => (
+            job.running,
+            job.name.clone(),
+            job.total_bytes,
+            job.done_bytes,
+            job.error.clone(),
+        ),
+        None => (false, String::new(), 0, 0, None),
+    }
+}
+
 fn url_port(url: &str) -> u16 {
     reqwest::Url::parse(url)
         .ok()
@@ -492,6 +681,13 @@ pub fn status_json(root: &Path) -> String {
     let server_ready = server_ready_cached(&config.server_url);
     let reference_file_ready =
         !config.reference_audio.is_empty() && Path::new(&config.reference_audio).is_file();
+    // 运行包还没就绪时，扫一遍 gsv 目录下的本地完整 `.zip`（体积 + EOCD 尾标记）。
+    let archive = if model_ready {
+        None
+    } else {
+        find_archive(&gsv_dir)
+    };
+    let (extracting, extract_name, extract_total, extract_done, extract_error) = extract_snapshot();
     let (reason, reason_text) = if !model_ready {
         (
             "model_missing",
@@ -552,6 +748,18 @@ pub fn status_json(root: &Path) -> String {
         "assetsReady": model_ready,
         "serverReady": server_ready,
         "assetDir": gsv_dir.display().to_string(),
+        "archiveReady": archive.is_some(),
+        "archivePath": archive
+            .as_ref()
+            .map(|a| a.path.display().to_string())
+            .unwrap_or_default(),
+        "archiveName": archive.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        "archiveBytes": archive.as_ref().map(|a| a.bytes).unwrap_or(0),
+        "extractRunning": extracting,
+        "extractName": extract_name,
+        "extractTotalBytes": extract_total,
+        "extractBytes": extract_done,
+        "extractError": extract_error.unwrap_or_default(),
         "missingAssets": if !model_ready {
             vec![format!(
                 "{} 下缺少 gsv_server/Start 脚本或 .gguf 模型",

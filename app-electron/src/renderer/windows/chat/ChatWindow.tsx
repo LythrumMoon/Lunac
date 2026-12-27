@@ -35,6 +35,7 @@ import {
   insertInlineReferenceAtCaret,
   inlineReferenceToken,
   type ChatInputCardProps,
+  type InputAttachment,
   type QuoteChip,
 } from "./ChatInputCard";
 import {
@@ -54,6 +55,10 @@ import { ArenaComparePanel } from "./ArenaComparePanel";
 import { MemoryBadge } from "./MemoryBadge";
 import { KnowledgeSpaceDrawer } from "./KnowledgeSpaceDrawer";
 import { DynamicWelcomeStrip } from "./DynamicWelcomeStrip";
+import { QueuedMessagesBar, type QueuedMessage } from "./QueuedMessagesBar";
+
+/** 队列空态常量：避免每次渲染都造一个新数组。 */
+const EMPTY_QUEUED: readonly QueuedMessage[] = [];
 
 export const CHAT_SPLIT_MS = 200;
 
@@ -373,6 +378,19 @@ export function ChatWindow({
   /** Batch 3 / Quote-1：引用「跳转」没命中时的轻提示。 */
   const [quoteJumpNotice, setQuoteJumpNotice] = useState<string | null>(null);
   const quoteJumpTimer = useRef<number | null>(null);
+  /**
+   * 切片 3：按 `sessionId` 隔离的待发送队列。当前会话正在流式输出时，用户敲下
+   * 的消息不再打断回答，而是排进这里；回答结束回到空闲态后自动出队发送。
+   */
+  const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessage[]>>({});
+  /** 已出队、正等待输入框 / 附件区落定再真正发出的那一条。 */
+  const [pendingFlush, setPendingFlush] = useState<{
+    sessionKey: string;
+    message: QueuedMessage;
+  } | null>(null);
+  const queuedSeq = useRef(0);
+  const queueKey = sessionId || activeSessionId || "main";
+  const queuedMessages = queuedBySession[queueKey] ?? EMPTY_QUEUED;
   // Batch 11：三层背景 Layer 2（可读性护盾）只在真的设了壁纸时才铺。
   const backdropSettings = useBackdropSettings();
   const hasBackdropPicture = Boolean(backdropSettings.image);
@@ -593,9 +611,132 @@ export function ChatWindow({
   };
 
   const sendWithQuotes = (message: string) => {
+    // 任何一次真实发送都结束「待出队」暂存，避免残留的 pendingFlush 把队列卡住。
+    setPendingFlush(null);
     onSend?.(message);
     setQuotes([]);
   };
+
+  /** 附件区清空 / 回填：附件真身归宿主所有，这里只挪引用。 */
+  const clearComposerAttachments = (attachments: readonly InputAttachment[]) => {
+    for (const attachment of attachments) {
+      inputProps?.onRemoveAttachment?.(attachment.id ?? attachment.path);
+    }
+  };
+
+  const restoreComposerAttachments = (attachments: readonly InputAttachment[]) => {
+    if (attachments.length > 0) {
+      inputProps?.onAttachFiles?.(attachments.slice());
+    }
+  };
+
+  const dropQueued = (key: string, id: string) => {
+    setQueuedBySession((previous) => ({
+      ...previous,
+      [key]: (previous[key] ?? []).filter((item) => item.id !== id),
+    }));
+  };
+
+  /**
+   * 切片 3：流式输出中按 Enter / 点发送 → 入队并清空输入框与附件区，
+   * 绝不打断当前回答。
+   */
+  const enqueueMessage = (message: string) => {
+    const attachments = (inputProps?.attachments ?? []).slice();
+    if (!message.trim() && attachments.length === 0) {
+      return;
+    }
+    queuedSeq.current += 1;
+    const entry: QueuedMessage = {
+      id: `queued-${Date.now()}-${queuedSeq.current}`,
+      text: message,
+      attachments,
+      createdAt: Date.now(),
+    };
+    setQueuedBySession((previous) => ({
+      ...previous,
+      [queueKey]: [...(previous[queueKey] ?? []), entry],
+    }));
+    onChange("");
+    setQuotes([]);
+    clearComposerAttachments(attachments);
+  };
+
+  /** 输入框提交：忙 → 排队；闲 → 照常发送。 */
+  const handleComposerSend = (message: string) => {
+    if (running) {
+      enqueueMessage(message);
+      return;
+    }
+    sendWithQuotes(message);
+  };
+
+  /** 队列「立即发送」：中止当前回答，出队后立刻发。 */
+  const sendQueuedNow = (id: string) => {
+    const target = queuedMessages.find((item) => item.id === id);
+    if (!target) {
+      return;
+    }
+    dropQueued(queueKey, id);
+    onStop?.();
+    setPendingFlush({ sessionKey: queueKey, message: target });
+    onChange(target.text);
+    setQuotes([]);
+    restoreComposerAttachments(target.attachments);
+  };
+
+  /** 队列「编辑」：出队并把文本与附件回填到输入框。 */
+  const editQueued = (id: string) => {
+    const target = queuedMessages.find((item) => item.id === id);
+    if (!target) {
+      return;
+    }
+    dropQueued(queueKey, id);
+    onChange(target.text);
+    setQuotes([]);
+    restoreComposerAttachments(target.attachments);
+  };
+
+  /**
+   * 切片 3：回答回到空闲态 → 自动出队队首，先把文本与附件回填，再由下面
+   * 那条 effect 在提交后真正发出（宿主读的是提交后的附件快照）。
+   */
+  useEffect(() => {
+    if (running || pendingFlush) {
+      return;
+    }
+    const head = (queuedBySession[queueKey] ?? [])[0];
+    if (!head) {
+      return;
+    }
+    setQueuedBySession((previous) => ({
+      ...previous,
+      [queueKey]: (previous[queueKey] ?? []).slice(1),
+    }));
+    setPendingFlush({ sessionKey: queueKey, message: head });
+    onChange(head.text);
+    setQuotes([]);
+    if (head.attachments.length > 0) {
+      inputProps?.onAttachFiles?.(head.attachments.slice());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, pendingFlush, queuedBySession, queueKey]);
+
+  useEffect(() => {
+    if (!pendingFlush || running) {
+      return;
+    }
+    if (pendingFlush.sessionKey !== queueKey) {
+      return;
+    }
+    if (value !== pendingFlush.message.text) {
+      return;
+    }
+    const { text } = pendingFlush.message;
+    setPendingFlush(null);
+    sendWithQuotes(text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingFlush, running, value, queueKey]);
 
   /**
    * Batch 3 / Quote-1：内联引用面板的「跳转」。在对话流里按去空白后的原文定位
@@ -1026,11 +1167,17 @@ export function ChatWindow({
                       runningCommands={runningCommands}
                       onStopCommand={onStopRunningCommand}
                     />
+                    <QueuedMessagesBar
+                      items={queuedMessages}
+                      onSendNow={sendQueuedNow}
+                      onEdit={editQueued}
+                      onDelete={(id) => dropQueued(queueKey, id)}
+                    />
                     <ChatInputCard
                       {...inputProps}
                       value={value}
                       onChange={onChange}
-                      onSend={sendWithQuotes}
+                      onSend={handleComposerSend}
                       onStop={onStop}
                       running={running}
                       quotes={quotes}

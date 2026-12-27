@@ -245,6 +245,17 @@ export interface VoiceStatus {
   githubUrl?: string;
   /** 后端下发的模型权重下载页。 */
   hfUrl?: string;
+  /** gsv 目录下扫到的本地完整 `.zip`（体积 > 100 MB + EOCD 尾标记）。 */
+  archiveReady?: boolean;
+  archivePath?: string;
+  archiveName?: string;
+  archiveBytes?: number;
+  /** 后台流式解压（16 GiB 上限）的运行态与进度。 */
+  extractRunning?: boolean;
+  extractName?: string;
+  extractTotalBytes?: number;
+  extractBytes?: number;
+  extractError?: string;
 }
 
 /** Answer of `POST /api/pet/config`; the daemon may report a resolved model. */
@@ -270,6 +281,18 @@ export const PET_ENGINE_PLUGIN_ID = "pet";
  */
 export function voiceManualUrl(voiceState: VoiceStatus): string {
   return (voiceState.githubUrl ?? "").trim() || (voiceState.hfUrl ?? "").trim();
+}
+
+/** 压缩包 / 已解压体积的人读表示（1 GB 以上保留两位小数）。 */
+export function formatVoiceBytes(bytes: number | undefined): string {
+  const value = Number(bytes ?? 0);
+  if (!Number.isFinite(value) || value <= 0) {
+    return "0 MB";
+  }
+  if (value >= 1024 ** 3) {
+    return `${(value / 1024 ** 3).toFixed(2)} GB`;
+  }
+  return `${Math.max(1, Math.round(value / 1024 ** 2))} MB`;
 }
 
 interface MarketInstalledResponse {
@@ -1251,7 +1274,10 @@ export function PetConsole({
         if (payload?.voiceStatus?.assetsReady === false && !voiceCancelledByUser.current) {
           setVoiceError(
             (prev) =>
-              prev || "依赖下载已结束，但语音运行包仍未就绪，请检查目录或改用浏览器下载",
+              prev ||
+              (payload.voiceStatus?.archiveReady
+                ? "已检测到本地完整压缩包，点「一键解压安装」即可完成安装"
+                : "依赖下载已结束，但语音运行包仍未就绪，请检查目录或改用浏览器下载"),
           );
         }
       })
@@ -1416,6 +1442,59 @@ export function PetConsole({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [daemon]);
 
+  /**
+   * 切片 1：桌宠全量快照落盘（防抖 300ms）。
+   *
+   * 变换滑块 / 参数 / 热键 / 动作这些增量改动以前只推显示窗、不落盘，隐藏桌宠再
+   * 重新显示就丢回默认值。这里把连续改动攒成一份补丁，300ms 后一次性
+   * `POST /api/pet/config`；收到隐藏事件时立即补一枪。
+   */
+  const snapshotTimer = useRef<number | null>(null);
+  const pendingSnapshot = useRef<Record<string, unknown>>({});
+  const flushPetSnapshot = () => {
+    if (snapshotTimer.current !== null) {
+      window.clearTimeout(snapshotTimer.current);
+      snapshotTimer.current = null;
+    }
+    const patch = pendingSnapshot.current;
+    pendingSnapshot.current = {};
+    if (!daemon || Object.keys(patch).length === 0) {
+      return;
+    }
+    petPost<{ ok?: boolean }>("/api/pet/config", patch).catch(() => undefined);
+  };
+  const queuePetSnapshot = (patch: Record<string, unknown>, immediate = false) => {
+    const previous = pendingSnapshot.current;
+    const nextPatch: Record<string, unknown> = { ...previous, ...patch };
+    // `params` 是逐项累加的字典：直接展开会把先前的项冲掉。
+    if (
+      previous.params &&
+      patch.params &&
+      typeof previous.params === "object" &&
+      typeof patch.params === "object"
+    ) {
+      nextPatch.params = {
+        ...(previous.params as Record<string, unknown>),
+        ...(patch.params as Record<string, unknown>),
+      };
+    }
+    pendingSnapshot.current = nextPatch;
+    if (snapshotTimer.current !== null) {
+      window.clearTimeout(snapshotTimer.current);
+      snapshotTimer.current = null;
+    }
+    if (immediate) {
+      flushPetSnapshot();
+      return;
+    }
+    snapshotTimer.current = window.setTimeout(() => {
+      snapshotTimer.current = null;
+      flushPetSnapshot();
+    }, 300);
+  };
+  // 切片 1：切页签 / 关窗卸掉组件前，把还没等到的快照补发出去。
+  useEffect(() => () => flushPetSnapshot(), []);
+
   const updateConfig = (patch: PetConfigState) => {
     const next = { ...localConfig, ...patch };
     setLocalConfig(next);
@@ -1434,6 +1513,13 @@ export function PetConsole({
           offsetX: next.offsetX,
           offsetY: next.offsetY,
         },
+      });
+      // 切片 1：变换改动也防抖落盘，隐藏 / 重启后不丢回默认值。
+      queuePetSnapshot({
+        scale: next.scale,
+        rotation: next.rotation,
+        offsetX: next.offsetX,
+        offsetY: next.offsetY,
       });
       if (incremental) {
         incremental.catch(() => undefined);
@@ -1475,27 +1561,7 @@ export function PetConsole({
     }
     if (kind === "voice-zip") {
       if (!daemon) return;
-      setVoiceImporting(true);
-      setVoiceError("");
-      void petPost<{ ok?: boolean; status?: VoiceStatus; error?: string }>(
-        "/api/pet/voice/import-zip",
-        { zipPath: path },
-      )
-        .then((res) => {
-          if (!mounted.current) return;
-          if (res.ok === false) {
-            setVoiceError(res.error || "导入本地压缩包失败");
-          } else {
-            if (res.status) setVoiceState(res.status);
-            flash("已解压并导入本地语音模型包");
-          }
-        })
-        .catch((err: Error) => {
-          if (mounted.current) setVoiceError(err.message || "导入压缩包失败");
-        })
-        .finally(() => {
-          if (mounted.current) setVoiceImporting(false);
-        });
+      importVoiceZip(path);
       return;
     }
     updateConfig(kind === "model" ? { model: path } : { image: path });
@@ -1656,6 +1722,23 @@ export function PetConsole({
         }
       }
       setLocalConfig((current) => ({ ...current, ...patch }));
+      // 切片 1：收到隐藏事件立刻把现场快照（变换 + 循环动作 + 已攒的补丁）补落盘。
+      if (payload.visible === false) {
+        const snapshot: Record<string, unknown> = {};
+        for (const key of ["scale", "rotation", "offsetX", "offsetY"] as const) {
+          const value = payload[key];
+          if (typeof value === "number" && Number.isFinite(value)) {
+            snapshot[key] = value;
+          }
+        }
+        if (typeof payload.activeLoopMotionId === "string") {
+          snapshot.activeLoopMotionId = payload.activeLoopMotionId;
+        }
+        if (typeof payload.activeLoopChainId === "string") {
+          snapshot.activeLoopChainId = payload.activeLoopChainId;
+        }
+        queuePetSnapshot(snapshot, true);
+      }
     };
     const syncNow = () => {
       const pending = bridge?.getPetLiveState?.();
@@ -1743,6 +1826,66 @@ export function PetConsole({
       })
       .catch((error: Error) => reportFailure("语音服务操作", error));
   };
+
+  /**
+   * 后台流式解压本地语音大包（gsv 目录）：`archivePath` 为空时后端自动选
+   * `extensions/market/pet/gsv` 下扫到的完整 `.zip`。进度由下面的轮询回报。
+   */
+  const importVoiceZip = (archivePath?: string) => {
+    if (!daemon) {
+      return;
+    }
+    setVoiceImporting(true);
+    setVoiceError("");
+    const body = archivePath ? { archivePath } : {};
+    void petPost<{ ok?: boolean; status?: VoiceStatus; error?: string }>(
+      "/api/pet/voice/import-zip",
+      body,
+    )
+      .then((res) => {
+        if (!mounted.current) return;
+        if (res.ok === false) {
+          setVoiceImporting(false);
+          setVoiceError(res.error || "解压本地压缩包失败");
+          return;
+        }
+        if (res.status) setVoiceState(res.status);
+      })
+      .catch((err: Error) => {
+        if (mounted.current) {
+          setVoiceImporting(false);
+          setVoiceError(err.message || "解压压缩包失败");
+        }
+      });
+  };
+
+  // 解压期间每秒读一次状态：体积进度与收尾（成功 / 失败原因）都跟后端走。
+  useEffect(() => {
+    if (!voiceImporting || !daemon) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      petGet<PetStateResponse>("/api/pet/status")
+        .then((payload) => {
+          if (!mounted.current || !payload?.voiceStatus) return;
+          const next = payload.voiceStatus;
+          setVoiceState(next);
+          if (next.extractRunning) return;
+          window.clearInterval(timer);
+          setVoiceImporting(false);
+          if (next.extractError) {
+            setVoiceError(next.extractError);
+          } else if (next.assetsReady === false) {
+            setVoiceError("解压已结束，但语音运行包仍未就绪");
+          } else {
+            flash("已解压并导入本地语音模型包");
+          }
+        })
+        .catch(() => undefined);
+    }, 1000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [daemon, voiceImporting]);
 
   /**
    * The `pet` plugin manifest only declares `live2dcubismcore.min.js` (Live2D
@@ -1991,6 +2134,8 @@ export function PetConsole({
     setParams((current) =>
       current.map((item) => (item.id === row.id ? { ...item, value } : item)),
     );
+    // 切片 1：参数改动同样进快照，隐藏 / 重启后不丢。
+    queuePetSnapshot({ params: { [row.name]: value } });
     const bridge = petBridge();
     // 增量更新：只推这一个参数，不重挂模型。
     const incremental = bridge?.applyPetIncremental?.({
@@ -2033,6 +2178,8 @@ export function PetConsole({
   const persistHotkeys = (rows: PetHotkeyEntry[]) => {
     setHotkeyRows(rows);
     onHotkeysChange?.(rows);
+    // 切片 1：热键表也进快照（daemon 侧会过滤派生字段，不会反过来覆盖磁盘那份）。
+    queuePetSnapshot({ hotkeys: rows });
     const bridge = petBridge();
     const incremental = bridge?.applyPetIncremental?.({ kind: "updateHotkeys", payload: rows });
     if (incremental) {
@@ -2264,6 +2411,11 @@ export function PetConsole({
     live.progress.kind !== "deps";
   const voiceRunning = voiceState.serverReady === true;
   const voiceReady = voiceRunning && voiceState.canSpeak === true;
+  // 本地已有完整 `.zip` 但还没解压：卡片改说「一键解压安装」。
+  const voiceArchivePath = (voiceState.archivePath ?? "").trim();
+  const voiceArchiveReady =
+    voiceState.archiveReady === true && voiceState.assetsReady === false && voiceArchivePath.length > 0;
+  const voiceExtracting = voiceImporting || voiceState.extractRunning === true;
   // 只在语音包自己的依赖任务活跃（`kind = "deps"`）时挂进度快照：引擎包的
   // 安装共用同一个 `pet` id，不能抢这只环。
   const voiceProgress =
@@ -2867,11 +3019,13 @@ export function PetConsole({
                     GPT-SoVITS 语音运行包（约 3.16 GB）
                   </div>
                   <div className="lunac-dependency-card__desc">
-                    {voiceError
-                      ? voiceError
-                      : voiceImporting
-                        ? "正在解压本地压缩包到 gsv 目录…"
-                        : `8 线程并发下载 + 自动继承系统代理；解压目录：${voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}`}
+                    {voiceExtracting
+                      ? `正在后台流式解压到 gsv 目录（已解压 ${formatVoiceBytes(voiceState.extractBytes)}）…`
+                      : voiceError
+                        ? voiceError
+                        : voiceArchiveReady
+                          ? `已检测到本地完整压缩包（${formatVoiceBytes(voiceState.archiveBytes)}）：${voiceState.archiveName || voiceArchivePath}，点「一键解压安装」即可完成安装`
+                          : `8 线程并发下载 + 自动继承系统代理；解压目录：${voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}`}
                   </div>
                   <div className="lunac-pet-toolbar lunac-pet-voice-dl__actions">
                     <div className="lunac-pet-pills" role="group" aria-label="下载源">
@@ -2895,18 +3049,26 @@ export function PetConsole({
                     <button
                       type="button"
                       className="lunac-pet-btn lunac-pet-btn--primary"
-                      disabled={voiceDownloading || voiceImporting}
-                      onClick={() => installVoiceModel()}
+                      disabled={voiceDownloading || voiceExtracting}
+                      onClick={() =>
+                        voiceArchiveReady ? importVoiceZip(voiceArchivePath) : installVoiceModel()
+                      }
                     >
-                      {voiceDownloading ? "正在加入队列…" : "8 线程高速下载"}
+                      {voiceExtracting
+                        ? "正在解压…"
+                        : voiceArchiveReady
+                          ? "一键解压安装"
+                          : voiceDownloading
+                            ? "正在加入队列…"
+                            : "8 线程高速下载"}
                     </button>
                     <button
                       type="button"
                       className="lunac-pet-btn"
-                      disabled={voiceImporting}
+                      disabled={voiceExtracting}
                       onClick={() => openPicker("voice-zip")}
                     >
-                      {voiceImporting ? "正在导入…" : "导入本地 .zip"}
+                      {voiceExtracting ? "正在导入…" : "导入本地 .zip"}
                     </button>
                     <button type="button" className="lunac-pet-btn" onClick={copyVoiceModelDir}>
                       复制目录

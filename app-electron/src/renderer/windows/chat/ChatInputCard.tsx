@@ -2331,6 +2331,33 @@ export function ChatInputCard({
     setEditingRef(null);
   };
 
+  /** 切片 3：运行中仍可把消息排进待发送队列，发送按钮因此常驻。 */
+  const sendButton = (
+    <button
+      type="button"
+      className="lunac-input-card__send lunac-icon-submit"
+      aria-label="发送"
+      title={running ? "加入待发送队列" : "发送"}
+      data-queued={running ? "true" : "false"}
+      disabled={!canSend}
+      onClick={send}
+    >
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M12 19V5M5 12l7-7 7 7" />
+      </svg>
+    </button>
+  );
+
   return (
     <section
       className={
@@ -3258,40 +3285,22 @@ export function ChatInputCard({
         )}
 
         {running ? (
-          <button
-            type="button"
-            className="lunac-input-card__stop lunac-icon-submit"
-            aria-label="停止"
-            title="停止"
-            onClick={onStop}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <rect x="5" y="5" width="14" height="14" rx="2.5" />
-            </svg>
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="lunac-input-card__send lunac-icon-submit"
-            aria-label="发送"
-            title="发送"
-            disabled={!canSend}
-            onClick={send}
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+          <>
+            {canSend ? sendButton : null}
+            <button
+              type="button"
+              className="lunac-input-card__stop lunac-icon-submit"
+              aria-label="停止"
+              title="停止"
+              onClick={onStop}
             >
-              <path d="M12 19V5M5 12l7-7 7 7" />
-            </svg>
-          </button>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="5" y="5" width="14" height="14" rx="2.5" />
+              </svg>
+            </button>
+          </>
+        ) : (
+          sendButton
         )}
       </div>
       {imagePreview ? (

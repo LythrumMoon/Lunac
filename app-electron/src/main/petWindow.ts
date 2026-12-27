@@ -362,6 +362,18 @@ export class PetWindowController {
   }
 
   /**
+   * 当前显示窗的真实位置尺寸（物理像素）；窗口没开时为 `null`。
+   * 隐藏 / 退出前用它抓一份权威快照，重新显示时才能原样还原。
+   */
+  currentBounds(): PetWindowBounds | null {
+    const window = this.window;
+    if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+      return null;
+    }
+    return window.getBounds();
+  }
+
+  /**
    * Batch 11：show / hide 的唯一出口（并按「隐藏 → 显示」排一次防抖重绑定）。
    *
    * 隐藏期间页面的 WebGL 循环被挂起，上下文可能已经丢失，或上一次
@@ -807,6 +819,8 @@ export class PetWindowController {
     if (type === "resize-move") {
       const dw = typeof message.dw === "number" ? message.dw : 0;
       const dh = typeof message.dh === "number" ? message.dh : 0;
+      const rawDx = typeof message.dx === "number" ? message.dx : 0;
+      const rawDy = typeof message.dy === "number" ? message.dy : 0;
       const window = this.window;
       if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
         return;
@@ -814,7 +828,11 @@ export class PetWindowController {
       const bounds = window.getBounds();
       const width = Math.max(120, Math.round(bounds.width + dw));
       const height = Math.max(160, Math.round(bounds.height + dh));
-      window.setBounds({ x: bounds.x, y: bounds.y, width, height });
+      // 左 / 上边缘拖拽：宽高变多少，左上角就跟着补多少，保证被拖的那条边
+      // 贴在光标上、对边不动。以前只改宽高，往左拉反而从右侧撑开。
+      const x = rawDx !== 0 ? Math.round(bounds.x + (bounds.width - width)) : bounds.x;
+      const y = rawDy !== 0 ? Math.round(bounds.y + (bounds.height - height)) : bounds.y;
+      window.setBounds({ x, y, width, height });
       return;
     }
     if (type === "bounds-commit") {
@@ -823,6 +841,9 @@ export class PetWindowController {
         return;
       }
       const bounds = window.getBounds();
+      // 只静默更新内存里的 `winX/winY/winW/winH` 并交给宿主落盘。绝不在这里
+      // 回头 `setBounds()` 或向显示窗推完整 `config`：拖动 / 缩放松手时那样做
+      // 会把 Live2D 打回重绘，窗口就快速闪回。
       this.config = {
         ...this.config,
         winX: bounds.x,

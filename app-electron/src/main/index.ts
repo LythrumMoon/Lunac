@@ -1266,6 +1266,13 @@ function sanitizePetConfig(raw: unknown): PetWindowConfig {
   if (typeof source.image === "string") {
     config.image = source.image;
   }
+  // 切片 1：循环动作 / 动作链 ID 也是快照的一部分，隐藏后重新显示要原样续上。
+  for (const key of ["activeLoopMotionId", "activeLoopChainId"] as const) {
+    const value = source[key];
+    if (typeof value === "string") {
+      config[key] = value;
+    }
+  }
   // Daemon-derived model data (`config_with_extra_motions`) must reach the
   // page too: without `extraMotions` / `extraExpressions` / `idleMotions` /
   // `hotkeys` the mounted model loses its motions and enabled hotkey effects.
@@ -1432,12 +1439,17 @@ function getPetController(): PetWindowController {
       }
       if (action.type === "bounds-commit" && action.bounds) {
         const bounds = action.bounds;
-        publishPetState({
+        const snapshot = {
           winX: Math.round(bounds.x),
           winY: Math.round(bounds.y),
           winW: Math.round(bounds.width),
           winH: Math.round(bounds.height),
-        });
+        };
+        // 切片 1：只静默更新内存 + `POST /api/pet/config` 落盘。绝不回头调
+        // `setBounds()` 或给显示窗推完整 `config` —— 拖动 / 缩放松手时那样做
+        // 会把 Live2D 打回重绘，窗口就快速闪回。
+        publishPetState(snapshot, false);
+        void postPetConfig({ ...snapshot }).catch(() => undefined);
         return;
       }
       if (action.type === "voice-request") {
@@ -1769,6 +1781,44 @@ function petStateFields(config: PetWindowConfig): Partial<PetLiveState> {
   return fields;
 }
 
+/**
+ * 切片 1：隐藏 / 退出前的全量快照。
+ *
+ * 真实窗口 `bounds` 优先于内存里的 `winX/winY/winW/winH`（缩放过程中二者可能不同步），
+ * 变换与循环动作从实时快照 `petLiveState` 取最新的，再回退到控制器配置。关窗之前
+ * 拓这一份，重新显示时才能原样还原、不被默认值洗掉。
+ */
+function petSnapshotPayload(): Partial<PetLiveState> {
+  const controller = petController;
+  if (!controller) {
+    return {};
+  }
+  const snapshot: Partial<PetLiveState> = petStateFields(controller.currentConfig);
+  for (const key of PET_LIVE_KEYS) {
+    const value = petLiveState[key];
+    if (typeof value === "number" || typeof value === "string") {
+      snapshot[key] = value as never;
+    }
+  }
+  const bounds = controller.currentBounds();
+  if (bounds) {
+    snapshot.winX = Math.round(bounds.x);
+    snapshot.winY = Math.round(bounds.y);
+    snapshot.winW = Math.round(bounds.width);
+    snapshot.winH = Math.round(bounds.height);
+  }
+  return snapshot;
+}
+
+/** 切片 1：退出前把快照落盘（fire-and-forget，退出路径绝不阻塞）。 */
+function persistPetSnapshot(): void {
+  const snapshot = petSnapshotPayload();
+  if (Object.keys(snapshot).length === 0) {
+    return;
+  }
+  void postPetConfig({ ...snapshot }).catch(() => undefined);
+}
+
 async function stopPetSession(): Promise<void> {
   const handshake = daemon?.handshake ?? null;
   if (!handshake) {
@@ -1800,10 +1850,12 @@ async function stopPetSession(): Promise<void> {
  * `visible: false` would make the pet start hidden on the next launch.
  */
 function hidePetByUser(): void {
+  // 切片 1：关窗**之前**先把真实 bounds + 变换 / 循环动作抓成快照，连同
+  // `visible: false` 一次落盘 —— 重新显示时只读不写，直接按 daemon 的权威配置还原。
+  const snapshot = petSnapshotPayload();
   petController?.close();
-  publishPetState({ visible: false }, false);
-  // Best-effort: the in-memory controller already reflects the hide.
-  void postPetConfig({ visible: false }).catch(() => undefined);
+  publishPetState({ ...snapshot, visible: false }, false);
+  void postPetConfig({ ...snapshot, visible: false }).catch(() => undefined);
   void stopPetSession();
 }
 
@@ -1848,6 +1900,27 @@ function openPetWindow(rawConfig?: unknown): boolean {
   if (controller.currentConfig.visible !== false) {
     void postPetConfig({ visible: true }).catch(() => undefined);
   }
+  // 切片 1：显示桌宠时从权威 `/api/pet/config` **只读**回填全量配置，把隐藏前的
+  // scale / rotation / offsetX / offsetY / params / hotkeys / motions 与窗口位置
+  // 尺寸原样还原，不重置成默认值。
+  void readPetConfigFromDaemon().then((stored) => {
+    if (!stored) {
+      return;
+    }
+    const patch: PetWindowConfig = { ...stored, visible: true };
+    // 空字符串不覆盖已有形象：显式 `clearModel: true` 才允许清空。
+    if (!(patch.model ?? "").trim()) {
+      delete patch.model;
+    }
+    if (!(patch.image ?? "").trim()) {
+      delete patch.image;
+    }
+    const merged = controller.updateConfig(patch);
+    publishPetState(petStateFields(merged), false);
+    if (controller.isOpen) {
+      controller.pushConfig();
+    }
+  });
   if (alreadyOpen) {
     return true;
   }
@@ -1857,6 +1930,32 @@ function openPetWindow(rawConfig?: unknown): boolean {
   target.once?.("did-finish-load", () => controller.pushConfig(window));
   controller.pushConfig(window);
   return true;
+}
+
+/**
+ * 切片 1：从 daemon 的权威 `/api/pet/config` 读回完整配置（**只读不写**）。
+ * 重新显示桌宠时用它还原全量字段 —— 隐藏期间内存快照即使残缺，也不会把用户
+ * 调好的参数洗成默认值。
+ */
+async function readPetConfigFromDaemon(): Promise<PetWindowConfig | null> {
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
+    return null;
+  }
+  try {
+    const response = await fetch(`http://127.0.0.1:${handshake.port}/api/pet/config`, {
+      headers: { Authorization: `Bearer ${handshake.token}` },
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const payload = (await response.json()) as { config?: unknown } | null;
+    const stored = sanitizePetConfig(payload?.config);
+    return Object.keys(stored).length > 0 ? stored : null;
+  } catch {
+    // daemon 重启中：沿用内存里已有的配置。
+    return null;
+  }
 }
 
 function updatePetWindow(rawPatch?: unknown): boolean {
@@ -2958,6 +3057,9 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on("before-quit", () => {
   quitting = true;
+  // 切片 1：退出前拓一份桌宠全量快照（真实 bounds + 变换 + 循环动作）落盘，
+  // 下次显示直接按 daemon 的权威配置还原，不被默认值洗掉。
+  persistPetSnapshot();
   // Batch A：停掉主动搭话的投递轮询，别让退出过程还在发请求。
   stopPetProactiveDrain();
   // 修复 2.7-A：退出前把进行中的会话安全落盘成 `interrupted`（短超时，不阻塞
