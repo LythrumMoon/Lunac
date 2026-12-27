@@ -93,6 +93,16 @@ declare global {
     percent: number;
   }
 
+  /** Hot-Update V2: unified apply-and-restart progress payload. */
+  interface LunacUpdatingProgressPayload {
+    active: boolean;
+    stage: "checking" | "renderer" | "daemon" | "asar" | "relaunch" | "error";
+    percent: number;
+    title: string;
+    detail: string;
+    error?: string;
+  }
+
   /** Batch 3：全局统一下载中心记录（与主进程 / daemon 两端对齐）。 */
   interface LunacDownloadEntry {
     id: string;
@@ -204,8 +214,13 @@ declare global {
       downloadUpdate?(): Promise<{ ok: boolean; path?: string; error?: string }>;
       /** 启动已下载的安装包（只允许 `cache/updates/` 下的文件）。 */
       openUpdateInstaller?(): Promise<{ ok: boolean; error?: string }>;
-      /** Batch 11：热更新完成后的「立即重启」（主进程 `app.relaunch()` 桥接）。 */
+      /** Batch 11：热更新完成后的「立即重启」（主进程脱离式换壳脚本桥接）。 */
       relaunchApp?(): Promise<boolean>;
+      /** Hot-Update V2：统一热更新「立即重启」+ 进度广播。 */
+      applyHotUpdateAndRestart?(): Promise<{ ok: boolean; error?: string }>;
+      onUpdatingProgress?(
+        callback: (payload: LunacUpdatingProgressPayload) => void,
+      ): () => void;
       onUpdateProgress?(
         callback: (payload: LunacUpdateProgress) => void,
       ): () => void;

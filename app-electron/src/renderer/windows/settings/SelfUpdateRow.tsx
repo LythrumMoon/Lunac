@@ -11,7 +11,29 @@
  * 纯用户环境（没有源码仓库）如实显示「未检测到」，不弹窗、不轮询。
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+
+import {
+  appendUpdatingOverlayLog,
+  getUpdatingOverlay,
+  patchUpdatingOverlay,
+  setUpdatingOverlay,
+  subscribeUpdatingOverlay,
+  updatingStateFromProgress,
+  UpdatingOverlayHost,
+  type UpdatingOverlayStage,
+  type UpdatingOverlayState,
+} from "./UpdatingOverlay";
+
+/** 编译阶段（`snapshot.phase`）→ 五阶段步骤条映射。 */
+const COMPILE_PHASE_TO_STAGE: Record<string, UpdatingOverlayStage> = {
+  idle: "checking",
+  inspecting: "checking",
+  "building-renderer": "renderer",
+  "building-daemon": "daemon",
+  deploying: "asar",
+  done: "asar",
+};
 
 /** 阶段中文标签（界面文案只在这里拼，主进程只给机器可读的 phase）。 */
 const SELF_UPDATE_PHASE_LABELS: Record<string, string> = {
@@ -107,6 +129,23 @@ export function SelfUpdateRow({
   const [note, setNote] = useState("");
   const [downloadingSource, setDownloadingSource] = useState(false);
   const [needsRestart, setNeedsRestart] = useState(false);
+  /** Hot-Update V2：专属进度覆盖层的模式（compile = 编译热推；restart = 应用并重启）。 */
+  const [overlayMode, setOverlayMode] = useState<"compile" | "restart" | null>(null);
+  // 覆盖层是否展开以模块 store 为准（设置窗宿主里点「关闭」也能同步解开按钮锁）。
+  const overlayState = useSyncExternalStore(
+    subscribeUpdatingOverlay,
+    getUpdatingOverlay,
+    getUpdatingOverlay,
+  );
+  const overlayOpen = overlayState !== null;
+
+  // 覆盖层被外部收起（如设置窗宿主里点「关闭」）时同步清掉本行模式，
+  // 防止后续 snapshot 再推一次把刚关掉的错误覆盖层重新弹回来。
+  useEffect(() => {
+    if (!overlayOpen && overlayMode !== null) {
+      setOverlayMode(null);
+    }
+  }, [overlayOpen, overlayMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -132,6 +171,85 @@ export function SelfUpdateRow({
       off?.();
     };
   }, []);
+
+  // 挂载 / 卸载时清理模块级覆盖层 store，避免上一次更新残留的状态跨页面遗留。
+  useEffect(() => {
+    setUpdatingOverlay(null);
+    return () => {
+      setUpdatingOverlay(null);
+    };
+  }, []);
+
+  // Hot-Update V2：订阅主进程统一「应用并重启」进度广播，立刻驱动覆盖层。
+  useEffect(() => {
+    const off = window.lunac?.onUpdatingProgress?.((payload) => {
+      const next = updatingStateFromProgress(payload);
+      if (!next) {
+        setOverlayMode(null);
+        setUpdatingOverlay(null);
+        return;
+      }
+      setUpdatingOverlay(next);
+      setOverlayMode("restart");
+      if (payload.detail) {
+        appendUpdatingOverlayLog(payload.detail);
+      }
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
+
+  // 编译热推期间把 `selfUpdate.snapshot` 的 phase / percent / logTail 同步进覆盖层。
+  useEffect(() => {
+    if (overlayMode !== "compile" || !snapshot) {
+      return;
+    }
+    if (!snapshot.running && (snapshot.phase === "idle" || snapshot.phase === "done")) {
+      return;
+    }
+    const failed = snapshot.phase === "failed";
+    patchUpdatingOverlay(
+      {
+        active: !failed,
+        stage: failed ? "error" : COMPILE_PHASE_TO_STAGE[snapshot.phase] ?? "checking",
+        percent: SELF_UPDATE_PHASE_PERCENT[snapshot.phase] ?? 0,
+        title: failed ? "热更新失败" : "正在执行热更新",
+        detail: failed
+          ? snapshot.lastError || "本地源码热更新未完成"
+          : `${selfUpdatePhaseLabel(snapshot.phase)} · 本地源码热更新`,
+        error: failed ? snapshot.lastError ?? "本地源码热更新未完成" : undefined,
+      },
+      { keepLogTail: true },
+    );
+  }, [overlayMode, snapshot]);
+
+  const openOverlay = (mode: "compile" | "restart", next: UpdatingOverlayState) => {
+    setUpdatingOverlay({ ...next, logTail: [] });
+    setOverlayMode(mode);
+  };
+
+  const closeOverlay = () => {
+    setOverlayMode(null);
+    setUpdatingOverlay(null);
+  };
+
+  const failOverlay = (message: string) => {
+    setOverlayMode(null);
+    patchUpdatingOverlay(
+      {
+        active: false,
+        stage: "error",
+        percent: 0,
+        title: "热更新重启失败",
+        detail: message,
+        error: message,
+      },
+      { keepLogTail: true },
+    );
+    appendUpdatingOverlayLog(message);
+    setNote(message);
+  };
 
   const check = async () => {
     setChecking(true);
@@ -240,9 +358,68 @@ export function SelfUpdateRow({
     }
   };
 
+  /** Hot-Update V2「立即重启」：先进专属覆盖层，再走统一应用并重启。 */
+  const runApplyAndRestart = async () => {
+    setNote("");
+    openOverlay("restart", {
+      active: true,
+      stage: "checking",
+      percent: 8,
+      title: "正在应用热更新并重启",
+      detail: "检查待生效的更新产物",
+    });
+    appendUpdatingOverlayLog("开始应用热更新并重启");
+    const apply = window.lunac?.applyHotUpdateAndRestart;
+    if (typeof apply !== "function") {
+      // 旧 preload 没有统一入口：优雅回退到已有的重启桥接。
+      patchUpdatingOverlay(
+        {
+          active: true,
+          stage: "relaunch",
+          percent: 80,
+          title: "正在重启 Lunac",
+          detail: "旧版重启桥接：直接重新拉起应用",
+        },
+        { keepLogTail: true },
+      );
+      appendUpdatingOverlayLog("旧版 preload：回退到直接重启");
+      try {
+        const result = await Promise.resolve(
+          onRestart ? onRestart() : window.lunac?.relaunchApp?.(),
+        );
+        if (result === false) {
+          failOverlay("重启桥接不可用，请手动重启 Lunac");
+        }
+      } catch (error) {
+        failOverlay(error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    try {
+      const result = await apply();
+      if (result && result.ok === false) {
+        failOverlay(result.error || "热更新重启失败");
+      }
+    } catch (error) {
+      failOverlay(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const runHotUpdate = async () => {
+    if (overlayOpen) {
+      return;
+    }
     setRunning(true);
     setNote("");
+    openOverlay("compile", {
+      active: true,
+      stage: "checking",
+      percent: 8,
+      title: "正在执行热更新",
+      detail: "检查源码与待编译层级",
+    });
+    appendUpdatingOverlayLog("开始本地源码热更新");
+    let restartNeeded = false;
     try {
       if (onHotUpdate) {
         await onHotUpdate();
@@ -250,27 +427,39 @@ export function SelfUpdateRow({
         const receipt = await window.lunac?.triggerSelfHotUpdate?.();
         if (receipt?.snapshot) {
           setSnapshot(receipt.snapshot);
+          setRunning(Boolean(receipt.snapshot.running));
         }
         if (!receipt?.ok) {
-          setNote("一键热更新未完成");
-        } else if (receipt.needsRestartForMain) {
+          failOverlay(receipt?.lastError || "一键热更新失败");
+          return;
+        }
+        if (receipt.needsRestartForMain) {
           setNote("前端与后端已热切；主进程改动需重启 Lunac 才生效");
-          setNeedsRestart(true);
+          restartNeeded = true;
+        } else if (receipt.snapshot?.pendingRestart) {
+          setNote("热更新产物已部署，正在重启以完成替换");
+          restartNeeded = true;
         } else {
           setNote("已推送，空闲时自动生效");
-          setNeedsRestart(true);
         }
       }
       setNeedsRestart(true);
     } catch {
-      setNote("一键热更新失败");
+      failOverlay("一键热更新失败");
+      return;
     } finally {
       setRunning(false);
     }
+    if (!onHotUpdate && restartNeeded) {
+      // 更新确确实实完成、且需要重启才生效：直接接入统一「立即重启」流程。
+      await runApplyAndRestart();
+      return;
+    }
+    closeOverlay();
   };
 
   const phase = snapshot?.phase ?? "idle";
-  const busy = running || hotUpdateRunning;
+  const busy = running || hotUpdateRunning || overlayOpen;
   const percent = SELF_UPDATE_PHASE_PERCENT[phase] ?? 0;
   /** Batch 4B：磁盘里的重置标记也要让「立即重启」可点击。 */
   const showRestart = needsRestart || Boolean(snapshot?.pendingRestart);
@@ -298,7 +487,7 @@ export function SelfUpdateRow({
               className="lunac-settings-pill-btn"
               data-testid="self-update-restart-btn"
               disabled={busy}
-              onClick={() => void (onRestart ? onRestart() : window.lunac?.relaunchApp?.())}
+              onClick={() => void runApplyAndRestart()}
             >
               立即重启
             </button>
@@ -436,6 +625,10 @@ export function SelfUpdateRow({
           {note}
         </div>
       ) : null}
+
+      <UpdatingOverlayHost
+        logTail={overlayMode === "compile" ? snapshot?.logTail : undefined}
+      />
     </div>
   );
 }

@@ -30,6 +30,16 @@ export interface HotUpdateStatus {
   };
 }
 
+/** Hot-Update V2: unified apply-and-restart progress payload. */
+export interface UpdatingProgressPayload {
+  active: boolean;
+  stage: "checking" | "renderer" | "daemon" | "asar" | "relaunch" | "error";
+  percent: number;
+  title: string;
+  detail: string;
+  error?: string;
+}
+
 /** 自举自更新：本地源码仓库快照（文案留在渲染层，不在这里拼）。 */
 export interface SelfUpdateTiers {
   renderer: boolean;
@@ -293,10 +303,22 @@ contextBridge.exposeInMainWorld("lunac", {
   openUpdateInstaller: (): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("lunac:update-open-installer"),
   /**
-   * Batch 11：热更新完成后的「立即重启」。走主进程已有的 `app.relaunch()` 桥接，
+   * Batch 11：热更新完成后的「立即重启」。主进程走脱离式换壳脚本，
    * 重启前会先让 daemon 干净收尾，不静默重启。
    */
   relaunchApp: (): Promise<boolean> => ipcRenderer.invoke("lunac:app-relaunch"),
+  /**
+   * Hot-Update V2：统一热更新「立即重启」——按阶段广播 `onUpdatingProgress`，
+   * 最后走脱离式换壳脚本退出并重新拉起。
+   */
+  applyHotUpdateAndRestart: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("lunac:apply-hot-update-and-restart"),
+  onUpdatingProgress: (callback: (payload: UpdatingProgressPayload) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: UpdatingProgressPayload) =>
+      callback(payload);
+    ipcRenderer.on("lunac:updating-progress", listener);
+    return () => ipcRenderer.removeListener("lunac:updating-progress", listener);
+  },
   onUpdateProgress: (callback: (payload: DownloadProgress) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: DownloadProgress) => callback(payload);
     ipcRenderer.on("lunac:update-progress", listener);

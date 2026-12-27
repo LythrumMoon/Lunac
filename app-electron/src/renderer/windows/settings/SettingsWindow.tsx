@@ -3,10 +3,16 @@
  * the live-preview Appearance pane.
  */
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { AiSettingsWindow, type AiSettingsWindowProps } from "./AiSettingsWindow";
 import { AppearancePane, type AppearancePaneProps } from "./AppearancePane";
+import {
+  appendUpdatingOverlayLog,
+  setUpdatingOverlay,
+  updatingStateFromProgress,
+  UpdatingOverlayHost,
+} from "./UpdatingOverlay";
 
 export type SettingsCategory = "general" | "appearance" | "search" | "plugins" | "ai";
 
@@ -39,6 +45,25 @@ export function SettingsWindow({
   pluginsContent,
 }: SettingsWindowProps) {
   const [category, setCategory] = useState<SettingsCategory>(initialCategory);
+
+  // Hot-Update V2：设置窗自己订阅热更新进度广播；只要任一宿主挂载，一旦进入
+  // 热更新或点击「立即重启」就会立刻拉起全窗进度覆盖层。
+  useEffect(() => {
+    const off = window.lunac?.onUpdatingProgress?.((payload) => {
+      const next = updatingStateFromProgress(payload);
+      if (!next) {
+        setUpdatingOverlay(null);
+        return;
+      }
+      setUpdatingOverlay(next);
+      if (payload.detail) {
+        appendUpdatingOverlayLog(payload.detail);
+      }
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
 
   const placeholder = (title: string, body: string) => (
     <section className="lunac-settings-pane">
@@ -106,6 +131,7 @@ export function SettingsWindow({
           {content[category]}
         </div>
       </div>
+      <UpdatingOverlayHost />
     </section>
   );
 }

@@ -2809,3 +2809,281 @@
   color: var(--lunac-accent);
 }
 
+/* ------------------------------------------------------------------ */
+/* Hot-Update V2 切片 2：专属热更新进度覆盖层（UpdatingOverlay）        */
+/* 深曜石毛玻璃 + 线性 SVG；颜色全部走 CSS 变量，无任何硬编码 hex。       */
+/* ------------------------------------------------------------------ */
+
+.lunac-updating-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(var(--lunac-black-rgb), 0.58);
+  backdrop-filter: blur(18px) saturate(1.12);
+  -webkit-backdrop-filter: blur(18px) saturate(1.12);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-updating-overlay__card {
+  width: min(560px, 100%);
+  padding: 28px 30px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.84);
+  box-shadow: 0 24px 60px rgba(var(--lunac-tuning-shadow-rgb), 0.55);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-updating-overlay__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.lunac-updating-overlay__spinner,
+.lunac-updating-overlay__glyph {
+  flex: none;
+  width: 40px;
+  height: 40px;
+}
+
+.lunac-updating-overlay__spinner {
+  color: var(--lunac-accent);
+  animation: lunac-updating-spin 1100ms linear infinite;
+}
+
+.lunac-updating-overlay__spinner-track {
+  stroke: rgba(var(--lunac-white-rgb), 0.12);
+  stroke-width: 2;
+}
+
+.lunac-updating-overlay__spinner-arc {
+  stroke: var(--lunac-accent);
+  stroke-width: 2;
+  stroke-dasharray: 38 82;
+}
+
+.lunac-updating-overlay__glyph {
+  color: var(--lunac-danger);
+}
+
+.lunac-updating-overlay__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-updating-overlay__title {
+  margin: 0;
+  color: var(--lunac-text);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+}
+
+.lunac-updating-overlay__detail {
+  margin: 0;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.lunac-updating-overlay__steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-updating-overlay__step {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: center;
+  transition: color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-updating-overlay__step-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+  color: var(--lunac-text-muted);
+  transition: border-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-updating-overlay__step-dot svg {
+  width: 12px;
+  height: 12px;
+}
+
+.lunac-updating-overlay__step-label {
+  word-break: break-word;
+}
+
+.lunac-updating-overlay__step[data-status="done"] {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-updating-overlay__step[data-status="done"] .lunac-updating-overlay__step-dot {
+  border-color: rgba(var(--lunac-success-rgb), 0.55);
+  background: rgba(var(--lunac-success-rgb), 0.12);
+  color: var(--lunac-success);
+}
+
+.lunac-updating-overlay__step[data-status="active"] {
+  color: var(--lunac-text);
+}
+
+.lunac-updating-overlay__step[data-status="active"] .lunac-updating-overlay__step-label {
+  font-weight: 600;
+}
+
+.lunac-updating-overlay__step[data-status="active"] .lunac-updating-overlay__step-dot {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+  box-shadow: 0 0 0 3px rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-updating-overlay__progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 22px;
+}
+
+.lunac-updating-overlay__track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 4px;
+  min-width: 80px;
+  border-radius: 999px;
+  background: rgba(var(--lunac-white-rgb), 0.1);
+  overflow: hidden;
+}
+
+.lunac-updating-overlay__fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--lunac-accent);
+  transition: width var(--lunac-motion-base) var(--lunac-ease-out);
+}
+
+.lunac-updating-overlay__percent {
+  flex: none;
+  min-width: 40px;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.lunac-updating-overlay__log {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-black-rgb), 0.32);
+}
+
+.lunac-updating-overlay__log-line {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-updating-overlay__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 18px;
+}
+
+.lunac-updating-overlay__error {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-updating-overlay__error-title {
+  color: var(--lunac-danger);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-updating-overlay__error-text {
+  color: var(--lunac-text);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.lunac-updating-overlay__close {
+  flex: none;
+  height: 32px;
+  padding: 0 18px;
+  border: 1px solid rgba(var(--lunac-danger-rgb), 0.45);
+  border-radius: 999px;
+  background: rgba(var(--lunac-danger-rgb), 0.12);
+  color: var(--lunac-danger);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-updating-overlay__close:hover {
+  border-color: var(--lunac-danger);
+  background: rgba(var(--lunac-danger-rgb), 0.2);
+}
+
+@keyframes lunac-updating-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lunac-updating-overlay__spinner {
+    animation-duration: 2600ms;
+  }
+  .lunac-updating-overlay__fill {
+    transition: none;
+  }
+}
+

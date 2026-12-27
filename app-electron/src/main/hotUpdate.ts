@@ -503,6 +503,10 @@ async function rollbackDaemon(input: {
 
 export const APP_ASAR_STAGING = "app.asar.staging";
 export const APP_ASAR_STAGING_META = "app.asar.staging.json";
+/** `<lunacRoot>\resources\lunac-daemon.exe.staging` (same layout as the asar). */
+export const RESOURCE_DAEMON_STAGING = "lunac-daemon.exe.staging";
+export const RESOURCE_DAEMON_TARGET = "lunac-daemon.exe";
+export const RESOURCE_DAEMON_STAGING_META = "lunac-daemon.exe.staging.json";
 
 /** `<lunacRoot>\resources\app.asar.staging`，由 `scripts/hot-deploy.ps1 -IncludeAsar` 落盘。 */
 export function appAsarStagingPath(lunacRoot: string): string {
@@ -522,6 +526,21 @@ export function hasPendingAppAsarStaging(lunacRoot: string): boolean {
   }
 }
 
+/** `<lunacRoot>\resources\lunac-daemon.exe.staging`. */
+export function resourceDaemonStagingPath(lunacRoot: string): string {
+  return path.join(lunacRoot, "resources", RESOURCE_DAEMON_STAGING);
+}
+
+/** True only when `resources\lunac-daemon.exe.staging` is a real > 1 MB file. */
+export function hasPendingDaemonStaging(lunacRoot: string): boolean {
+  try {
+    const stat = fs.statSync(resourceDaemonStagingPath(lunacRoot));
+    return stat.isFile() && stat.size > MIN_DAEMON_BYTES;
+  } catch {
+    return false;
+  }
+}
+
 export interface AppAsarSwapScriptOptions {
   /** 已安装的 Lunac 根目录（其下应有 `resources\app.asar.staging`）。 */
   lunacRoot: string;
@@ -529,6 +548,11 @@ export interface AppAsarSwapScriptOptions {
   exePath: string;
   /** 当前 Electron 主进程 pid，脚本等它退出后才动 `app.asar`。 */
   pid: number;
+  /**
+   * Default `true`: start the exe again after the swap. `false` = silent
+   * cleanup on a user quit (replace staged files, do not relaunch).
+   */
+  relaunch?: boolean;
 }
 
 function quotePowerShellSingle(value: string): string {
@@ -536,71 +560,169 @@ function quotePowerShellSingle(value: string): string {
 }
 
 /**
- * 生成纯 PowerShell 5.1 的换壳脚本：等旧进程退出 -> 备份并替换 `app.asar`
- * （失败回滚 `.old`）-> 清理 staging 元数据 -> 重新拉起应用 -> 自删脚本。
+ * Emit any path as a pure-ASCII PowerShell expression: the UTF-8 bytes travel
+ * as base64 and are decoded at runtime, so a Chinese user name / space / quote
+ * in `lunacRoot` never puts a non-ASCII byte into the script file.
+ */
+function asciiPowerShellString(value: string): string {
+  const encoded = Buffer.from(value, "utf8").toString("base64");
+  return `[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${quotePowerShellSingle(encoded)}))`;
+}
+
+/**
+ * Build the PowerShell 5.1 swap script. The output is 100% pure ASCII on
+ * purpose: a BOM-less .ps1 is decoded as GBK/ANSI by PowerShell 5.1, so any
+ * non-ASCII character (even a comment) breaks parsing. Steps:
+ * wait for the old pid and every Lunac / lunac-daemon process under the root
+ * -> settle 400ms -> retry-replace `app.asar` and `lunac-daemon.exe` from their
+ * `.staging` files (backup `.old`, rollback on failure) -> optionally start
+ * the exe again -> self-delete.
  */
 export function buildAppAsarSwapScript(options: AppAsarSwapScriptOptions): string {
-  const lunacRoot = quotePowerShellSingle(options.lunacRoot);
-  const exePath = quotePowerShellSingle(options.exePath);
+  const lunacRoot = asciiPowerShellString(options.lunacRoot);
+  const exePath = asciiPowerShellString(options.exePath);
   const targetPid = Number.isFinite(options.pid) ? Math.trunc(options.pid) : 0;
-  return [
-    `$ErrorActionPreference = "Stop"`,
+  const relaunch = options.relaunch !== false;
+  const lines = [
+    `$ErrorActionPreference = "Continue"`,
     `$lunacRoot = ${lunacRoot}`,
     `$exePath = ${exePath}`,
     `$targetPid = ${targetPid}`,
     `$resources = Join-Path $lunacRoot "resources"`,
-    `$staging = Join-Path $resources "${APP_ASAR_STAGING}"`,
-    `$target = Join-Path $resources "app.asar"`,
-    `$backup = Join-Path $resources "app.asar.old"`,
-    `$meta = Join-Path $resources "${APP_ASAR_STAGING_META}"`,
-    `for ($i = 0; $i -lt 60; $i++) {`,
-    `  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }`,
-    `  Start-Sleep -Milliseconds 250`,
+    `$logDir = Join-Path (Join-Path $lunacRoot "logs") "app"`,
+    `$logFile = Join-Path $logDir "last-swap.log"`,
+    `$rootLower = $lunacRoot.ToLowerInvariant()`,
+    `$script:swapLog = New-Object System.Collections.Generic.List[string]`,
+    `function Write-SwapLog([string]$text) {`,
+    `  $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")`,
+    `  $script:swapLog.Add($stamp + " " + $text)`,
     `}`,
-    // 换壳整体包在 try/finally 里：即使备份/替换抛错（文件被锁、.old 只读），
-    // 也必须把应用重新拉起来并自删脚本，绝不能留下「应用没退出也没重启」的死状态。
-    `try {`,
-    `  if (Test-Path -LiteralPath $staging) {`,
-    `    if (Test-Path -LiteralPath $target) {`,
-    `      Copy-Item -LiteralPath $target -Destination $backup -Force`,
+    `function Save-SwapLog {`,
+    `  try {`,
+    `    if (-not (Test-Path -LiteralPath $logDir)) {`,
+    `      New-Item -ItemType Directory -Path $logDir -Force | Out-Null`,
     `    }`,
-    `    $swapped = $false`,
-    `    try {`,
-    `      Move-Item -LiteralPath $staging -Destination $target -Force`,
-    `      $swapped = $true`,
-    `    } catch {`,
-    `      $swapped = $false`,
-    `    }`,
-    `    if (-not $swapped) {`,
-    `      if (Test-Path -LiteralPath $backup) {`,
-    `        Move-Item -LiteralPath $backup -Destination $target -Force`,
-    `      }`,
-    `    } else {`,
-    `      # 只有换壳真的成功才清元数据；失败时 staging 还在，元数据留着便于下次重试。`,
-    `      if (Test-Path -LiteralPath $meta) {`,
-    `        Remove-Item -LiteralPath $meta -Force -ErrorAction SilentlyContinue`,
+    `    Set-Content -LiteralPath $logFile -Value $script:swapLog -Encoding UTF8 -ErrorAction SilentlyContinue`,
+    `  } catch { }`,
+    `}`,
+    `function Get-RootProcessIds {`,
+    `  $ids = @()`,
+    `  $procs = Get-Process -ErrorAction SilentlyContinue`,
+    `  foreach ($proc in $procs) {`,
+    `    $name = ""`,
+    `    try { $name = [string]$proc.ProcessName } catch { $name = "" }`,
+    `    if ($name -ieq "Lunac" -or $name -ieq "lunac-daemon") {`,
+    `      $pathText = ""`,
+    `      try { $pathText = [string]$proc.Path } catch { $pathText = "" }`,
+    `      if ($pathText.Length -gt 0) {`,
+    `        if ($pathText.ToLowerInvariant().StartsWith($rootLower)) { $ids += $proc.Id }`,
     `      }`,
     `    }`,
     `  }`,
+    `  return $ids`,
+    `}`,
+    `function Test-SwapTargetsAlive {`,
+    `  if ($targetPid -gt 0) {`,
+    `    if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { return $true }`,
+    `  }`,
+    `  $rootIds = @(Get-RootProcessIds)`,
+    `  if ($rootIds.Count -gt 0) { return $true }`,
+    `  return $false`,
+    `}`,
+    `function Invoke-AtomicReplace([string]$stagingPath, [string]$targetPath, [string]$backupPath, [string]$metaPath) {`,
+    `  if (-not (Test-Path -LiteralPath $stagingPath -PathType Leaf)) { return $false }`,
+    `  $length = 0`,
+    `  try { $length = (Get-Item -LiteralPath $stagingPath -ErrorAction Stop).Length } catch { $length = 0 }`,
+    `  if ($length -le 1048576) {`,
+    `    Write-SwapLog ("skip too small: " + $stagingPath)`,
+    `    return $false`,
+    `  }`,
+    `  $replaced = $false`,
+    `  for ($attempt = 1; $attempt -le 10; $attempt++) {`,
+    `    $hadBackup = $false`,
+    `    try {`,
+    `      if (Test-Path -LiteralPath $targetPath) {`,
+    `        Copy-Item -LiteralPath $targetPath -Destination $backupPath -Force -ErrorAction Stop`,
+    `        $hadBackup = $true`,
+    `      }`,
+    `      Move-Item -LiteralPath $stagingPath -Destination $targetPath -Force -ErrorAction Stop`,
+    `      $replaced = $true`,
+    `      break`,
+    `    } catch {`,
+    `      if ($hadBackup) {`,
+    `        try { Copy-Item -LiteralPath $backupPath -Destination $targetPath -Force -ErrorAction SilentlyContinue } catch { }`,
+    `      }`,
+    `      Start-Sleep -Milliseconds 300`,
+    `    }`,
+    `  }`,
+    `  if ($replaced) {`,
+    `    if (Test-Path -LiteralPath $metaPath) {`,
+    `      Remove-Item -LiteralPath $metaPath -Force -ErrorAction SilentlyContinue`,
+    `    }`,
+    `    Write-SwapLog ("replaced " + $targetPath)`,
+    `  } else {`,
+    `    if (Test-Path -LiteralPath $backupPath) {`,
+    `      try { Copy-Item -LiteralPath $backupPath -Destination $targetPath -Force -ErrorAction SilentlyContinue } catch { }`,
+    `    }`,
+    `    Write-SwapLog ("failed " + $targetPath)`,
+    `  }`,
+    `  return $replaced`,
+    `}`,
+    `try {`,
+    `  Write-SwapLog "swap script started"`,
+    `  for ($i = 0; $i -lt 60; $i++) {`,
+    `    if (-not (Test-SwapTargetsAlive)) { break }`,
+    `    Start-Sleep -Milliseconds 250`,
+    `  }`,
+    `  Start-Sleep -Milliseconds 400`,
+    `  $asarStaging = Join-Path $resources "${APP_ASAR_STAGING}"`,
+    `  $asarTarget = Join-Path $resources "app.asar"`,
+    `  $asarBackup = Join-Path $resources "app.asar.old"`,
+    `  $asarMeta = Join-Path $resources "${APP_ASAR_STAGING_META}"`,
+    `  $asarDone = Invoke-AtomicReplace $asarStaging $asarTarget $asarBackup $asarMeta`,
+    `  $daemonStaging = Join-Path $resources "${RESOURCE_DAEMON_STAGING}"`,
+    `  $daemonTarget = Join-Path $resources "${RESOURCE_DAEMON_TARGET}"`,
+    `  $daemonBackup = Join-Path $resources "lunac-daemon.exe.old"`,
+    `  $daemonMeta = Join-Path $resources "${RESOURCE_DAEMON_STAGING_META}"`,
+    `  $daemonDone = Invoke-AtomicReplace $daemonStaging $daemonTarget $daemonBackup $daemonMeta`,
+    `  Write-SwapLog ("asar=" + $asarDone + " daemon=" + $daemonDone)`,
+    `} catch {`,
+    `  Write-SwapLog ("swap error: " + $_.Exception.Message)`,
     `} finally {`,
-    `  Start-Process -FilePath $exePath`,
+    `  Save-SwapLog`,
+  ];
+  if (relaunch) {
+    lines.push(
+      `  try {`,
+      `    Start-Process -FilePath $exePath -WorkingDirectory $lunacRoot | Out-Null`,
+      `  } catch { }`,
+    );
+  }
+  lines.push(
     `  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue`,
     `}`,
     ``,
-  ].join("\r\n");
+  );
+  return lines.join("\r\n");
 }
 
 /**
  * 把换壳脚本写进临时目录并以 detached 方式拉起：主进程立刻退出，脚本独立跑完
- * 替换与重新拉起。失败返回 false，调用方回退到 `app.relaunch()`。
+ * 替换与重新拉起。失败返回 false，调用方自行兜底。
  */
 export function spawnDetachedAppAsarSwapper(options: AppAsarSwapScriptOptions): boolean {
   try {
+    const script = buildAppAsarSwapScript(options);
+    // Hard guard: a single non-ASCII byte in a BOM-less .ps1 is decoded as GBK
+    // by PowerShell 5.1 and breaks the parse. Refuse to spawn such a script.
+    if (!/^[\x00-\x7F]*$/.test(script)) {
+      return false;
+    }
     const scriptPath = path.join(
       os.tmpdir(),
       `lunac-asar-swap-${process.pid}-${Date.now()}.ps1`,
     );
-    fs.writeFileSync(scriptPath, buildAppAsarSwapScript(options), "utf8");
+    fs.writeFileSync(scriptPath, script, "ascii");
     spawn(
       "powershell.exe",
       [
@@ -930,6 +1052,17 @@ export class HotUpdateCoordinator {
     if (changed) {
       this.emit();
     }
+  }
+
+  /**
+   * Re-validate `cache/hot-renderer/current.json` and the staged daemon on
+   * demand (used by the unified hot-update restart before it swaps).
+   */
+  checkNow(): HotUpdateStatus {
+    this.refreshRenderer();
+    this.refreshDaemonState();
+    this.emit();
+    return this.status;
   }
 
   /**

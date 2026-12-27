@@ -19,11 +19,10 @@ import { CrashReporter, type CrashPayload } from "./crashes";
 import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
 import {
   HotUpdateCoordinator,
-  hasPendingAppAsarStaging,
   probeDaemonBusy,
-  spawnDetachedAppAsarSwapper,
   type HotUpdateStatus,
 } from "./hotUpdate";
+import { HotUpdateRestartController } from "./hotUpdateRestart";
 import { pluginScopeForWindowKind } from "../shared/crashScope";
 import {
   PetWindowController,
@@ -521,6 +520,28 @@ let selfUpdateRun: SelfUpdateRunStatus = {
   logTail: [],
   lastError: null,
 };
+
+/** Hot-Update V2：统一重启 IPC + 退出静默换壳（编排逻辑在子模块）。 */
+const hotUpdateRestart = new HotUpdateRestartController({
+  isSmoke,
+  exePath: process.execPath,
+  pid: process.pid,
+  resolveRoot,
+  getStatus: () => hotUpdate?.status ?? null,
+  checkNow: () => {
+    hotUpdate?.checkNow();
+  },
+  stopDaemon: () => daemon?.stop(),
+  interruptSessions: () => interruptActiveSessions(600),
+  restoreSystemAudio: () => {
+    pauseMusicPlaybackNow();
+    restoreGlobalAudioNow();
+    restoreSystemProxyNow();
+  },
+  markQuitting: () => {
+    quitting = true;
+  },
+});
 
 /**
  * R2: keep Electron's Chromium profile out of the install root. `userData`
@@ -1130,7 +1151,7 @@ async function restartAfterSelfUpdate(receipt: SelfUpdateRunReceipt): Promise<bo
     logTail: [...receipt.snapshot.logTail, SELF_UPDATE_RELAUNCH_NOTICE].slice(-LOG_TAIL_LIMIT),
   });
   return relaunchAfterSelfUpdate(receipt, {
-    relaunch: () => app.relaunch(),
+    relaunch: () => hotUpdateRestart.relaunchApp(),
     exit: (code) => app.exit(code),
     dryRun: isSmoke,
     onBeforeExit: () => {
@@ -1970,33 +1991,9 @@ async function bootstrap(): Promise<void> {
   );
   ipcMain.handle("lunac:update-download", () => downloadUnifiedUpdate());
   ipcMain.handle("lunac:update-open-installer", () => openUnifiedInstaller());
-  // Batch 11：设置 → 常规 → 更新 里热更新完成后的「立即重启」。走同一个
-  // `app.relaunch()` 桥接，重启前先让 daemon 干净收尾（§禁用 6.64 不静默重启：
-  // 按钮由用户点，界面已经说明了这次重启的原因）。
-  ipcMain.handle("lunac:app-relaunch", (): boolean => {
-    if (isSmoke) {
-      return false;
-    }
-    quitting = true;
-    daemon?.stop();
-    // 有待替换的主壳（`resources\app.asar.staging`）时交给脱离父进程的换壳脚本：
-    // 它等本进程退出后原子替换 `app.asar` 再重新拉起。绝不能同时调 `app.relaunch()`，
-    // 否则会在换壳完成前把旧 `app.asar` 拉起来。
-    if (
-      hasPendingAppAsarStaging(root) &&
-      spawnDetachedAppAsarSwapper({
-        lunacRoot: root,
-        exePath: process.execPath,
-        pid: process.pid,
-      })
-    ) {
-      app.exit(0);
-      return true;
-    }
-    app.relaunch();
-    app.exit(0);
-    return true;
-  });
+  // Hot-Update V2：`lunac:app-relaunch` + `lunac:apply-hot-update-and-restart`
+  // （进度广播 / 停服 / 脱离式换壳脚本时序都在 `hotUpdateRestart.ts`）。
+  hotUpdateRestart.registerIpc(ipcMain);
   ipcMain.handle("lunac:data-dir", (): string => root);
   // Queued upstream extensions are only read by the plugin manager, so the
   // scan happens after the first paint instead of on the boot path.
@@ -2783,6 +2780,8 @@ app.on("before-quit", () => {
   // window and unregisters the Esc accelerator, leaving nothing behind.
   collabOverlay?.dispose();
   collabOverlay = null;
+  // Hot-Update V2 兜底：退出时静默替换待生效的 app.asar / lunac-daemon.exe。
+  hotUpdateRestart.cleanupPendingStagingOnQuit();
 });
 
 app.on("will-quit", () => {

@@ -13,6 +13,7 @@ import {
   daemonStagingInfoPath,
   daemonStagingPath,
   hasPendingAppAsarStaging,
+  hasPendingDaemonStaging,
   hotRendererDir,
   hotRendererManifestPath,
   isSafeHotEntry,
@@ -20,6 +21,7 @@ import {
   probeDaemonBusy,
   readDaemonStagingInfo,
   readHotRendererManifest,
+  resourceDaemonStagingPath,
   resolveHotRenderer,
   resolveHotRendererEntry,
   swapDaemonBinaryAtomic,
@@ -700,44 +702,117 @@ describe("buildAppAsarSwapScript", () => {
   const exePath = `${lunacRoot}\\Lunac.exe`;
   const script = buildAppAsarSwapScript({ lunacRoot, exePath, pid: 4321 });
 
-  it("等旧进程退出、备份 .old、替换 staging 并在失败时回滚", () => {
-    expect(script).toContain('$ErrorActionPreference = "Stop"');
-    expect(script).toContain("$targetPid = 4321");
-    expect(script).toContain("for ($i = 0; $i -lt 60; $i++) {");
-    expect(script).toContain("if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }");
-    expect(script).toContain("Start-Sleep -Milliseconds 250");
-    expect(script).toContain("app.asar.staging");
-    expect(script).toContain("app.asar.old");
-    expect(script).toContain('Copy-Item -LiteralPath $target -Destination $backup -Force');
-    expect(script).toContain('Move-Item -LiteralPath $staging -Destination $target -Force');
-    expect(script).toContain('Move-Item -LiteralPath $backup -Destination $target -Force');
-    expect(script).toContain("app.asar.staging.json");
-    expect(script).toContain("Start-Process -FilePath $exePath");
-    expect(script).toContain("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue");
+  it("输出 100% 纯 ASCII（无 BOM .ps1 不会被 PowerShell 5.1 按 GBK 解坏）", () => {
+    expect(script).toMatch(/^[\x00-\x7F]*$/);
+    expect(script).not.toMatch(/[\u4e00-\u9fff]/);
+    const noRelaunch = buildAppAsarSwapScript({ lunacRoot, exePath, pid: 4321, relaunch: false });
+    expect(noRelaunch).toMatch(/^[\x00-\x7F]*$/);
+    // 中文用户名 / 单引号路径经 base64 传入，脚本里不出现原字符，运行时再解码。
+    expect(script).not.toContain("张三");
+    expect(script).not.toContain("O'Brien");
+    const decoded: string[] = [];
+    for (const part of script.split("FromBase64String('").slice(1)) {
+      const end = part.indexOf("'");
+      if (end > 0) {
+        decoded.push(Buffer.from(part.slice(0, end), "base64").toString("utf8"));
+      }
+    }
+    expect(decoded).toContain(lunacRoot);
+    expect(decoded).toContain(exePath);
   });
 
-  it("换壳失败也必须重新拉起应用（重新拉起与自删在 finally 里）", () => {
+  it("等本进程与 root 下所有 Lunac / lunac-daemon 退出（最多 15 秒）再等 400ms", () => {
+    expect(script).toContain("$targetPid = 4321");
+    expect(script).toContain('Get-Process -Id $targetPid -ErrorAction SilentlyContinue');
+    expect(script).toContain('$name -ieq "Lunac"');
+    expect(script).toContain('$name -ieq "lunac-daemon"');
+    expect(script).toContain("StartsWith($rootLower)");
+    // 60 次 x 250ms = 15 秒，循环结束后再等 400ms 释放文件句柄与单实例锁。
+    expect(script).toContain("for ($i = 0; $i -lt 60; $i++) {");
+    expect(script).toContain("Start-Sleep -Milliseconds 250");
+    expect(script).toContain("Start-Sleep -Milliseconds 400");
+  });
+
+  it("对 app.asar.staging 与 lunac-daemon.exe.staging 带重试原子替换（10 次 / 300ms）", () => {
+    expect(script).toContain('"app.asar.staging"');
+    expect(script).toContain('"lunac-daemon.exe.staging"');
+    expect(script).toContain('$asarBackup = Join-Path $resources "app.asar.old"');
+    expect(script).toContain('$daemonBackup = Join-Path $resources "lunac-daemon.exe.old"');
+    expect(script).toContain(
+      "$asarDone = Invoke-AtomicReplace $asarStaging $asarTarget $asarBackup $asarMeta",
+    );
+    expect(script).toContain(
+      "$daemonDone = Invoke-AtomicReplace $daemonStaging $daemonTarget $daemonBackup $daemonMeta",
+    );
+    expect(script).toContain("for ($attempt = 1; $attempt -le 10; $attempt++) {");
+    expect(script).toContain("Start-Sleep -Milliseconds 300");
+    // 只有存在且 > 1MB 才替换。
+    expect(script).toContain("$length -le 1048576");
+    // 先备份 .old，失败自动回滚，成功后删对应 .staging.json。
+    expect(script).toContain(
+      "Copy-Item -LiteralPath $targetPath -Destination $backupPath -Force -ErrorAction Stop",
+    );
+    expect(script).toContain(
+      "Move-Item -LiteralPath $stagingPath -Destination $targetPath -Force -ErrorAction Stop",
+    );
+    expect(script).toContain(
+      "Copy-Item -LiteralPath $backupPath -Destination $targetPath -Force -ErrorAction SilentlyContinue",
+    );
+    expect(script).toContain('"app.asar.staging.json"');
+    expect(script).toContain('"lunac-daemon.exe.staging.json"');
+    expect(script).toContain(
+      "Remove-Item -LiteralPath $metaPath -Force -ErrorAction SilentlyContinue",
+    );
+  });
+
+  it("执行日志写入 logs\\app\\last-swap.log（自动建目录）", () => {
+    expect(script).toContain('$logDir = Join-Path (Join-Path $lunacRoot "logs") "app"');
+    expect(script).toContain('$logFile = Join-Path $logDir "last-swap.log"');
+    expect(script).toContain("New-Item -ItemType Directory -Path $logDir -Force | Out-Null");
+    expect(script).toContain("Set-Content -LiteralPath $logFile");
+    expect(script).toContain('Write-SwapLog "swap script started"');
+  });
+
+  it("relaunch 默认 true：finally 里 Start-Process 拉起新进程并自删脚本", () => {
     const finallyAt = script.indexOf("} finally {");
     expect(finallyAt).toBeGreaterThan(-1);
-    expect(script.indexOf("Start-Process -FilePath $exePath")).toBeGreaterThan(finallyAt);
+    expect(
+      script.indexOf("Start-Process -FilePath $exePath -WorkingDirectory $lunacRoot"),
+    ).toBeGreaterThan(finallyAt);
     expect(
       script.indexOf("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue"),
     ).toBeGreaterThan(finallyAt);
-    // 元数据只在换壳成功后清理：留在 else 分支里，而不是无条件删。
-    const metaAt = script.indexOf("app.asar.staging.json");
-    expect(script.indexOf("$swapped = $true")).toBeLessThan(script.indexOf("if (Test-Path -LiteralPath $meta)"));
-    expect(metaAt).toBeGreaterThan(-1);
+  });
+
+  it("relaunch: false 时不含 Start-Process（退出静默换壳）", () => {
+    const noRelaunch = buildAppAsarSwapScript({
+      lunacRoot,
+      exePath,
+      pid: 4321,
+      relaunch: false,
+    });
+    expect(noRelaunch).not.toContain("Start-Process");
+    expect(noRelaunch).toContain(
+      "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
+    );
   });
 
   it("生成的脚本里没有 JS 风格的行首 // 注释（PowerShell 5.1 会报错）", () => {
     expect(script).not.toMatch(/^\s*\/\//m);
   });
+});
 
-  it("路径里的单引号被 PowerShell 单引号转义（含中文/空格）", () => {
-    // `O'Brien` -> `O''Brien`，中文与空格原样保留。
-    expect(script).toContain("'C:\\Users\\张三\\AppData\\Local\\Programs\\Lunac O''Brien'");
-    expect(script).toContain("'C:\\Users\\张三\\AppData\\Local\\Programs\\Lunac O''Brien\\Lunac.exe'");
-    // 未转义的单引号会提前结束字符串字面量：检查不出现落单的形式。
-    expect(script).not.toContain("O'Brien'");
+describe("hasPendingDaemonStaging", () => {
+  it("只有 resources\\lunac-daemon.exe.staging 是 > 1 MB 的真实文件才返回 true", () => {
+    const root = freshDir("resources-daemon-staging");
+    const staging = resourceDaemonStagingPath(root);
+    expect(hasPendingDaemonStaging(root)).toBe(false);
+
+    fs.mkdirSync(path.dirname(staging), { recursive: true });
+    fs.writeFileSync(staging, Buffer.alloc(4096));
+    expect(hasPendingDaemonStaging(root)).toBe(false);
+
+    fs.writeFileSync(staging, Buffer.alloc(MIN_DAEMON_BYTES + 1));
+    expect(hasPendingDaemonStaging(root)).toBe(true);
   });
 });
