@@ -1101,11 +1101,8 @@ fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
 }
 
 fn personas(root: &Path) -> Response {
-    let path = paths::config_read_path(root, "ai", "personas.json");
-    let presets = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or_else(|| json!({ "personas": [] }));
+    let raw = lunac_core::chat_settings::personas_json(root);
+    let presets = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({ "personas": [] }));
     Response::ok(json!({ "ok": true, "store": presets }))
 }
 

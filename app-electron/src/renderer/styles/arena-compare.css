@@ -116,6 +116,17 @@
   cursor: pointer;
 }
 
+/* 模型名：长名字不把按钮转行，超出部分省略号裁掉。 */
+.lunac-arena__picker-name {
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
 .lunac-arena__picker-menu {
   position: absolute;
   top: calc(100% + 4px);

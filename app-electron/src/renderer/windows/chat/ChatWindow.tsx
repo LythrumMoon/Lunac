@@ -360,7 +360,12 @@ export function ChatWindow({
   splitRatioRef.current = splitRatio;
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
   const [internalSidebarHidden, setInternalSidebarHidden] = useState(false);
-  const sidebarHidden = sidebarOpen === undefined ? internalSidebarHidden : !sidebarOpen;
+  /**
+   * 并发对照（Arena Split）独占整屏：进入时临时隐藏左侧会话栏，退出时
+   * `arenaOpen` 回到 false 自动恢复（不改写宿主传进来的 `sidebarOpen`）。
+   */
+  const sidebarHidden =
+    (sidebarOpen === undefined ? internalSidebarHidden : !sidebarOpen) || arenaOpen;
   const [advisoryPanelOpen, setAdvisoryPanelOpen] = useState(false);
   const [advisorySeverity, setAdvisorySeverity] = useState<AdvisorySeverity | undefined>();
   const [fallbackPinned, setFallbackPinned] = useState(pinned);
@@ -760,7 +765,14 @@ export function ChatWindow({
         className="lunac-chat-window__sidebar-slot"
         ref={sidebarHostRef}
         data-dragging={sidebarDragging ? "true" : "false"}
-        style={{ "--lunac-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
+        data-hidden={sidebarVisible ? "false" : "true"}
+        style={
+          {
+            "--lunac-sidebar-width": `${sidebarWidth}px`,
+            // 栏位本身也要收起：只隐藏 rail 会留下 220px 的空列。
+            ...(sidebarVisible ? {} : { display: "none" }),
+          } as CSSProperties
+        }
       >
         <SessionSidebar
           {...sidebarProps}

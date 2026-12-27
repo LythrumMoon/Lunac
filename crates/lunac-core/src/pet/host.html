@@ -5448,6 +5448,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '.lp3-radial.open{opacity:1;transform:scale(1);pointer-events:auto;}',
     '.lp3-radial-btn{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;border:1px solid rgba(255,255,255,0.2);background:rgba(18,20,26,0.86);color:#f3f2ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:9.5px;cursor:pointer;backdrop-filter:blur(12px);transition:transform 140ms ease,border-color 140ms ease;}',
     '.lp3-radial-btn:hover{transform:scale(1.1);border-color:#7ea8ff;}',
+    '.lp3-radial-btn--hide{border:1.5px solid rgba(224,108,108,0.85);color:#f28b8b;background:rgba(36,18,22,0.88);}',
+    '.lp3-radial-btn--hide:hover{transform:scale(1.1);border-color:#ff6b6b;background:rgba(56,22,28,0.95);color:#ffd6d6;}',
     '.lp3-filament{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:41;}',
     '.lp3-aura{position:fixed;left:50%;bottom:10px;width:120px;height:12px;margin-left:-60px;border-radius:999px;pointer-events:none;opacity:0;transition:opacity 300ms ease;z-index:5;background:radial-gradient(ellipse at center,rgba(126,168,255,0.45),transparent 72%);}',
     '.lp3-aura[data-mode="music"],.lp3-aura[data-mode="thinking"],.lp3-aura[data-mode="done"]{opacity:1;animation:lp3Pulse 2.4s ease-in-out infinite;}',
@@ -5564,6 +5566,20 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     });
     radial.appendChild(b);
   });
+  // 轮盘正中心：同款圆形「隐藏」按钮（语义红边界辨识）
+  var hideBtn = document.createElement('button');
+  hideBtn.type = 'button';
+  hideBtn.className = 'lp3-radial-btn lp3-radial-btn--hide';
+  hideBtn.style.left = '84px';
+  hideBtn.style.top = '84px';
+  hideBtn.title = '隐藏桌宠';
+  hideBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/></svg><span>隐藏</span>';
+  hideBtn.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    radial.classList.remove('open');
+    post({ type: 'hide-pet' });
+  });
+  radial.appendChild(hideBtn);
   document.body.appendChild(radial);
 
   window.__lunacPetOpenRadial = function (x, y) {

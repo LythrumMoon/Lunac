@@ -97,6 +97,22 @@ export interface FloatingWorkspaceDrawerProps {
   onOpenChange?: (next: boolean) => void;
 }
 
+/** 右下角拖拽缩放：宽度夹在 240..560。 */
+const DRAWER_MIN_WIDTH = 240;
+const DRAWER_MAX_WIDTH = 560;
+/** 高度夹在 200..容器高度 - 24（底边始终留 24px）。 */
+const DRAWER_MIN_HEIGHT = 200;
+const DRAWER_BOTTOM_GAP = 24;
+
+/** 拖拽缩放后的尺寸夹回合法区间：宽 240..560，高 200..container.height - 24。 */
+function clampDrawerSize(size: FloatingSize, container: FloatingSize): FloatingSize {
+  const maxHeight = Math.max(DRAWER_MIN_HEIGHT, container.height - DRAWER_BOTTOM_GAP);
+  return {
+    width: Math.min(DRAWER_MAX_WIDTH, Math.max(DRAWER_MIN_WIDTH, Math.round(size.width))),
+    height: Math.min(maxHeight, Math.max(DRAWER_MIN_HEIGHT, Math.round(size.height))),
+  };
+}
+
 export function FloatingWorkspaceDrawer({
   projects = [],
   projectRoot = "",
@@ -164,6 +180,12 @@ export function FloatingWorkspaceDrawer({
   const [searching, setSearching] = useState(false);
   /** F2：顶栏拖动后的抽屉左上角；`null` = 跟随 fab 自动落位。 */
   const [drawerPos, setDrawerPos] = useState<FloatingPoint | null>(null);
+  /** 右下角拖拽缩放后的尺寸；`null` = 跟随 `drawerSizeFor` 的默认尺寸。 */
+  const [drawerSizeOverride, setDrawerSizeOverride] = useState<FloatingSize | null>(null);
+  /** 抽屉当前尺寸：手动拖过右下角就用夹过的自定义尺寸，否则用按容器算出的默认尺寸。 */
+  const drawerSize: FloatingSize = drawerSizeOverride
+    ? clampDrawerSize(drawerSizeOverride, container)
+    : drawerSizeFor(container, FLOAT_MARGIN);
 
   /* ---- container measurement: re-clamp on mount and on every resize ---- */
   useLayoutEffect(() => {
@@ -270,7 +292,7 @@ export function FloatingWorkspaceDrawer({
     event.preventDefault();
     const startX = event.clientX;
     const startY = event.clientY;
-    const size = drawerSizeFor(container, FLOAT_MARGIN);
+    const size = drawerSize;
     const origin: FloatingPoint = drawerPos ?? {
       x: computeDrawerPlacement(
         fabPos,
@@ -384,6 +406,39 @@ export function FloatingWorkspaceDrawer({
         setPillOpen(false);
         return false;
       });
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  /**
+   * 右下角隐形缩放手柄：按住拖动实时改抽屉宽高。
+   * 宽夹在 240..560，高夹在 200..container.height - 24。
+   */
+  const onResizeHandleMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startWidth = drawerSize.width;
+    const startHeight = drawerSize.height;
+    const onMove = (moveEvent: MouseEvent) => {
+      setDrawerSizeOverride(
+        clampDrawerSize(
+          {
+            width: startWidth + (moveEvent.clientX - startX),
+            height: startHeight + (moveEvent.clientY - startY),
+          },
+          container,
+        ),
+      );
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -517,7 +572,6 @@ export function FloatingWorkspaceDrawer({
     }
   };
 
-  const drawerSize = drawerSizeFor(container, FLOAT_MARGIN);
   /** 顶栏拖动时不能引用自身，先把当前尺寸与容器拿在手里。 */
   const autoPlacement = computeDrawerPlacement(
     fabPos,
@@ -689,6 +743,14 @@ export function FloatingWorkspaceDrawer({
               </button>
             ) : null}
           </div>
+          <div
+            className="lunac-float-tree__resize-se"
+            data-testid="floating-tree-resize-se"
+            role="separator"
+            aria-label="拖动调整文件树大小"
+            title="拖动调整文件树大小"
+            onMouseDown={onResizeHandleMouseDown}
+          />
         </section>
       ) : null}
     </div>

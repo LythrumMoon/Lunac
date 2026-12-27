@@ -51,6 +51,13 @@
   line-height: 1.4;
 }
 
+/* 语音运行包下载卡：在通用依赖卡上只需补一条竖向节奏。 */
+.lunac-pet-voice-dl {
+  display: block;
+  margin-top: 10px;
+  margin-bottom: 10px;
+}
+
 .lunac-pet-voice-dl__actions {
   margin-top: 8px;
   flex-wrap: wrap;

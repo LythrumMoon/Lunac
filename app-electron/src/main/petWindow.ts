@@ -286,7 +286,8 @@ export interface PetHostAction {
     | "open-console"
     | "chat-open"
     | "skydive-look-screen"
-    | "voice-mute-toggle";
+    | "voice-mute-toggle"
+    | "hide-pet";
   bounds?: PetWindowBounds;
   action?: string;
   payload?: Record<string, unknown>;
@@ -753,7 +754,8 @@ export class PetWindowController {
       type === "open-console" ||
       type === "chat-open" ||
       type === "skydive-look-screen" ||
-      type === "voice-mute-toggle"
+      type === "voice-mute-toggle" ||
+      type === "hide-pet"
     ) {
       this.onHostAction?.({ type });
       return;

@@ -137,6 +137,34 @@ export function ArenaComparePanel({
   });
 
   const socketsRef = useRef<WebSocket[]>([]);
+  /** 两条回答同步滚动（轻量开关，默认开）。 */
+  const [syncScroll, setSyncScroll] = useState(true);
+  /** 两个 lane-body 的滚动容器，用来按比例同步。 */
+  const laneBodyRefs = useRef<Record<"A" | "B", HTMLDivElement | null>>({ A: null, B: null });
+  /** 正在被「同步」写入的那一侧不再回调，避免互相打架。 */
+  const syncLockRef = useRef(false);
+
+  /** 同步滚动：按滚动进度（0..1）把另一侧拉到同一比例。 */
+  const onLaneScroll = (source: "A" | "B") => {
+    if (!syncScroll || syncLockRef.current) {
+      return;
+    }
+    const from = laneBodyRefs.current[source];
+    const to = laneBodyRefs.current[source === "A" ? "B" : "A"];
+    if (!from || !to) {
+      return;
+    }
+    const fromMax = from.scrollHeight - from.clientHeight;
+    const toMax = to.scrollHeight - to.clientHeight;
+    if (fromMax <= 0 || toMax <= 0) {
+      return;
+    }
+    syncLockRef.current = true;
+    to.scrollTop = (from.scrollTop / fromMax) * toMax;
+    window.requestAnimationFrame(() => {
+      syncLockRef.current = false;
+    });
+  };
 
   const stopAll = useCallback(() => {
     for (const ws of socketsRef.current) {
@@ -281,6 +309,17 @@ export function ArenaComparePanel({
           <span>双模型同题对照（Arena Split）</span>
         </span>
         <span className="lunac-arena__spacer" />
+        <button
+          type="button"
+          className="lunac-arena-toggle-btn"
+          data-testid="arena-sync-scroll"
+          data-active={syncScroll ? "true" : "false"}
+          aria-pressed={syncScroll}
+          title={syncScroll ? "关闭同步滚动" : "开启同步滚动"}
+          onClick={() => setSyncScroll((on) => !on)}
+        >
+          同步滚动
+        </button>
         <button type="button" className="lunac-arena__close" aria-label="退出对照模式" onClick={onClose}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
             <path d="M6 6l12 12M18 6l-12 12" />
@@ -311,7 +350,13 @@ export function ArenaComparePanel({
                     : ""}
               </span>
             </div>
-            <div className="lunac-arena__lane-body">
+            <div
+              className="lunac-arena__lane-body"
+              ref={(el) => {
+                laneBodyRefs.current[key === "A" ? "A" : "B"] = el;
+              }}
+              onScroll={() => onLaneScroll(key === "A" ? "A" : "B")}
+            >
               {lane.error ? (
                 <div className="lunac-arena__error">{lane.error}</div>
               ) : lane.text ? (
@@ -336,7 +381,8 @@ export function ArenaComparePanel({
         ))}
       </div>
 
-      <div className="lunac-arena__composer">
+      {/* 底部输入条右留白 52px：右下角悬浮下载按钮不得盖住「并发对照」按钮。 */}
+      <div className="lunac-arena__composer" style={{ paddingRight: 52 }}>
         <input
           type="text"
           className="lunac-arena__input"

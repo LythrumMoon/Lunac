@@ -378,7 +378,9 @@
   padding: 6px;
   border-radius: 11px;
   border: 1px solid var(--lunac-border);
-  background: var(--lunac-surface-2);
+  background: var(--lunac-surface-raised, var(--lunac-surface));
+  isolation: isolate;
+  opacity: 1;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
 }
 

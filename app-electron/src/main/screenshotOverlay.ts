@@ -18,7 +18,6 @@
  * 推给渲染层。全程不碰系统截屏，也不依赖任何三方 npm 包。
  */
 
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,77 +28,6 @@ export interface WindowSnapRect {
   w: number;
   h: number;
   title: string;
-}
-
-/**
- * 枚举当前显示器上的可见顶层应用窗口渲染边界（DWMWA_EXTENDED_FRAME_BOUNDS），
- * 限时 180ms，超时或非 Windows 静默返回空数组，绝不拖慢截屏唤起。
- */
-function listVisibleWindowRects(
-  displayBounds: { x: number; y: number; width: number; height: number },
-  scaleFactor: number,
-): WindowSnapRect[] {
-  if (process.platform !== "win32") return [];
-  const ps = [
-    "Add-Type -TypeDefinition @'",
-    "using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;",
-    "public class LunacWinEnum {",
-    "  public delegate bool EnumProc(IntPtr h, IntPtr l);",
-    "  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }",
-    "  [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EnumProc p, IntPtr l);",
-    "  [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h);",
-    "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr h);",
-    "  [DllImport(\"user32.dll\")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);",
-    "  [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r);",
-    "  [DllImport(\"dwmapi.dll\")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int s);",
-    "  [DllImport(\"dwmapi.dll\")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int s);",
-    "  public static List<string> List() {",
-    "    var res = new List<string>();",
-    "    EnumWindows((h, l) => {",
-    "      if (!IsWindowVisible(h) || IsIconic(h)) return true;",
-    "      int cloaked = 0; DwmGetWindowAttribute(h, 14, out cloaked, 4); if (cloaked != 0) return true;",
-    "      var sb = new StringBuilder(128); if (GetWindowText(h, sb, 128) <= 0) return true;",
-    "      RECT r; if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0) { if (!GetWindowRect(h, out r)) return true; }",
-    "      if (r.R - r.L < 40 || r.B - r.T < 40) return true;",
-    "      res.Add(r.L + \"|\" + r.T + \"|\" + (r.R - r.L) + \"|\" + (r.B - r.T) + \"|\" + sb.ToString().Replace(\"|\",\" \").Replace(\"\\r\",\"\").Replace(\"\\n\",\"\"));",
-    "      return res.Count < 28;",
-    "    }, IntPtr.Zero);",
-    "    return res;",
-    "  }",
-    "}",
-    "'@",
-    "[LunacWinEnum]::List() -join \"`n\"",
-  ].join("\n");
-  try {
-    const out = execFileSync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", ps],
-      { timeout: 260, encoding: "utf8", windowsHide: true },
-    );
-    const factor = scaleFactor > 0 ? scaleFactor : 1;
-    const rects: WindowSnapRect[] = [];
-    for (const line of out.split(/\r?\n/)) {
-      const parts = line.split("|");
-      if (parts.length < 5) continue;
-      const x = Math.round(Number(parts[0]) / factor) - displayBounds.x;
-      const y = Math.round(Number(parts[1]) / factor) - displayBounds.y;
-      const w = Math.round(Number(parts[2]) / factor);
-      const h = Math.round(Number(parts[3]) / factor);
-      const title = parts.slice(4).join("|").trim();
-      if (w < 40 || h < 40) continue;
-      if (x + w <= 0 || y + h <= 0 || x >= displayBounds.width || y >= displayBounds.height) continue;
-      rects.push({
-        x: Math.max(0, x),
-        y: Math.max(0, y),
-        w: Math.min(displayBounds.width - Math.max(0, x), w + Math.min(0, x)),
-        h: Math.min(displayBounds.height - Math.max(0, y), h + Math.min(0, y)),
-        title,
-      });
-    }
-    return rects;
-  } catch {
-    return [];
-  }
 }
 
 /** 支持的截屏模式（与 `ScreenshotPane.tsx` 的 `ShotMode` 一致）。 */
@@ -614,8 +542,9 @@ export class ScreenshotOverlayController {
     const comma = frame.dataUrl.indexOf(",");
     const png = comma >= 0 ? frame.dataUrl.slice(comma + 1) : frame.dataUrl;
     const mime = frame.dataUrl.startsWith("data:image/jpeg") ? "image/jpeg" : "image/png";
-    const windowRects = listVisibleWindowRects(bounds, frame.scaleFactor ?? 1);
-    const html = overlayHtml({ mode, png, mime, windowRects });
+    // 唤起零阻塞：不再同步枚举可见窗口（PowerShell `Add-Type` 冷编译 600~1500ms 正是
+    // 热键唤起卡顿的根因），直接用空窗口列表开覆层，热键按下即秒开。
+    const html = overlayHtml({ mode, png, mime, windowRects: [] });
     /**
      * Batch 27：几 MB 的 `data:` URL 在 Electron 33 里会被截断，覆层页缺半截
      * 图片直接白屏。改成写临时文件 + `loadFile`，关闭覆层时删掉（见
@@ -744,11 +673,17 @@ background:transparent;box-sizing:border-box}
 #badge{position:absolute;padding:2px 6px;border-radius:4px;background:var(--lunac-surface);font-size:12px;
 border:1px solid var(--lunac-border);display:none;pointer-events:none;white-space:nowrap}
 #bar{position:absolute;display:none;gap:4px;align-items:center;padding:4px 6px;border-radius:8px;
-background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:0 6px 20px var(--lunac-shadow)}
+background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:0 6px 20px var(--lunac-shadow);
+z-index:7}
 #bar button{font:inherit;font-size:12px;padding:3px 8px;border-radius:6px;
   border:1px solid var(--lunac-border);background:var(--lunac-surface-raised);color:var(--lunac-text);cursor:pointer}
-#bar button[data-active="true"]{background:var(--lunac-accent);color:var(--lunac-background);border-color:var(--lunac-accent-line)}
+/* 高亮态用浅色亮底 + 深色文字（白字配浅底根本看不清）。 */
+#bar button[data-active="true"]{background:var(--lunac-accent);color:#14161a;font-weight:600;border-color:var(--lunac-accent-line)}
 #bar .sep{width:1px;height:16px;background:var(--lunac-border);margin:0 2px}
+/* 鼠标跟随胶囊（指针右下角 +28px）与框选起点胶囊：都不吃鼠标事件，不遮挡指针。 */
+#cursorPill,#rectPill{position:absolute;left:0;top:0;display:none;padding:2px 8px;border-radius:999px;
+background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:0 2px 10px var(--lunac-shadow);
+font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);pointer-events:none;z-index:6}
 #toast{position:absolute;left:50%;bottom:24px;transform:translateX(-50%);font-size:12px;
   background:var(--lunac-surface);padding:4px 10px;border-radius:6px;display:none}
 </style></head><body>
@@ -757,6 +692,8 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
   <div id="winSnap"></div>
   <div id="sel"></div>
   <div id="badge"></div>
+  <div id="cursorPill"></div>
+  <div id="rectPill"></div>
   <div id="bar"></div>
   <div id="toast"></div>
 </div>
@@ -771,6 +708,8 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
   var bar = document.getElementById("bar");
   var toastEl = document.getElementById("toast");
   var frameImg = document.getElementById("frame");
+  var cursorPill = document.getElementById("cursorPill");
+  var rectPill = document.getElementById("rectPill");
   var rect = null, dragging = false, movingRect = false, start = null, moveOffset = null;
   var hoveredWin = null;
   // 默认不激活标注工具：防止选完框后再点框内误画第二个蓝框；点击工具栏按钮才激活对应标注。
@@ -778,6 +717,11 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
   var color = "accent";
   var shapes = [];
   var drawing = null;
+  // 右键唤出的固定工具浮窗位置（null = 未唤出 / 已收起），存的是右键点击处的屏幕坐标。
+  var barPos = null;
+  // 跟随鼠标胶囊的最后坐标与是否已收到过鼠标事件（没动过鼠标前不显示）。
+  var cursorX = 0, cursorY = 0, cursorSeen = false;
+  var TOOL_LABELS = { rect: "矩形", arrow: "箭头", pen: "画笔", text: "文字", mosaic: "马赛克" };
 
   // 颜色一律从 CSS 变量读，不在脚本里写死色值。
   var rootStyle = getComputedStyle(document.documentElement);
@@ -795,8 +739,57 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     setTimeout(function(){ toastEl.style.display = "none"; }, 2200);
   }
 
+  // 胶囊摆在指针右下角 +28px（兼容大号自定义指针不遮挡）；贴近屏幕右边 / 底边时
+  // 自动向左上翻转，保证永远完整可见。
+  function placePill(el, x, y) {
+    el.style.display = "block";
+    var w = el.offsetWidth, h = el.offsetHeight;
+    var left = x + 28, top = y + 28;
+    if (left + w + 6 > window.innerWidth) left = Math.max(4, x - w - 28);
+    if (top + h + 6 > window.innerHeight) top = Math.max(4, y - h - 28);
+    el.style.left = left + "px";
+    el.style.top = top + "px";
+  }
+
+  // 常驻跟随鼠标的坐标胶囊：未选工具时提示右键唤出工具栏，选了工具后显示工具名。
+  // 固定工具浮窗开着的时候让位隐藏。
+  function paintCursorPill() {
+    if (barPos || !cursorSeen) { cursorPill.style.display = "none"; return; }
+    var hint = tool
+      ? "当前工具：" + (TOOL_LABELS[tool] || tool) + "（右键切换）"
+      : "右键打开工具栏";
+    cursorPill.textContent =
+      "X: " + Math.round(cursorX) + "  Y: " + Math.round(cursorY) + " · " + hint;
+    placePill(cursorPill, cursorX, cursorY);
+  }
+
+  // 拖动框选途中的左上角几何胶囊：起点坐标 + 选区尺寸。
+  function paintRectPill() {
+    if (!dragging || !rect) { rectPill.style.display = "none"; return; }
+    rectPill.textContent =
+      "起点 " + Math.round(rect.x) + ", " + Math.round(rect.y) + " · " +
+      Math.round(rect.w) + " × " + Math.round(rect.h);
+    rectPill.style.display = "block";
+    rectPill.style.left = rect.x + "px";
+    rectPill.style.top = Math.max(4, rect.y - 28) + "px";
+  }
+
+  // 右键唤出固定工具浮窗：钉在右键点击的位置（边缘自动夹紧），跟随胶囊隐藏。
+  function openBar(x, y) {
+    barPos = { x: x, y: y };
+    cursorPill.style.display = "none";
+    renderBar();
+  }
+
+  // 收起固定工具浮窗并恢复跟随胶囊（胶囊上显示当前工具）。
+  function closeBar() {
+    barPos = null;
+    bar.style.display = "none";
+    paintCursorPill();
+  }
+
   function renderBar() {
-    if (!rect) { bar.style.display = "none"; return; }
+    if (!barPos) { bar.style.display = "none"; return; }
     var tools = [
       ["rect", "矩形"], ["arrow", "箭头"], ["pen", "画笔"],
       ["text", "文字"], ["mosaic", "马赛克"]
@@ -817,7 +810,8 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     tools.forEach(function(item){
       addButton(item[1], tool === item[0], function(){
         tool = (tool === item[0]) ? null : item[0];
-        renderBar();
+        // 选好标注工具就收起浮窗、恢复跟随胶囊，此时左键拖动即可绘制标注。
+        closeBar();
       });
     });
     sep();
@@ -828,10 +822,9 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     sep();
     actions.forEach(function(item){ addButton(item[0], null, item[1]); });
     bar.style.display = "flex";
-    var top = rect.y + rect.h + 8;
-    if (top + bar.offsetHeight > window.innerHeight) top = Math.max(4, rect.y - bar.offsetHeight - 8);
+    var top = Math.max(4, Math.min(barPos.y, window.innerHeight - bar.offsetHeight - 8));
     bar.style.top = top + "px";
-    bar.style.left = Math.max(4, Math.min(rect.x, window.innerWidth - bar.offsetWidth - 8)) + "px";
+    bar.style.left = Math.max(4, Math.min(barPos.x, window.innerWidth - bar.offsetWidth - 8)) + "px";
   }
 
   function undo(){ shapes.pop(); redraw(); }
@@ -870,11 +863,10 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     start = { x: event.clientX, y: event.clientY };
     rect = { x: start.x, y: start.y, w: 0, h: 0 };
     shapes.length = 0;
-    tool = null;
+    // 不再把 tool 清空：右键选好标注工具后可以直接框选继续标注。
     // 清除上次选区残留的背景图，防止第一张截图内容附带进新选框！
     sel.style.backgroundImage = "";
     winSnap.style.display = "none";
-    bar.style.display = "none";
     sel.style.display = "none"; badge.style.display = "none";
     mask.style.display = "block";
   }
@@ -895,27 +887,34 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     var y = Math.min(start.y, event.clientY);
     rect = { x: x, y: y, w: Math.abs(event.clientX - start.x), h: Math.abs(event.clientY - start.y) };
     drawSelection();
+    paintRectPill();
   }
 
   function end(){
     if (movingRect) { movingRect = false; moveOffset = null; return; }
     if (!dragging) return;
     dragging = false;
+    rectPill.style.display = "none";
     if (!rect || rect.w < 6 || rect.h < 6) {
       if (hoveredWin) {
         rect = { x: hoveredWin.x, y: hoveredWin.y, w: hoveredWin.w, h: hoveredWin.h };
         winSnap.style.display = "none";
         drawSelection();
+        // 未选标注工具：松手即直接截屏，不弹工具栏。
+        if (!tool) { finish("copy"); return; }
         renderBar();
         return;
       }
       rect = null; shapes.length = 0;
       sel.style.backgroundImage = "";
       mask.style.display = "block";
-      sel.style.display = "none"; badge.style.display = "none"; bar.style.display = "none";
+      sel.style.display = "none"; badge.style.display = "none";
       return;
     }
     drawSelection();
+    // 未选中任何标注工具（tool === null）：左键框选松手后不再弹出工具栏，
+    // 直接 finish("copy") 完成截屏、落盘并复制到剪贴板。
+    if (!tool) { finish("copy"); return; }
     renderBar();
   }
 
@@ -927,7 +926,8 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     sel.style.top = rect.y + "px";
     sel.style.width = rect.w + "px";
     sel.style.height = rect.h + "px";
-    badge.style.display = "block";
+    // 拖动途中由 #rectPill 接管几何信息（起点 + 尺寸），避免两枚胶囊叠在一起。
+    badge.style.display = dragging ? "none" : "block";
     badge.textContent = Math.round(rect.w) + " × " + Math.round(rect.h);
     badge.style.left = rect.x + "px";
     badge.style.top = Math.max(2, rect.y - 20) + "px";
@@ -935,6 +935,8 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
 
   // 选区内部：未选标注工具时拖动移动选框；选中标注工具时绘制标注。
   stage.addEventListener("mousedown", function(event){
+    // 右键只负责唤出固定工具浮窗（见 contextmenu），不参与框选 / 标注。
+    if (event.button !== 0) return;
     if (bar.contains(event.target)) return;
     if (rect && inside(event)) {
       if (!tool) {
@@ -953,8 +955,17 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
     begin(event);
   });
   stage.addEventListener("mousemove", function(event){
+    cursorX = event.clientX; cursorY = event.clientY; cursorSeen = true;
+    paintCursorPill();
     if (drawing) { drawing.points.push([event.clientX, event.clientY]); redraw(); return; }
     move(event);
+  });
+  // 右键：在点击处固定显示紧凑工具浮窗（#bar），跟随胶囊让位隐藏。
+  stage.addEventListener("contextmenu", function(event){
+    event.preventDefault();
+    if (bar.contains(event.target)) return;
+    cursorX = event.clientX; cursorY = event.clientY; cursorSeen = true;
+    openBar(event.clientX, event.clientY);
   });
   document.addEventListener("mouseup", function(event){
     if (drawing) {

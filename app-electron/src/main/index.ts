@@ -1388,6 +1388,11 @@ function getPetController(): PetWindowController {
         void postPetRoute("/api/pet/voice", { enabled: false });
         return;
       }
+      if (action.type === "hide-pet") {
+        petController?.close();
+        void postPetConfig({ visible: false });
+        return;
+      }
       if (action.type === "bounds-commit" && action.bounds) {
         const bounds = action.bounds;
         void postPetConfig({

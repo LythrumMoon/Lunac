@@ -395,6 +395,7 @@
   box-sizing: border-box;
   min-height: 32px;
   padding: 6px 10px;
+  margin-bottom: 8px;
   border: 1px dashed var(--lunac-border);
   border-radius: 8px;
   background: transparent;
@@ -418,4 +419,18 @@
 
 .lunac-float-tree__addrow svg {
   flex: 0 0 auto;
+}
+
+/* ------------------------------------------- 右下角隐形缩放手柄 --- */
+/* 只占一块 16px 的透明热区，不画任何装饰；按住拖动实时改抽屉宽高。 */
+.lunac-float-tree__resize-se {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  border-bottom-right-radius: 12px;
+  background: transparent;
+  cursor: nwse-resize;
+  touch-action: none;
 }

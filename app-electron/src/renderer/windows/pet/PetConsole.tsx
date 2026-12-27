@@ -22,8 +22,9 @@ import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter"
 import { WindowHeader } from "../../components/WindowHeader";
 import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
+import { PetHistoryPanel } from "./PetHistoryPanel";
 
-export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona";
+export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona" | "history";
 
 export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "debug", label: "调试" },
@@ -32,6 +33,7 @@ export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "proactive", label: "主动" },
   { id: "voice", label: "语音" },
   { id: "persona", label: "人格" },
+  { id: "history", label: "对话" },
 ];
 
 export type PetThinkingEffort = "off" | "low" | "medium";
@@ -207,6 +209,7 @@ async function petGet<T>(route: string): Promise<T> {
 async function petPost<T>(route: string, body: unknown): Promise<T> {
   return daemonPostJson<T>(route, body ?? {});
 }
+
 
 interface PetStateResponse {
   ok?: boolean;
@@ -933,6 +936,7 @@ export function PetConsole({
   const [voiceState, setVoiceState] = useState<VoiceStatus>({});
   const [resume, setResume] = useState(externalResume ?? true);
   const [personaId, setPersonaId] = useState(externalPersonaId ?? "");
+  const [daemonPersonas, setDaemonPersonas] = useState<PetPersonaOption[]>([]);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [picker, setPicker] = useState<PickerKind | null>(null);
   const [lastDir, setLastDir] = useState("");
@@ -1628,11 +1632,14 @@ export function PetConsole({
       .catch((error: Error) => reportFailure("保存热键设置", error));
   };
 
+  const mergedPersonas = daemonPersonas.length > 0 ? daemonPersonas : personas;
   const personaOptions = [
     { id: "", name: "跟随当前 AI 人格", label: "跟随当前 AI 人格" },
-    ...personas
-      .filter((persona) => !persona.scope || persona.scope === "pet" || persona.scope === "both")
-      .map((persona) => ({ id: persona.id, name: persona.name, label: persona.name })),
+    ...mergedPersonas.map((persona) => ({
+      id: persona.id,
+      name: persona.name,
+      label: persona.name,
+    })),
   ];
   const personaLabel =
     personaOptions.find((option) => option.id === personaId)?.name ??
@@ -1653,6 +1660,22 @@ export function PetConsole({
           return null;
         }
       };
+      const aiPersonasRes = await read<{
+        store?: { personas?: PetPersonaOption[]; presets?: PetPersonaOption[] };
+        personas?: { personas?: PetPersonaOption[]; presets?: PetPersonaOption[] } | PetPersonaOption[];
+      }>("/api/pet/personas");
+      if (!cancelled && mounted.current && aiPersonasRes) {
+        const list =
+          aiPersonasRes.store?.personas ??
+          aiPersonasRes.store?.presets ??
+          (Array.isArray(aiPersonasRes.personas)
+            ? aiPersonasRes.personas
+            : aiPersonasRes.personas?.personas ?? aiPersonasRes.personas?.presets) ??
+          [];
+        if (Array.isArray(list) && list.length > 0) {
+          setDaemonPersonas(list);
+        }
+      }
       const [paramPayload, aliasPayload] = await Promise.all([
         read<{ params?: Array<{ id?: string; name?: string; value?: number; def?: number }> }>(
           "/api/pet/params",
@@ -2975,6 +2998,7 @@ export function PetConsole({
             </div>
           </Card>
         ) : null}
+        {tab === "history" ? <PetHistoryPanel onNotice={flash} /> : null}
       </div>
       {notice ? (
         <div className="lunac-pet-notice" role="status" data-error={noticeError ? "true" : "false"}>
