@@ -831,9 +831,8 @@ function createPool(): WindowPool {
         interruptActiveSessionsNow();
       }
       if (kind === "music") {
-        // 退出音乐插件即停播：三条隐藏路径（关闭按钮 / toggle / OS close）
-        // 都经过这里，所以不会漏。不阻塞关窗，daemon 不在也不报错。
-        pauseMusicPlaybackNow();
+        // 关闭音乐窗口只收起界面，后台播放由 Rust daemon 继续；
+        // 整应用退出时由 before-quit 停播，控制中心也可随时一键停播。
         // The standalone playlist window must never outlive the music window.
         pool?.hide("music-queue");
       }
@@ -2388,7 +2387,7 @@ async function bootstrap(): Promise<void> {
         }
         // 修复 2.7-A：`pool.hide("chat")` 已经通过 `onHidden` 把进行中的会话
         // 落盘成 `interrupted`，这里不再重复触发。
-        // 音乐窗口的停播 + 从属队列窗隐藏同样已经在 `onHidden` 里做完了。
+        // 音乐窗口的从属队列窗隐藏同样已经在 `onHidden` 里做完了。
       } else if (action === "toggle") {
         if (kind === "pet") {
           if (petController?.isOpen) {

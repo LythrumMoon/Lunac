@@ -988,6 +988,8 @@ fn frames_for_ms(rate: u32, ms: u32) -> usize {
 #[derive(Default)]
 struct Telemetry {
     underrun_count: AtomicU64,
+    /// 采集回调累计次数：用于启动后 1.5s 首帧自愈判断。
+    input_callbacks: AtomicU64,
     /// 毫秒 × 10（定点，避免 f32 原子不存在）。
     latency_ms_x10: AtomicU64,
     input_sample_rate: AtomicU32,
@@ -1264,6 +1266,7 @@ fn push_frames_frame_aligned(
 
 struct InputHandler {
     dsp: DspState,
+    telemetry: Arc<Telemetry>,
 }
 
 impl InputHandler {
@@ -1272,6 +1275,9 @@ impl InputHandler {
         T: Copy,
         f32: FromSample<T>,
     {
+        self.telemetry
+            .input_callbacks
+            .fetch_add(1, Ordering::Relaxed);
         // 每个回调只碰一次版本号 / 只锁一次环形缓冲：48kHz 下不再是 4.8 万次加锁。
         self.dsp.retune();
         // 复用批次缓冲：热路径不分配（见 `DspState::batch`）。
@@ -1666,6 +1672,7 @@ fn start_bridge(
             fifo.clone(),
             max_frames,
         ),
+        telemetry: telemetry.clone(),
     };
     let output_handler = OutputHandler::new(
         fifo,
@@ -1728,6 +1735,8 @@ fn bridge_loop(
     let mut backoff = STREAM_RESTART_DELAY;
     // Batch 19：守护必须把默认设备切回「配对的那一块」虚拟声卡。
     let prefer_16ch = is_vbcable_16ch(&cable_input_name);
+    // 启动后 1.5s 无采集回调只允许自愈一次，避免纯静音桌面无限重启。
+    let mut first_frame_self_healed = false;
     loop {
         if stop.load(Ordering::SeqCst) {
             running.store(false, Ordering::SeqCst);
@@ -1744,16 +1753,9 @@ fn bridge_loop(
                     let _ = ready.send(Ok(()));
                     ready_sent = true;
                 }
-                // 常驻守护：重启重连成功后，确认系统默认播放设备仍指向配对的
-                // CABLE Input（用户可能在其他地方改过），否则系统声音就绕过了
-                // 调音桥。
-                if !current_default_is_exact_cable(prefer_16ch) {
-                    if let Err(err) = switch_default_output_to_cable(prefer_16ch) {
-                        eprintln!("lunac: 重连后切回默认播放设备失败：{err}");
-                        // Batch 21：音频桥接不回来 = 真实断连，交给桌宠主动搭话（0 token）。
-                        crate::pet_proactive::record_event("audio_disconnect", &err);
-                    }
-                }
+                // 新流启动时记录采集回调基线：1.5s 后仍没涨说明 WASAPI 流没真正绑上。
+                let callbacks_at_start = telemetry.input_callbacks.load(Ordering::Relaxed);
+                let stream_started_at = Instant::now();
                 // 常驻守护：每隔 3 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
                 // CABLE Input；若被 Windows 或其他软件改回物理扬声器，才重新接管。
                 //
@@ -1769,6 +1771,17 @@ fn bridge_loop(
                 while !stop.load(Ordering::SeqCst) && !restart.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                     guard_ticks = guard_ticks.wrapping_add(1);
+                    if !first_frame_self_healed
+                        && stream_started_at.elapsed() >= Duration::from_millis(1500)
+                        && telemetry.input_callbacks.load(Ordering::Relaxed) == callbacks_at_start
+                    {
+                        first_frame_self_healed = true;
+                        eprintln!(
+                            "[global-audio] input stream had no callbacks within 1500ms, rebinding WASAPI streams"
+                        );
+                        restart.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     if guard_ticks % WATCHDOG_PROBE_TICKS != 0 || stop.load(Ordering::SeqCst) {
                         continue;
                     }
@@ -1796,8 +1809,11 @@ fn bridge_loop(
                     );
                     match switch_default_output_to_cable(prefer_16ch) {
                         Ok(()) => {
-                            mismatch_streak = 0;
-                            last_switch_at = Instant::now();
+                            // Audiosrv 完成路由与混音格式激活后再重建采集流。
+                            if sleep_interruptible(&stop, Duration::from_millis(350)) {
+                                restart.store(true, Ordering::SeqCst);
+                            }
+                            break;
                         }
                         Err(err) => {
                             // 失败也刷新时间戳：否则每 3s 重试一次，COM 层会被打爆。
@@ -2012,6 +2028,17 @@ pub fn set_mode(
             }
         }
     }
+    // 先切系统默认播放设备，再起桥线程：桥线程里绝不能再抢跑切默认设备（否则
+    // `was_already_exact_cable` 恒为 true，流重建永远被跳过 -> 开机后必须手动重选扬声器）。
+    let cable_16ch = is_vbcable_16ch(&cable_playback_name);
+    let was_already_exact_cable = current_default_is_exact_cable(cable_16ch);
+    if let Err(message) = switch_default_output_to_cable(cable_16ch) {
+        return Err(GlobalAudioError::new("DEFAULT_OUTPUT_FAILED", message));
+    }
+    if !was_already_exact_cable {
+        // Audiosrv 需要时间完成路由与混音格式激活，之后再打开 WASAPI 采集流。
+        std::thread::sleep(Duration::from_millis(350));
+    }
     let thread_stop = stop.clone();
     let thread_running = running.clone();
     let thread_error = error.clone();
@@ -2019,7 +2046,7 @@ pub fn set_mode(
     let thread_telemetry = telemetry.clone();
     let thread_root = root.to_path_buf();
     let thread_cable_name = cable_playback_name.clone();
-    let handle = std::thread::Builder::new()
+    let handle = match std::thread::Builder::new()
         .name("lunac-global-audio".to_string())
         .spawn(move || {
             // Audio DSP thread: keep above-normal priority and opt out of EcoQoS.
@@ -2036,7 +2063,18 @@ pub fn set_mode(
                 thread_cable_name,
             )
         })
-        .map_err(|e| GlobalAudioError::new("AUDIO_BRIDGE_FAILED", format!("起桥线程失败：{e}")))?;
+    {
+        Ok(handle) => handle,
+        Err(e) => {
+            if let Err(error) = restore_default_output(root) {
+                eprintln!("[global-audio] restore default output failed: {error}");
+            }
+            return Err(GlobalAudioError::new(
+                "AUDIO_BRIDGE_FAILED",
+                format!("起桥线程失败：{e}"),
+            ));
+        }
+    };
 
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
@@ -2044,11 +2082,17 @@ pub fn set_mode(
         Ok(Err(message)) => {
             stop.store(true, Ordering::SeqCst);
             let _ = handle.join();
+            if let Err(error) = restore_default_output(root) {
+                eprintln!("[global-audio] restore default output failed: {error}");
+            }
             return Err(GlobalAudioError::new("AUDIO_BRIDGE_FAILED", message));
         }
         Err(_) => {
             stop.store(true, Ordering::SeqCst);
             let _ = handle.join();
+            if let Err(error) = restore_default_output(root) {
+                eprintln!("[global-audio] restore default output failed: {error}");
+            }
             return Err(GlobalAudioError::new(
                 "AUDIO_BRIDGE_FAILED",
                 "打开全局音频流超时",
@@ -2062,45 +2106,16 @@ pub fn set_mode(
     cfg.selected_output = selected_output.clone();
     cfg.selected_output_name = Some(target_name.clone());
     cfg.buffer_profile = profile;
-    save_config(root, &cfg).map_err(|e| {
-        stop.store(true, Ordering::SeqCst);
-        GlobalAudioError::new("PERSIST_FAILED", e)
-    })?;
-
-    // 桥已经真的跑起来了，才把系统默认播放设备切到配对的 CABLE Input。
-    // 先切后起桥的话，桥起不来时系统会把声音全送进虚拟声卡 —— 那就是「没声音」。
-    //
-    // Batch 15：不再拿 cpal 的名字做模糊匹配直接切（同机装普通 + 16ch 两版时会
-    // 打错设备），而是先从 `IMMDeviceEnumerator` 枚举到的真实播放设备里按
-    // `cable input` + `16ch` 严格解析出准确的 endpoint ID，再调 `set_default_endpoint`；
-    // 切完立刻校验是否真的切过去，没切过去等 150ms 自动重试一次；仍失败就如实报错，
-    // 绝不静默吞掉装作托管成功。
-    let cable_16ch = is_vbcable_16ch(&cable_playback_name);
-    // A1：切换前先记下「默认设备本来就已经是这块 CABLE」这件事。
-    // 开机自启 / 首次开启全局模式时它一般是 false；那种场景下 `switch_default_output_to_cable`
-    // 成功之后必须重建一次桥接流，否则 `CABLE Output → 物理扬声器` 那条 WASAPI 流是在
-    // CABLE 还没成为系统默认设备时打开的，系统之后不会把声音送下来 ⇒ 彻底无声。
-    let was_already_exact_cable = current_default_is_exact_cable(cable_16ch);
-    if let Err(message) = switch_default_output_to_cable(cable_16ch) {
-        if let Ok(mut guard) = BRIDGE.lock() {
-            *guard = None;
-        }
+    if let Err(e) = save_config(root, &cfg) {
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
-        // 托管没成功：把配置里的 audio_mode 回退，别让下次启动以为全局模式真的开着。
+        if let Err(error) = restore_default_output(root) {
+            eprintln!("[global-audio] restore default output failed: {error}");
+        }
         let mut rollback = load_config(root);
         rollback.audio_mode = previous_mode;
         let _ = save_config(root, &rollback);
-        return Err(GlobalAudioError::new("DEFAULT_OUTPUT_FAILED", message));
-    }
-
-    // A1：切换前默认设备不是这块 CABLE（开机自启 / 首次开启全局模式）⇒ 等 150ms 让
-    // 系统把「默认设备」这件事彻底落地，然后重建一次桥接流，让
-    // `CABLE Output → 物理扬声器` 在 CABLE 真正成为默认设备之后重新打开 WASAPI 流。
-    // 不复刻这一步就表现为「开机自启切到 CABLE In 16ch 后彻底无声，手动重选一次扬声器才有声」。
-    if !was_already_exact_cable {
-        std::thread::sleep(Duration::from_millis(150));
-        restart.store(true, Ordering::SeqCst);
+        return Err(GlobalAudioError::new("PERSIST_FAILED", e));
     }
 
     if let Ok(mut guard) = BRIDGE.lock() {
