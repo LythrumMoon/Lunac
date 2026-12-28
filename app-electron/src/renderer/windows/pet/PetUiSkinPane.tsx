@@ -4,9 +4,10 @@
  * 布局＝顶部通栏 1 行 + 下方等高 1:1 双栏（对齐 1120×760 控制台，`align-items: stretch`）：
  *  - 顶部通栏：`开启自定义 UI 皮肤` · `回答框 | 输入框` 双槽位 · 框图路径 + 浏览 ·
  *    不透明度 · 文字明暗（自动 / 浅色字 / 深色字）；
- *  - 左栏：截屏式选区裁剪（选区外暗色蒙版 + 双色高对比描边 + 8 向缩放手柄 +
- *    框内平移 + 拖动时悬浮实时像素读数），底部只留「自动保护边角（九宫格防拉伸）」
- *    开关与「边框厚度」滑块；
+ *  - 左栏：截图式选区裁剪（默认无框选，画布是干净原图；空白处按住左键自由拉框，
+ *    框好后才有选区外暗色蒙版 + 双色高对比描边 + 8 向缩放手柄 + 框内平移 +
+ *    悬浮实时像素读数 + 极简「清除选区」小按钮），底部只留「自动保护边角（九宫格防拉伸）」
+ *    开关（默认关闭，走整图按选区精准贴合）与开启后的「边框厚度」滑块（4..32 px）；
  *  - 右栏：与左栏等高齐平的实时预览，把「回答框 + 内嵌输入框」两层真实效果叠起来，
  *    `box` / `input` 各自独立选区或独立图片；只配回答框时输入框自动呈现通透融合态，
  *    文字颜色随 `textTone` 实时联动。
@@ -77,11 +78,11 @@ export interface PetUiSkin {
 export const DEFAULT_PET_UI_SKIN: PetUiSkin = {
   enabled: false,
   frameImage: "",
-  fitMode: "nine-slice",
-  sliceTop: 36,
-  sliceRight: 36,
-  sliceBottom: 36,
-  sliceLeft: 36,
+  fitMode: "stretch",
+  sliceTop: SLICE_DEFAULT,
+  sliceRight: SLICE_DEFAULT,
+  sliceBottom: SLICE_DEFAULT,
+  sliceLeft: SLICE_DEFAULT,
   opacity: 0.92,
   paddingX: 18,
   paddingY: 14,
@@ -89,11 +90,13 @@ export const DEFAULT_PET_UI_SKIN: PetUiSkin = {
   tapStrength: 1,
   textTone: "auto",
   box: { image: "", rect: [0, 0, 1, 1] },
-  input: { image: "", rect: [0.08, 0.74, 0.84, 0.18] },
+  input: { image: "", rect: [0, 0, 1, 1] },
 };
 
-/** 切片上限：与 daemon / 显示窗的归一化口径一致。 */
-const SLICE_MAX = 240;
+/** 九宫格边框厚度范围（px）：收紧到 4..32，杜绝 142 这种异常巨幅厚度。 */
+const SLICE_MIN = 4;
+const SLICE_MAX = 32;
+const SLICE_DEFAULT = 16;
 
 /** 选区最小边长（占原图 4%）：手柄怎么拖都不会缩成一条缝。 */
 const MIN_SELECT = 0.04;
@@ -189,13 +192,11 @@ export function normalizePetUiSkin(raw: unknown): PetUiSkin {
   return {
     enabled: bool("enabled"),
     frameImage: typeof source.frameImage === "string" ? source.frameImage : "",
-    fitMode: source.fitMode === "stretch" ? "stretch" : "nine-slice",
-    sliceTop: Math.round(numField(source.sliceTop, DEFAULT_PET_UI_SKIN.sliceTop, 0, SLICE_MAX)),
-    sliceRight: Math.round(numField(source.sliceRight, DEFAULT_PET_UI_SKIN.sliceRight, 0, SLICE_MAX)),
-    sliceBottom: Math.round(
-      numField(source.sliceBottom, DEFAULT_PET_UI_SKIN.sliceBottom, 0, SLICE_MAX),
-    ),
-    sliceLeft: Math.round(numField(source.sliceLeft, DEFAULT_PET_UI_SKIN.sliceLeft, 0, SLICE_MAX)),
+    fitMode: source.fitMode === "nine-slice" ? "nine-slice" : "stretch",
+    sliceTop: Math.round(numField(source.sliceTop, SLICE_DEFAULT, SLICE_MIN, SLICE_MAX)),
+    sliceRight: Math.round(numField(source.sliceRight, SLICE_DEFAULT, SLICE_MIN, SLICE_MAX)),
+    sliceBottom: Math.round(numField(source.sliceBottom, SLICE_DEFAULT, SLICE_MIN, SLICE_MAX)),
+    sliceLeft: Math.round(numField(source.sliceLeft, SLICE_DEFAULT, SLICE_MIN, SLICE_MAX)),
     opacity: numField(source.opacity, DEFAULT_PET_UI_SKIN.opacity, 0, 1),
     paddingX: Math.round(numField(source.paddingX, DEFAULT_PET_UI_SKIN.paddingX, 0, 80)),
     paddingY: Math.round(numField(source.paddingY, DEFAULT_PET_UI_SKIN.paddingY, 0, 80)),
@@ -324,8 +325,17 @@ function slotCropStyle(
   };
 }
 
+/** 选区是否铺满整张图（等价于「还没框选」）。 */
+function isFullRect(rect: [number, number, number, number]): boolean {
+  return rect[0] <= 0.001 && rect[1] <= 0.001 && rect[2] >= 0.999 && rect[3] >= 0.999;
+}
+
 /**
- * 选区拖动 / 8 向缩放的唯一收口：结果统一做边界夹取 + 最小 `MIN_SELECT` 保护。
+ * 选区拖动 / 8 向缩放的唯一收口：`dx` / `dy` 永远是相对按下瞬间的指针增量，
+ * `start` 也永远是按下瞬间的选区快照（拖动过程中不要回传中间态，否则会二次累加）。
+ *
+ * - `move`：宽高严格不变，只把选区平移并夹在画布内；
+ * - 含 `w` 的手柄锁死右边界、含 `e` 锁死左边界；含 `n` 锁死下边界、含 `s` 锁死上边界。
  */
 function applyRectDrag(
   start: [number, number, number, number],
@@ -333,32 +343,55 @@ function applyRectDrag(
   dx: number,
   dy: number,
 ): [number, number, number, number] {
-  const [x, y, w, h] = start;
+  const [x0, y0, w0, h0] = start;
   if (mode === "move") {
     return [
-      round3(clamp(x + dx, 0, Math.max(0, 1 - w))),
-      round3(clamp(y + dy, 0, Math.max(0, 1 - h))),
-      round3(w),
-      round3(h),
+      round3(clamp(x0 + dx, 0, Math.max(0, 1 - w0))),
+      round3(clamp(y0 + dy, 0, Math.max(0, 1 - h0))),
+      round3(w0),
+      round3(h0),
     ];
   }
-  let left = x;
-  let top = y;
-  let right = x + w;
-  let bottom = y + h;
+  const r0 = x0 + w0;
+  const b0 = y0 + h0;
+  let x = x0;
+  let y = y0;
+  let w = w0;
+  let h = h0;
   if (mode.includes("w")) {
-    left = clamp(x + dx, 0, right - MIN_SELECT);
-  }
-  if (mode.includes("e")) {
-    right = clamp(x + w + dx, left + MIN_SELECT, 1);
+    // 右边界 r0 严格锁定不变，左边界最多推到 r0 - MIN。
+    x = clamp(x0 + dx, 0, r0 - MIN_SELECT);
+    w = r0 - x;
+  } else if (mode.includes("e")) {
+    // 左边界 x0 严格锁定不变，右边界不越过画布右缘。
+    w = clamp(w0 + dx, MIN_SELECT, 1 - x0);
   }
   if (mode.includes("n")) {
-    top = clamp(y + dy, 0, bottom - MIN_SELECT);
+    // 下边界 b0 严格锁定不变。
+    y = clamp(y0 + dy, 0, b0 - MIN_SELECT);
+    h = b0 - y;
+  } else if (mode.includes("s")) {
+    // 上边界 y0 严格锁定不变。
+    h = clamp(h0 + dy, MIN_SELECT, 1 - y0);
   }
-  if (mode.includes("s")) {
-    bottom = clamp(y + h + dy, top + MIN_SELECT, 1);
-  }
-  return [round3(left), round3(top), round3(right - left), round3(bottom - top)];
+  return [round3(x), round3(y), round3(w), round3(h)];
+}
+
+/**
+ * 截图式自由拉框：任意象限方向都规范成 `[minX, minY, absW, absH]`；
+ * 宽高不足 `MIN_SELECT` 时撑到最小尺寸，并把选区整体推回画布内。
+ */
+function marqueeRect(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): [number, number, number, number] {
+  const w = Math.max(MIN_SELECT, Math.abs(x1 - x0));
+  const h = Math.max(MIN_SELECT, Math.abs(y1 - y0));
+  const left = clamp(Math.min(x0, x1), 0, Math.max(0, 1 - w));
+  const top = clamp(Math.min(y0, y1), 0, Math.max(0, 1 - h));
+  return [round3(left), round3(top), round3(w), round3(h)];
 }
 
 /** 把一张皮肤图拉成同源 blob: —— 既不会 401 破图，也能读像素。 */
@@ -464,12 +497,23 @@ interface SkinCropCanvasProps {
   blobUrl: string;
   /** 当前槽位的归一化选区。 */
   rect: [number, number, number, number];
+  /** 是否已框选：`false` = 干净原图，等用户按住左键拉框。 */
+  hasCrop: boolean;
   onRect: (next: [number, number, number, number]) => void;
+  /** 清除选区，回到整图贴合，随时可以重新拉框。 */
+  onClear: () => void;
   hint: string;
 }
 
-/** 截屏式选区裁剪画布：选区外暗色蒙版 + 双色高对比描边 + 8 向手柄 + 框内平移。 */
-function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
+/** 截图式选区裁剪画布：空白处自由拉框 + 蒙版选区 + 8 向手柄 + 框内平移。 */
+function SkinCropCanvas({
+  blobUrl,
+  rect,
+  hasCrop,
+  onRect,
+  onClear,
+  hint,
+}: SkinCropCanvasProps) {
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
   const [notice, setNotice] = useState("");
@@ -480,11 +524,18 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
   const onRectRef = useRef(onRect);
   const sizeRef = useRef(size);
   const dragRef = useRef<{
-    mode: "move" | CropHandle;
+    mode: "move" | CropHandle | "create";
+    /** 按下瞬间的指针坐标（clientX / clientY）。 */
     px: number;
     py: number;
+    /** 按下瞬间画框的 CSS 宽高：位移按它归一化。 */
     w: number;
     h: number;
+    /** 按下瞬间的选区快照（`create` 模式不读它）。 */
+    rect: [number, number, number, number];
+    /** `create` 模式：按下点在原图上的归一化坐标。 */
+    ox: number;
+    oy: number;
   } | null>(null);
   rectRef.current = rect;
   onRectRef.current = onRect;
@@ -539,7 +590,15 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
       }
       const dx = (event.clientX - active.px) / active.w;
       const dy = (event.clientY - active.py) / active.h;
-      const next = applyRectDrag(rectRef.current, active.mode, dx, dy);
+      const next =
+        active.mode === "create"
+          ? marqueeRect(
+              active.ox,
+              active.oy,
+              clamp(active.ox + dx, 0, 1),
+              clamp(active.oy + dy, 0, 1),
+            )
+          : applyRectDrag(active.rect, active.mode, dx, dy);
       const natural = sizeRef.current;
       setReadout(`${Math.round(next[2] * natural.w)} × ${Math.round(next[3] * natural.h)} px`);
       onRectRef.current(next);
@@ -585,15 +644,45 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
       if (box.width <= 0 || box.height <= 0) {
         return;
       }
+      const start = rectRef.current;
       dragRef.current = {
         mode,
         px: event.clientX,
         py: event.clientY,
         w: box.width,
         h: box.height,
+        rect: [start[0], start[1], start[2], start[3]],
+        ox: 0,
+        oy: 0,
       };
       setReadout(`${Math.round(rect[2] * size.w)} × ${Math.round(rect[3] * size.h)} px`);
     };
+
+  /** 画布空白处（或选区外）按住左键：像截图工具一样实时拉出新选区。 */
+  const startCreate = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    const frame = frameRef.current;
+    if (!frame) {
+      return;
+    }
+    const box = frame.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) {
+      return;
+    }
+    event.preventDefault();
+    dragRef.current = {
+      mode: "create",
+      px: event.clientX,
+      py: event.clientY,
+      w: box.width,
+      h: box.height,
+      rect: [rect[0], rect[1], rect[2], rect[3]],
+      ox: clamp((event.clientX - box.left) / box.width, 0, 1),
+      oy: clamp((event.clientY - box.top) / box.height, 0, 1),
+    };
+  };
 
   return (
     <div className="lunac-pet-crop">
@@ -603,6 +692,7 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
             className="lunac-pet-crop__frame"
             ref={frameRef}
             style={{ width: `${fit.w}px`, height: `${fit.h}px` }}
+            onPointerDown={startCreate}
           >
             <img
               className="lunac-pet-crop__image"
@@ -610,7 +700,7 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
               alt="皮肤框图原图"
               draggable={false}
             />
-            {ready ? (
+            {ready && hasCrop ? (
               <span
                 className="lunac-pet-crop__select"
                 aria-label="皮肤选区"
@@ -622,11 +712,6 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
                 }}
                 onPointerDown={startDrag("move")}
               >
-                {readout ? (
-                  <span className="lunac-pet-crop__readout" role="status">
-                    {readout}
-                  </span>
-                ) : null}
                 {CROP_HANDLES.map((handle) => (
                   <span
                     key={handle}
@@ -638,12 +723,22 @@ function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
                 ))}
               </span>
             ) : null}
+            {readout ? (
+              <span className="lunac-pet-crop__readout" role="status">
+                {readout}
+              </span>
+            ) : null}
           </div>
         ) : (
           <span className="lunac-pet-note lunac-pet-note--inline">
             {notice || "读取原图尺寸…"}
           </span>
         )}
+        {blobUrl && fit && ready && hasCrop ? (
+          <button type="button" className="lunac-pet-crop__clear" onClick={onClear}>
+            清除选区
+          </button>
+        ) : null}
       </div>
       <p className="lunac-pet-note">{hint}</p>
     </div>
@@ -662,6 +757,11 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
   const [assetError, setAssetError] = useState("");
   const [slot, setSlot] = useState<SkinSlotKey>("box");
   const [pickerOpen, setPickerOpen] = useState(false);
+  /** 每个槽位是否已框选：`false` = 默认无框选，画布只显示干净原图。 */
+  const [hasCrop, setHasCrop] = useState<Record<SkinSlotKey, boolean>>({
+    box: false,
+    input: false,
+  });
   /** 原图路径 → 同源 blob: 地址（回答框 / 输入框各自一张，同路径只拉一次）。 */
   const [assets, setAssets] = useState<Record<string, string>>({});
   /** 最新一份皮肤状态：防抖落盘与卸载补发都读它，不依赖闭包。 */
@@ -681,6 +781,10 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
           return;
         }
         setSkin(next);
+        setHasCrop({
+          box: !isFullRect(next.box.rect),
+          input: !isFullRect(next.input.rect),
+        });
         setError("");
       })
       .catch((err: unknown) => {
@@ -800,18 +904,22 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
     scheduleAutoSave();
   };
 
-  /** 选图后自动打开总开关，免去选完图忘开开关导致不生效。 */
+  /**
+   * 选图后自动打开总开关，免去选完图忘开开关导致不生效；
+   * 新图一律从「无框选 + 整图贴合」开始，由用户自己拉框。
+   */
   const setSlotImage = (id: SkinSlotKey, path: string) => {
     patch((current) =>
       id === "box"
         ? {
             ...current,
             frameImage: path,
-            box: { ...current.box, image: path },
+            box: { ...current.box, image: path, rect: [0, 0, 1, 1] },
             enabled: path.trim() ? true : current.enabled,
           }
-        : { ...current, input: { ...current.input, image: path } },
+        : { ...current, input: { ...current.input, image: path, rect: [0, 0, 1, 1] } },
     );
+    setHasCrop((current) => ({ ...current, [id]: false }));
   };
 
   const setSlotRect = (id: SkinSlotKey, rect: [number, number, number, number]) => {
@@ -820,12 +928,24 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
         ? { ...current, box: { ...current.box, rect } }
         : { ...current, input: { ...current.input, rect } },
     );
+    setHasCrop((current) => ({ ...current, [id]: true }));
+  };
+
+  /** 清除选区：回到整图贴合，可以随时重新拉框。 */
+  const clearSlotRect = (id: SkinSlotKey) => {
+    patch((current) =>
+      id === "box"
+        ? { ...current, box: { ...current.box, rect: [0, 0, 1, 1] } }
+        : { ...current, input: { ...current.input, rect: [0, 0, 1, 1] } },
+    );
+    setHasCrop((current) => ({ ...current, [id]: false }));
   };
 
   const slotImageText = (id: SkinSlotKey) =>
     id === "box" ? skin.box.image || skin.frameImage : skin.input.image;
 
   const activeRect = slot === "box" ? skin.box.rect : skin.input.rect;
+  const activeHasCrop = hasCrop[slot];
   const activeBlobUrl = assets[activePath] ?? "";
   const boxUrl = assets[boxPath] ?? "";
   const inputUrl = assets[inputPath] ?? "";
@@ -944,8 +1064,14 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
               <SkinCropCanvas
                 blobUrl={activeBlobUrl}
                 rect={activeRect}
+                hasCrop={activeHasCrop}
                 onRect={(rect) => setSlotRect(slot, rect)}
-                hint="拖动方框平移，拖 8 个手柄缩放。"
+                onClear={() => clearSlotRect(slot)}
+                hint={
+                  activeHasCrop
+                    ? "拖动选区平移，拖 8 个手柄缩放；在选区外拖动可重新框选。"
+                    : "在图上按住左键拖动框选区域"
+                }
               />
             ) : (
               <p className="lunac-pet-note">先选一张框图，再在图上框选区域。</p>
@@ -961,22 +1087,24 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
                 label="自动保护边角（九宫格防拉伸）"
                 onChange={(on) => patch({ fitMode: on ? "nine-slice" : "stretch" })}
               />
-              <SkinSlider
-                label="边框厚度"
-                value={sliceThickness}
-                min={0}
-                max={SLICE_MAX}
-                step={1}
-                digits={0}
-                onChange={(value) =>
-                  patch({
-                    sliceTop: value,
-                    sliceRight: value,
-                    sliceBottom: value,
-                    sliceLeft: value,
-                  })
-                }
-              />
+              {skin.fitMode === "nine-slice" ? (
+                <SkinSlider
+                  label="边框厚度"
+                  value={sliceThickness}
+                  min={SLICE_MIN}
+                  max={SLICE_MAX}
+                  step={1}
+                  digits={0}
+                  onChange={(value) =>
+                    patch({
+                      sliceTop: value,
+                      sliceRight: value,
+                      sliceBottom: value,
+                      sliceLeft: value,
+                    })
+                  }
+                />
+              ) : null}
             </div>
           </div>
         </div>

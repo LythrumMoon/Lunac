@@ -141,7 +141,9 @@ export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
     isDestroyed: () => window.isDestroyed(),
     isVisible: () => window.isVisible(),
     setIgnoreMouseEvents: (ignore, options) => window.setIgnoreMouseEvents(ignore, options),
-    setAlwaysOnTop: (alwaysOnTop) => window.setAlwaysOnTop(alwaysOnTop),
+    // X1：`screen-saver` 层级才能压在其他应用的全屏窗口之上，普通 `alwaysOnTop` 会被全屏顶掉。
+    setAlwaysOnTop: (alwaysOnTop) =>
+      window.setAlwaysOnTop(alwaysOnTop, alwaysOnTop ? "screen-saver" : "normal"),
     setBounds: (bounds) => window.setBounds(bounds),
     getBounds: () => window.getBounds(),
     on: (event, listener) => {

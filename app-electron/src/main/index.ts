@@ -691,6 +691,37 @@ app.on("render-process-gone", (_event, contents, details) => {
   console.error(`renderer process gone: ${windowKind} ${details.reason} ${details.exitCode}`);
 });
 
+/**
+ * Slice X1: GPU 进程崩溃后 DWM 会把透明窗口的合成层永久画成黑框（窗口还在、
+ * 里面什么都看不见）。给存活的透明窗口重设一次全透明背景色，再温和触发一次
+ * 重绘。**不碰 `setBounds`** —— 透明 WebGL 窗口改尺寸会踩 DWM 红线。
+ */
+function healTransparentLayersAfterGpuCrash(): void {
+  const candidates: unknown[] = [pool?.get("launcher"), petRawWindow];
+  for (const candidate of candidates) {
+    if (!(candidate instanceof BrowserWindow) || candidate.isDestroyed()) {
+      continue;
+    }
+    try {
+      candidate.setBackgroundColor("#00000000");
+    } catch {
+      // 平台不支持 / 窗口正在销毁：跳过这一个，绝不影响主进程。
+    }
+    try {
+      candidate.webContents.invalidate();
+    } catch {
+      // 同上：自愈失败留给下一轮崩溃事件。
+    }
+  }
+}
+
+app.on("child-process-gone", (_event, details) => {
+  if (details.type !== "GPU") {
+    return;
+  }
+  healTransparentLayersAfterGpuCrash();
+});
+
 const WINDOW_KINDS = new Set([
   "launcher",
   "chat",
@@ -1610,8 +1641,9 @@ function highlightProactiveRoi(roi: ProactiveRoi, label?: string): void {
  *
  *   · `glance`（`{ x, y, reason? } | null`）—— 0 Token 视线轻瞥，桌宠只温柔瞥一眼
  *     目标方向，**不弹气泡**；
- *   · `typingActive` —— 用户正在高频输入 ⇒ 非 `test` 的主动事件整条**礼貌撤回**
- *     （不瞥、不弹、不圈选），绝不打断心流；
+ *   · `typingActive` —— 用户正在高频输入 ⇒ 轻瞥收起、不打断心流；主动事件的
+ *     打字闸已经在 daemon 前置把关（`proactive/drain` 在打字期间绝不消费到期
+ *     事件），所以这里拿到的 `events` 一律可靠弹出；
  *   · 每条事件可带的归一化 `roi` —— 先让桌宠看向目标区域，再按需用 `collabOverlay`
  *     画 1.5s 柔和圈选，同时把事件正文推给桌宠 `#galBox` 显示。
  *
@@ -1663,11 +1695,6 @@ async function drainPetProactiveEvents(): Promise<void> {
     }
     let spoken: string | null = null;
     for (const event of events) {
-      const kind = typeof event?.kind === "string" ? event.kind : "";
-      // 心流礼貌撤回：非 `test` 的主动事件在用户高频输入时整条跳过。
-      if (kind !== "test" && typingActive) {
-        continue;
-      }
       const roi = normalizeProactiveRoi(event?.roi);
       if (roi) {
         petController?.sendGlance(roi.x + roi.width / 2, roi.y + roi.height / 2);

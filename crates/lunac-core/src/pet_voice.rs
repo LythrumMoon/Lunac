@@ -296,8 +296,37 @@ fn count_gguf(dir: &Path, depth: u8) -> usize {
     total
 }
 
-/// 找到可启动 gsv 服务的脚本 / 可执行文件（优先 `.bat`，它会同时拉起文本 sidecar）。
-fn find_launcher(dir: &Path, depth: u8) -> Option<PathBuf> {
+/// Slice X1：无头可执行文件探测 —— `<dir>/runtime/gsv/gsv_server.exe` 最优先，
+/// 其次 `<dir>/gsv_server.exe`（含同名子目录递归，最多 4 层）。
+///
+/// 只认 exe：`Start GAG.bat` / `gsv_api_gui.py` 那套会弹第三方蓝白 GUI，只有
+/// 整棵目录里一个 exe 都没有时才由 [`find_script`] 兜底。
+fn find_headless(dir: &Path, depth: u8) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let nested = dir.join("runtime").join("gsv").join("gsv_server.exe");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    let direct = dir.join("gsv_server.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_headless(&path, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// 兜底脚本探测：只有目录里完全没有 `gsv_server.exe` 时才会走到这里。
+fn find_script(dir: &Path, depth: u8) -> Option<PathBuf> {
     if depth == 0 {
         return None;
     }
@@ -306,29 +335,31 @@ fn find_launcher(dir: &Path, depth: u8) -> Option<PathBuf> {
         "StartServer.bat",
         "start.bat",
         "start.cmd",
-        "gsv_server.exe",
-        "Start GAG.bat",
-        "Start-GAG.bat",
         "start-gsv.bat",
         "gsv-server.exe",
+        "Start GAG.bat",
+        "Start-GAG.bat",
     ] {
         let path = dir.join(name);
         if path.is_file() {
             return Some(path);
         }
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return None;
-    };
+    let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = find_launcher(&path, depth - 1) {
+            if let Some(found) = find_script(&path, depth - 1) {
                 return Some(found);
             }
         }
     }
     None
+}
+
+/// 找到可启动 gsv 服务的可执行文件 / 脚本：无头 exe 优先，脚本仅作兜底。
+fn find_launcher(dir: &Path, depth: u8) -> Option<PathBuf> {
+    find_headless(dir, depth).or_else(|| find_script(dir, depth))
 }
 
 fn find_models_dir(dir: &Path, depth: u8) -> Option<PathBuf> {
@@ -553,9 +584,69 @@ fn url_port(url: &str) -> u16 {
         .unwrap_or(GSV_PORT_DEFAULT)
 }
 
+/// 文本 sidecar 端口（`runtime/frontend/text_sidecar.py`，g2pw / bert）。
+const GSV_SIDECAR_PORT: u16 = 9881;
+
+/// sidecar 资产子目录：`<dir>/runtime/models/<sub>` 优先，其次 `<dir>/runtime/<sub>`。
+fn sidecar_asset(dir: &Path, sub: &str) -> PathBuf {
+    let runtime = dir.join("runtime");
+    let under_models = runtime.join("models").join(sub);
+    if under_models.exists() {
+        return under_models;
+    }
+    let direct = runtime.join(sub);
+    if direct.exists() {
+        return direct;
+    }
+    under_models
+}
+
+/// 无头拉起文本 sidecar（`CREATE_NO_WINDOW`，端口 9881）：`pythonw.exe` 优先。
+///
+/// 资产缺失 / 拉起失败一律返回 `None` —— sidecar 缺席时 gsv 服务自己会回落，
+/// 绝不能因为它把整个语音启动路径拖死。
+fn spawn_sidecar(dir: &Path) -> Option<Child> {
+    let runtime = dir.join("runtime");
+    let script = runtime.join("frontend").join("text_sidecar.py");
+    if !script.is_file() {
+        return None;
+    }
+    let python = ["pythonw.exe", "python.exe"]
+        .iter()
+        .map(|name| runtime.join("python").join(name))
+        .find(|path| path.is_file())?;
+    let mut command = Command::new(python);
+    command
+        .arg(&script)
+        .arg("--port")
+        .arg(GSV_SIDECAR_PORT.to_string())
+        .env("GSV_G2PW_MODEL", sidecar_asset(dir, "G2PWModel"))
+        .env("GSV_BERT_DIR", sidecar_asset(dir, "bert"))
+        .env("NLTK_DATA", sidecar_asset(dir, "nltk_data"))
+        .env("GSV_FAST_LANGDETECT", "1")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let child = command.spawn().ok()?;
+    crate::child_job::assign(&child);
+    Some(child)
+}
+
+/// 一组由本进程拉起的 gsv 子进程（无头 `gsv_server.exe` + 可选文本 sidecar）。
+struct RunningService {
+    dir: PathBuf,
+    children: Vec<Child>,
+}
+
 /// 进程内唯一的 gsv 服务子进程（脚本启动时子进程树由 Job Object 兜底回收）。
-fn service_slot() -> &'static Mutex<Option<(Child, PathBuf)>> {
-    static SLOT: OnceLock<Mutex<Option<(Child, PathBuf)>>> = OnceLock::new();
+fn service_slot() -> &'static Mutex<Option<RunningService>> {
+    static SLOT: OnceLock<Mutex<Option<RunningService>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
@@ -590,12 +681,18 @@ pub fn start_service_json(root: &Path) -> String {
             return serde_json::json!({ "ok": false, "error": "服务进程锁不可用" }).to_string()
         }
     };
-    if let Some((child, running_dir)) = slot.as_mut() {
-        let alive = child.try_wait().ok().flatten().is_none();
-        if alive && running_dir == &dir {
+    if let Some(running) = slot.as_mut() {
+        let alive = running
+            .children
+            .iter_mut()
+            .any(|child| child.try_wait().ok().flatten().is_none());
+        if alive && running.dir == dir {
             return serde_json::json!({ "ok": true, "already": true }).to_string();
         }
-        let _ = child.kill();
+        for child in running.children.iter_mut().rev() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         *slot = None;
     }
 
@@ -603,17 +700,49 @@ pub fn start_service_json(root: &Path) -> String {
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
+    // X1：命中无头 `gsv_server.exe`（尤其是 `<dir>/runtime/gsv/gsv_server.exe`）时
+    // 直接自己拉起服务 + 文本 sidecar —— 不再借道 `Start GAG.bat` / `gsv_api_gui.py`
+    // 那套第三方蓝白 GUI（会弹别人的窗口）。
+    let headless = !is_bat
+        && launcher
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("gsv_server.exe"));
+    let port = url_port(&config.server_url);
+    let mut children: Vec<Child> = Vec::new();
+    if headless {
+        if let Some(sidecar) = spawn_sidecar(&dir) {
+            children.push(sidecar);
+        }
+    }
     let mut command = if is_bat {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(&launcher);
         cmd
     } else {
         let mut cmd = Command::new(&launcher);
-        if let Some(models) = find_models_dir(&dir, 4) {
+        let models = find_models_dir(&dir, 4).or_else(|| {
+            let runtime_models = dir.join("runtime").join("models");
+            runtime_models.is_dir().then_some(runtime_models)
+        });
+        if let Some(models) = models {
             cmd.arg("--models").arg(models);
         }
         cmd.arg("--device").arg(&config.device);
-        cmd.arg("--port").arg(url_port(&config.server_url).to_string());
+        cmd.arg("--port").arg(port.to_string());
+        if headless {
+            cmd.arg("--sidecar")
+                .arg(format!("127.0.0.1:{GSV_SIDECAR_PORT}"));
+            cmd.arg("--parent-pid").arg(std::process::id().to_string());
+            let ref_audio = config.reference_audio.trim();
+            if !ref_audio.is_empty() {
+                if let Some(parent) = Path::new(ref_audio).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        cmd.arg("--allow-path").arg(parent);
+                    }
+                }
+            }
+        }
         cmd
     };
     command
@@ -629,6 +758,10 @@ pub fn start_service_json(root: &Path) -> String {
     let child = match command.spawn() {
         Ok(child) => child,
         Err(reason) => {
+            for mut spawned in children {
+                let _ = spawned.kill();
+                let _ = spawned.wait();
+            }
             return serde_json::json!({
                 "ok": false,
                 "error": format!("启动 gsv 服务失败：{reason}"),
@@ -637,7 +770,11 @@ pub fn start_service_json(root: &Path) -> String {
         }
     };
     crate::child_job::assign(&child);
-    *slot = Some((child, dir.clone()));
+    children.push(child);
+    *slot = Some(RunningService {
+        dir: dir.clone(),
+        children,
+    });
 
     let url = config.server_url.clone();
     std::thread::spawn(move || {
@@ -659,9 +796,12 @@ pub fn stop_service_json() -> String {
     let Ok(mut slot) = service_slot().lock() else {
         return serde_json::json!({ "ok": false, "error": "服务进程锁不可用" }).to_string();
     };
-    if let Some((mut child, _)) = slot.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(mut running) = slot.take() {
+        // 逆序收：先停 gsv_server，再停它拉起的文本 sidecar。
+        for child in running.children.iter_mut().rev() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
     serde_json::json!({ "ok": true }).to_string()
 }
@@ -1391,6 +1531,33 @@ mod tests {
         let envelope = mouth_envelope(&wav16(8_000, &vec![0i16; 800]));
         assert!(!envelope.is_empty());
         assert!(envelope.iter().all(|v| *v == 0.0));
+    }
+
+    /// Slice X1：探测顺序必须优先命中无头 `runtime/gsv/gsv_server.exe`，
+    /// 而不是会弹第三方蓝白 GUI 的 `Start GAG.bat`；旧包（只有 bat）仍兜底命中。
+    #[test]
+    fn launcher_prefers_headless_gsv_server_over_gui_bat() {
+        let root = temp_root("launcher-order");
+        std::fs::write(root.join("Start GAG.bat"), "@echo off\n").unwrap();
+        std::fs::create_dir_all(root.join("runtime").join("gsv")).unwrap();
+        let server = root.join("runtime").join("gsv").join("gsv_server.exe");
+        std::fs::write(&server, b"MZ").unwrap();
+        assert_eq!(find_launcher(&root, 4), Some(server));
+
+        // 根目录下的裸可执行文件同样优先于任何 bat。
+        let bare = temp_root("launcher-bare");
+        std::fs::write(bare.join("Start GAG.bat"), "@echo off\n").unwrap();
+        let direct = bare.join("gsv_server.exe");
+        std::fs::write(&direct, b"MZ").unwrap();
+        assert_eq!(find_launcher(&bare, 4), Some(direct));
+
+        // 老整合包（目录里一个 exe 都没有）：bat 兜底不能丢。
+        let legacy = temp_root("launcher-legacy");
+        std::fs::write(legacy.join("Start GAG.bat"), "@echo off\n").unwrap();
+        assert_eq!(
+            find_launcher(&legacy, 4),
+            Some(legacy.join("Start GAG.bat"))
+        );
     }
 
     #[test]

@@ -1104,6 +1104,11 @@ async function mountModelNow(c, token) {
       mountedCanvas.addEventListener('webglcontextlost', function (e) {
         try { if (e && e.preventDefault) e.preventDefault(); } catch (err) {}
       }, false);
+      // X1：显存崩溃 / 驱动重置后 canvas 自己会收到 `webglcontextrestored`，
+      // 这里接住并按当前配置安全重载一次模型（`scheduleContextRestore` 自带 320ms 防抖）。
+      mountedCanvas.addEventListener('webglcontextrestored', function () {
+        scheduleContextRestore();
+      }, false);
     }
   } catch (e) {}
   // CMD-055 Item 4：配置更新时把「循环常驻」清单同步给引擎（幂等，重复调用无害）。
@@ -5837,65 +5842,100 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     }
   };
 
-  // 原型 4：纯线性 SVG 5 键环状轮盘
+  // 原型 4：纯线性 SVG 6 键环状轮盘（X1：6 键对称，每 60° 一格，从 -90° 起）
+  //   12 点 对话（状态切换）· 2 点 看屏幕 · 4 点 静音
+  //   6 点 隐藏（语义红）· 8 点 贴边 · 10 点 控制台；中心永远是「取消（×）」。
   var radial = document.createElement('div');
   radial.className = 'lp3-radial';
   var radialItems = [
     { id: 'chat', label: '对话', svg: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' },
     { id: 'vision', label: '看屏幕', svg: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>' },
     { id: 'mute', label: '静音', svg: '<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/>' },
+    { id: 'hide', label: '隐藏', svg: '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/>' },
     { id: 'peek', label: '贴边', svg: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>' },
     { id: 'console', label: '控制台', svg: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3"/>' }
   ];
+  // 环形菜单里的「对话」按钮句柄（打开菜单时要按当前状态打 `.is-on` 高亮）。
+  var radialChatBtn = null;
+  /// 「对话」的状态：回答框已打开（`.on`）或输入栏已展开 ⇒ 高亮 + 再点是收起。
+  function galChatShown() {
+    try {
+      if (galBox && galBox.classList && galBox.classList.contains('on')) return true;
+      var bar = $('chatbar');
+      return !!(bar && bar.classList && bar.classList.contains('on'));
+    } catch (e) { return false; }
+  }
   radialItems.forEach(function (item, idx) {
     var angle = (-Math.PI / 2) + (idx * 2 * Math.PI / radialItems.length);
     var rx = 84 + Math.cos(angle) * 62;
     var ry = 84 + Math.sin(angle) * 62;
     var b = document.createElement('button');
     b.type = 'button';
-    b.className = 'lp3-radial-btn';
+    b.setAttribute('data-action', item.id);
+    // 6 点正下方的「隐藏」才是语义红边界按钮，其余一律默认样式。
+    b.className = 'lp3-radial-btn' + (item.id === 'hide' ? ' lp3-radial-btn--hide' : '');
     b.style.left = rx + 'px';
     b.style.top = ry + 'px';
+    if (item.id === 'chat') radialChatBtn = b;
     b.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' + item.svg + '</svg><span>' + item.label + '</span>';
     b.addEventListener('click', function (ev) {
       ev.stopPropagation();
-      radial.classList.remove('open');
+      radialClose();
       if (item.id === 'chat') {
-        if (typeof openChatBar === 'function') openChatBar();
-        post({ type: 'chat-open' });
+        // 状态切换：已经开着就收（对话框 + 输入栏一起关），没开才拉起来。
+        if (galChatShown()) {
+          try { galClose(); } catch (e) {}
+        } else {
+          if (typeof openChatBar === 'function') openChatBar();
+          post({ type: 'chat-open' });
+        }
       } else if (item.id === 'vision') {
         window.__lunacPetSubtitle('正在查看当前屏幕窗口…', 3200);
         post({ type: 'skydive-look-screen' });
       } else if (item.id === 'mute') {
         post({ type: 'voice-mute-toggle' });
         window.__lunacPetSubtitle('已切换语音静音状态', 2200);
+      } else if (item.id === 'hide') {
+        post({ type: 'hide-pet' });
       } else if (item.id === 'peek') window.__lunacPetTogglePeek();
       else if (item.id === 'console') post({ type: 'open-console' });
     });
     radial.appendChild(b);
   });
-  // 轮盘正中心：同款圆形「隐藏」按钮（语义红边界辨识）
-  var hideBtn = document.createElement('button');
-  hideBtn.type = 'button';
-  hideBtn.className = 'lp3-radial-btn lp3-radial-btn--hide';
-  hideBtn.style.left = '84px';
-  hideBtn.style.top = '84px';
-  hideBtn.title = '隐藏桌宠';
-  hideBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/></svg><span>隐藏</span>';
-  hideBtn.addEventListener('click', function (ev) {
+  // 轮盘正中心：同款圆形「取消（×）」—— 点击只收菜单，绝不隐藏桌宠（防误触）。
+  var cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'lp3-radial-btn lp3-radial-btn--cancel';
+  cancelBtn.style.left = '84px';
+  cancelBtn.style.top = '84px';
+  cancelBtn.title = '收起菜单';
+  cancelBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg><span>取消</span>';
+  cancelBtn.addEventListener('click', function (ev) {
     ev.stopPropagation();
-    radial.classList.remove('open');
-    post({ type: 'hide-pet' });
+    radialClose();
   });
-  radial.appendChild(hideBtn);
+  radial.appendChild(cancelBtn);
   document.body.appendChild(radial);
 
+  /// 收起环形菜单的唯一关闭口：任何方式关闭都要向宿主上报 `radial-state`。
+  function radialClose() {
+    if (!radial.classList.contains('open')) return;
+    radial.classList.remove('open');
+    post({ type: 'radial-state', open: false });
+  }
   window.__lunacPetOpenRadial = function (x, y) {
     var px = Math.max(92, Math.min(window.innerWidth - 92, x || window.innerWidth * 0.5));
     var py = Math.max(92, Math.min(window.innerHeight - 92, y || window.innerHeight * 0.5));
     radial.style.left = px + 'px';
     radial.style.top = py + 'px';
+    var opening = !radial.classList.contains('open');
     radial.classList.toggle('open');
+    if (opening) {
+      if (radialChatBtn) radialChatBtn.classList.toggle('is-on', galChatShown());
+      post({ type: 'radial-state', open: true });
+    } else {
+      post({ type: 'radial-state', open: false });
+    }
   };
   document.addEventListener('dblclick', function (ev) {
     if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial,.lp3-subtitle,.lp3-capsule')) return;
@@ -5903,7 +5943,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   });
   document.addEventListener('click', function (ev) {
     if (radial.classList.contains('open') && (!ev.target || !ev.target.closest || !ev.target.closest('.lp3-radial'))) {
-      radial.classList.remove('open');
+      radialClose();
     }
   });
 
@@ -6132,17 +6172,19 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   };
 
   // 钩住 `bubbleOn`：say / say-delta / say-done / say-media / say-error 全走这里。
+  // X1：`say` 直接短路进 `galSay`，不再先喂旧的顶部气泡（`bubbleOn` 已被改写成
+  // 统一的 `#galBox` 通路），一条消息只走一遍。
   var galBaseBubbleOn = bubbleOn;
   bubbleOn = function (m) {
-    galBaseBubbleOn(m);
-    if (!m || typeof m !== 'object') { return; }
-    var type = String(m.type || '');
-    if (type === 'say') {
+    if (m && typeof m === 'object' && String(m.type || '') === 'say') {
       var said = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
       // Slice P1：整句发言统一从 `galSay` 走（主动事件 / 测试主动搭话同一条链路）。
       if (!galSay(said)) { galOpen(); galCancelType(); galPaint('', ''); }
       return;
     }
+    galBaseBubbleOn(m);
+    if (!m || typeof m !== 'object') { return; }
+    var type = String(m.type || '');
     if (type === 'say-delta') {
       var delta = String(m.text == null ? '' : m.text);
       if (!delta) { return; }

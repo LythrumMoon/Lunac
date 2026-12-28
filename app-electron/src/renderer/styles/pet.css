@@ -1595,16 +1595,34 @@
   min-width: 0;
 }
 
-.lunac-pet-touch__num {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: 1 1 0;
+/* 热区 X / Y / 宽 / 高：2 × 2 网格（第一行 X、Y，第二行 宽、高），
+   每个输入框都占满半边宽度，百分比数字不会被压扁。 */
+.lunac-pet-touch__grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
   min-width: 0;
 }
 
-.lunac-pet-touch__num .lunac-pet-input {
+.lunac-pet-touch__num {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
+}
+
+.lunac-pet-touch__num .lunac-pet-field__label {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.lunac-pet-touch__num .lunac-pet-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  padding: 0 10px;
+  color: var(--lunac-pet-fg);
+  font-variant-numeric: tabular-nums;
 }
 
 .lunac-pet-touch__actions {
@@ -1824,6 +1842,9 @@
 .lunac-pet-crop__frame {
   position: relative;
   flex: 0 0 auto;
+  /* 空白处 / 选区外：新建框选（截屏式）光标。 */
+  cursor: crosshair;
+  touch-action: none;
 }
 
 .lunac-pet-crop__image {
@@ -1937,6 +1958,28 @@
   top: 50%;
   transform: translate(-50%, -50%);
   cursor: ew-resize;
+}
+
+/* 框选状态下才出现的极简「清除选区」小按钮：回到整图，随时重框。 */
+.lunac-pet-crop__clear {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  z-index: 6;
+  padding: 2px 10px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-black-rgb), 0.72);
+  color: var(--lunac-pet-fg);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.lunac-pet-crop__clear:hover {
+  border-color: var(--lunac-pet-accent);
+  color: var(--lunac-pet-accent);
 }
 
 /* ---- 右栏实时预览：回答框 + 内嵌输入框双层叠加 ---- */
@@ -2074,6 +2117,17 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+}
+
+/* 左栏 = 宽幅热区画布（第一列），右栏 = 热区参数与动作绑定（第二列）。 */
+.lunac-pet-touch-pane__col--canvas {
+  grid-column: 1;
+  min-width: 0;
+}
+
+.lunac-pet-touch-pane__col--side {
+  grid-column: 2;
   min-width: 0;
 }
 

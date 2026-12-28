@@ -5,7 +5,7 @@
  *  - 选中热区置顶高亮并显示 8 向缩放手柄（四角 + 四边中点）与框内平移，
  *    左上角标出层级序号；未选中热区半透明弱化并隐藏手柄；
  *  - 多个热区重叠处支持「连续点击 / 滚轮」切层，被压住的热区也能选到；
- *  - 拖动 / 缩放与右栏 X / Y / 宽 / 高 数值框双向实时同步，画布边界夹取 +
+ *  - 拖动 / 缩放与右栏 2 × 2 网格（X / Y · 宽 / 高）数值框双向实时同步，画布边界夹取 +
  *    最小 6% × 6% 保护。
  * 右栏 = 热区参数（名称、删除、优先级）与轻点 / 抚摸 / 连点 3 次的动作绑定，
  * 改动经防抖自动 `POST /api/pet/touch-profile` 落盘（模型同目录 `lunac-touch.json`）。
@@ -927,7 +927,7 @@ export function PetTouchZonePane({ onNotice }: PetTouchZonePaneProps) {
                   删除
                 </button>
               </div>
-              <div className="lunac-pet-touch__row">
+              <div className="lunac-pet-touch__grid" role="group" aria-label="热区位置与尺寸">
                 {TOUCH_RECT_LABELS.map((text, index) => (
                   <label key={text} className="lunac-pet-touch__num">
                     <span className="lunac-pet-field__label">{text}</span>

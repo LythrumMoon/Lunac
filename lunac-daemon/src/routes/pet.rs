@@ -878,17 +878,43 @@ fn proactive_test(body: &[u8]) -> Response {
 /// Slice B1：同时带回活体感知的三项旁路数据 —— 0 Token 视线轻瞥目标、键鼠活跃
 /// 判定、情感调制快照。原有 `ok` / `events` 字段一字不动。
 fn proactive_drain() -> Response {
-    let mut payload = json_value(lunac_core::pet_proactive::drain_or_idle_json());
+    // Slice X1：先在**消费之前**判打字心流。打过字时不能再调 `drain_or_idle_json()`：
+    // 它会把已到期的真实事件/心跳直接标记为已投递并重置 `last_fired_at`，
+    // 事件就这样被下游的 `typingActive` 静静吞掉，停手后还得再等一整轮冷却。
+    let typing_active = lunac_core::pet_perception::is_user_actively_typing(1500);
+    let mut payload = if typing_active {
+        // 只放行手动「测试主动搭话」事件；其余一律原样留在队列里，下一轮再产出。
+        let status = json_value(lunac_core::pet_proactive::status_json());
+        let pending: Vec<Value> = status
+            .get("events")
+            .and_then(Value::as_array)
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|event| event.get("delivered").and_then(Value::as_bool) == Some(false))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let only_test = !pending.is_empty()
+            && pending
+                .iter()
+                .all(|event| event.get("kind").and_then(Value::as_str) == Some("test"));
+        if only_test {
+            json_value(lunac_core::pet_proactive::drain_json())
+        } else {
+            json!({ "ok": true, "events": Vec::<Value>::new() })
+        }
+    } else {
+        json_value(lunac_core::pet_proactive::drain_or_idle_json())
+    };
     if let Some(map) = payload.as_object_mut() {
         let glance = match lunac_core::pet_perception::take_pending_glance() {
             Some(command) => command.to_json(),
             None => Value::Null,
         };
         map.insert("glance".to_string(), glance);
-        map.insert(
-            "typingActive".to_string(),
-            json!(lunac_core::pet_perception::is_user_actively_typing(1500)),
-        );
+        map.insert("typingActive".to_string(), json!(typing_active));
         map.insert(
             "affect".to_string(),
             lunac_core::pet_perception::affect_snapshot().to_json(),
