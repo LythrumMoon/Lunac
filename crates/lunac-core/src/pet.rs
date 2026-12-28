@@ -857,6 +857,112 @@ pub fn read_params(dir: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
+/// 从模型目录的 `*.cdi3.json` 读出**全量参数表**（递归最多 2 层，取首个命中）。
+///
+/// 输出形状：`[{ "id", "name", "value", "def" }]`；`value` 用 [`read_params`] 里已存的
+/// 置顶值（没存过 ⇒ `0.0`）。`cdi3.json` 里没列出、但置顶表里有的参数追加在末尾，
+/// 一个不丢。目录下没有 `cdi3.json`（或解析失败）⇒ 直接回落 [`read_params`]。
+pub fn read_model_params(dir: &std::path::Path) -> Vec<Value> {
+    let saved_list = read_params(dir);
+    let mut saved: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for item in &saved_list {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            let value = item.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+            saved.insert(id.to_string(), value);
+        }
+    }
+    let Some(path) = find_cdi3_file(dir, 2) else {
+        return saved_list;
+    };
+    let Some(text) = crate::hot_config_cache::read_cached_string(&path) else {
+        return saved_list;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return saved_list;
+    };
+    let Some(items) = doc.get("Parameters").and_then(Value::as_array) else {
+        return saved_list;
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in items {
+        let Some(id) = item.get("Id").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let display = item
+            .get("Name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        let value = saved.get(id).copied().unwrap_or(0.0);
+        out.push(json!({
+            "id": id,
+            "name": display,
+            "value": value,
+            "def": 0.0,
+        }));
+    }
+    for item in &saved_list {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let value = item.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+        out.push(json!({
+            "id": id,
+            "name": id,
+            "value": value,
+            "def": 0.0,
+        }));
+    }
+    out
+}
+
+/// 递归（最多 `depth` 层）找首个 `*.cdi3.json`；同层按文件名字典序，结果稳定。
+fn find_cdi3_file(dir: &std::path::Path, depth: u8) -> Option<std::path::PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        } else if path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .is_some_and(|name| name.ends_with(".cdi3.json"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if let Some(first) = files.into_iter().next() {
+        return Some(first);
+    }
+    dirs.sort();
+    for sub in dirs {
+        if let Some(found) = find_cdi3_file(&sub, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// 写 `lunac.params.json`（合并式：整表替换，页面传什么就存什么）。
 pub fn write_params(dir: &std::path::Path, params: &[Value]) -> Result<(), String> {
     let clean: Vec<Value> = params
@@ -8024,3 +8130,73 @@ mod windows_host {
 #[cfg(test)]
 #[path = "pet/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod model_params_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-model-params-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// cd13.json 全量参数 + 置顶值覆写；没有 `pinnedParams` 时也要返回全量。
+    #[test]
+    fn read_model_params_loads_cdi3_and_merges_pinned_values() {
+        let dir = temp_dir("cdi3");
+        std::fs::write(dir.join("m.model3.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("m.cdi3.json"),
+            r#"{"Version":3,"Parameters":[
+                {"Id":"ParamAngleX","Name":"角度 X"},
+                {"Id":"ParamEyeLOpen","Name":""}
+            ]}"#,
+        )
+        .unwrap();
+
+        // 一个置顶值都没存：仍然是 cdi3 全量参数，value 全是 0.0。
+        let all = read_model_params(&dir);
+        assert_eq!(all.len(), 2, "缺 pinnedParams 也要回全量参数：{all:?}");
+        assert_eq!(all[0]["id"], json!("ParamAngleX"));
+        assert_eq!(all[0]["name"], json!("角度 X"));
+        assert_eq!(all[0]["value"], json!(0.0));
+        assert_eq!(all[1]["id"], json!("ParamEyeLOpen"));
+        assert_eq!(all[1]["name"], json!("ParamEyeLOpen"));
+
+        // 置顶值覆写对应 id；cdi3 里没列出的条目也要跟上来。
+        write_params(
+            &dir,
+            &[
+                json!({ "id": "ParamAngleX", "value": 12.5 }),
+                json!({ "id": "ParamBodyAngleZ", "value": -4.0 }),
+            ],
+        )
+        .unwrap();
+        let merged = read_model_params(&dir);
+        assert_eq!(merged.len(), 3, "cdi3 全量 + 剩余置顶项：{merged:?}");
+        assert_eq!(merged[0]["id"], json!("ParamAngleX"));
+        assert_eq!(merged[0]["value"], json!(12.5));
+        assert_eq!(merged[1]["id"], json!("ParamEyeLOpen"));
+        assert_eq!(merged[1]["value"], json!(0.0));
+        assert_eq!(merged[2]["id"], json!("ParamBodyAngleZ"));
+        assert_eq!(merged[2]["value"], json!(-4.0));
+
+        // 没有 cdi3.json 的目录：直接回落 read_params。
+        let plain = temp_dir("cdi3-plain");
+        std::fs::write(plain.join("m.model3.json"), "{}").unwrap();
+        assert!(read_model_params(&plain).is_empty());
+        write_params(&plain, &[json!({ "id": "ParamAngleY", "value": 3.0 })]).unwrap();
+        let fallback = read_model_params(&plain);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["id"], json!("ParamAngleY"));
+        assert_eq!(fallback[0]["value"], json!(3.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+}

@@ -1941,6 +1941,43 @@ export function PetConsole({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [daemon, voiceImporting]);
 
+  // 后台解压期间（可能是别处触发，界面没有 `voiceImporting` 记录）自动轮询：
+  // `/api/pet/status` 的 `extractRunning` 落回 false 就停，顺带把 `assetsReady` /
+  // `archiveReady` 刷到最新，好让「一键解压安装」卡片即时收起。
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    if (voiceState.extractRunning !== true && !voiceImporting) {
+      return;
+    }
+    let stopped = false;
+    const timer = window.setInterval(() => {
+      petGet<PetStateResponse>("/api/pet/status")
+        .then((payload) => {
+          if (stopped || !mounted.current || !payload?.voiceStatus) {
+            return;
+          }
+          const next = payload.voiceStatus;
+          setVoiceState(next);
+          if (next.extractRunning === true) {
+            return;
+          }
+          stopped = true;
+          window.clearInterval(timer);
+          if (next.assetsReady === true) {
+            flash("语音运行包已解压就绪");
+          }
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [daemon, voiceState.extractRunning, voiceImporting]);
+
   /**
    * The `pet` plugin manifest only declares `live2dcubismcore.min.js` (Live2D
    * JS core), NOT the external GPT-SoVITS / gsv.cpp runtime or `.gguf` weights.
@@ -3219,7 +3256,25 @@ export function PetConsole({
                   onToggle={() => setEngineOpen((open) => !open)}
                   onPick={(id) => {
                     setEngineOpen(false);
-                    setVoiceExtra({ ...voiceExtra, engine: id });
+                    setVoiceExtra((prev) => ({ ...prev, engine: id }));
+                    if (!daemon) {
+                      return;
+                    }
+                    // 引擎一切换就静默落盘：`/api/pet/status` 按后端保存的引擎
+                    // 返回 `assetsReady` / `archiveReady`，不同步就会一直显示「未安装」。
+                    void petPost<{ ok?: boolean; status?: VoiceStatus }>("/api/pet/voice", {
+                      engine: id === "gpt-sovits" ? "gpt_sovits" : id,
+                    })
+                      .then((payload) => {
+                        if (!mounted.current) {
+                          return;
+                        }
+                        setVoiceError("");
+                        if (payload?.status) {
+                          setVoiceState(payload.status);
+                        }
+                      })
+                      .catch(() => undefined);
                   }}
                 />
                 <ToggleSwitch

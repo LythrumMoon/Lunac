@@ -322,6 +322,9 @@ pub struct ZipVoiceAssets {
     pub tokens: Option<PathBuf>,
     /// `lexicon.txt`（可选）。
     pub lexicon: Option<PathBuf>,
+    /// `pinyin.raw`（ZipVoice-Distill 自带的就是这个，不是 `lexicon.txt`）。
+    #[allow(dead_code)]
+    pub pinyin: Option<PathBuf>,
     /// `espeak-ng-data` 目录（可选）。
     pub data_dir: Option<PathBuf>,
 }
@@ -378,6 +381,12 @@ fn scan_zipvoice(dir: &Path, depth: u8, assets: &mut ZipVoiceAssets, ranks: &mut
         if name == "lexicon.txt" {
             if assets.lexicon.is_none() {
                 assets.lexicon = Some(path);
+            }
+            continue;
+        }
+        if name == "pinyin.raw" {
+            if assets.pinyin.is_none() {
+                assets.pinyin = Some(path);
             }
             continue;
         }
@@ -524,6 +533,10 @@ fn find_models_dir(dir: &Path, depth: u8) -> Option<PathBuf> {
 
 /// 有效运行包的最小体积：低于 100 MB 的 `.zip` 基本都是中断下载的残片。
 const ARCHIVE_MIN_BYTES: u64 = 100 * 1024 * 1024;
+/// ZipVoice 的阈值比 GSV 低很多：`sherpa-onnx` 的 Windows 运行库
+/// （`sherpa-onnx-v1.13.8-win-x64-shared-MD-Release.tar.bz2`）只有 ~20 MB，
+/// 用 100 MB 的阈值会把它当成残片过滤掉。
+const ZIPVOICE_ARCHIVE_MIN_BYTES: u64 = 10 * 1024 * 1024;
 /// ZIP 中央目录尾标记（EOCD）。
 const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 /// 从文件尾回溯的窗口：ZIP 注释最长 64 KB，EOCD 必落在这段里。
@@ -598,7 +611,7 @@ pub fn find_archive(dir: &Path) -> Option<VoiceArchive> {
 }
 
 /// 扫描 `dir` 下的本地 ZipVoice 语音包：`.zip` 要带 EOCD 尾标记，`.tar.bz2`
-/// （sherpa-onnx releases 的原始格式）要带 `BZh` 魔数；两者都要求体积 > 100 MB（残片不算）。
+/// （sherpa-onnx releases 的原始格式）要带 `BZh` 魔数；两者都要求体积 > 10 MB（残片不算）。
 pub fn find_zipvoice_archive(dir: &Path) -> Option<VoiceArchive> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut best: Option<VoiceArchive> = None;
@@ -619,7 +632,7 @@ pub fn find_zipvoice_archive(dir: &Path) -> Option<VoiceArchive> {
             continue;
         };
         let bytes = meta.len();
-        if bytes <= ARCHIVE_MIN_BYTES {
+        if bytes <= ZIPVOICE_ARCHIVE_MIN_BYTES {
             continue;
         }
         let complete = if is_zip {
@@ -1093,7 +1106,19 @@ fn zipvoice_status_json(root: &Path, config: &PetVoiceConfig) -> String {
         find_zipvoice_archive(&zv_dir)
     };
     let (extracting, extract_name, extract_total, extract_done, extract_error) = extract_snapshot();
-    let (reason, reason_text) = if !assets_ready {
+    // 模型四个文件已齐、只差 `sherpa-onnx-offline-tts.exe` ⇒ 单独一句提示，
+    // 不然用户会以为 130 MB 模型白下了。
+    let only_runtime_missing = assets.exe.is_none()
+        && assets.encoder.is_some()
+        && assets.decoder.is_some()
+        && assets.vocoder.is_some()
+        && assets.tokens.is_some();
+    let (reason, reason_text) = if !assets_ready && only_runtime_missing {
+        (
+            "model_missing",
+            "模型已就绪，缺少 sherpa-onnx 运行库（约 20 MB），点一键下载即可自动补齐。".to_string(),
+        )
+    } else if !assets_ready {
         (
             "model_missing",
             format!(
@@ -1613,6 +1638,10 @@ fn synthesize_and_play_zipvoice(
         .exe
         .as_ref()
         .ok_or_else(|| "缺少 sherpa-onnx-offline-tts 可执行文件".to_string())?;
+    // 下面把工作目录切到 exe 所在目录（同目录的 `onnxruntime.dll` /
+    // `sherpa-onnx-c-api.dll` 才加载得到），所以 exe 自身必须先变成绝对路径。
+    let exe = exe.canonicalize().unwrap_or_else(|_| exe.clone());
+    let exe_dir = exe.parent().map(Path::to_path_buf);
     let encoder = assets
         .encoder
         .as_ref()
@@ -1638,7 +1667,12 @@ fn synthesize_and_play_zipvoice(
     } else {
         config.num_steps.clamp(1, 16)
     };
-    let mut command = Command::new(exe);
+    let mut command = Command::new(&exe);
+    // 工作目录 = 运行库目录：`onnxruntime.dll` / `sherpa-onnx-c-api.dll` 在 exe 旁边，
+    // 不切过去的话 Windows 直接报 0xC0000135（找不到 DLL）。
+    if let Some(dir) = exe_dir.as_ref() {
+        command.current_dir(dir);
+    }
     command
         .arg("--zipvoice-tokens")
         .arg(tokens)
@@ -1655,9 +1689,9 @@ fn synthesize_and_play_zipvoice(
         command.arg("--zipvoice-lexicon").arg(lexicon);
     }
     command
-        .arg("--zipvoice-prompt-audio")
+        .arg("--reference-audio")
         .arg(&config.reference_audio)
-        .arg("--zipvoice-prompt-text")
+        .arg("--reference-text")
         .arg(&config.reference_text)
         .arg("--num-steps")
         .arg(steps.to_string())

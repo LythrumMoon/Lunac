@@ -357,6 +357,7 @@ pub fn start_download(
     }
     let worker_id = id.clone();
     let worker_url = url.to_string();
+    let worker_source = normalize_source(source).to_string();
     thread::spawn(move || {
         let result = engine::run_download(
             &worker_id,
@@ -376,9 +377,38 @@ pub fn start_download(
             finish_entry(&worker_id, "failed", received, total, Some(message));
         } else {
             finish_entry(&worker_id, "completed", received, total, None);
+            // 桌宠语音引擎的模型包 / 运行库包：下载完立刻自动解压，
+            // 不需要用户再去目录里手动解压一遍。
+            auto_extract_pet_archive(&worker_source, &save_path);
         }
     });
     Ok(id)
+}
+
+/// 下载完成后自动解压：`source == "pet"` 的 `.zip` / `.tar.bz2` / `.tbz2` / `.tbz`
+/// 直接落回它所在的目录（ZipVoice 的运行库和模型包都是 `.tar.bz2`）。
+///
+/// 已有解压任务在跑时 [`crate::pet_voice::start_extract`] 会报错，这里静默忽略，
+/// 不阻塞下载中心。
+fn auto_extract_pet_archive(source: &str, save_path: &Path) {
+    if source != "pet" {
+        return;
+    }
+    let lower = save_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_archive = lower.ends_with(".zip")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tbz");
+    if !is_archive {
+        return;
+    }
+    let Some(dir) = save_path.parent() else {
+        return;
+    };
+    let _ = crate::pet_voice::start_extract(save_path, dir);
 }
 
 /// 暂停某个来源（如 `pet` 桌宠语音引擎）的全部进行中下载。

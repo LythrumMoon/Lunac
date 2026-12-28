@@ -185,6 +185,74 @@ fn model_dir(cfg: &pet::PetConfig) -> Option<PathBuf> {
     pet::pet_model_dir_from_path(&cfg.model).ok()
 }
 
+/// 模型参数表 = `*.cdi3.json` 全量参数（`pet::read_model_params`）
+/// + `lunac.pet.json` / `lunac.params.json` 里存的置顶值
+/// + `lunac.pet.v1.json` 里记住的参数快照（`params[<model>][<id>] = 数值`）。
+///
+/// 配置里的快照优先级最高：它就是用户上次拖滑块后存下的当前值。
+fn model_params(cfg: &pet::PetConfig, dir: &Path) -> Vec<Value> {
+    let mut params = pet::read_model_params(dir);
+    if params.is_empty() {
+        return params;
+    }
+    let Some(table) = cfg.extra.get("params").and_then(Value::as_object) else {
+        return params;
+    };
+    let model = cfg.model.trim();
+    // `params` 既可能是 `{ <model>: { id: 数值 } }`，也可能直接是 `{ id: 数值 }`。
+    let flat_numbers = !table.is_empty() && table.values().all(Value::is_number);
+    let mut saved: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    if flat_numbers {
+        for (id, value) in table {
+            if let Some(number) = value.as_f64() {
+                saved.insert(id.clone(), number);
+            }
+        }
+    } else {
+        for (key, value) in table {
+            if !model_matches_key(model, key) {
+                continue;
+            }
+            let Some(entries) = value.as_object() else {
+                continue;
+            };
+            for (id, number) in entries {
+                if let Some(number) = number.as_f64() {
+                    saved.insert(id.clone(), number);
+                }
+            }
+        }
+    }
+    if saved.is_empty() {
+        return params;
+    }
+    for item in params.iter_mut() {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(number) = saved.get(&id).copied() else {
+            continue;
+        };
+        if let Some(map) = item.as_object_mut() {
+            map.insert("value".to_string(), json!(number));
+        }
+    }
+    params
+}
+
+/// 配置里 `params` 表的键是模型路径（历史上正反斜杠 / 大小写都出现过）。
+fn model_matches_key(model: &str, key: &str) -> bool {
+    if key == model {
+        return true;
+    }
+    let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+    let (model, key) = (norm(model), norm(key));
+    if model.is_empty() {
+        return false;
+    }
+    model == key || model.ends_with(&key) || key.ends_with(&model)
+}
+
 /// Computed fields returned by `config_with_extra_motions`; they must never be
 /// persisted back into `lunac.pet.v1.json` (they are derived from the folder).
 const COMPUTED_CONFIG_KEYS: [&str; 11] = [
@@ -276,7 +344,7 @@ fn status(root: &Path) -> Response {
         let (chains, params, aliases) = match dir.as_ref() {
             Some(dir) => (
                 pet::read_motion_chains(dir),
-                Value::Array(pet::read_params(dir)),
+                Value::Array(model_params(&cfg, dir)),
                 pet::read_param_aliases(dir),
             ),
             None => (
@@ -495,7 +563,7 @@ fn scan_folder(body: &[u8]) -> Response {
 fn params_get(root: &Path) -> Response {
     let cfg = pet::load_config(root);
     let params = model_dir(&cfg)
-        .map(|dir| pet::read_params(&dir))
+        .map(|dir| model_params(&cfg, &dir))
         .unwrap_or_default();
     Response::ok(json!({ "ok": true, "params": params }))
 }
@@ -1114,10 +1182,111 @@ fn voice_post(root: &Path, body: &[u8]) -> Response {
     }))
 }
 
-/// ZipVoice-Distill (INT8) 语音包（sherpa-onnx releases，约 130 MB，纯 CPU · 0 显存）。
-const ZIPVOICE_ARCHIVE_NAME: &str = "sherpa-onnx-zipvoice-distill-zh-en-emilia.tar.bz2";
-const ZIPVOICE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-zh-en-emilia.tar.bz2";
-const ZIPVOICE_URL_MIRROR: &str = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-zh-en-emilia.tar.bz2";
+/// ZipVoice-Distill (INT8) 语音包（sherpa-onnx releases，约 104 MB，自带 `lexicon.txt`，纯 CPU · 0 显存）。
+const ZIPVOICE_ARCHIVE_NAME: &str = "sherpa-onnx-zipvoice-distill-int8-zh-en-emilia.tar.bz2";
+const ZIPVOICE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia.tar.bz2";
+const ZIPVOICE_URL_MIRROR: &str = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia.tar.bz2";
+/// 声码器 `vocos_24khz.onnx`（模型包里若没带就单独补一份）。
+const ZIPVOICE_VOCODER_ARCHIVE_NAME: &str = "vocos_24khz.onnx";
+const ZIPVOICE_VOCODER_URL: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos_24khz.onnx";
+const ZIPVOICE_VOCODER_URL_MIRROR: &str =
+    "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos_24khz.onnx";
+/// ZipVoice 无头 CLI 的 Windows 运行库（`sherpa-onnx-offline-tts.exe` + `onnxruntime.dll`，
+/// 约 20 MB）。模型包里**没有** exe —— 缺它就得单独下这一包。
+const ZIPVOICE_RUNTIME_ARCHIVE_NAME: &str =
+    "sherpa-onnx-v1.13.8-win-x64-shared-MD-Release.tar.bz2";
+const ZIPVOICE_RUNTIME_URL: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MD-Release.tar.bz2";
+const ZIPVOICE_RUNTIME_URL_MIRROR: &str =
+    "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MD-Release.tar.bz2";
+/// ZipVoice 模型包缺哪一块（encoder / decoder / tokens / vocoder）+ 是否缺运行库。
+///
+/// 两者是两个独立发布物：已经下过模型的用户只需要补运行库（反之亦然）。
+fn zipvoice_download(
+    root: &Path,
+    target_dir: &Path,
+    mirror: &str,
+) -> Response {
+    let assets = pet_voice::detect_zipvoice_assets(target_dir);
+    let need_runtime = assets.exe.is_none();
+    let need_model =
+        assets.encoder.is_none() || assets.decoder.is_none() || assets.tokens.is_none();
+    let need_vocoder = assets.vocoder.is_none();
+    if !need_runtime && !need_model && !need_vocoder {
+        return Response::ok(json!({
+            "ok": false,
+            "error": "ZipVoice 模型与 sherpa-onnx 运行库都已就绪，无需下载",
+        }));
+    }
+    let model_url = if mirror == "hf-mirror" {
+        ZIPVOICE_URL_MIRROR
+    } else {
+        ZIPVOICE_URL
+    };
+    let runtime_url = if mirror == "hf-mirror" {
+        ZIPVOICE_RUNTIME_URL_MIRROR
+    } else {
+        ZIPVOICE_RUNTIME_URL
+    };
+    let vocoder_url = if mirror == "hf-mirror" {
+        ZIPVOICE_VOCODER_URL_MIRROR
+    } else {
+        ZIPVOICE_VOCODER_URL
+    };
+    let mut jobs: Vec<(&str, &str, &str)> = Vec::new();
+    if need_runtime {
+        jobs.push(("runtime", runtime_url, ZIPVOICE_RUNTIME_ARCHIVE_NAME));
+    }
+    if need_model {
+        jobs.push(("model", model_url, ZIPVOICE_ARCHIVE_NAME));
+    }
+    if need_vocoder {
+        jobs.push(("vocoder", vocoder_url, ZIPVOICE_VOCODER_ARCHIVE_NAME));
+    }
+    let dir_str = target_dir.to_string_lossy().to_string();
+    let mut started: Vec<(String, String)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (kind, url, name) in &jobs {
+        match lunac_core::download_hub::start_download(
+            root,
+            url,
+            Some(name),
+            Some(&dir_str),
+            "pet",
+        ) {
+            Ok(id) => started.push(((*kind).to_string(), id)),
+            Err(err) => errors.push(format!("{name}：{err}")),
+        }
+    }
+    if started.is_empty() {
+        return Response::ok(json!({ "ok": false, "error": errors.join("；") }));
+    }
+    // 主任务：模型包优先（两个都入队时它排在后但更重要），没有模型包就用运行库的 id。
+    let primary = started
+        .iter()
+        .find(|(kind, _)| kind == "model")
+        .or_else(|| started.first())
+        .map(|(_, id)| id.clone())
+        .unwrap_or_default();
+    let primary_url = if need_model {
+        model_url
+    } else if need_runtime {
+        runtime_url
+    } else {
+        vocoder_url
+    };
+    Response::ok(json!({
+        "ok": true,
+        "id": primary,
+        "ids": started.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>(),
+        "url": primary_url,
+        "saveDir": dir_str,
+        "modelQueued": need_model,
+        "runtimeQueued": need_runtime,
+        "vocoderQueued": need_vocoder,
+    }))
+}
 
 /// `POST /api/pet/voice/download` — 8 线程并发下载语音运行包，直接进入统一下载中心
 /// （支持镜像源 + 系统代理）。`engine` 决定下哪一个：ZipVoice-Distill (INT8) 或
@@ -1148,6 +1317,11 @@ fn voice_download(root: &Path, body: &[u8]) -> Response {
         engine.as_str(),
         pet_voice::ENGINE_ZIPVOICE | "zipvoice-distill" | "zipvoice_distill"
     );
+    // ZipVoice 没有自定义地址时走「缺什么补什么」：模型包和运行库可以分两次下。
+    if is_zipvoice && custom_url.is_none() {
+        let target_dir = pet_voice::zipvoice_dir(root, &cfg);
+        return zipvoice_download(root, &target_dir, mirror);
+    }
     let (url, filename, target_dir) = if is_zipvoice {
         let url = if let Some(u) = custom_url {
             u.to_string()
