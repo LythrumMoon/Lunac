@@ -38,7 +38,9 @@ export function windowOptions(
     settings: { width: 1200, height: 820 },
     "theme-editor": { width: 920, height: 620 },
     pet: { width: 360, height: 520 },
-    "pet-console": { width: 960, height: 680 },
+    // Slice P1：控制台默认窗口从 960×680 放大到 1120×760（多出的竖向空间
+    // 留给 Live2D 预览 + 参数 / 皮肤面板，不再挤成一条缝）。
+    "pet-console": { width: 1120, height: 760 },
     preview: { width: 1180, height: 780 },
     music: MUSIC_WINDOW_SIZE,
     "music-queue": { width: 320, height: 420 },
@@ -50,7 +52,10 @@ export function windowOptions(
       ? { minWidth: 760, minHeight: 520 }
       : kind === "launcher"
         ? { minWidth: 560, minHeight: 280 }
-        : {}),
+        // Slice P1：下限跟着默认尺寸一起放宽，保证放大后的控制台还能缩回可用尺寸。
+        : kind === "pet-console"
+          ? { minWidth: 980, minHeight: 680 }
+          : {}),
     show: false,
     frame: false,
     // Bug 1: the launcher lives in the tray, never in the taskbar.

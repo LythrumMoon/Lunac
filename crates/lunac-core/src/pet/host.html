@@ -373,7 +373,6 @@ button.cons-btn:disabled{opacity:.45;cursor:default;}
   <button id="chatStop" title="停止本轮回复" aria-label="停止本轮回复" disabled>
     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
   </button>
-  <button id="chatClose" title="收起对话栏" aria-label="收起对话栏">×</button>
 </div>
 <div id="resize" title="拖动改窗口大小"></div>
 <div class="resize-edge n" data-edge="n"></div>
@@ -2029,7 +2028,7 @@ function sendChatLine() {
     if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatLine(); }
     if (ev.key === 'Escape') { ev.preventDefault(); closeChatBar(); }
   });
-  $('chatClose').addEventListener('click', closeChatBar);
+  // Slice P1：输入栏右侧重复的 `×` 已移除，关闭统一由 `#galBox` 右上角单枚 `×` 接管。
   $('chatStop').addEventListener('click', function () {
     post({ type: 'pet-chat-stop' });
     setChatBusy(false);
@@ -5692,6 +5691,10 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '.lp3-radial-btn:hover{transform:scale(1.1);border-color:#7ea8ff;}',
     '.lp3-radial-btn--hide{border:1.5px solid rgba(224,108,108,0.85);color:#f28b8b;background:rgba(36,18,22,0.88);}',
     '.lp3-radial-btn--hide:hover{transform:scale(1.1);border-color:#ff6b6b;background:rgba(56,22,28,0.95);color:#ffd6d6;}',
+    // Slice P1：中心取消键（收起菜单，防误隐藏）与「对话」打开态徽标。
+    '.lp3-radial-btn--cancel{border-color:rgba(255,255,255,0.26);background:rgba(24,26,34,0.94);color:#f3f2ee;}',
+    '.lp3-radial-btn--cancel:hover{transform:scale(1.1);border-color:#7ea8ff;}',
+    '.lp3-radial-btn.is-on{border-color:#7ea8ff;color:#bcd2ff;background:rgba(28,40,68,0.92);}',
     '.lp3-filament{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:41;}',
     '.lp3-aura{position:fixed;left:50%;bottom:10px;width:120px;height:12px;margin-left:-60px;border-radius:999px;pointer-events:none;opacity:0;transition:opacity 300ms ease;z-index:5;background:radial-gradient(ellipse at center,rgba(126,168,255,0.45),transparent 72%);}',
     '.lp3-aura[data-mode="music"],.lp3-aura[data-mode="thinking"],.lp3-aura[data-mode="done"]{opacity:1;animation:lp3Pulse 2.4s ease-in-out infinite;}',
@@ -5718,7 +5721,27 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '#galDivider{height:0;background:rgba(255,255,255,0.1);transition:height 180ms ease;}',
     '#galBox.chat-open #galDivider{height:1px;}',
     '#galBox.thinking #galText::after{content:"\\2026";animation:bubbleBlink 1s steps(2,end) infinite;}',
-    '#galBox.err #galText{color:rgba(255,154,154,0.96);}'
+    '#galBox.err #galText{color:rgba(255,154,154,0.96);}',
+    // Slice P1：输入栏展开时顶栏「回复」变多余，直接收起来；展开箭头只在正文
+    // 真的溢出多行时出现（`galSyncFade` 挂 `.gal-overflow`），收起态永不占位。
+    '#galBox.chat-open #galReply{display:none;}',
+    '#galHead #galExpand{display:none;}',
+    '#galBox.gal-overflow #galHead #galExpand{display:inline-flex;}',
+    // Slice P1：浅色皮肤文字适配（`textTone` 采样选区平均亮度 > 0.58 或显式 dark）。
+    '#galBox.tone-dark #galName{color:rgba(26,24,22,0.92);}',
+    '#galBox.tone-dark #galText{color:rgba(22,20,18,0.96);}',
+    '#galBox.tone-dark #galHead button{border-color:rgba(24,22,20,0.26);background:rgba(24,22,20,0.12);color:rgba(24,22,20,0.9);}',
+    '#galBox.tone-dark #galHead button:hover{background:rgba(24,22,20,0.22);border-color:rgba(24,22,20,0.45);}',
+    '#galBox.tone-dark #galDivider{background:rgba(24,22,20,0.16);}',
+    '#galBox.tone-dark #chatIn{background:rgba(255,255,255,0.55);color:rgba(22,20,18,0.95);border-color:rgba(24,22,20,0.2);}',
+    '#galBox.tone-dark #chatIn::placeholder{color:rgba(28,26,22,0.45);}',
+    '#galBox.tone-dark #chatbar button{background:rgba(255,255,255,0.45);color:rgba(24,22,20,0.86);}',
+    '#galBox.tone-dark.err #galText{color:rgba(170,38,38,0.95);}',
+    // Slice P1：只配了回答框皮肤（未单独配输入框）时，输入栏切通透轻量融合态。
+    '#chatbar.blend #chatIn{background:transparent;border-color:rgba(255,255,255,0.14);}',
+    '#chatbar.blend button{background:transparent;color:rgba(243,240,234,0.78);}',
+    '#chatbar.blend button:hover{background:rgba(255,255,255,0.14);}',
+    '#chatbar.blend button.on{background:rgba(255,120,120,0.24);color:#ffd6d6;}'
   ].join('');
   document.head.appendChild(style);
 
@@ -5961,6 +5984,10 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   /// 底部极淡渐变提示：还有下文可滚时才挂上，滚到底自动摘掉。
   function galSyncFade() {
     galTextEl.classList.toggle('gal-more', galTextEl.scrollHeight - galTextEl.scrollTop - galTextEl.clientHeight > 6);
+    // Slice P1：只有正文真的溢出多行（`scrollHeight > clientHeight + 2`）才给展开
+    // 箭头；已经展开时始终保留，否则点开之后就没有键能收回去了。
+    var overflowing = galTextEl.scrollHeight > galTextEl.clientHeight + 2;
+    galBox.classList.toggle('gal-overflow', overflowing || galState.expanded);
   }
   galTextEl.addEventListener('scroll', function () {
     // 用户手动上翻阅读时暂停自动滚底；滚回底部再恢复。
@@ -5983,6 +6010,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (cls) names.push(cls);
     if (galState.expanded) names.push('expanded');
     if (galState.chatOpen) names.push('chat-open');
+    // 皮肤采样出来的浅色文字样式也要跟着类名一起重写（`galPaint` 是整体赋值）。
+    if (uiSkinTone === 'dark') names.push('tone-dark');
     return names.join(' ');
   }
   function galPaint(text, cls) {
@@ -5995,6 +6024,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   }
   function galClose() {
     galCancelType();
+    galClearFade();
     galState.expanded = false;
     if (galState.chatOpen) closeChatBar();
     galBox.className = '';
@@ -6042,6 +6072,55 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     } catch (e) {}
   }
 
+  // ── Slice P1：主动反应统一入口 `galSay` ──────────────────────────────────
+  // 无论「测试主动搭话」、真实主动事件，还是宿主发来的 `say` 消息，收到的文本
+  // 都从这一条链路走：强制拉起 `#galBox`（旧顶部 `#bubble` 已经 `display:none`）、
+  // 立刻写正文、轻微点头 + 眨眼微动作，10 秒后自动淡出。
+  // 鼠标停在 `#galBox` 上时暂停倒计时，移出后重新开始。
+  var GAL_FADE_MS = 10000;
+  var galFadeTimer = 0;
+  var galHovering = false;
+  function galClearFade() {
+    if (galFadeTimer) { clearTimeout(galFadeTimer); galFadeTimer = 0; }
+  }
+  function galScheduleFade() {
+    galClearFade();
+    if (galHovering) return;
+    galFadeTimer = setTimeout(function () {
+      galFadeTimer = 0;
+      if (galHovering) return;
+      galClose();
+    }, GAL_FADE_MS);
+  }
+  galBox.addEventListener('mouseenter', function () {
+    galHovering = true;
+    galClearFade();
+  });
+  galBox.addEventListener('mouseleave', function () {
+    galHovering = false;
+    if (galBox.classList.contains('on')) galScheduleFade();
+  });
+  /// 轻微点头 + 眨眼微动作：借已有的「活体视线轻瞥」增量通道（写完自动回正，
+  /// 不与引擎自己的呼吸 / 眨眼 / 动作打架）；没有 Live2D 引擎时静默跳过。
+  function galNod() {
+    if (typeof window.__lunacPetGlance !== 'function') return;
+    try { window.__lunacPetGlance(0.5, 0.36); } catch (e) {}
+  }
+  /// 主动开口说话的唯一入口：返回 `false` 表示这次没有可显示的正文。
+  function galSay(text) {
+    var line = bubbleSplitMedia(String(text == null ? '' : text)).text;
+    if (!line) return false;
+    // 整段发言不会再有 `say-done` 收尾：上一轮先落盘，本轮立刻写进回答框。
+    galAppendSession();
+    galCancelType();
+    galOpen();
+    galPaint(line, '');
+    galState.round.answer = line;
+    galNod();
+    galScheduleFade();
+    return true;
+  }
+
   // 钩住 `bubbleShow`：占位 / 报错 / 直接展示的文字也同步进回答框。
   var galBaseBubbleShow = bubbleShow;
   bubbleShow = function (text, cls) {
@@ -6060,11 +6139,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     var type = String(m.type || '');
     if (type === 'say') {
       var said = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
-      galOpen();
-      // 整段发言不会再有 `say-done` 收尾：上一轮先落盘，本轮吐完字再落盘。
-      galAppendSession();
-      galState.round.answer = said;
-      if (!said) { galCancelType(); galPaint('', ''); } else { galType(said, galAppendSession); }
+      // Slice P1：整句发言统一从 `galSay` 走（主动事件 / 测试主动搭话同一条链路）。
+      if (!galSay(said)) { galOpen(); galCancelType(); galPaint('', ''); }
       return;
     }
     if (type === 'say-delta') {

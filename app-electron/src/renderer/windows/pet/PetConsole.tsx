@@ -22,13 +22,23 @@ import { WindowHeader } from "../../components/WindowHeader";
 import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 import { PetHistoryPanel } from "./PetHistoryPanel";
+import { PetTouchZonePane } from "./PetTouchZonePane";
 import { PetUiSkinPane } from "./PetUiSkinPane";
 import {
   PetPersonaEditorModal,
   type PetPersonaRecord,
 } from "./PetPersonaEditorModal";
 
-export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona" | "history" | "ui";
+export type PetTab =
+  | "debug"
+  | "hotkey"
+  | "motion"
+  | "proactive"
+  | "voice"
+  | "persona"
+  | "history"
+  | "touch"
+  | "ui";
 
 export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "debug", label: "调试" },
@@ -38,6 +48,7 @@ export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "voice", label: "语音" },
   { id: "persona", label: "人格" },
   { id: "history", label: "对话" },
+  { id: "touch", label: "触碰" },
   { id: "ui", label: "外观" },
 ];
 
@@ -358,6 +369,11 @@ type PetBridge = {
    * display window is closed by the tray item and by its own context menu, so
    * without this the 「显示桌宠」 pill kept reporting the stale state.
    */
+  /**
+   * 切片 P2：主进程扫完模型参数表后广播 `lunac:pet-params-ready`，
+   * 控制台收到就自动重拉 `GET /api/pet/params`（preload 没预留时走可选链）。
+   */
+  onPetParamsReady?: (callback: () => void) => () => void;
   onWindowVisibility?: (
     callback: (payload: { kind?: string; visible?: boolean }) => void,
   ) => () => void;
@@ -499,6 +515,12 @@ const FALLBACK_PARAMS: ReadonlyArray<{ id: string; name: string; value: number }
   { id: "ParamMouthForm", name: "ParamMouthForm", value: 0 },
   { id: "ParamBodyAngleX", name: "ParamBodyAngleX", value: 0 },
 ];
+
+/**
+ * 切片 P2：调试参数的有限次延迟重试节奏（首次 200ms 同旧行为，之后补三次）。
+ * 模型刚绑定时 daemon 还没扫完参数表，拿回数据就停，不再永久空列表。
+ */
+const PARAMS_RETRY_DELAYS = [200, 600, 1500, 3000];
 
 interface ParamRow {
   id: string;
@@ -1023,6 +1045,8 @@ export function PetConsole({
   const voiceCancelledByUser = useRef(false);
   const live = useMarketInstallProgress(daemon && windowActive);
   const [params, setParams] = useState<ParamRow[]>([]);
+  /** 切片 P2：手动刷新 / 广播重拉的计数器，一变就重跑参数读取 effect。 */
+  const [paramsReload, setParamsReload] = useState(0);
   const [modelScanTick, setModelScanTick] = useState(0);
   const [aliases, setAliases] = useState<Record<string, ParamAlias>>({});
   const [aliasEditing, setAliasEditing] = useState<string | null>(null);
@@ -1998,6 +2022,10 @@ export function PetConsole({
 
   // Debug params follow the selected model: no model → empty list, never stale
   // default sliders; a fresh import (path or scan tick) re-reads the params.
+  //
+  // 切片 P2：模型刚绑定时 daemon 可能还没扫完参数表，旧逻辑只试一次就永久停在
+  // 「没有匹配的参数」。现在按 200 → 600 → 1500 → 3000ms 有限次延迟重试，
+  // 一旦拿回数据立刻停；主进程广播 / 手动刷新按钮也会重置这条链。
   useEffect(() => {
     if (!modelPath) {
       setParams([]);
@@ -2008,42 +2036,67 @@ export function PetConsole({
       return;
     }
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      petGet<{ params?: Array<{ id?: string; name?: string; value?: number; def?: number }> }>(
-        "/api/pet/params",
-      )
-        .then((paramPayload) => {
-          if (cancelled || !mounted.current) {
-            return;
-          }
-          if (Array.isArray(paramPayload?.params) && paramPayload.params.length > 0) {
-            setParams(
-              paramPayload.params.map((param, index) => {
-                const id = param.id ?? param.name ?? `param-${index}`;
-                const value = Number(param.value ?? 0);
-                return {
-                  id,
-                  name: param.name ?? id,
-                  value,
-                  def: Number(param.def ?? value),
-                };
-              }),
-            );
-          } else {
+    let timer = 0;
+    const attempt = (step: number) => {
+      timer = window.setTimeout(() => {
+        petGet<{ params?: Array<{ id?: string; name?: string; value?: number; def?: number }> }>(
+          "/api/pet/params",
+        )
+          .then((paramPayload) => {
+            if (cancelled || !mounted.current) {
+              return;
+            }
+            if (Array.isArray(paramPayload?.params) && paramPayload.params.length > 0) {
+              setParams(
+                paramPayload.params.map((param, index) => {
+                  const id = param.id ?? param.name ?? `param-${index}`;
+                  const value = Number(param.value ?? 0);
+                  return {
+                    id,
+                    name: param.name ?? id,
+                    value,
+                    def: Number(param.def ?? value),
+                  };
+                }),
+              );
+              return;
+            }
             setParams([]);
-          }
-        })
-        .catch(() => {
-          if (!cancelled && mounted.current) {
+            if (step + 1 < PARAMS_RETRY_DELAYS.length) {
+              attempt(step + 1);
+            }
+          })
+          .catch(() => {
+            if (cancelled || !mounted.current) {
+              return;
+            }
+            if (step + 1 < PARAMS_RETRY_DELAYS.length) {
+              attempt(step + 1);
+              return;
+            }
             setParams(FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })));
-          }
-        });
-    }, 200);
+          });
+      }, PARAMS_RETRY_DELAYS[step]);
+    };
+    attempt(0);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [daemon, modelPath, modelScanTick]);
+  }, [daemon, modelPath, modelScanTick, paramsReload]);
+
+  // 切片 P2：主进程扫完参数表后的广播（`lunac:pet-params-ready`）→ 自动重拉。
+  useEffect(() => {
+    const reload = () => setParamsReload((tick) => tick + 1);
+    const offBridge = petBridge()?.onPetParamsReady?.(reload);
+    window.addEventListener("lunac:pet-params-ready", reload);
+    return () => {
+      if (typeof offBridge === "function") {
+        offBridge();
+      }
+      window.removeEventListener("lunac:pet-params-ready", reload);
+    };
+  }, []);
 
   // Hotkeys / motions rescanned whenever the model path or import tick changes.
   useEffect(() => {
@@ -2509,6 +2562,32 @@ export function PetConsole({
                 value={paramQuery}
                 onChange={(event) => setParamQuery(event.target.value)}
               />
+              <button
+                type="button"
+                className="lunac-pet-icon-btn"
+                aria-label="重新读取参数"
+                title="重新读取参数"
+                data-testid="params-refresh"
+                onClick={() => setParamsReload((tick) => tick + 1)}
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path
+                    d="M13.2 8a5.2 5.2 0 1 1-1.7-3.8"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d="M13.2 2.6v2.9h-2.9"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
               <button
                 type="button"
                 className="lunac-pet-pill"
@@ -3412,6 +3491,7 @@ export function PetConsole({
           </Card>
         ) : null}
         {tab === "history" ? <PetHistoryPanel onNotice={flash} /> : null}
+        {tab === "touch" ? <PetTouchZonePane onNotice={flash} /> : null}
         {tab === "ui" ? <PetUiSkinPane onNotice={flash} /> : null}
       </div>
       {notice ? (

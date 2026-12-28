@@ -1,15 +1,18 @@
 /**
- * 桌宠控制台「外观」页签（Pet V5 切片 4）。
+ * 桌宠控制台「外观」页签（Pet V5 切片 4 → 切片 P2 布局重构）。
  *
- * 左侧配置、右侧实时 Galgame 对话框 + 输入框预览（所见即所得）：
- *  - 开关自定义 UI 皮肤（`enabled`）：选中本地 PNG / WebP 框图后自动开启；
- *  - 可视化九宫格裁剪画布：原图上叠 4 条可拖拽的虚线参考线（上 / 下 / 左 / 右），
- *    围出的中央区域就是「文本安全区」；「自动识别安全区」用离屏 canvas 扫 Alpha
- *    通道一键把参考线对齐边框内缘；
- *  - 贴合模式（`fitMode`）：`nine-slice` 九宫格拉伸 / `stretch` 整图贴合；
- *  - 不透明度（`opacity`）；
- *  - 「点击模型部位参数反应」开关（`tapReactionEnabled`）与反应力度（`tapStrength`）；
- *  - 「保存并应用」= `POST /api/pet/ui-skin` + 把整份皮肤推给桌宠显示窗。
+ * 布局＝顶部通栏 1 行 + 下方等高 1:1 双栏（对齐 1120×760 控制台，`align-items: stretch`）：
+ *  - 顶部通栏：`开启自定义 UI 皮肤` · `回答框 | 输入框` 双槽位 · 框图路径 + 浏览 ·
+ *    不透明度 · 文字明暗（自动 / 浅色字 / 深色字）；
+ *  - 左栏：截屏式选区裁剪（选区外暗色蒙版 + 双色高对比描边 + 8 向缩放手柄 +
+ *    框内平移 + 拖动时悬浮实时像素读数），底部只留「自动保护边角（九宫格防拉伸）」
+ *    开关与「边框厚度」滑块；
+ *  - 右栏：与左栏等高齐平的实时预览，把「回答框 + 内嵌输入框」两层真实效果叠起来，
+ *    `box` / `input` 各自独立选区或独立图片；只配回答框时输入框自动呈现通透融合态，
+ *    文字颜色随 `textTone` 实时联动。
+ *
+ * 触碰热区编辑已拆到独立「触碰」分页（`PetTouchZonePane.tsx`），这里专注 UI 皮肤；
+ * 旧的触碰工具函数继续原样 re-export，别处引用不用改。
  *
  * 颜色一律用 `styles/pet.css` 的 `--lunac-pet-*` 变量，不写死 hex；无原生 `<select>`、无 Emoji。
  */
@@ -26,10 +29,32 @@ import {
 import { daemonGetJson, daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
 import { FilePickerModal } from "../chat/FilePickerModal";
 
+export {
+  loadPetTouchProfile,
+  normalizePetTouchProfile,
+  savePetTouchProfile,
+} from "./PetTouchZonePane";
+export type {
+  PetTouchGesture,
+  PetTouchProfile,
+  PetTouchStep,
+  PetTouchZone,
+} from "./PetTouchZonePane";
+
 /** 贴合模式：九宫格切片拉伸 / 整图铺满。 */
 export type PetUiSkinFitMode = "nine-slice" | "stretch";
 
-/** `config/pet/ui-skin.json` 的渲染层副本（只含本页签编辑的字段）。 */
+/** 对话框 / 输入框文字明暗：跟随皮肤自动 / 浅色字 / 深色字。 */
+export type PetUiSkinTextTone = "auto" | "light" | "dark";
+
+/** 单个槽位（回答框 / 输入框）：可各自独立选图 + 独立选区（归一化 0..1）。 */
+export interface PetUiSkinSlot {
+  /** 该槽位自己的图片；空 = 沿用回答框那张（`frameImage`）。 */
+  image: string;
+  rect: [number, number, number, number];
+}
+
+/** `config/pet/ui-skin.json` 的渲染层副本（P2 追加 `box` / `input` / `textTone`）。 */
 export interface PetUiSkin {
   enabled: boolean;
   frameImage: string;
@@ -43,6 +68,9 @@ export interface PetUiSkin {
   paddingY: number;
   tapReactionEnabled: boolean;
   tapStrength: number;
+  textTone: PetUiSkinTextTone;
+  box: PetUiSkinSlot;
+  input: PetUiSkinSlot;
 }
 
 /** 与 daemon `default_ui_skin()` 同口径（不含本页签不编辑的 textColor / nameColor）。 */
@@ -59,52 +87,40 @@ export const DEFAULT_PET_UI_SKIN: PetUiSkin = {
   paddingY: 14,
   tapReactionEnabled: true,
   tapStrength: 1,
+  textTone: "auto",
+  box: { image: "", rect: [0, 0, 1, 1] },
+  input: { image: "", rect: [0.08, 0.74, 0.84, 0.18] },
 };
 
 /** 切片上限：与 daemon / 显示窗的归一化口径一致。 */
 const SLICE_MAX = 240;
 
-/** 模型专属触碰规范（`lunac-touch.json`）：每项 = 一个热区 + 三种手势绑定。 */
-export type PetTouchGesture = "tap" | "stroke" | "combo3";
+/** 选区最小边长（占原图 4%）：手柄怎么拖都不会缩成一条缝。 */
+const MIN_SELECT = 0.04;
 
-export interface PetTouchStep {
-  motion?: string;
-  expression?: string;
-  say?: string;
-  followCursor?: boolean;
-  params?: Record<string, number>;
-}
+/** 8 向缩放手柄：四角 + 四边中点。 */
+type CropHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 
-export interface PetTouchZone {
-  id: string;
-  label: string;
-  hitArea?: string;
-  rect: [number, number, number, number];
-  tap?: PetTouchStep;
-  stroke?: PetTouchStep;
-  combo3?: PetTouchStep;
-}
+const CROP_HANDLES: CropHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
 
-export interface PetTouchProfile {
-  version: number;
-  zones: PetTouchZone[];
-}
+/** 双槽位标识：回答框 / 输入框。 */
+type SkinSlotKey = "box" | "input";
 
-/** 4 个默认可编辑热区（与显示窗 `TOUCH_AREAS` 同一套归一化坐标）。 */
-const TOUCH_AREA_PRESETS: { id: string; label: string; rect: [number, number, number, number] }[] = [
-  { id: "head", label: "头顶", rect: [0.28, 0, 0.44, 0.24] },
-  { id: "face", label: "脸颊", rect: [0.3, 0.22, 0.4, 0.22] },
-  { id: "shoulder", label: "肩部", rect: [0.18, 0.42, 0.64, 0.18] },
-  { id: "body", label: "身体", rect: [0.14, 0.58, 0.72, 0.4] },
+const SKIN_SLOTS: { id: SkinSlotKey; label: string }[] = [
+  { id: "box", label: "回答框" },
+  { id: "input", label: "输入框" },
 ];
 
-const TOUCH_GESTURES: { id: PetTouchGesture; label: string }[] = [
-  { id: "tap", label: "轻点" },
-  { id: "stroke", label: "抚摸" },
-  { id: "combo3", label: "连点3次" },
+const TEXT_TONES: { id: PetUiSkinTextTone; label: string }[] = [
+  { id: "auto", label: "自动" },
+  { id: "light", label: "浅色字" },
+  { id: "dark", label: "深色字" },
 ];
 
-const TOUCH_RECT_LABELS = ["X", "Y", "宽", "高"];
+const FIT_MODES: { id: PetUiSkinFitMode; label: string }[] = [
+  { id: "nine-slice", label: "九宫格拉伸" },
+  { id: "stretch", label: "整图贴合" },
+];
 
 /** 显示窗里 `#galBox` 的名字牌 / 输入框数量：预览只读这些字段，其余字段原样保留。 */
 interface UiSkinBridge {
@@ -148,24 +164,47 @@ function numField(raw: unknown, fallback: number, min: number, max: number): num
   return clamp(value, min, max);
 }
 
+/** 把一份（可能缺字段 / 脏数据）槽位收成完整结构。 */
+function normalizeSlot(raw: unknown, fallback: PetUiSkinSlot): PetUiSkinSlot {
+  const source = (raw ?? {}) as Record<string, unknown>;
+  const rect = Array.isArray(source.rect) ? source.rect : [];
+  return {
+    image: typeof source.image === "string" ? source.image : fallback.image,
+    rect: [
+      numField(rect[0], fallback.rect[0], 0, 1),
+      numField(rect[1], fallback.rect[1], 0, 1),
+      numField(rect[2], fallback.rect[2], MIN_SELECT, 1),
+      numField(rect[3], fallback.rect[3], MIN_SELECT, 1),
+    ],
+  };
+}
+
 /** 把 daemon 回的 `skin`（可能缺字段 / 脏数据）收成一份完整配置。 */
 export function normalizePetUiSkin(raw: unknown): PetUiSkin {
   const source = (raw ?? {}) as Record<string, unknown>;
   const bool = (key: keyof PetUiSkin): boolean =>
-    typeof source[key] === "boolean" ? (source[key] as boolean) : (DEFAULT_PET_UI_SKIN[key] as boolean);
+    typeof source[key] === "boolean"
+      ? (source[key] as boolean)
+      : (DEFAULT_PET_UI_SKIN[key] as boolean);
   return {
     enabled: bool("enabled"),
     frameImage: typeof source.frameImage === "string" ? source.frameImage : "",
     fitMode: source.fitMode === "stretch" ? "stretch" : "nine-slice",
     sliceTop: Math.round(numField(source.sliceTop, DEFAULT_PET_UI_SKIN.sliceTop, 0, SLICE_MAX)),
     sliceRight: Math.round(numField(source.sliceRight, DEFAULT_PET_UI_SKIN.sliceRight, 0, SLICE_MAX)),
-    sliceBottom: Math.round(numField(source.sliceBottom, DEFAULT_PET_UI_SKIN.sliceBottom, 0, SLICE_MAX)),
+    sliceBottom: Math.round(
+      numField(source.sliceBottom, DEFAULT_PET_UI_SKIN.sliceBottom, 0, SLICE_MAX),
+    ),
     sliceLeft: Math.round(numField(source.sliceLeft, DEFAULT_PET_UI_SKIN.sliceLeft, 0, SLICE_MAX)),
     opacity: numField(source.opacity, DEFAULT_PET_UI_SKIN.opacity, 0, 1),
     paddingX: Math.round(numField(source.paddingX, DEFAULT_PET_UI_SKIN.paddingX, 0, 80)),
     paddingY: Math.round(numField(source.paddingY, DEFAULT_PET_UI_SKIN.paddingY, 0, 80)),
     tapReactionEnabled: bool("tapReactionEnabled"),
     tapStrength: numField(source.tapStrength, DEFAULT_PET_UI_SKIN.tapStrength, 0, 2),
+    textTone:
+      source.textTone === "light" || source.textTone === "dark" ? source.textTone : "auto",
+    box: normalizeSlot(source.box, DEFAULT_PET_UI_SKIN.box),
+    input: normalizeSlot(source.input, DEFAULT_PET_UI_SKIN.input),
   };
 }
 
@@ -185,134 +224,6 @@ export async function savePetUiSkin(skin: PetUiSkin): Promise<PetUiSkin> {
     throw new Error(payload.error || "保存皮肤配置失败");
   }
   return normalizePetUiSkin(payload?.skin ?? skin);
-}
-
-/** 一个手势绑定只留非空字段（空的成员直接摘掉，磁盘上不写一堆空串）。 */
-function normalizePetTouchStep(raw: unknown): PetTouchStep | undefined {
-  const source = (raw ?? {}) as Record<string, unknown>;
-  const step: PetTouchStep = {};
-  if (typeof source.motion === "string" && source.motion.trim()) {
-    step.motion = source.motion.trim();
-  }
-  if (typeof source.expression === "string" && source.expression.trim()) {
-    step.expression = source.expression.trim();
-  }
-  if (typeof source.say === "string" && source.say.trim()) {
-    step.say = source.say.trim();
-  }
-  if (source.followCursor === true) {
-    step.followCursor = true;
-  }
-  if (source.params && typeof source.params === "object") {
-    const params: Record<string, number> = {};
-    for (const [id, value] of Object.entries(source.params as Record<string, unknown>)) {
-      const num = Number(value);
-      if (Number.isFinite(num) && num) {
-        params[id] = num;
-      }
-    }
-    if (Object.keys(params).length) {
-      step.params = params;
-    }
-  }
-  return Object.keys(step).length ? step : undefined;
-}
-
-/** 把 daemon 回的 `profile` 收成一份完整规范。 */
-export function normalizePetTouchProfile(raw: unknown): PetTouchProfile {
-  const source = (raw ?? {}) as Record<string, unknown>;
-  const list = Array.isArray(source.zones) ? source.zones : [];
-  const zones: PetTouchZone[] = [];
-  for (const item of list.slice(0, 48)) {
-    const zone = (item ?? {}) as Record<string, unknown>;
-    const rect = Array.isArray(zone.rect) ? zone.rect : [];
-    const id = String(zone.id ?? "").trim() || `zone-${zones.length + 1}`;
-    const label = String(zone.label ?? "").trim() || id;
-    zones.push({
-      id,
-      label,
-      hitArea: typeof zone.hitArea === "string" && zone.hitArea.trim() ? zone.hitArea.trim() : undefined,
-      rect: [
-        numField(rect[0], 0.3, 0, 1),
-        numField(rect[1], 0, 0, 1),
-        numField(rect[2], 0.4, 0.02, 1),
-        numField(rect[3], 0.24, 0.02, 1),
-      ],
-      tap: normalizePetTouchStep(zone.tap),
-      stroke: normalizePetTouchStep(zone.stroke),
-      combo3: normalizePetTouchStep(zone.combo3),
-    });
-  }
-  return { version: 1, zones };
-}
-
-/** `GET /api/pet/touch-profile` → 当前模型同目录下的 `lunac-touch.json`。 */
-export async function loadPetTouchProfile(): Promise<PetTouchProfile> {
-  const payload = await daemonGetJson<{ ok?: boolean; profile?: unknown }>("/api/pet/touch-profile");
-  return normalizePetTouchProfile(payload?.profile);
-}
-
-/** `POST /api/pet/touch-profile` → 落盘到当前模型同目录的 `lunac-touch.json`。 */
-export async function savePetTouchProfile(profile: PetTouchProfile): Promise<PetTouchProfile> {
-  const payload = await daemonPostJson<{ ok?: boolean; profile?: unknown; error?: string }>(
-    "/api/pet/touch-profile",
-    profile,
-  );
-  if (payload?.ok === false) {
-    throw new Error(payload.error || "保存触碰规范失败");
-  }
-  return normalizePetTouchProfile(payload?.profile ?? profile);
-}
-
-/** 自定义下拉（0 原生 `<select>`）：选当前模型已扫描出的动作，空值 = 不绑定。 */
-function TouchPick({
-  value,
-  options,
-  label,
-  onChange,
-}: {
-  value: string;
-  options: string[];
-  label: string;
-  onChange: (next: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="lunac-pet-pick" data-open={open ? "true" : "false"}>
-      <button
-        type="button"
-        className="lunac-pet-pick__btn"
-        aria-label={label}
-        aria-expanded={open}
-        onClick={() => setOpen((prev) => !prev)}
-      >
-        <span className="lunac-pet-pick__value">{value || "不绑定"}</span>
-        <svg className="lunac-pet-pick__caret" viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M2.5 4.5 L6 8 L9.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        </svg>
-      </button>
-      {open ? (
-        <div className="lunac-pet-pick__panel" role="listbox" aria-label={label}>
-          {options.map((option) => (
-            <button
-              key={option || "__none"}
-              type="button"
-              role="option"
-              aria-selected={option === value}
-              className="lunac-pet-pick__opt"
-              data-on={option === value ? "true" : "false"}
-              onClick={() => {
-                onChange(option);
-                setOpen(false);
-              }}
-            >
-              {option || "不绑定"}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 /**
@@ -352,7 +263,7 @@ export async function petUiSkinAssetUrl(path: string): Promise<string> {
 }
 
 /**
- * 皮肤框的九宫格样式（预览与显示窗同一套写法）。
+ * 皮肤框的九宫格样式（显示窗 `host.html` 与旧调用方同一套写法）。
  *
  * `fitMode === "stretch"` 或四个切片都是 0 时 border-image 没东西可切，
  * 退回整图拉伸的 `background-image`。
@@ -386,358 +297,89 @@ export function petUiSkinFrameStyle(skin: PetUiSkin, assetUrl: string): CSSPrope
   };
 }
 
-/** 四条参考线对应的切片字段。 */
-type GuideEdge = "top" | "right" | "bottom" | "left";
-
-interface SliceBox {
-  sliceTop: number;
-  sliceRight: number;
-  sliceBottom: number;
-  sliceLeft: number;
-}
-
-/** 把一对相对切片压进 `[0, SLICE_MAX]`，并保证中段至少留 1px。 */
-function fitSlicePair(a: number, b: number, total: number): [number, number] {
-  const limit = Math.max(0, Math.min(SLICE_MAX, total - 1));
-  let x = clamp(Math.round(a), 0, limit);
-  let y = clamp(Math.round(b), 0, limit);
-  if (x + y > total - 1 && x + y > 0) {
-    const k = (total - 1) / (x + y);
-    x = Math.floor(x * k);
-    y = Math.floor(y * k);
+/**
+ * 槽位框样式：把原图按选区 `rect` 截屏式裁到元素里（所见即所得）。
+ *
+ * `background-size = 100/宽% 100/高%` 把图放大到「选区宽 = 元素宽」，
+ * `background-position` 再把选区的左上角对齐到元素左上角。
+ */
+function slotCropStyle(
+  assetUrl: string,
+  rect: [number, number, number, number],
+  opacity: number,
+): CSSProperties {
+  if (!assetUrl) {
+    return {};
   }
-  return [x, y];
+  const width = clamp(rect[2], MIN_SELECT, 1);
+  const height = clamp(rect[3], MIN_SELECT, 1);
+  const posX = width >= 1 ? 0 : (clamp(rect[0], 0, 1 - width) / (1 - width)) * 100;
+  const posY = height >= 1 ? 0 : (clamp(rect[1], 0, 1 - height) / (1 - height)) * 100;
+  return {
+    backgroundImage: `url("${assetUrl}")`,
+    backgroundSize: `${100 / width}% ${100 / height}%`,
+    backgroundPosition: `${posX}% ${posY}%`,
+    backgroundRepeat: "no-repeat",
+    opacity: clamp(opacity, 0, 1),
+  };
 }
 
 /**
- * 扫原图 Alpha 通道，找中间留空区域（文本安全区）的四条内缘。
- *
- * 中心像素透明 ⇒ 沿中心横 / 纵轴各找一个「贯穿透明区」，它的边界就是边框内缘；
- * 中心像素不透明（整图面板）⇒ 退回量四边框的厚度。
+ * 选区拖动 / 8 向缩放的唯一收口：结果统一做边界夹取 + 最小 `MIN_SELECT` 保护。
  */
-export function detectSafeSlices(data: Uint8ClampedArray, width: number, height: number): SliceBox {
-  const solid = (x: number, y: number): boolean => {
-    const i = (y * width + x) * 4 + 3;
-    return data[i] > 16;
-  };
-  const cx = Math.floor(width / 2);
-  const cy = Math.floor(height / 2);
-  let sliceTop = 0;
-  let sliceRight = 0;
-  let sliceBottom = 0;
-  let sliceLeft = 0;
-  if (!solid(cx, cy)) {
-    let left = cx;
-    while (left > 0 && !solid(left - 1, cy)) {
-      left -= 1;
-    }
-    let right = cx;
-    while (right < width - 1 && !solid(right + 1, cy)) {
-      right += 1;
-    }
-    let top = cy;
-    while (top > 0 && !solid(cx, top - 1)) {
-      top -= 1;
-    }
-    let bottom = cy;
-    while (bottom < height - 1 && !solid(cx, bottom + 1)) {
-      bottom += 1;
-    }
-    sliceLeft = left;
-    sliceRight = width - 1 - right;
-    sliceTop = top;
-    sliceBottom = height - 1 - bottom;
-  } else {
-    // 中心不透明：从四条边沿中心轴往内扫，扫到实心像素即边框厚度。
-    let x = 0;
-    while (x < width && !solid(x, cy)) {
-      x += 1;
-    }
-    sliceLeft = x;
-    x = width - 1;
-    while (x >= 0 && !solid(x, cy)) {
-      x -= 1;
-    }
-    sliceRight = width - 1 - x;
-    let y = 0;
-    while (y < height && !solid(cx, y)) {
-      y += 1;
-    }
-    sliceTop = y;
-    y = height - 1;
-    while (y >= 0 && !solid(cx, y)) {
-      y -= 1;
-    }
-    sliceBottom = height - 1 - y;
+function applyRectDrag(
+  start: [number, number, number, number],
+  mode: "move" | CropHandle,
+  dx: number,
+  dy: number,
+): [number, number, number, number] {
+  const [x, y, w, h] = start;
+  if (mode === "move") {
+    return [
+      round3(clamp(x + dx, 0, Math.max(0, 1 - w))),
+      round3(clamp(y + dy, 0, Math.max(0, 1 - h))),
+      round3(w),
+      round3(h),
+    ];
   }
-  const [top2, bottom2] = fitSlicePair(sliceTop, sliceBottom, height);
-  const [left2, right2] = fitSlicePair(sliceLeft, sliceRight, width);
-  return { sliceTop: top2, sliceBottom: bottom2, sliceLeft: left2, sliceRight: right2 };
+  let left = x;
+  let top = y;
+  let right = x + w;
+  let bottom = y + h;
+  if (mode.includes("w")) {
+    left = clamp(x + dx, 0, right - MIN_SELECT);
+  }
+  if (mode.includes("e")) {
+    right = clamp(x + w + dx, left + MIN_SELECT, 1);
+  }
+  if (mode.includes("n")) {
+    top = clamp(y + dy, 0, bottom - MIN_SELECT);
+  }
+  if (mode.includes("s")) {
+    bottom = clamp(y + h + dy, top + MIN_SELECT, 1);
+  }
+  return [round3(left), round3(top), round3(right - left), round3(bottom - top)];
 }
 
-function edgeSliceKey(edge: GuideEdge): "sliceTop" | "sliceRight" | "sliceBottom" | "sliceLeft" {
-  if (edge === "top") {
-    return "sliceTop";
+/** 把一张皮肤图拉成同源 blob: —— 既不会 401 破图，也能读像素。 */
+async function fetchSkinAssetBlobUrl(path: string): Promise<string> {
+  const resolved = await resolvePetUiSkinAsset(path);
+  if (!resolved.url) {
+    return "";
   }
-  if (edge === "right") {
-    return "sliceRight";
+  const headers: Record<string, string> = {};
+  if (resolved.token) {
+    headers.Authorization = `Bearer ${resolved.token}`;
   }
-  if (edge === "bottom") {
-    return "sliceBottom";
+  const res = await fetch(resolved.url, { headers, cache: "no-store" });
+  if (!res.ok) {
+    throw new Error("图片读取失败");
   }
-  return "sliceLeft";
-}
-
-/** 只改某一条参考线对应的切片值。 */
-function patchEdge(edge: GuideEdge, value: number): Partial<SliceBox> {
-  const next = clamp(Math.round(value), 0, SLICE_MAX);
-  if (edge === "top") {
-    return { sliceTop: next };
+  const blob = await res.blob();
+  if (!blob.size) {
+    return "";
   }
-  if (edge === "right") {
-    return { sliceRight: next };
-  }
-  if (edge === "bottom") {
-    return { sliceBottom: next };
-  }
-  return { sliceLeft: next };
-}
-
-interface SkinCropCanvasProps {
-  /** 同源 blob: 地址：既能显示也能被 canvas 读像素。 */
-  blobUrl: string;
-  skin: PetUiSkin;
-  onPatch: (next: Partial<PetUiSkin>) => void;
-}
-
-/** 可视化九宫格裁剪画布：原图 + 4 条可拖拽虚线参考线 + 文本安全区高亮。 */
-function SkinCropCanvas({ blobUrl, skin, onPatch }: SkinCropCanvasProps) {
-  const [size, setSize] = useState({ w: 0, h: 0 });
-  const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const frameRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<GuideEdge | "">("");
-
-  const shown = blobUrl;
-
-  useEffect(() => {
-    const stage = stageRef.current;
-    if (!stage) {
-      return;
-    }
-    const update = () => {
-      setStageBox({ w: stage.clientWidth, h: stage.clientHeight });
-    };
-    update();
-    if (typeof ResizeObserver === "function") {
-      const observer = new ResizeObserver(update);
-      observer.observe(stage);
-      return () => observer.disconnect();
-    }
-    window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    setSize({ w: 0, h: 0 });
-    setNotice("");
-    if (!shown) {
-      return;
-    }
-    const img = new Image();
-    img.onload = () => {
-      if (!cancelled) {
-        setSize({ w: img.naturalWidth || 0, h: img.naturalHeight || 0 });
-      }
-    };
-    img.onerror = () => {
-      if (!cancelled) {
-        setNotice("图片读取失败");
-      }
-    };
-    img.src = shown;
-    return () => {
-      cancelled = true;
-    };
-  }, [shown]);
-
-  const ready = size.w > 0 && size.h > 0;
-  const fit =
-    ready && stageBox.w > 0 && stageBox.h > 0
-      ? (() => {
-          const scale = Math.min(stageBox.w / size.w, stageBox.h / size.h);
-          return {
-            w: Math.max(1, Math.round(size.w * scale)),
-            h: Math.max(1, Math.round(size.h * scale)),
-          };
-        })()
-      : null;
-
-  const applyEdge = (edge: GuideEdge, clientX: number, clientY: number) => {
-    const frame = frameRef.current;
-    if (!frame || !ready) {
-      return;
-    }
-    const box = frame.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) {
-      return;
-    }
-    const px = ((clientX - box.left) / box.width) * size.w;
-    const py = ((clientY - box.top) / box.height) * size.h;
-    if (edge === "top") {
-      onPatch({ sliceTop: fitSlicePair(py, skin.sliceBottom, size.h)[0] });
-      return;
-    }
-    if (edge === "bottom") {
-      onPatch({ sliceBottom: fitSlicePair(skin.sliceTop, size.h - py, size.h)[1] });
-      return;
-    }
-    if (edge === "left") {
-      onPatch({ sliceLeft: fitSlicePair(px, skin.sliceRight, size.w)[0] });
-      return;
-    }
-    onPatch({ sliceRight: fitSlicePair(skin.sliceLeft, size.w - px, size.w)[1] });
-  };
-
-  const startDrag = (edge: GuideEdge) => (event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    dragRef.current = edge;
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // 合成事件没有真实指针：退化成普通拖拽也能用。
-    }
-  };
-
-  const onMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) {
-      return;
-    }
-    applyEdge(dragRef.current, event.clientX, event.clientY);
-  };
-
-  const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
-    dragRef.current = "";
-    try {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    } catch {
-      // 指针早已释放：忽略。
-    }
-  };
-
-  const detect = async () => {
-    if (!blobUrl || !ready) {
-      setNotice("图片未就绪，请稍后再试");
-      return;
-    }
-    setBusy(true);
-    setNotice("");
-    try {
-      const img = new Image();
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error("load"));
-        img.src = blobUrl;
-      });
-      const canvas = document.createElement("canvas");
-      canvas.width = size.w;
-      canvas.height = size.h;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) {
-        throw new Error("no-ctx");
-      }
-      ctx.drawImage(img, 0, 0);
-      const pixels = ctx.getImageData(0, 0, size.w, size.h).data;
-      onPatch(detectSafeSlices(pixels, size.w, size.h));
-      setNotice("参考线已对齐边框内缘");
-    } catch {
-      setNotice("无法读取像素，请手动拖拽参考线");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const pct = (value: number, total: number) => `${total > 0 ? clamp((value / total) * 100, 0, 100) : 0}%`;
-  const guides: { edge: GuideEdge; className: string; style: CSSProperties }[] = [
-    { edge: "top", className: "h", style: { top: pct(skin.sliceTop, size.h) } },
-    { edge: "bottom", className: "h", style: { bottom: pct(skin.sliceBottom, size.h) } },
-    { edge: "left", className: "v", style: { left: pct(skin.sliceLeft, size.w) } },
-    { edge: "right", className: "v", style: { right: pct(skin.sliceRight, size.w) } },
-  ];
-
-  return (
-    <div className="lunac-pet-skin-crop">
-      <div className="lunac-pet-skin-crop__stage" ref={stageRef}>
-        {shown && fit ? (
-          <div
-            className="lunac-pet-skin-crop__frame"
-            ref={frameRef}
-            style={{ width: `${fit.w}px`, height: `${fit.h}px` }}
-          >
-            <img
-              className="lunac-pet-skin-crop__image"
-              src={shown}
-              alt="皮肤框图原图"
-              draggable={false}
-            />
-            {ready ? (
-              <span
-                className="lunac-pet-skin-crop__safe"
-                aria-hidden="true"
-                style={{
-                  top: pct(skin.sliceTop, size.h),
-                  bottom: pct(skin.sliceBottom, size.h),
-                  left: pct(skin.sliceLeft, size.w),
-                  right: pct(skin.sliceRight, size.w),
-                }}
-              />
-            ) : null}
-            {ready
-              ? guides.map((guide) => (
-                  <div
-                    key={guide.edge}
-                    className={`lunac-pet-skin-crop__guide lunac-pet-skin-crop__guide--${guide.className}`}
-                    style={guide.style}
-                    role="slider"
-                    aria-label={`${guide.edge} 切片参考线`}
-                    aria-valuenow={skin[edgeSliceKey(guide.edge)]}
-                    aria-valuemin={0}
-                    aria-valuemax={SLICE_MAX}
-                    tabIndex={0}
-                    onPointerDown={startDrag(guide.edge)}
-                    onPointerMove={onMove}
-                    onPointerUp={endDrag}
-                    onPointerCancel={endDrag}
-                    onKeyDown={(event) => {
-                      const key = edgeSliceKey(guide.edge);
-                      const step = event.shiftKey ? 1 : 4;
-                      if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-                        event.preventDefault();
-                        onPatch(patchEdge(guide.edge, skin[key] - step));
-                      } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-                        event.preventDefault();
-                        onPatch(patchEdge(guide.edge, skin[key] + step));
-                      }
-                    }}
-                  />
-                ))
-              : null}
-          </div>
-        ) : null}
-      </div>
-      <div className="lunac-pet-skin-crop__bar">
-        <button type="button" className="lunac-pet-btn" disabled={busy} onClick={() => void detect()}>
-          {busy ? "识别中…" : "自动识别安全区"}
-        </button>
-        <span className="lunac-pet-note lunac-pet-note--inline">
-          {notice || (ready ? "拖拽虚线对齐边框内缘，中央为文本安全区" : "读取原图尺寸…")}
-        </span>
-      </div>
-    </div>
-  );
+  return URL.createObjectURL(blob);
 }
 
 function SkinSlider({
@@ -817,44 +459,218 @@ function SkinSwitch({
   );
 }
 
-const FIT_MODES: { id: PetUiSkinFitMode; label: string }[] = [
-  { id: "nine-slice", label: "九宫格拉伸" },
-  { id: "stretch", label: "整图贴合" },
-];
+interface SkinCropCanvasProps {
+  /** 同源 blob: 地址：既能显示也能让选区对齐像素。 */
+  blobUrl: string;
+  /** 当前槽位的归一化选区。 */
+  rect: [number, number, number, number];
+  onRect: (next: [number, number, number, number]) => void;
+  hint: string;
+}
+
+/** 截屏式选区裁剪画布：选区外暗色蒙版 + 双色高对比描边 + 8 向手柄 + 框内平移。 */
+function SkinCropCanvas({ blobUrl, rect, onRect, hint }: SkinCropCanvasProps) {
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const [stageBox, setStageBox] = useState({ w: 0, h: 0 });
+  const [notice, setNotice] = useState("");
+  const [readout, setReadout] = useState("");
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const rectRef = useRef(rect);
+  const onRectRef = useRef(onRect);
+  const sizeRef = useRef(size);
+  const dragRef = useRef<{
+    mode: "move" | CropHandle;
+    px: number;
+    py: number;
+    w: number;
+    h: number;
+  } | null>(null);
+  rectRef.current = rect;
+  onRectRef.current = onRect;
+  sizeRef.current = size;
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) {
+      return;
+    }
+    const update = () => setStageBox({ w: stage.clientWidth, h: stage.clientHeight });
+    update();
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(update);
+      observer.observe(stage);
+      return () => observer.disconnect();
+    }
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSize({ w: 0, h: 0 });
+    setNotice("");
+    if (!blobUrl) {
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      if (!cancelled) {
+        setSize({ w: img.naturalWidth || 0, h: img.naturalHeight || 0 });
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setNotice("图片读取失败");
+      }
+    };
+    img.src = blobUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [blobUrl]);
+
+  // 选区拖动 / 缩放：统一走 window 指针事件，拖到画布外也不会掉。
+  useEffect(() => {
+    const move = (event: PointerEvent) => {
+      const active = dragRef.current;
+      if (!active || active.w <= 0 || active.h <= 0) {
+        return;
+      }
+      const dx = (event.clientX - active.px) / active.w;
+      const dy = (event.clientY - active.py) / active.h;
+      const next = applyRectDrag(rectRef.current, active.mode, dx, dy);
+      const natural = sizeRef.current;
+      setReadout(`${Math.round(next[2] * natural.w)} × ${Math.round(next[3] * natural.h)} px`);
+      onRectRef.current(next);
+    };
+    const up = () => {
+      if (!dragRef.current) {
+        return;
+      }
+      dragRef.current = null;
+      setReadout("");
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+  }, []);
+
+  const ready = size.w > 0 && size.h > 0;
+  const fit =
+    ready && stageBox.w > 0 && stageBox.h > 0
+      ? (() => {
+          const scale = Math.min(stageBox.w / size.w, stageBox.h / size.h);
+          return {
+            w: Math.max(1, Math.round(size.w * scale)),
+            h: Math.max(1, Math.round(size.h * scale)),
+          };
+        })()
+      : null;
+
+  const startDrag =
+    (mode: "move" | CropHandle) => (event: ReactPointerEvent<HTMLElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const frame = frameRef.current;
+      if (!frame) {
+        return;
+      }
+      const box = frame.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) {
+        return;
+      }
+      dragRef.current = {
+        mode,
+        px: event.clientX,
+        py: event.clientY,
+        w: box.width,
+        h: box.height,
+      };
+      setReadout(`${Math.round(rect[2] * size.w)} × ${Math.round(rect[3] * size.h)} px`);
+    };
+
+  return (
+    <div className="lunac-pet-crop">
+      <div className="lunac-pet-crop__stage" ref={stageRef}>
+        {blobUrl && fit ? (
+          <div
+            className="lunac-pet-crop__frame"
+            ref={frameRef}
+            style={{ width: `${fit.w}px`, height: `${fit.h}px` }}
+          >
+            <img
+              className="lunac-pet-crop__image"
+              src={blobUrl}
+              alt="皮肤框图原图"
+              draggable={false}
+            />
+            {ready ? (
+              <span
+                className="lunac-pet-crop__select"
+                aria-label="皮肤选区"
+                style={{
+                  left: `${rect[0] * 100}%`,
+                  top: `${rect[1] * 100}%`,
+                  width: `${rect[2] * 100}%`,
+                  height: `${rect[3] * 100}%`,
+                }}
+                onPointerDown={startDrag("move")}
+              >
+                {readout ? (
+                  <span className="lunac-pet-crop__readout" role="status">
+                    {readout}
+                  </span>
+                ) : null}
+                {CROP_HANDLES.map((handle) => (
+                  <span
+                    key={handle}
+                    className={`lunac-pet-crop__handle lunac-pet-crop__handle--${handle}`}
+                    data-handle={handle}
+                    aria-hidden="true"
+                    onPointerDown={startDrag(handle)}
+                  />
+                ))}
+              </span>
+            ) : null}
+          </div>
+        ) : (
+          <span className="lunac-pet-note lunac-pet-note--inline">
+            {notice || "读取原图尺寸…"}
+          </span>
+        )}
+      </div>
+      <p className="lunac-pet-note">{hint}</p>
+    </div>
+  );
+}
 
 export interface PetUiSkinPaneProps {
-  /** 轻提示（保存成功 / 失败），接在控制台现有的 `flash` 上。 */
+  /** 轻提示（保存失败等），接在控制台现有的 `flash` 上。 */
   onNotice?: (text: string, isError?: boolean) => void;
 }
 
 export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
   const [skin, setSkin] = useState<PetUiSkin>(DEFAULT_PET_UI_SKIN);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [blobUrl, setBlobUrl] = useState("");
   const [assetError, setAssetError] = useState("");
+  const [slot, setSlot] = useState<SkinSlotKey>("box");
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [touchOpen, setTouchOpen] = useState(false);
-  const [petPreview, setPetPreview] = useState("");
-  const [previewBusy, setPreviewBusy] = useState(false);
-  const [profile, setProfile] = useState<PetTouchProfile>({ version: 1, zones: [] });
-  const [zoneId, setZoneId] = useState("");
-  const [motionNames, setMotionNames] = useState<string[]>([]);
-  const [touchSaving, setTouchSaving] = useState(false);
-  const boardRef = useRef<HTMLDivElement | null>(null);
-  /** 切片 1：最新一份皮肤状态。“自动落盘”稳压计时器读它，不依赖闭包。 */
+  /** 原图路径 → 同源 blob: 地址（回答框 / 输入框各自一张，同路径只拉一次）。 */
+  const [assets, setAssets] = useState<Record<string, string>>({});
+  /** 最新一份皮肤状态：防抖落盘与卸载补发都读它，不依赖闭包。 */
   const skinRef = useRef<PetUiSkin>(skin);
-  /** 切片 1：选图 / 开关 / 参考线 / 自动识别 / 贴合模式 / 不透明度改动后的稳压计时器。 */
+  const noticeRef = useRef(onNotice);
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const dragRef = useRef<{
-    zoneId: string;
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-    rect: [number, number, number, number];
-  } | null>(null);
+
+  skinRef.current = skin;
+  noticeRef.current = onNotice;
 
   useEffect(() => {
     let cancelled = false;
@@ -883,128 +699,56 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
     };
   }, []);
 
-  // 模型专属触碰规范（`lunac-touch.json`）+ 当前模型已扫描出的动作清单（下拉用）。
-  useEffect(() => {
-    let cancelled = false;
-    void loadPetTouchProfile()
-      .then((next) => {
-        if (cancelled) {
-          return;
-        }
-        setProfile(next);
-        setZoneId((current) => current || next.zones[0]?.id || "");
-      })
-      .catch(() => {});
-    void daemonGetJson<{ config?: { motionList?: { name?: string }[] } }>("/api/pet/config")
-      .then((payload) => {
-        if (cancelled) {
-          return;
-        }
-        const names = (payload?.config?.motionList ?? [])
-          .map((item) => String(item?.name ?? "").trim())
-          .filter(Boolean);
-        setMotionNames(names);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  // 回答框：优先用槽位自己的图，空则沿用 `frameImage`；输入框同理。
+  const boxPath = skin.box.image.trim() || skin.frameImage.trim();
+  const inputOwnPath = skin.input.image.trim();
+  const inputPath = inputOwnPath || skin.frameImage.trim();
+  const activePath = slot === "box" ? boxPath : inputPath;
 
-  // 热区拖拽：在预览板上按住方块挪位置（归一化后写回 rect）。
+  // 框图一变就用 Authorization 头拉成同源 blob:（直链裸取会吃 401 破图），
+  // 顺便释放上一轮自己建的地址，别每换一次漏一张贴图。
   useEffect(() => {
-    const move = (event: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag || drag.w <= 0 || drag.h <= 0) {
-        return;
-      }
-      const dx = (event.clientX - drag.x) / drag.w;
-      const dy = (event.clientY - drag.y) / drag.h;
-      const x = clamp(drag.rect[0] + dx, 0, Math.max(0, 1 - drag.rect[2]));
-      const y = clamp(drag.rect[1] + dy, 0, Math.max(0, 1 - drag.rect[3]));
-      setProfile((current) => ({
-        ...current,
-        zones: current.zones.map((zone) =>
-          zone.id === drag.zoneId
-            ? { ...zone, rect: [round3(x), round3(y), zone.rect[2], zone.rect[3]] }
-            : zone,
-        ),
-      }));
-    };
-    const up = () => {
-      dragRef.current = null;
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-    window.addEventListener("pointercancel", up);
-    return () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      window.removeEventListener("pointercancel", up);
-    };
-  }, []);
-
-  // 框图路径一变就把图用 Authorization 头拉成 blob: —— 既不会 401 破图，也能让
-  // 裁剪画布 / 自动识别安全区 / 实时预览共用同一份同源地址读像素。
-  const framePath = skin.frameImage;
-  useEffect(() => {
+    const paths = Array.from(new Set([boxPath, inputPath].filter(Boolean)));
     let cancelled = false;
-    let ownUrl = "";
-    setBlobUrl("");
+    const created: string[] = [];
     setAssetError("");
-    const raw = framePath.trim();
-    if (!raw) {
+    if (paths.length === 0) {
+      setAssets({});
       return;
     }
     void (async () => {
-      const resolved = await resolvePetUiSkinAsset(raw);
-      if (cancelled || !resolved.url) {
-        return;
-      }
-      try {
-        const headers: Record<string, string> = {};
-        if (resolved.token) {
-          headers.Authorization = `Bearer ${resolved.token}`;
-        }
-        const res = await fetch(resolved.url, { headers, cache: "no-store" });
-        if (!res.ok) {
+      const next: Record<string, string> = {};
+      for (const path of paths) {
+        try {
+          const url = await fetchSkinAssetBlobUrl(path);
+          if (!url) {
+            if (!cancelled) {
+              setAssetError("图片读取失败");
+            }
+            continue;
+          }
+          created.push(url);
+          next[path] = url;
+        } catch {
           if (!cancelled) {
             setAssetError("图片读取失败");
           }
-          return;
         }
-        const blob = await res.blob();
-        if (cancelled || !blob.size) {
-          return;
-        }
-        ownUrl = URL.createObjectURL(blob);
-        setBlobUrl(ownUrl);
-      } catch {
-        if (!cancelled) {
-          setAssetError("图片读取失败");
-        }
+      }
+      if (!cancelled) {
+        setAssets(next);
       }
     })();
     return () => {
       cancelled = true;
-      if (ownUrl) {
-        URL.revokeObjectURL(ownUrl);
-      }
+      created.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [framePath]);
-
-  const patch = (next: Partial<PetUiSkin>) => {
-    setSkin((current) => ({ ...current, ...next }));
-    // 切片 1：任何皮肤改动都稳压 300ms 后自动 `POST /api/pet/ui-skin` 落盘，
-    // 切页签 / 重启后配置不会再消失。
-    scheduleSkinAutoSave();
-  };
+  }, [boxPath, inputPath]);
 
   /** 把整份皮肤推给桌宠显示窗（`ui-skin-updated`），返回是否送达。 */
   const pushUiSkinToPet = async (next: PetUiSkin): Promise<boolean> => {
     const bridge = uiSkinBridge();
-    // 宿主 IPC 目前只透传 type / id / text：皮肤对象同时塞进 `text`（JSON）。
-    // 显示窗优先读 `skin` 字段，读不到再解析 `text`，都没有才回源 daemon。
+    // 宿主 IPC 只透传 type / id / text：皮肤对象同时塞进 `text`（JSON）。
     const dispatched = await (
       bridge?.dispatchPetMessage?.({
         type: "ui-skin-updated",
@@ -1021,11 +765,14 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
       await pushUiSkinToPet(saved);
       setError("");
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "保存皮肤配置失败");
+      const message = err instanceof Error ? err.message : "保存皮肤配置失败";
+      setError(message);
+      noticeRef.current?.(message, true);
     }
   };
 
-  const scheduleSkinAutoSave = () => {
+  /** 任何改动都稳压 300ms 后自动落盘并通知显示窗刷新。 */
+  const scheduleAutoSave = () => {
     if (autoSaveTimer.current !== null) {
       clearTimeout(autoSaveTimer.current);
       autoSaveTimer.current = null;
@@ -1036,12 +783,7 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
     }, 300);
   };
 
-  // 切片 1：皮肤状态一变就把最新值记到 ref，稳压计时器到点读的就是它。
-  useEffect(() => {
-    skinRef.current = skin;
-  }, [skin]);
-
-  // 切片 1：切页签 / 关窗卸掉组件前，把还没等到的稳压落盘立刻补发。
+  // 切页签 / 关窗卸掉组件前，把还没等到的稳压落盘立刻补发。
   useEffect(
     () => () => {
       if (autoSaveTimer.current !== null) {
@@ -1053,500 +795,236 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
     [],
   );
 
-  /** 选中框图：自动打开皮肤开关，免去选完图忘开开关导致不生效。 */
-  const setFrameImage = (path: string) => {
-    if (!path.trim()) {
-      patch({ frameImage: path });
-      return;
+  const patch = (next: Partial<PetUiSkin> | ((current: PetUiSkin) => PetUiSkin)) => {
+    setSkin((current) => (typeof next === "function" ? next(current) : { ...current, ...next }));
+    scheduleAutoSave();
+  };
+
+  /** 选图后自动打开总开关，免去选完图忘开开关导致不生效。 */
+  const setSlotImage = (id: SkinSlotKey, path: string) => {
+    patch((current) =>
+      id === "box"
+        ? {
+            ...current,
+            frameImage: path,
+            box: { ...current.box, image: path },
+            enabled: path.trim() ? true : current.enabled,
+          }
+        : { ...current, input: { ...current.input, image: path } },
+    );
+  };
+
+  const setSlotRect = (id: SkinSlotKey, rect: [number, number, number, number]) => {
+    patch((current) =>
+      id === "box"
+        ? { ...current, box: { ...current.box, rect } }
+        : { ...current, input: { ...current.input, rect } },
+    );
+  };
+
+  const slotImageText = (id: SkinSlotKey) =>
+    id === "box" ? skin.box.image || skin.frameImage : skin.input.image;
+
+  const activeRect = slot === "box" ? skin.box.rect : skin.input.rect;
+  const activeBlobUrl = assets[activePath] ?? "";
+  const boxUrl = assets[boxPath] ?? "";
+  const inputUrl = assets[inputPath] ?? "";
+  const skinOn = skin.enabled;
+  const activeSlotLabel = SKIN_SLOTS.find((item) => item.id === slot)?.label ?? "";
+  const fitLabel = FIT_MODES.find((item) => item.id === skin.fitMode)?.label ?? "";
+  /** 文字明暗：`auto` 在预览底色上跟浅色字同口径，显式 `dark` 用深色字。 */
+  const previewTone: "light" | "dark" = skin.textTone === "dark" ? "dark" : "light";
+
+  // 回答框：整图选区时走九宫格（防拉伸），框了局部就走截屏式裁片。
+  const boxPlateStyle = useMemo<CSSProperties>(() => {
+    if (!skinOn || !boxUrl) {
+      return {};
     }
-    patch({ frameImage: path, enabled: true });
-  };
+    const rect = skin.box.rect;
+    const full = rect[0] <= 0.001 && rect[1] <= 0.001 && rect[2] >= 0.999 && rect[3] >= 0.999;
+    return full
+      ? petUiSkinFrameStyle(skin, boxUrl)
+      : slotCropStyle(boxUrl, rect, skin.opacity);
+  }, [skinOn, boxUrl, skin]);
 
-  const reset = () => {
-    patch({
-      fitMode: DEFAULT_PET_UI_SKIN.fitMode,
-      sliceTop: DEFAULT_PET_UI_SKIN.sliceTop,
-      sliceRight: DEFAULT_PET_UI_SKIN.sliceRight,
-      sliceBottom: DEFAULT_PET_UI_SKIN.sliceBottom,
-      sliceLeft: DEFAULT_PET_UI_SKIN.sliceLeft,
-    });
-  };
-
-  const activeZone = profile.zones.find((zone) => zone.id === zoneId) ?? null;
-  const motionOptions = useMemo(() => ["", ...motionNames], [motionNames]);
-
-  /** 抓一张桌宠显示窗当前画面，作为热区画布的底图。 */
-  const refreshPetPreview = async () => {
-    const capture = uiSkinBridge()?.capturePetPreview;
-    if (typeof capture !== "function") {
-      setPetPreview("");
-      return;
+  // 输入框：自己有图就按自己的选区裁；没有独立图片时退成通透轻量融合态。
+  const inputPlateStyle = useMemo<CSSProperties>(() => {
+    if (!skinOn || !inputUrl) {
+      return {};
     }
-    setPreviewBusy(true);
-    try {
-      const shot = await capture();
-      setPetPreview(typeof shot === "string" ? shot : "");
-    } catch {
-      setPetPreview("");
-    } finally {
-      setPreviewBusy(false);
-    }
-  };
+    const factor = inputOwnPath ? 1 : 0.55;
+    return slotCropStyle(inputUrl, skin.input.rect, skin.opacity * factor);
+  }, [skinOn, inputUrl, inputOwnPath, skin.opacity, skin.input.rect]);
 
-  useEffect(() => {
-    if (!touchOpen) {
-      return;
-    }
-    void refreshPetPreview();
-  }, [touchOpen]);
-
-  const addZone = (preset: { id: string; label: string; rect: [number, number, number, number] }) => {
-    const used = new Set(profile.zones.map((zone) => zone.id));
-    let id = preset.id;
-    let count = 1;
-    while (used.has(id)) {
-      count += 1;
-      id = `${preset.id}-${count}`;
-    }
-    const zone: PetTouchZone = {
-      id,
-      label: count === 1 ? preset.label : `${preset.label} ${count}`,
-      hitArea: count === 1 ? preset.id : undefined,
-      rect: [preset.rect[0], preset.rect[1], preset.rect[2], preset.rect[3]],
-    };
-    setProfile((current) => ({ ...current, zones: [...current.zones, zone] }));
-    setZoneId(id);
-  };
-
-  const patchZone = (id: string, next: Partial<PetTouchZone>) => {
-    setProfile((current) => ({
-      ...current,
-      zones: current.zones.map((zone) => (zone.id === id ? { ...zone, ...next } : zone)),
-    }));
-  };
-
-  const patchRect = (id: string, index: number, value: number) => {
-    setProfile((current) => ({
-      ...current,
-      zones: current.zones.map((zone) => {
-        if (zone.id !== id) {
-          return zone;
-        }
-        const rect = [...zone.rect] as [number, number, number, number];
-        const min = index >= 2 ? 0.02 : 0;
-        rect[index] = clamp(Number.isFinite(value) ? value : rect[index], min, 1);
-        return { ...zone, rect };
-      }),
-    }));
-  };
-
-  const patchStep = (id: string, gesture: PetTouchGesture, next: Partial<PetTouchStep>) => {
-    setProfile((current) => ({
-      ...current,
-      zones: current.zones.map((zone) => {
-        if (zone.id !== id) {
-          return zone;
-        }
-        const merged: PetTouchStep = { ...(zone[gesture] ?? {}), ...next };
-        const cleaned: PetTouchStep = {};
-        if (merged.motion && merged.motion.trim()) {
-          cleaned.motion = merged.motion.trim();
-        }
-        if (merged.say && merged.say.trim()) {
-          cleaned.say = merged.say.trim();
-        }
-        if (merged.expression && merged.expression.trim()) {
-          cleaned.expression = merged.expression.trim();
-        }
-        if (merged.followCursor) {
-          cleaned.followCursor = true;
-        }
-        if (merged.params && Object.keys(merged.params).length) {
-          cleaned.params = merged.params;
-        }
-        const zoneNext: PetTouchZone = { ...zone };
-        if (Object.keys(cleaned).length) {
-          zoneNext[gesture] = cleaned;
-        } else {
-          delete zoneNext[gesture];
-        }
-        return zoneNext;
-      }),
-    }));
-  };
-
-  const removeZone = (id: string) => {
-    setProfile((current) => ({ ...current, zones: current.zones.filter((zone) => zone.id !== id) }));
-    setZoneId((current) => (current === id ? "" : current));
-  };
-
-  const startZoneDrag = (event: ReactPointerEvent<HTMLButtonElement>, zone: PetTouchZone) => {
-    const board = boardRef.current;
-    if (!board) {
-      return;
-    }
-    const box = board.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) {
-      return;
-    }
-    setZoneId(zone.id);
-    dragRef.current = {
-      zoneId: zone.id,
-      x: event.clientX,
-      y: event.clientY,
-      w: box.width,
-      h: box.height,
-      rect: zone.rect,
-    };
-  };
-
-  const saveProfile = async () => {
-    setTouchSaving(true);
-    try {
-      const next = await savePetTouchProfile(profile);
-      setProfile(next);
-      // 宿主 IPC 只透传 type / id / text：规范塞进 `text`（JSON），显示窗收到即热刷新。
-      const bridge = uiSkinBridge();
-      const dispatched = await (
-        bridge?.dispatchPetMessage?.({
-          type: "touch-profile-updated",
-          text: JSON.stringify(next),
-        }) ?? Promise.resolve(false)
-      ).catch(() => false);
-      onNotice?.(dispatched ? "触碰规范已保存并生效" : "已保存（桌宠显示窗未打开，下次启动生效）");
-    } catch (err: unknown) {
-      onNotice?.(err instanceof Error ? err.message : "保存触碰规范失败", true);
-    } finally {
-      setTouchSaving(false);
-    }
-  };
-
-  const displayUrl = blobUrl;
-
-  const frameStyle = useMemo(
-    () => (skin.enabled && displayUrl ? petUiSkinFrameStyle(skin, displayUrl) : {}),
-    [skin, displayUrl],
+  const sliceThickness = Math.round(
+    (skin.sliceTop + skin.sliceRight + skin.sliceBottom + skin.sliceLeft) / 4,
   );
 
-  const save = async () => {
-    if (autoSaveTimer.current !== null) {
-      clearTimeout(autoSaveTimer.current);
-      autoSaveTimer.current = null;
-    }
-    setSaving(true);
-    setError("");
-    try {
-      const next = await savePetUiSkin(skin);
-      setSkin(next);
-      const dispatched = await pushUiSkinToPet(next);
-      onNotice?.(
-        dispatched ? "已保存并应用到桌宠" : "已保存（桌宠显示窗未打开，下次启动生效）",
-      );
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "保存皮肤配置失败";
-      setError(message);
-      onNotice?.(message, true);
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
-    <div className="lunac-pet-skin" data-testid="ui-skin-pane">
-      <div className="lunac-pet-skin__col">
-        <div className="lunac-pet-card">
-          <div className="lunac-pet-card__head">
-            <h3 className="lunac-pet-card__title">自定义 UI 皮肤</h3>
-          </div>
-          <div className="lunac-pet-toolbar">
-            <SkinSwitch
-              on={skin.enabled}
-              label="开启自定义 UI 皮肤"
-              onChange={(enabled) => patch({ enabled })}
-            />
-            <span className="lunac-pet-note lunac-pet-note--inline">
-              {loading ? "读取配置中…" : "关闭时桌宠沿用内置深色对话框"}
-            </span>
-          </div>
-          <div className="lunac-pet-field">
-            <span className="lunac-pet-field__label">皮肤框图</span>
-            <input
-              className="lunac-pet-input"
-              aria-label="皮肤框图路径"
-              placeholder="选择本地 PNG / WebP 图片"
-              spellCheck={false}
-              value={skin.frameImage}
-              onChange={(event) => setFrameImage(event.target.value)}
-            />
+    <div
+      className="lunac-pet-skin-pane"
+      data-testid="ui-skin-pane"
+      data-slot={slot}
+      data-tone={previewTone}
+    >
+      <div className="lunac-pet-skin-pane__bar">
+        <SkinSwitch
+          on={skin.enabled}
+          label="开启自定义 UI 皮肤"
+          onChange={(enabled) => patch({ enabled })}
+        />
+        <div className="lunac-pet-seg" role="group" aria-label="编辑槽位">
+          {SKIN_SLOTS.map((item) => (
             <button
+              key={item.id}
               type="button"
-              className="lunac-pet-btn"
-              onClick={() => setPickerOpen(true)}
+              className="lunac-pet-seg__btn"
+              aria-pressed={slot === item.id}
+              data-on={slot === item.id ? "true" : "false"}
+              onClick={() => setSlot(item.id)}
             >
-              浏览
+              {item.label}
             </button>
-          </div>
-          {error ? (
-            <p className="lunac-pet-note" data-error="true">
-              {error}
-            </p>
-          ) : null}
+          ))}
         </div>
-
-        <div className="lunac-pet-card">
-          <div className="lunac-pet-card__head">
-            <h3 className="lunac-pet-card__title">裁剪与贴合</h3>
-          </div>
-          <div className="lunac-pet-seg" role="group" aria-label="贴合模式">
-            {FIT_MODES.map((mode) => (
-              <button
-                key={mode.id}
-                type="button"
-                className="lunac-pet-seg__btn"
-                aria-pressed={skin.fitMode === mode.id}
-                data-on={skin.fitMode === mode.id ? "true" : "false"}
-                onClick={() => patch({ fitMode: mode.id })}
-              >
-                {mode.label}
-              </button>
-            ))}
-          </div>
-          {skin.frameImage.trim() ? (
-            <SkinCropCanvas
-              blobUrl={blobUrl}
-              skin={skin}
-              onPatch={patch}
-            />
-          ) : (
-            <p className="lunac-pet-note">先选一张框图，再拖参考线裁剪。</p>
-          )}
-          {assetError ? (
-            <p className="lunac-pet-note" data-error="true">
-              {assetError}
-            </p>
-          ) : null}
-          <SkinSlider
-            label="不透明度"
-            value={skin.opacity}
-            min={0}
-            max={1}
-            step={0.01}
-            digits={2}
-            onChange={(opacity) => patch({ opacity })}
+        <div className="lunac-pet-skin-pane__path">
+          <input
+            className="lunac-pet-input"
+            aria-label={`${activeSlotLabel}框图路径`}
+            placeholder="选择本地 PNG / WebP 图片"
+            spellCheck={false}
+            value={slotImageText(slot)}
+            onChange={(event) => setSlotImage(slot, event.target.value)}
           />
+          <button type="button" className="lunac-pet-btn lunac-pet-btn--mini" onClick={() => setPickerOpen(true)}>
+            浏览
+          </button>
         </div>
-
-        <div className="lunac-pet-card">
-          <div className="lunac-pet-card__head">
-            <h3 className="lunac-pet-card__title">点击模型部位参数反应</h3>
-          </div>
-          <div className="lunac-pet-toolbar">
-            <SkinSwitch
-              on={skin.tapReactionEnabled}
-              label="开启点击模型部位参数反应"
-              onChange={(tapReactionEnabled) => patch({ tapReactionEnabled })}
-            />
-          </div>
-          <SkinSlider
-            label="反应力度"
-            value={skin.tapStrength}
-            min={0}
-            max={2}
-            step={0.05}
-            digits={2}
-            onChange={(tapStrength) => patch({ tapStrength })}
-          />
-          <button
-            type="button"
-            className="lunac-pet-btn lunac-pet-btn--ghost lunac-pet-btn--mini"
-            aria-expanded={touchOpen}
-            data-testid="touch-profile-toggle"
-            onClick={() => setTouchOpen((open) => !open)}
-          >
-            配置模型专属触碰
-          </button>
-          {touchOpen ? (
-            <div className="lunac-pet-touch" data-testid="touch-profile-panel">
-              <div className="lunac-pet-touch__presets">
-                {TOUCH_AREA_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className="lunac-pet-btn lunac-pet-btn--mini"
-                    onClick={() => addZone(preset)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <div className="lunac-pet-touch__bar">
-                <span className="lunac-pet-note lunac-pet-note--inline">
-                  {petPreview ? "对着模型画面拖拽热区方框" : "打开桌宠显示窗后可截取实时画面"}
-                </span>
-                <button
-                  type="button"
-                  className="lunac-pet-btn lunac-pet-btn--mini"
-                  disabled={previewBusy}
-                  onClick={() => void refreshPetPreview()}
-                >
-                  {previewBusy ? "截取中…" : "刷新画面"}
-                </button>
-              </div>
-              <div className="lunac-pet-touch__board" ref={boardRef} aria-label="热区预览">
-                {petPreview ? (
-                  <img
-                    className="lunac-pet-touch__shot"
-                    src={petPreview}
-                    alt="模型实时画面"
-                    draggable={false}
-                  />
-                ) : null}
-                {profile.zones.map((zone) => (
-                  <button
-                    key={zone.id}
-                    type="button"
-                    className="lunac-pet-touch__zone"
-                    data-on={zone.id === zoneId ? "true" : "false"}
-                    style={{
-                      left: `${zone.rect[0] * 100}%`,
-                      top: `${zone.rect[1] * 100}%`,
-                      width: `${zone.rect[2] * 100}%`,
-                      height: `${zone.rect[3] * 100}%`,
-                    }}
-                    onPointerDown={(event) => startZoneDrag(event, zone)}
-                    onClick={() => setZoneId(zone.id)}
-                  >
-                    {zone.label}
-                  </button>
-                ))}
-              </div>
-              {activeZone ? (
-                <div className="lunac-pet-touch__editor">
-                  <div className="lunac-pet-touch__row">
-                    <span className="lunac-pet-field__label">热区</span>
-                    <input
-                      className="lunac-pet-input"
-                      aria-label="热区名称"
-                      spellCheck={false}
-                      value={activeZone.label}
-                      onChange={(event) => patchZone(activeZone.id, { label: event.target.value })}
-                    />
-                    <button
-                      type="button"
-                      className="lunac-pet-btn lunac-pet-btn--danger lunac-pet-btn--mini"
-                      onClick={() => removeZone(activeZone.id)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                  <div className="lunac-pet-touch__row">
-                    {TOUCH_RECT_LABELS.map((text, index) => (
-                      <label key={text} className="lunac-pet-touch__num">
-                        <span className="lunac-pet-field__label">{text}</span>
-                        <input
-                          className="lunac-pet-input"
-                          type="number"
-                          step={0.01}
-                          min={0}
-                          max={1}
-                          aria-label={`热区${text}`}
-                          value={activeZone.rect[index]}
-                          onChange={(event) => patchRect(activeZone.id, index, Number(event.target.value))}
-                        />
-                      </label>
-                    ))}
-                  </div>
-                  {TOUCH_GESTURES.map((gesture) => (
-                    <div key={gesture.id} className="lunac-pet-touch__row">
-                      <span className="lunac-pet-field__label">{gesture.label}</span>
-                      <TouchPick
-                        value={activeZone[gesture.id]?.motion ?? ""}
-                        options={motionOptions}
-                        label={`${gesture.label}动作`}
-                        onChange={(motion) => patchStep(activeZone.id, gesture.id, { motion })}
-                      />
-                      <input
-                        className="lunac-pet-input"
-                        spellCheck={false}
-                        placeholder="台词（可选）"
-                        aria-label={`${gesture.label}台词`}
-                        value={activeZone[gesture.id]?.say ?? ""}
-                        onChange={(event) => patchStep(activeZone.id, gesture.id, { say: event.target.value })}
-                      />
-                    </div>
-                  ))}
-                  <div className="lunac-pet-touch__actions">
-                    <button
-                      type="button"
-                      className="lunac-pet-btn lunac-pet-btn--primary"
-                      disabled={touchSaving}
-                      onClick={() => void saveProfile()}
-                    >
-                      {touchSaving ? "保存中…" : "保存规范"}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-
-        <div className="lunac-pet-skin__actions">
-          <button type="button" className="lunac-pet-btn" onClick={reset}>
-            重置
-          </button>
-          <button
-            type="button"
-            className="lunac-pet-btn lunac-pet-btn--primary"
-            disabled={saving}
-            onClick={() => void save()}
-          >
-            {saving ? "保存中…" : "保存并应用"}
-          </button>
+        <SkinSlider
+          label="不透明度"
+          value={skin.opacity}
+          min={0}
+          max={1}
+          step={0.01}
+          digits={2}
+          onChange={(opacity) => patch({ opacity })}
+        />
+        <div className="lunac-pet-seg" role="group" aria-label="文字明暗">
+          {TEXT_TONES.map((tone) => (
+            <button
+              key={tone.id}
+              type="button"
+              className="lunac-pet-seg__btn"
+              aria-pressed={skin.textTone === tone.id}
+              data-on={skin.textTone === tone.id ? "true" : "false"}
+              onClick={() => patch({ textTone: tone.id })}
+            >
+              {tone.label}
+            </button>
+          ))}
         </div>
       </div>
 
-      <div className="lunac-pet-skin__col">
-        <div className="lunac-pet-card">
-          <div className="lunac-pet-card__head">
-            <h3 className="lunac-pet-card__title">实时预览</h3>
-          </div>
-          <div className="lunac-pet-skin-preview">
-            <div
-              className="lunac-pet-skin-dialog"
-              style={{
-                padding: `${Math.round(skin.paddingY)}px ${Math.round(skin.paddingX)}px`,
-              }}
-            >
-              <span className="lunac-pet-skin-dialog__name">桌宠</span>
-              <span className="lunac-pet-skin-dialog__text">
-                夜色刚好，要不要一起说说话？拖一拖参考线，这里的对话框会立刻变样。
+      {error ? (
+        <p className="lunac-pet-note" data-error="true">
+          {error}
+        </p>
+      ) : null}
+
+      <div className="lunac-pet-skin-pane__grid">
+        <div className="lunac-pet-skin-pane__col">
+          <div className="lunac-pet-card">
+            <div className="lunac-pet-card__head">
+              <h3 className="lunac-pet-card__title">选区裁剪</h3>
+              <span className="lunac-pet-note lunac-pet-note--inline">
+                {loading ? "读取配置中…" : activeSlotLabel}
               </span>
-              <span
-                className="lunac-pet-skin-dialog__frame"
-                aria-hidden="true"
-                style={frameStyle}
+            </div>
+            {activePath ? (
+              <SkinCropCanvas
+                blobUrl={activeBlobUrl}
+                rect={activeRect}
+                onRect={(rect) => setSlotRect(slot, rect)}
+                hint="拖动方框平移，拖 8 个手柄缩放。"
+              />
+            ) : (
+              <p className="lunac-pet-note">先选一张框图，再在图上框选区域。</p>
+            )}
+            {assetError ? (
+              <p className="lunac-pet-note" data-error="true">
+                {assetError}
+              </p>
+            ) : null}
+            <div className="lunac-pet-skin-pane__foot">
+              <SkinSwitch
+                on={skin.fitMode === "nine-slice"}
+                label="自动保护边角（九宫格防拉伸）"
+                onChange={(on) => patch({ fitMode: on ? "nine-slice" : "stretch" })}
+              />
+              <SkinSlider
+                label="边框厚度"
+                value={sliceThickness}
+                min={0}
+                max={SLICE_MAX}
+                step={1}
+                digits={0}
+                onChange={(value) =>
+                  patch({
+                    sliceTop: value,
+                    sliceRight: value,
+                    sliceBottom: value,
+                    sliceLeft: value,
+                  })
+                }
               />
             </div>
-            <div className="lunac-pet-skin-input">
-              <span className="lunac-pet-skin-input__placeholder">和桌宠说点什么…</span>
-              <span className="lunac-pet-skin-input__send">发送</span>
-            </div>
           </div>
-          <p className="lunac-pet-note">
-            {skin.enabled
-              ? skin.frameImage.trim()
-                ? "预览按当前参数实时绘制；点「保存并应用」后桌宠显示窗同步生效。"
-                : "还没填皮肤框图路径，当前预览使用内置深色对话框。"
-              : "自定义皮肤已关闭，预览为内置深色对话框。"}
-          </p>
+        </div>
+
+        <div className="lunac-pet-skin-pane__col">
+          <div className="lunac-pet-card">
+            <div className="lunac-pet-card__head">
+              <h3 className="lunac-pet-card__title">实时预览</h3>
+              <span className="lunac-pet-note lunac-pet-note--inline">{fitLabel}</span>
+            </div>
+            <div className="lunac-pet-skin-preview" data-tone={previewTone}>
+              <div
+                className="lunac-pet-skin-preview__box"
+                data-skin={skinOn && boxUrl ? "true" : "false"}
+                style={{ padding: `${Math.round(skin.paddingY)}px ${Math.round(skin.paddingX)}px` }}
+              >
+                <span
+                  className="lunac-pet-skin-preview__plate"
+                  aria-hidden="true"
+                  style={boxPlateStyle}
+                />
+                <span className="lunac-pet-skin-preview__name">桌宠</span>
+                <span className="lunac-pet-skin-preview__text">
+                  夜色刚好，要不要一起说说话？
+                </span>
+                <span
+                  className="lunac-pet-skin-preview__field"
+                  data-fusion={inputOwnPath ? "false" : "true"}
+                >
+                  <span
+                    className="lunac-pet-skin-preview__plate"
+                    aria-hidden="true"
+                    style={inputPlateStyle}
+                  />
+                  <span className="lunac-pet-skin-preview__placeholder">和桌宠说点什么…</span>
+                  <span className="lunac-pet-skin-preview__send">发送</span>
+                </span>
+              </div>
+            </div>
+            <p className="lunac-pet-note">改动自动保存并同步到桌宠显示窗。</p>
+          </div>
         </div>
       </div>
 
       <FilePickerModal
         open={pickerOpen}
-        title="选择 UI 皮肤框图 (PNG / WebP)"
-        initialPath={skin.frameImage.trim()}
+        title={`选择${activeSlotLabel}框图 (PNG / WebP)`}
+        initialPath={slotImageText(slot).trim()}
         loadEntries={loadDaemonPickerEntries}
         directoryMode={false}
         multiSelect={false}
@@ -1556,7 +1034,7 @@ export function PetUiSkinPane({ onNotice }: PetUiSkinPaneProps) {
           const picked = entries[0]?.path ?? "";
           setPickerOpen(false);
           if (picked) {
-            setFrameImage(picked);
+            setSlotImage(slot, picked);
           }
         }}
       />

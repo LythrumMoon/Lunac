@@ -321,6 +321,8 @@ export class PetWindowController {
   private pendingLoadUrl: string | null = null;
   /** B-PET-3: chatbar mode flips click-through off until the bar closes. */
   private chatOpen = false;
+  /** Slice P1: 环形菜单展开期间同样不接受穿透，松开 Alt 后仍可点到 6 枚菜单键。 */
+  private radialOpen = false;
   /** Click-through bypass while Alt is held (Alt + right click opens the menu). */
   private altBypass = false;
   /** Batch 11: debounce timer for the post-show canvas rebind. */
@@ -627,12 +629,9 @@ export class PetWindowController {
     if (!window || window.isDestroyed()) {
       return;
     }
-    if (this.config.clickThrough !== true && !active) {
-      return;
-    }
-    window.setIgnoreMouseEvents(!active && this.config.clickThrough === true, {
-      forward: true,
-    });
+    // Slice P1：松开 Alt 后环形菜单可能还开着，穿透判定统一走 applyInteraction，
+    // 绝不再用「!active && clickThrough」这种会把菜单一并穿透掉的简化式。
+    this.applyInteraction(window);
   }
 
   /**
@@ -816,6 +815,20 @@ export class PetWindowController {
     }
     if (type === "alt-up") {
       this.setClickThroughBypass(false);
+      return;
+    }
+    // Slice P1：环形菜单开 / 关都要立刻刷新穿透态。
+    // 打开：即使已经松开 Alt，菜单仍需可点；关闭：回到配置的穿透行为。
+    if (type === "radial-state") {
+      this.radialOpen = message.open === true;
+      this.applyClickThrough();
+      return;
+    }
+    // Slice P1：显示窗把模型参数写回 daemon 并重新加载完成后上报，这里广播给
+    // 所有已打开窗口（控制台），让它立刻重拉 `GET /api/pet/params` 刷新滑块。
+    if (type === "params-ready") {
+      const count = typeof message.count === "number" ? message.count : undefined;
+      broadcastPetParamsReady(count);
       return;
     }
     if (type === "drag-move") {
@@ -1087,11 +1100,56 @@ export class PetWindowController {
     }
   }
 
+  /**
+   * Slice P1：把当前的穿透态（`chatOpen` / `radialOpen` / `altBypass`）落一次到
+   * 真实窗口。环形菜单开合走这里，保证与 Alt 绕过、输入栏展开是同一条判定。
+   */
+  private applyClickThrough(): void {
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return;
+    }
+    this.applyInteraction(window);
+  }
+
   private applyInteraction(window: PetWindowLike): void {
     const clickThrough = this.config.clickThrough === true;
-    // Click-through yields while the chatbar is open or Alt is held (the
-    // Alt + right-click menu privilege in click-through mode).
-    const ignore = clickThrough && !this.chatOpen && !this.altBypass;
+    // Click-through yields while the chatbar is open, the radial menu is open or
+    // Alt is held (the Alt + right-click menu privilege in click-through mode).
+    const ignore = clickThrough && !this.chatOpen && !this.radialOpen && !this.altBypass;
     window.setIgnoreMouseEvents(ignore, { forward: true });
+  }
+}
+
+/** Runtime Electron lookup (lazy require keeps vitest imports pure). */
+function electronRuntime(): typeof import("electron") | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return require("electron") as typeof import("electron");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Slice P1：广播 `lunac:pet-params-ready` 给所有已打开窗口。
+ *
+ * 显示窗在模型参数回写 / 重载完成后上报 `params-ready`，控制台收到广播就重拉
+ * `GET /api/pet/params`，不再靠轮询或切页才看见新的参数表。
+ */
+function broadcastPetParamsReady(count?: number): void {
+  const electron = electronRuntime();
+  const windows = electron?.BrowserWindow?.getAllWindows?.() ?? [];
+  for (const win of windows) {
+    if (!win || win.isDestroyed()) {
+      continue;
+    }
+    try {
+      win.webContents.send("lunac:pet-params-ready", {
+        count: typeof count === "number" && Number.isFinite(count) ? count : 0,
+      });
+    } catch {
+      // 正在销毁的窗口：忽略即可，其它窗口照样收到。
+    }
   }
 }
