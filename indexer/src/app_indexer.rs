@@ -545,9 +545,146 @@ pub fn search_apps(query: &str, limit: usize) -> Vec<AppEntry> {
 }
 
 /// Launch an application by its path.
-/// Uses ShellExecuteW directly to avoid CMD window flash.
+///
+/// Windows：优先用 `CreateProcessW` 委派 `explorer.exe` 拉起目标路径（`.exe` /
+/// `.lnk` / `.url` / 文件夹都走同一条路），附带
+/// `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+/// CREATE_NO_WINDOW`。`explorer.exe` 把目标转交给桌面主壳后立即退出，目标应用的
+/// 父进程随即变成系统 `explorer.exe` —— 任务管理器里瞬间 100% 脱离 `Lunac`
+/// 进程组（不再被宿主 Job 连带杀掉 / 计入 Electron 进程树），同时 `CREATE_NO_WINDOW`
+/// 避免黑框闪烁。`CreateProcessW` 失败时优雅回退到原有 `ShellExecuteW`。
 #[cfg(target_os = "windows")]
 pub fn launch_app(path: &str) -> Result<(), String> {
+    match launch_via_explorer(path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("[indexer] explorer delegate failed ({error}); falling back to ShellExecuteW");
+            shell_execute_open(path)
+        }
+    }
+}
+
+/// 委派 `explorer.exe` 打开目标路径：立即脱离 Lunac 进程组。
+#[cfg(target_os = "windows")]
+fn launch_via_explorer(path: &str) -> Result<(), String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const DETACH_FLAGS: u32 =
+        CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    // 所在 Job 禁止 breakaway（ERROR_ACCESS_DENIED）时退回不带 breakaway 的同一组标志。
+    const DETACH_FLAGS_NO_BREAKAWAY: u32 =
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateProcessW(
+            application_name: *const u16,
+            command_line: *mut u16,
+            process_attributes: *mut c_void,
+            thread_attributes: *mut c_void,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_directory: *const u16,
+            startup_info: *mut StartupInfoW,
+            process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    fn spawn(
+        app: &[u16],
+        cmdline: &mut [u16],
+        flags: u32,
+    ) -> Result<ProcessInformation, String> {
+        unsafe {
+            let mut si: StartupInfoW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+            let mut pi: ProcessInformation = std::mem::zeroed();
+            let ok = CreateProcessW(
+                app.as_ptr(),
+                cmdline.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut si,
+                &mut pi,
+            );
+            if ok == 0 {
+                return Err(format!(
+                    "CreateProcessW failed ({})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(pi)
+        }
+    }
+
+    let app: Vec<u16> = OsStr::new("explorer.exe")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cmdline: Vec<u16> = OsStr::new("explorer.exe").encode_wide().collect();
+    cmdline.push(32);
+    cmdline.push(b'"' as u16);
+    cmdline.extend(OsStr::new(path).encode_wide());
+    cmdline.push(b'"' as u16);
+    cmdline.push(0);
+
+    let pi = spawn(&app, &mut cmdline, DETACH_FLAGS)
+        .or_else(|_| spawn(&app, &mut cmdline, DETACH_FLAGS_NO_BREAKAWAY))?;
+    unsafe {
+        if !pi.h_process.is_null() {
+            CloseHandle(pi.h_process);
+        }
+        if !pi.h_thread.is_null() {
+            CloseHandle(pi.h_thread);
+        }
+    }
+    Ok(())
+}
+
+/// 传统路径：`ShellExecuteW` 走 shell verb，作为 `CreateProcessW` 失败时的回退。
+#[cfg(target_os = "windows")]
+fn shell_execute_open(path: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 

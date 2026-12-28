@@ -773,39 +773,535 @@ fn current_default_is_vbcable() -> bool {
     }
 }
 
-// ── 看门狗（A2：连续偏离 + 冷却判定）────────────────────────────────
+// ── 设备事件守护（IMMNotificationClient 事件驱动，替代 3 秒轮询看门狗）──
 
-/// 看门狗探测周期：100ms 一拍，30 拍 ≈ 3 秒探一次（原来 20 拍 = 2 秒）。
-const WATCHDOG_PROBE_TICKS: u32 = 30;
-/// 需要连续这么多次探测都偏离目标 CABLE，才允许真的动手切。
-const WATCHDOG_MISMATCH_STREAK: u32 = 2;
-/// 两次真正切换之间至少间隔这么久（听歌软件切歌瞬间会把默认设备改回去）。
-const WATCHDOG_SWITCH_COOLDOWN: Duration = Duration::from_secs(10);
+/// 事件回调唤醒后的极短防抖窗口：不再等 6 / 3 秒轮询，毫秒级收口。
+const ENDPOINT_EVENT_DEBOUNCE: Duration = Duration::from_millis(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchdogDecision {
-    /// 继续观察，先不动手。
+    /// 默认输出仍在配对的 CABLE 上：不动手。
     Wait,
-    /// 连续偏离数达标且冷却已过，执行切换。
+    /// 默认输出偏离目标 CABLE：立刻切回。
     Switch,
 }
 
-/// 纯函数：看门狗是否该真的把默认设备切回目标 CABLE。
-///
-/// 两把锁必须同时打开：
-/// ① `mismatch_streak >= 2` —— 单次探测失败不算（瞬时抖动、切歌瞬间）；
-/// ② 距上次切换 ≥ 10 秒 —— 防止「刚切完又被改回去」导致的来回横跳。
-fn watchdog_switch_decision(
-    mismatch_streak: u32,
-    since_last_switch: Duration,
-    _prefer_16ch: bool,
-) -> WatchdogDecision {
-    if mismatch_streak >= WATCHDOG_MISMATCH_STREAK && since_last_switch >= WATCHDOG_SWITCH_COOLDOWN {
-        WatchdogDecision::Switch
-    } else {
+/// 纯函数：事件驱动守护的切换判定。系统音频端点事件本身已经代表「默认输出 /
+/// 设备状态刚变过」，只要此刻默认输出不是配对的 CABLE Input 就毫秒级切回，
+/// 仍在 CABLE 上（例如别的软件只是查询了默认设备）则什么都不做。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn watchdog_switch_decision(default_is_cable: bool) -> WatchdogDecision {
+    if default_is_cable {
         WatchdogDecision::Wait
+    } else {
+        WatchdogDecision::Switch
     }
 }
+
+/// 新插入 / 新启用的物理输出是不是耳机或蓝牙设备（需要自动把桥的物理输出切过去）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_headphone_like_output(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const KEYS: [&str; 10] = [
+        "headphone",
+        "headset",
+        "earphone",
+        "earbud",
+        "airpods",
+        "buds",
+        "bluetooth",
+        "耳机",
+        "耳麦",
+        "蓝牙",
+    ];
+    KEYS.iter().any(|key| lower.contains(key))
+}
+
+/// Windows 原生 COM `IMMNotificationClient` 守护（纯 Win32 COM FFI，零新 crate）。
+///
+/// 独立轻量线程深度睡眠在条件变量上（空闲 0 次唤醒 = 空闲 0% CPU），只有系统
+/// 音频端点回调（`OnDefaultDeviceChanged` / `OnDeviceStateChanged`）才会唤醒它；
+/// 唤醒后先做 180ms 极短防抖合并抖动，再：
+///   ① 检测到新插入 / 新启用的物理耳机 / 蓝牙设备时，自动把物理输出目标切到新设备
+///      并保持系统默认输出在配对的 `CABLE In 16ch`；
+///   ② 其他软件误改了系统默认输出时，毫秒级静默切回 `CABLE In 16ch`。
+#[cfg(windows)]
+mod endpoint_watch {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::{Condvar, OnceLock};
+
+    const CLSCTX_ALL: u32 = 0x17;
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    /// `eRender`
+    const E_RENDER: u32 = 0;
+    const S_OK: i32 = 0;
+    const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+        Guid {
+            data1,
+            data2,
+            data3,
+            data4,
+        }
+    }
+
+    fn guid_eq(a: &Guid, b: &Guid) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    /// `CLSID_MMDeviceEnumerator`
+    const CLSID_MM_DEVICE_ENUMERATOR: Guid =
+        guid(0xbcde0395, 0xe52f, 0x467c, [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e]);
+    /// `IID_IMMDeviceEnumerator`
+    const IID_MM_DEVICE_ENUMERATOR: Guid =
+        guid(0xa95664d2, 0x9614, 0x4f35, [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6]);
+    /// `IID_IMMNotificationClient`
+    const IID_MM_NOTIFICATION_CLIENT: Guid =
+        guid(0x7991eec9, 0x7e89, 0x4d85, [0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0]);
+    /// `IID_IUnknown`
+    const IID_IUNKNOWN: Guid =
+        guid(0x00000000, 0x0000, 0x0000, [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *mut c_void,
+            clsctx: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    /// 事件信号：COM 回调线程只做 `seq += 1` + `notify_all`，守护线程在条件变量上
+    /// 深度睡眠（空闲零轮询、零唤醒）。
+    struct EventSignal {
+        seq: Mutex<u64>,
+        cv: Condvar,
+    }
+
+    static SIGNAL: OnceLock<EventSignal> = OnceLock::new();
+
+    fn signal() -> &'static EventSignal {
+        SIGNAL.get_or_init(|| EventSignal {
+            seq: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn wake_signal() {
+        if let Some(sig) = SIGNAL.get() {
+            let mut guard = match sig.seq.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = (*guard).wrapping_add(1);
+            sig.cv.notify_all();
+        }
+    }
+
+    /// 最小化 `IMMNotificationClient` vtable：IUnknown 占槽 0..2，接口自身方法自槽 3
+    /// 起依次为 OnDefaultDeviceChanged / OnDeviceAdded / OnDeviceRemoved /
+    /// OnDeviceStateChanged / OnPropertyValueChanged。
+    #[repr(C)]
+    struct NotifyVtable {
+        query_interface:
+            unsafe extern "system" fn(*mut NotifyClient, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut NotifyClient) -> u32,
+        release: unsafe extern "system" fn(*mut NotifyClient) -> u32,
+        on_default_device_changed:
+            unsafe extern "system" fn(*mut NotifyClient, u32, i32, *const u16) -> i32,
+        on_device_added: unsafe extern "system" fn(*mut NotifyClient, *const u16) -> i32,
+        on_device_removed: unsafe extern "system" fn(*mut NotifyClient, *const u16) -> i32,
+        on_device_state_changed:
+            unsafe extern "system" fn(*mut NotifyClient, *const u16, u32) -> i32,
+        on_property_value_changed:
+            unsafe extern "system" fn(*mut NotifyClient, *const u16, *const c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct NotifyClient {
+        vtable: *const NotifyVtable,
+    }
+
+    static CLIENT_REFS: AtomicU32 = AtomicU32::new(1);
+
+    unsafe extern "system" fn client_query_interface(
+        this: *mut NotifyClient,
+        riid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        if riid.is_null() || out.is_null() {
+            return E_NOINTERFACE;
+        }
+        let wanted = &*riid;
+        if guid_eq(wanted, &IID_MM_NOTIFICATION_CLIENT) || guid_eq(wanted, &IID_IUNKNOWN) {
+            CLIENT_REFS.fetch_add(1, Ordering::SeqCst);
+            *out = this as *mut c_void;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn client_add_ref(_this: *mut NotifyClient) -> u32 {
+        CLIENT_REFS.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    unsafe extern "system" fn client_release(_this: *mut NotifyClient) -> u32 {
+        CLIENT_REFS
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1)
+    }
+
+    unsafe extern "system" fn on_default_device_changed(
+        _this: *mut NotifyClient,
+        flow: u32,
+        _role: i32,
+        _device_id: *const u16,
+    ) -> i32 {
+        // 只关心播放侧（eRender）的默认设备变更。
+        if flow == E_RENDER {
+            wake_signal();
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn on_device_added(
+        _this: *mut NotifyClient,
+        _device_id: *const u16,
+    ) -> i32 {
+        S_OK
+    }
+
+    unsafe extern "system" fn on_device_removed(
+        _this: *mut NotifyClient,
+        _device_id: *const u16,
+    ) -> i32 {
+        S_OK
+    }
+
+    unsafe extern "system" fn on_device_state_changed(
+        _this: *mut NotifyClient,
+        _device_id: *const u16,
+        _state: u32,
+    ) -> i32 {
+        // 新插入 / 新启用 / 拔出都会走这里：统一唤醒，由守护线程复读最新设备表。
+        wake_signal();
+        S_OK
+    }
+
+    unsafe extern "system" fn on_property_value_changed(
+        _this: *mut NotifyClient,
+        _device_id: *const u16,
+        _key: *const c_void,
+    ) -> i32 {
+        S_OK
+    }
+
+    static VTABLE: NotifyVtable = NotifyVtable {
+        query_interface: client_query_interface,
+        add_ref: client_add_ref,
+        release: client_release,
+        on_default_device_changed,
+        on_device_added,
+        on_device_removed,
+        on_device_state_changed,
+        on_property_value_changed,
+    };
+
+    unsafe fn vtable(obj: *mut c_void) -> *const usize {
+        *(obj as *const *const usize)
+    }
+
+    unsafe fn release(obj: *mut c_void) {
+        let func: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtable(obj).add(2));
+        let _ = func(obj);
+    }
+
+    struct Registration {
+        enumerator: *mut c_void,
+        client: *mut NotifyClient,
+    }
+
+    impl Registration {
+        /// `UnregisterEndpointNotificationCallback`（槽 7）后释放枚举器与客户端。
+        unsafe fn unregister(self) {
+            let unregister: extern "system" fn(*mut c_void, *mut NotifyClient) -> i32 =
+                std::mem::transmute(*vtable(self.enumerator).add(7));
+            let _ = unregister(self.enumerator, self.client);
+            release(self.enumerator);
+            drop(Box::from_raw(self.client));
+        }
+    }
+
+    /// `CoCreateInstance(IMMDeviceEnumerator)` + `RegisterEndpointNotificationCallback`（槽 6）。
+    unsafe fn register_notification_client() -> Option<Registration> {
+        let mut enumerator: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_MM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        );
+        if hr < 0 || enumerator.is_null() {
+            eprintln!(
+                "[global-audio] CoCreateInstance(MMDeviceEnumerator) failed (0x{:08X})",
+                hr as u32
+            );
+            return None;
+        }
+        let client = Box::into_raw(Box::new(NotifyClient {
+            vtable: &VTABLE as *const NotifyVtable,
+        }));
+        let register: extern "system" fn(*mut c_void, *mut NotifyClient) -> i32 =
+            std::mem::transmute(*vtable(enumerator).add(6));
+        let hr = register(enumerator, client);
+        if hr < 0 {
+            eprintln!(
+                "[global-audio] RegisterEndpointNotificationCallback failed (0x{:08X})",
+                hr as u32
+            );
+            drop(Box::from_raw(client));
+            release(enumerator);
+            return None;
+        }
+        Some(Registration {
+            enumerator,
+            client,
+        })
+    }
+
+    fn current_endpoint_ids() -> Vec<String> {
+        crate::audio_endpoint::list_render_endpoints()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|endpoint| endpoint.id)
+            .collect()
+    }
+
+    fn bridge_is_running() -> bool {
+        match BRIDGE.lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .is_some_and(|bridge| bridge.running.load(Ordering::SeqCst)),
+            Err(_) => false,
+        }
+    }
+
+    struct WatchState {
+        root: PathBuf,
+        cable_16ch: bool,
+        /// 上一次处理事件时的启用中播放端点 ID 集合（用来识别「新插入 / 新启用」）。
+        seen: Vec<String>,
+    }
+
+    fn handle_event(state: &mut WatchState) {
+        // 只有全局桥真正在跑时才接管默认设备；桥停了 / 已切回 internal 一律不动系统。
+        if !bridge_is_running() || !is_global_mode_configured(&state.root) {
+            state.seen = current_endpoint_ids();
+            return;
+        }
+        let endpoints = crate::audio_endpoint::list_render_endpoints().unwrap_or_default();
+        let mut appeared: Option<String> = None;
+        for endpoint in &endpoints {
+            if state.seen.iter().any(|id| id == &endpoint.id) {
+                continue;
+            }
+            if is_vbcable_output(&endpoint.name) || is_vbcable_input(&endpoint.name) {
+                continue;
+            }
+            if is_headphone_like_output(&endpoint.name) {
+                appeared = Some(endpoint.name.clone());
+                break;
+            }
+        }
+        state.seen = endpoints
+            .iter()
+            .map(|endpoint| endpoint.id.clone())
+            .collect();
+        if let Some(name) = appeared {
+            eprintln!(
+                "[global-audio] endpoint event: new headphone/Bluetooth output detected ({name}), retargeting physical output"
+            );
+            match set_mode(&state.root, true, Some(&name), None) {
+                // set_mode 已重新接管并把系统默认输出切回配对 CABLE。
+                Ok(_) => return,
+                Err(err) => eprintln!(
+                    "[global-audio] retarget physical output failed ({}): {}",
+                    err.code, err.error
+                ),
+            }
+        }
+        let default_is_cable = current_default_is_exact_cable(state.cable_16ch);
+        if watchdog_switch_decision(default_is_cable) == WatchdogDecision::Switch {
+            match switch_default_output_to_cable(state.cable_16ch) {
+                Ok(()) => eprintln!(
+                    "[global-audio] endpoint event: silently restored default output to paired CABLE device"
+                ),
+                Err(err) => {
+                    eprintln!("[global-audio] endpoint event restore default output failed: {err}");
+                    crate::pet_proactive::record_event("audio_disconnect", &err);
+                }
+            }
+        }
+    }
+
+    fn run_watcher(root: PathBuf, cable_16ch: bool, stop: Arc<AtomicBool>) {
+        let _ = signal();
+        unsafe {
+            let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+            if hr < 0 {
+                eprintln!(
+                    "[global-audio] CoInitializeEx for endpoint watcher failed (0x{:08X})",
+                    hr as u32
+                );
+                return;
+            }
+        }
+        let Some(registration) = (unsafe { register_notification_client() }) else {
+            unsafe { CoUninitialize() };
+            return;
+        };
+        let mut state = WatchState {
+            root,
+            cable_16ch,
+            seen: current_endpoint_ids(),
+        };
+        let sig = signal();
+        let mut last_seq = 0u64;
+        loop {
+            // 深度睡眠：等系统音频端点事件（或 stop 的显式唤醒）。
+            let mut guard = match sig.seq.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while *guard == last_seq && !stop.load(Ordering::SeqCst) {
+                guard = match sig.cv.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            // 180ms 极短防抖：窗口内继续到来的事件只顺延截止时间，最终合并成一次处理。
+            let mut deadline = Instant::now() + ENDPOINT_EVENT_DEBOUNCE;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let seen_seq = *guard;
+                let (next, timeout) = match sig.cv.wait_timeout(guard, remaining) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard = next;
+                if timeout.timed_out() {
+                    break;
+                }
+                if *guard != seen_seq {
+                    deadline = Instant::now() + ENDPOINT_EVENT_DEBOUNCE;
+                }
+            }
+            last_seq = *guard;
+            drop(guard);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            handle_event(&mut state);
+        }
+        unsafe {
+            registration.unregister();
+            CoUninitialize();
+        }
+    }
+
+    struct WatchThreadHandle {
+        stop: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    static WATCH: Mutex<Option<WatchThreadHandle>> = Mutex::new(None);
+
+    pub(super) fn start(root: &Path, cable_16ch: bool) {
+        stop();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let flag = stop_flag.clone();
+        let root_buf = root.to_path_buf();
+        match std::thread::Builder::new()
+            .name("lunac-audio-endpoint-watch".to_string())
+            .spawn(move || run_watcher(root_buf, cable_16ch, flag))
+        {
+            Ok(thread) => match WATCH.lock() {
+                Ok(mut guard) => {
+                    *guard = Some(WatchThreadHandle {
+                        stop: stop_flag,
+                        thread,
+                    });
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().replace(WatchThreadHandle {
+                        stop: stop_flag,
+                        thread,
+                    });
+                }
+            },
+            Err(error) => {
+                eprintln!("[global-audio] failed to spawn endpoint watcher thread: {error}")
+            }
+        }
+    }
+
+    pub(super) fn stop() {
+        let handle = match WATCH.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        handle.stop.store(true, Ordering::SeqCst);
+        wake_signal();
+        // 由守护线程自身（热插拔重定向输出触发 set_mode 重启）调用时不能 join 自己。
+        if handle.thread.thread().id() == std::thread::current().id() {
+            return;
+        }
+        let _ = handle.thread.join();
+    }
+}
+
+#[cfg(windows)]
+fn start_endpoint_watch(root: &Path, cable_16ch: bool) {
+    endpoint_watch::start(root, cable_16ch);
+}
+
+#[cfg(not(windows))]
+fn start_endpoint_watch(_root: &Path, _cable_16ch: bool) {}
+
+#[cfg(windows)]
+fn stop_endpoint_watch() {
+    endpoint_watch::stop();
+}
+
+#[cfg(not(windows))]
+fn stop_endpoint_watch() {}
 
 /// 当前 Windows 默认播放设备是否**精确等于**配对的那块 VB-Cable 播放端。
 ///
@@ -925,6 +1421,7 @@ pub fn is_global_mode_configured(root: &Path) -> bool {
 /// 进程退出专用：停止回环桥并还原 Windows 默认播放设备，但**不覆写**磁盘上的
 /// `audio_mode`，这样下次启动若 `DSP 开关` 与 `global` 仍同时开启，可以自动重新接管。
 pub fn shutdown_keep_mode(root: &Path) {
+    stop_endpoint_watch();
     if bridge_owner_taken_over(root) {
         // A2：热替换（hot-swap）时旧进程退出，新 daemon 已经接管桥与默认设备。
         // 这时候回退默认播放设备 = 把刚接管的托管当场拆掉（用户听到断流）。
@@ -937,6 +1434,18 @@ pub fn shutdown_keep_mode(root: &Path) {
         eprintln!("[global-audio] shutdown restore default output failed: {error}");
     }
     clear_bridge_owner(root);
+}
+
+/// 热更新 / 重启换壳专用平滑交接：只快速停止 WASAPI 采集/播放流并释放设备句柄，
+/// **不**把 Windows 默认输出还原回物理扬声器（保持默认输出仍在 `CABLE In 16ch`），
+/// 新 daemon 起来后毫秒级重新接管桥 —— 消灭「先切回扬声器再切回 CABLE」的双重空挡。
+/// 常规退出仍然走 [`shutdown_keep_mode`]（停桥 + 还原物理默认输出）。
+pub fn shutdown_for_handover(root: &Path) {
+    stop_endpoint_watch();
+    stop_bridge();
+    // 故意不调用 restore_default_output / clear_bridge_owner：默认输出留在 CABLE 上，
+    // 桥接管标记留给新 daemon 覆盖。
+    let _ = root;
 }
 
 // ── 桥接管标记（热替换不互抢）─────────────────────────────────────────
@@ -2207,14 +2716,15 @@ fn bridge_loop(
     telemetry: Arc<Telemetry>,
     ready: mpsc::Sender<Result<(), String>>,
     _root: PathBuf,
-    cable_input_name: String,
+    _cable_input_name: String,
 ) {
     let mut ready_sent = false;
     let mut backoff = STREAM_RESTART_DELAY;
-    // Batch 19：守护必须把默认设备切回「配对的那一块」虚拟声卡。
-    let prefer_16ch = is_vbcable_16ch(&cable_input_name);
     // 启动后 1.5s 无采集回调只允许自愈一次，避免纯静音桌面无限重启。
     let mut first_frame_self_healed = false;
+    // G1：默认输出 / 热插拔守护已改为 IMMNotificationClient 事件回调（见
+    // `endpoint_watch`），桥线程不再做 3 秒轮询看门狗，只剩 100ms 的停桥响应与
+    // 1.5s 首帧自愈检查。
     loop {
         if stop.load(Ordering::SeqCst) {
             running.store(false, Ordering::SeqCst);
@@ -2234,21 +2744,8 @@ fn bridge_loop(
                 // 新流启动时记录采集回调基线：1.5s 后仍没涨说明 WASAPI 流没真正绑上。
                 let callbacks_at_start = telemetry.input_callbacks.load(Ordering::Relaxed);
                 let stream_started_at = Instant::now();
-                // 常驻守护：每隔 3 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
-                // CABLE Input；若被 Windows 或其他软件改回物理扬声器，才重新接管。
-                //
-                // A2：单次探测失败**不许硬切**。听歌软件（Windows 媒体播放器 / 音乐
-                // 播放器）会在切歌、独占释放、采样率变化时把默认设备短暂改回物理扬声器，
-                // 旧实现每 2s 单点失败就切 ⇒ 默认设备 ↔ CABLE In 16ch 反复横跳 + 断流。
-                // 现在要求连续 2 次探测都偏离，且距上次切换 ≥ 10s 冷却，才真的动手。
-                // 退出与关闭全局模式由调用方显式 restore_default_output(&root)，
-                // 这里绝不在 stop 时主动回退，否则重配输出/缓冲档也会误切回物理扬声器。
-                let mut guard_ticks: u32 = 0;
-                let mut mismatch_streak: u32 = 0;
-                let mut last_switch_at = Instant::now();
                 while !stop.load(Ordering::SeqCst) && !restart.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
-                    guard_ticks = guard_ticks.wrapping_add(1);
                     if !first_frame_self_healed
                         && stream_started_at.elapsed() >= Duration::from_millis(1500)
                         && telemetry.input_callbacks.load(Ordering::Relaxed) == callbacks_at_start
@@ -2259,47 +2756,6 @@ fn bridge_loop(
                         );
                         restart.store(true, Ordering::SeqCst);
                         break;
-                    }
-                    if guard_ticks % WATCHDOG_PROBE_TICKS != 0 || stop.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if current_default_is_exact_cable(prefer_16ch) {
-                        mismatch_streak = 0;
-                        continue;
-                    }
-                    mismatch_streak = mismatch_streak.saturating_add(1);
-                    let decision = watchdog_switch_decision(
-                        mismatch_streak,
-                        last_switch_at.elapsed(),
-                        prefer_16ch,
-                    );
-                    if decision == WatchdogDecision::Wait {
-                        continue;
-                    }
-                    let default_id = crate::audio_endpoint::current_default_output_id()
-                        .unwrap_or_else(|error| format!("<unknown: {error}>"));
-                    eprintln!(
-                        "[global-audio] watchdog switching default output: current={default_id} target={} streak={mismatch_streak} elapsed_ms={} in_rate={} out_rate={}",
-                        if prefer_16ch { "CABLE In 16ch" } else { "CABLE Input" },
-                        last_switch_at.elapsed().as_millis(),
-                        telemetry.input_sample_rate.load(Ordering::Relaxed),
-                        telemetry.output_sample_rate.load(Ordering::Relaxed),
-                    );
-                    match switch_default_output_to_cable(prefer_16ch) {
-                        Ok(()) => {
-                            // Audiosrv 完成路由与混音格式激活后再重建采集流。
-                            if sleep_interruptible(&stop, Duration::from_millis(350)) {
-                                restart.store(true, Ordering::SeqCst);
-                            }
-                            break;
-                        }
-                        Err(err) => {
-                            // 失败也刷新时间戳：否则每 3s 重试一次，COM 层会被打爆。
-                            last_switch_at = Instant::now();
-                            eprintln!("lunac: 守护切回默认播放设备失败：{err}");
-                            // Batch 21：同上，事件闸 + 冷却会把它压成低频提示。
-                            crate::pet_proactive::record_event("audio_disconnect", &err);
-                        }
                     }
                 }
                 drop(streams);
@@ -2415,6 +2871,7 @@ pub fn set_mode(
         .map(normalize_buffer_profile);
 
     if !global {
+        stop_endpoint_watch();
         stop_bridge();
         let mut cfg = load_config(root);
         cfg.audio_mode = "internal".to_string();
@@ -2470,6 +2927,7 @@ pub fn set_mode(
     };
     let target_name = target.name.clone();
 
+    stop_endpoint_watch();
     stop_bridge();
 
     let cfg = load_config(root);
@@ -2608,6 +3066,8 @@ pub fn set_mode(
     }
     // A2：标记「本进程正在托管全局音频」，供下一次热替换的旧进程退出时判断是否跳过恢复。
     claim_bridge_owner(root);
+    // G1：事件驱动守护随桥一起上线（IMMNotificationClient 回调，空闲零唤醒）。
+    start_endpoint_watch(root, cable_16ch);
     Ok(status(root))
 }
 
@@ -3266,40 +3726,23 @@ mod tests {
 
     #[test]
     fn watchdog_requires_two_consecutive_mismatches_and_ten_second_cooldown() {
-        // 单次探测失败：绝不动手（切歌瞬间的抖动）。
-        assert_eq!(
-            watchdog_switch_decision(1, Duration::from_secs(600), true),
-            WatchdogDecision::Wait
-        );
-        assert_eq!(
-            watchdog_switch_decision(0, Duration::from_secs(600), true),
-            WatchdogDecision::Wait
-        );
+        // G1：3 秒轮询看门狗已被 IMMNotificationClient 事件回调替换。事件驱动后
+        // 唤醒即 180ms 极短防抖（不再是 100ms × 30 拍的 3 秒探测 + 10 秒冷却），
+        // 判定只看「默认输出此刻是否仍在配对的 CABLE 上」：偏离立即切回。
+        assert_eq!(ENDPOINT_EVENT_DEBOUNCE, Duration::from_millis(180));
+        assert_eq!(watchdog_switch_decision(false), WatchdogDecision::Switch);
+        assert_eq!(watchdog_switch_decision(true), WatchdogDecision::Wait);
 
-        // 连续 2 次偏离但冷却没过：仍然等（防止来回横跳）。
-        assert_eq!(
-            watchdog_switch_decision(2, Duration::from_secs(9), true),
-            WatchdogDecision::Wait
-        );
-        assert_eq!(
-            watchdog_switch_decision(5, Duration::from_millis(9_999), false),
-            WatchdogDecision::Wait
-        );
-
-        // 连续 2 次偏离 + 冷却已过：真的切。
-        assert_eq!(
-            watchdog_switch_decision(2, Duration::from_secs(10), true),
-            WatchdogDecision::Switch
-        );
-        assert_eq!(
-            watchdog_switch_decision(3, Duration::from_secs(30), true),
-            WatchdogDecision::Switch
-        );
-
-        // 探针周期是 3 秒（100ms × 30），而不是原来的 2 秒。
-        assert_eq!(WATCHDOG_PROBE_TICKS, 30);
-        assert_eq!(WATCHDOG_MISMATCH_STREAK, 2);
-        assert_eq!(WATCHDOG_SWITCH_COOLDOWN, Duration::from_secs(10));
+        // 新插入 / 新启用的物理耳机或蓝牙设备会被识别并自动接管物理输出。
+        assert!(is_headphone_like_output("Headphones (Realtek USB Audio)"));
+        assert!(is_headphone_like_output("AirPods Pro"));
+        assert!(is_headphone_like_output("Bluetooth Headset"));
+        assert!(is_headphone_like_output("WH-1000XM5 蓝牙"));
+        assert!(is_headphone_like_output("耳机 (USB Audio)"));
+        assert!(!is_headphone_like_output("Speakers (Realtek USB Audio)"));
+        assert!(!is_headphone_like_output(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
     }
 
     #[test]

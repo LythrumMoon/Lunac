@@ -521,6 +521,22 @@ export interface TuningApi {
 
 export type TuningChannelTarget = "all" | "left" | "right";
 
+/** 右侧栏紧凑扬声器列表：每个音箱位映射到它负责的声道目标。 */
+const SPEAKER_TARGET_ROWS: ReadonlyArray<{
+  id: string;
+  label: string;
+  target: TuningChannelTarget;
+}> = [
+  { id: "all", label: "全部声道", target: "all" },
+  { id: "fl", label: "左声道 (L)", target: "left" },
+  { id: "fr", label: "右声道 (R)", target: "right" },
+  { id: "fc", label: "中置 FC", target: "all" },
+  { id: "sl", label: "左环绕 SL", target: "left" },
+  { id: "sr", label: "右环绕 SR", target: "right" },
+  { id: "bl", label: "左后置 BL", target: "left" },
+  { id: "br", label: "右后置 BR", target: "right" },
+];
+
 export const BUILTIN_PRESETS: ReadonlyArray<{ id: string; name: string }> = [
   { id: "flat", name: "Flat" },
   { id: "bass", name: "Bass" },
@@ -949,17 +965,21 @@ export function graphX(freqHz: number): number {
   return GRAPH_LEFT + Math.max(0, Math.min(1, ratio)) * GRAPH_PLOT_WIDTH;
 }
 
-export function graphY(db: number): number {
-  const ratio = (MAX_GAIN - Math.max(-MAX_GAIN, Math.min(MAX_GAIN, db))) / (MAX_GAIN * 2);
+export function graphY(db: number, range: number = MAX_GAIN): number {
+  const clamped = Math.max(-range, Math.min(range, db));
+  const ratio = (range - clamped) / (range * 2);
   return GRAPH_TOP + ratio * GRAPH_PLOT_HEIGHT;
 }
 
-export function graphPath(points: FrequencyPoint[]): string {
+export function graphPath(points: FrequencyPoint[], range: number = MAX_GAIN): string {
   if (points.length === 0) {
     return "";
   }
   return points
-    .map((point, index) => `${index === 0 ? "M" : "L"}${graphX(point.freqHz).toFixed(2)} ${graphY(point.db).toFixed(2)}`)
+    .map(
+      (point, index) =>
+        `${index === 0 ? "M" : "L"}${graphX(point.freqHz).toFixed(2)} ${graphY(point.db, range).toFixed(2)}`,
+    )
     .join(" ");
 }
 
@@ -1073,6 +1093,7 @@ export function ResponseGraph({
   const [frSummary, setFrSummary] = useState<FrFileSummary | null>(null);
   const [frDragOver, setFrDragOver] = useState(false);
   const [frNotice, setFrNotice] = useState<string | null>(null);
+  const [range, setRange] = useState<12 | 30>(12);
   const frInputRef = useRef<HTMLInputElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
@@ -1116,7 +1137,7 @@ export function ResponseGraph({
       const xRatio = Math.max(0, Math.min(1, (x - GRAPH_LEFT) / GRAPH_PLOT_WIDTH));
       const yRatio = Math.max(0, Math.min(1, (y - GRAPH_TOP) / GRAPH_PLOT_HEIGHT));
       const freqHz = MIN_FREQ * Math.pow(MAX_FREQ / MIN_FREQ, xRatio);
-      const gainDb = MAX_GAIN - yRatio * MAX_GAIN * 2;
+      const gainDb = range - yRatio * range * 2;
       onBandChange(dragIndex, {
         freqHz: clampFrequency(Math.round(freqHz)),
         gainDb: clampTuningDb(Math.round(gainDb * 10) / 10),
@@ -1132,10 +1153,11 @@ export function ResponseGraph({
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
-  }, [dragIndex, onBandChange, onCommit]);
+  }, [dragIndex, onBandChange, onCommit, range]);
 
   const verticalGrid = [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000];
-  const horizontalGrid = [-30, -20, -10, 0, 10, 20, 30];
+  const horizontalGrid =
+    range === 12 ? [-12, -6, 0, 6, 12] : [-30, -20, -10, 0, 10, 20, 30];
 
   const rawFrCurve = useMemo(
     () => frPoints.map((point) => ({ freqHz: point.freqHz, db: point.headphoneDb })),
@@ -1265,15 +1287,26 @@ export function ResponseGraph({
               void loadFrFile(file);
             }}
           />
-          <button
-            type="button"
-            className="lunac-tuning__mini-button"
-            aria-label="导入耳机 FR"
-            disabled={frBusy}
-            onClick={pickFrFile}
+          <div
+            className="lunac-tuning__graph-range"
+            role="radiogroup"
+            aria-label="频响纵轴范围"
           >
-            {frBusy ? "解析中" : "导入耳机 FR"}
-          </button>
+            {([12, 30] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                role="radio"
+                aria-checked={range === option}
+                aria-label={`频响纵轴 ±${option} dB`}
+                className="lunac-tuning__segment lunac-tuning__inline-curve-option"
+                data-active={range === option ? "true" : "false"}
+                onClick={() => setRange(option)}
+              >
+                {`±${option} dB`}
+              </button>
+            ))}
+          </div>
           {frSummary ? (
             <span className="lunac-tuning__effect-hint" data-testid="tuning-fr-summary">
               {`${frSummary.count} 点 · ${Math.round(frSummary.minFreqHz ?? 0)} - ${Math.round(
@@ -1344,7 +1377,7 @@ export function ResponseGraph({
         </div>
 
         <div
-          className="lunac-tuning__dropzone"
+          className="lunac-tuning__dropzone lunac-tuning__dropzone--bar"
           data-drag={frDragOver ? "true" : "false"}
           onDragOver={(event) => {
             event.preventDefault();
@@ -1357,35 +1390,20 @@ export function ResponseGraph({
             void loadFrFile(event.dataTransfer?.files?.[0] ?? null);
           }}
         >
+          <button
+            type="button"
+            className="lunac-tuning__mini-button"
+            aria-label="导入耳机 FR"
+            disabled={frBusy}
+            onClick={pickFrFile}
+          >
+            {frBusy ? "解析中" : "导入耳机 FR"}
+          </button>
           <span className="lunac-tuning__dropzone-hint">
             {frSummary
-              ? `${frSummary.count} 个频响点，可直接替换文件`
-              : "把耳机 FR 文件（.txt / .csv / .fr）拖到这里"}
+              ? `${frSummary.count} 个频响点，可直接拖入替换`
+              : "拖入耳机 FR 文件（.txt / .csv / .fr）"}
           </span>
-          {frSummary && frSummary.preview.length > 0 ? (
-            <div
-              className="lunac-tuning__eapo-table lunac-tuning__eapo-table--fr"
-              role="table"
-              aria-label="FR 频响点预览"
-            >
-              <div className="lunac-tuning__eapo-row lunac-tuning__eapo-row--head" role="row">
-                <span role="columnheader">#</span>
-                <span role="columnheader">频点</span>
-                <span role="columnheader">偏差</span>
-              </div>
-              {frSummary.preview.map((point, index) => (
-                <div
-                  className="lunac-tuning__eapo-row"
-                  role="row"
-                  key={`${index}:${point.freqHz}`}
-                >
-                  <span role="cell">{index + 1}</span>
-                  <span role="cell">{`${point.freqHz} Hz`}</span>
-                  <span role="cell">{`${point.db > 0 ? "+" : ""}${point.db.toFixed(2)} dB`}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
         </div>
 
         <div className="lunac-tuning__graph-body">
@@ -1437,8 +1455,8 @@ export function ResponseGraph({
                 <line
                   x1={GRAPH_LEFT}
                   x2={GRAPH_LEFT + GRAPH_PLOT_WIDTH}
-                  y1={graphY(db)}
-                  y2={graphY(db)}
+                  y1={graphY(db, range)}
+                  y2={graphY(db, range)}
                   className={
                     db === 0
                       ? "lunac-tuning__graph-grid lunac-tuning__graph-grid--zero"
@@ -1447,7 +1465,7 @@ export function ResponseGraph({
                 />
                 <text
                   x={GRAPH_LEFT - 8}
-                  y={graphY(db) + 3}
+                  y={graphY(db, range) + 3}
                   className="lunac-tuning__graph-axis"
                   textAnchor="end"
                 >
@@ -1468,28 +1486,28 @@ export function ResponseGraph({
             ))}
 
             <path
-              d={graphPath(points)}
+              d={graphPath(points, range)}
               className="lunac-tuning__graph-curve"
               filter="url(#tuning-curve-glow)"
             />
 
             {frLoaded && showRawFr ? (
               <path
-                d={graphPath(rawFrCurve)}
+                d={graphPath(rawFrCurve, range)}
                 className="lunac-tuning__graph-curve lunac-tuning__graph-curve--raw"
                 data-testid="tuning-curve-raw-fr"
               />
             ) : null}
             {frLoaded && showEqCurve ? (
               <path
-                d={graphPath(eqCurve)}
+                d={graphPath(eqCurve, range)}
                 className="lunac-tuning__graph-curve lunac-tuning__graph-curve--eq"
                 data-testid="tuning-curve-eq"
               />
             ) : null}
             {frLoaded && showPredicted ? (
               <path
-                d={graphPath(predictedCurve)}
+                d={graphPath(predictedCurve, range)}
                 className="lunac-tuning__graph-curve lunac-tuning__graph-curve--predicted"
                 data-testid="tuning-curve-predicted"
               />
@@ -1499,7 +1517,7 @@ export function ResponseGraph({
               <g key={filter.id}>
                 <circle
                   cx={graphX(filter.freqHz)}
-                  cy={graphY(filter.gainDb)}
+                  cy={graphY(filter.gainDb, range)}
                   r={7}
                   className="lunac-tuning__graph-dot"
                   data-testid={`tuning-graph-dot-${index}`}
@@ -1510,7 +1528,7 @@ export function ResponseGraph({
                 />
                 <circle
                   cx={graphX(filter.freqHz)}
-                  cy={graphY(filter.gainDb)}
+                  cy={graphY(filter.gainDb, range)}
                   r={2.4}
                   className="lunac-tuning__graph-dot-core"
                   aria-hidden="true"
@@ -1651,80 +1669,124 @@ function EffectsPanel({
 
         <div className="lunac-tuning__effects-grid">
           <section className="lunac-tuning__effect-card">
-            <span className="lunac-tuning__effect-label">全局延迟</span>
-            <div
-              className="lunac-tuning__knob"
-              role="slider"
-              tabIndex={0}
-              aria-label="全局延迟"
-              aria-valuemin={0}
-              aria-valuemax={MAX_DELAY}
-              aria-valuenow={Math.round(state.delayMs)}
-              data-testid="tuning-delay-knob"
-              onPointerDown={(event) => {
-                event.preventDefault();
-                setDrag({ startY: event.clientY, startValue: state.delayMs });
-              }}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                onDelayChange(0, true);
-              }}
-              onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
-                if (event.key === "ArrowUp" || event.key === "ArrowRight") {
+            <span className="lunac-tuning__effect-label">延迟与声道对时</span>
+            <div className="lunac-tuning__delay-knob-row">
+              <div
+                className="lunac-tuning__knob"
+                role="slider"
+                tabIndex={0}
+                aria-label="全局延迟"
+                aria-valuemin={0}
+                aria-valuemax={MAX_DELAY}
+                aria-valuenow={Math.round(state.delayMs)}
+                data-testid="tuning-delay-knob"
+                onPointerDown={(event) => {
                   event.preventDefault();
-                  onDelayChange(clampDelay(state.delayMs + 10), true);
-                } else if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
+                  setDrag({ startY: event.clientY, startValue: state.delayMs });
+                }}
+                onContextMenu={(event) => {
                   event.preventDefault();
-                  onDelayChange(clampDelay(state.delayMs - 10), true);
-                }
-              }}
-            >
-              <span
-                className="lunac-tuning__knob-dial"
-                style={{ transform: `rotate(${rotation}deg)` }}
-                aria-hidden="true"
+                  onDelayChange(0, true);
+                }}
+                onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
+                  if (event.key === "ArrowUp" || event.key === "ArrowRight") {
+                    event.preventDefault();
+                    onDelayChange(clampDelay(state.delayMs + 10), true);
+                  } else if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
+                    event.preventDefault();
+                    onDelayChange(clampDelay(state.delayMs - 10), true);
+                  }
+                }}
               >
-                <span className="lunac-tuning__knob-marker" />
-              </span>
+                <span
+                  className="lunac-tuning__knob-dial"
+                  style={{ transform: `rotate(${rotation}deg)` }}
+                  aria-hidden="true"
+                >
+                  <span className="lunac-tuning__knob-marker" />
+                </span>
+              </div>
+              <div className="lunac-tuning__delay-meta">
+                <span className="lunac-tuning__effect-sublabel">全局延迟</span>
+                <DraftNumberInput
+                  className="lunac-tuning__delay-input"
+                  aria-label="全局延迟数值"
+                  min={0}
+                  max={MAX_DELAY}
+                  step={10}
+                  value={Math.round(state.delayMs)}
+                  clamp={clampDelay}
+                  format={(v) => String(Math.round(v))}
+                  onCommit={(next) => onDelayChange(clampDelay(next))}
+                />
+                <span className="lunac-tuning__effect-hint">上下拖动，右键归零</span>
+              </div>
             </div>
-            <DraftNumberInput
-              className="lunac-tuning__delay-input"
-              aria-label="全局延迟数值"
-              min={0}
-              max={MAX_DELAY}
-              step={10}
-              value={Math.round(state.delayMs)}
-              clamp={clampDelay}
-              format={(v) => String(Math.round(v))}
-              onCommit={(next) => onDelayChange(clampDelay(next))}
-            />
-            <span className="lunac-tuning__effect-hint">上下拖动调节，右键归零</span>
-          </section>
-
-          <section className="lunac-tuning__effect-card">
-            <span className="lunac-tuning__effect-label">IR 卷积</span>
-            <div className="lunac-tuning__ir-row">
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">左声道延迟 us</span>
               <input
-                className="lunac-tuning__text-input"
-                aria-label="IR 卷积路径"
-                placeholder="选择 .wav 脉冲响应"
-                value={state.convolution ?? ""}
-                onChange={(event) => onConvolutionChange(event.target.value)}
+                className="lunac-tuning__range"
+                aria-label="左声道延迟 us 滑杆"
+                type="range"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    leftDelayUs: clampMicroDelayUs(Number(event.target.value)),
+                  })
+                }
               />
-              <button
-                type="button"
-                className="lunac-tuning__mini-button"
-                aria-label="清除 IR"
-                onClick={() => onConvolutionChange(null, true)}
-              >
-                清除
-              </button>
+              <DraftNumberInput
+                className="lunac-tuning__number"
+                aria-label="左声道延迟数值"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
+                clamp={clampMicroDelayUs}
+                format={(v) => String(Math.round(v))}
+                onCommit={(next) =>
+                  onPhase2Change({ leftDelayUs: clampMicroDelayUs(next) })
+                }
+              />
             </div>
-            <span className="lunac-tuning__effect-hint">单声道 WAV，采样率需与当前流一致</span>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">右声道延迟 us</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="右声道延迟 us 滑杆"
+                type="range"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    rightDelayUs: clampMicroDelayUs(Number(event.target.value)),
+                  })
+                }
+              />
+              <DraftNumberInput
+                className="lunac-tuning__number"
+                aria-label="右声道延迟数值"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
+                clamp={clampMicroDelayUs}
+                format={(v) => String(Math.round(v))}
+                onCommit={(next) =>
+                  onPhase2Change({ rightDelayUs: clampMicroDelayUs(next) })
+                }
+              />
+            </div>
+            <span className="lunac-tuning__effect-hint">0 - 50000 us，用于耳机与音箱的声道对时</span>
           </section>
 
           <section className="lunac-tuning__effect-card">
-            <span className="lunac-tuning__effect-label">声道复制路由矩阵</span>
+            <span className="lunac-tuning__effect-label">声道复制与阻尼平衡</span>
             <div className="lunac-tuning__copy-matrix">
               <label className="lunac-tuning__check">
                 <input
@@ -1745,10 +1807,7 @@ function EffectsPanel({
                 <span>R → L</span>
               </label>
             </div>
-          </section>
-
-          <section className="lunac-tuning__effect-card">
-            <span className="lunac-tuning__effect-label">立体声平衡</span>
+            <span className="lunac-tuning__effect-sublabel">立体声平衡</span>
             <div className="lunac-tuning__phase-row">
               <input
                 className="lunac-tuning__range"
@@ -1820,71 +1879,6 @@ function EffectsPanel({
           </section>
 
           <section className="lunac-tuning__effect-card">
-            <span className="lunac-tuning__effect-label">声道微延迟</span>
-            <div className="lunac-tuning__phase-row">
-              <span className="lunac-tuning__phase-label">左声道延迟 us</span>
-              <input
-                className="lunac-tuning__range"
-                aria-label="左声道延迟 us 滑杆"
-                type="range"
-                min={0}
-                max={50_000}
-                step={10}
-                value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
-                onChange={(event) =>
-                  onPhase2Change({
-                    leftDelayUs: clampMicroDelayUs(Number(event.target.value)),
-                  })
-                }
-              />
-              <DraftNumberInput
-                className="lunac-tuning__number"
-                aria-label="左声道延迟数值"
-                min={0}
-                max={50_000}
-                step={10}
-                value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
-                clamp={clampMicroDelayUs}
-                format={(v) => String(Math.round(v))}
-                onCommit={(next) =>
-                  onPhase2Change({ leftDelayUs: clampMicroDelayUs(next) })
-                }
-              />
-            </div>
-            <div className="lunac-tuning__phase-row">
-              <span className="lunac-tuning__phase-label">右声道延迟 us</span>
-              <input
-                className="lunac-tuning__range"
-                aria-label="右声道延迟 us 滑杆"
-                type="range"
-                min={0}
-                max={50_000}
-                step={10}
-                value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
-                onChange={(event) =>
-                  onPhase2Change({
-                    rightDelayUs: clampMicroDelayUs(Number(event.target.value)),
-                  })
-                }
-              />
-              <DraftNumberInput
-                className="lunac-tuning__number"
-                aria-label="右声道延迟数值"
-                min={0}
-                max={50_000}
-                step={10}
-                value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
-                clamp={clampMicroDelayUs}
-                format={(v) => String(Math.round(v))}
-                onCommit={(next) =>
-                  onPhase2Change({ rightDelayUs: clampMicroDelayUs(next) })
-                }
-              />
-            </div>
-            <span className="lunac-tuning__effect-hint">0 - 50000 us，用于耳机与音箱的声道对时</span>
-          </section>
-
-          <section className="lunac-tuning__effect-card">
             <span className="lunac-tuning__effect-label">耳机交叉馈送 Crossfeed</span>
             <div
               className="lunac-tuning__segmented"
@@ -1933,10 +1927,7 @@ function EffectsPanel({
                 {Math.round(clampUnit(state.crossfeedStrength ?? 0.5) * 100)}%
               </span>
             </div>
-          </section>
-
-          <section className="lunac-tuning__effect-card">
-            <span className="lunac-tuning__effect-label">立体声加宽</span>
+            <span className="lunac-tuning__effect-sublabel">立体声加宽</span>
             <div className="lunac-tuning__phase-row">
               <input
                 className="lunac-tuning__range"
@@ -2046,6 +2037,28 @@ function EffectsPanel({
               <span className="lunac-tuning__phase-value">{`${limiter.ratio.toFixed(1)} : 1`}</span>
             </div>
             <span className="lunac-tuning__effect-hint">阈值以上按压缩比收敛，天花板为绝对峰值</span>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <span className="lunac-tuning__effect-label">IR 卷积</span>
+            <div className="lunac-tuning__ir-row">
+              <input
+                className="lunac-tuning__text-input"
+                aria-label="IR 卷积路径"
+                placeholder="选择 .wav 脉冲响应"
+                value={state.convolution ?? ""}
+                onChange={(event) => onConvolutionChange(event.target.value)}
+              />
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="清除 IR"
+                onClick={() => onConvolutionChange(null, true)}
+              >
+                清除
+              </button>
+            </div>
+            <span className="lunac-tuning__effect-hint">单声道 WAV，采样率需与当前流一致</span>
           </section>
 
           <section className="lunac-tuning__effect-card">
@@ -2225,16 +2238,16 @@ const INLINE_PAD_Y = 14;
 const INLINE_TIP_W = 186;
 const INLINE_TIP_H = 40;
 
-function inlineGraphX(freqHz: number): number {
+function inlineGraphX(freqHz: number, width: number = INLINE_W): number {
   const ratio =
     Math.log(Math.max(MIN_FREQ, freqHz) / MIN_FREQ) / Math.log(MAX_FREQ / MIN_FREQ);
-  return INLINE_PAD_X + Math.max(0, Math.min(1, ratio)) * (INLINE_W - INLINE_PAD_X * 2);
+  return INLINE_PAD_X + Math.max(0, Math.min(1, ratio)) * (width - INLINE_PAD_X * 2);
 }
 
-function inlineGraphY(db: number, range: number): number {
+function inlineGraphY(db: number, range: number, height: number = INLINE_H): number {
   const clamped = Math.max(-range, Math.min(range, db));
   const ratio = (range - clamped) / (range * 2);
-  return INLINE_PAD_Y + ratio * (INLINE_H - INLINE_PAD_Y * 2);
+  return INLINE_PAD_Y + ratio * (height - INLINE_PAD_Y * 2);
 }
 
 function formatHzLabel(value: number): string {
@@ -2267,7 +2280,38 @@ function InlineResponseCurve({
   const [range, setRange] = useState<12 | 30>(12);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [viewSize, setViewSize] = useState({ w: INLINE_W, h: INLINE_H });
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+
+  // viewBox 始终等于容器真实像素尺寸：控制点永远是正圆，曲线不被拉伸。
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      return;
+    }
+    const measure = () => {
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (w > 0 && h > 0) {
+        setViewSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+
+  const viewW = viewSize.w;
+  const viewH = viewSize.h;
+  const px = (freqHz: number) => inlineGraphX(freqHz, viewW);
+  const py = (db: number) => inlineGraphY(db, range, viewH);
 
   const points = useMemo(
     () => computeFrequencyResponse(bands, state, sampleRate, true, true),
@@ -2276,10 +2320,7 @@ function InlineResponseCurve({
   const curvePath = points
     .map(
       (point, index) =>
-        `${index === 0 ? "M" : "L"}${inlineGraphX(point.freqHz).toFixed(2)} ${inlineGraphY(
-          point.db,
-          range,
-        ).toFixed(2)}`,
+        `${index === 0 ? "M" : "L"}${px(point.freqHz).toFixed(2)} ${py(point.db).toFixed(2)}`,
     )
     .join(" ");
 
@@ -2296,9 +2337,9 @@ function InlineResponseCurve({
       if (rect.height <= 0) {
         return;
       }
-      const y = ((event.clientY - rect.top) / rect.height) * INLINE_H;
-      const ratio = (y - INLINE_PAD_Y) / (INLINE_H - INLINE_PAD_Y * 2);
-      onBandChange(dragIndex, { gainDb: clampTuningDb(range - ratio * range * 2) });
+      const yRatio = (event.clientY - rect.top) / rect.height;
+      const plotY = (yRatio * viewH - INLINE_PAD_Y) / Math.max(1, viewH - INLINE_PAD_Y * 2);
+      onBandChange(dragIndex, { gainDb: clampTuningDb(range - plotY * range * 2) });
     };
     const up = () => setDragIndex(null);
     window.addEventListener("pointermove", move);
@@ -2307,14 +2348,14 @@ function InlineResponseCurve({
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
-  }, [dragIndex, onBandChange, range]);
+  }, [dragIndex, onBandChange, range, viewH]);
 
   const readoutIndex = dragIndex ?? hoverIndex;
   const readout = readoutIndex === null ? null : bands[readoutIndex] ?? null;
-  const readoutX = readout ? inlineGraphX(readout.freqHz) : 0;
-  const readoutY = readout ? inlineGraphY(readout.gainDb, range) : 0;
-  const tipX = Math.max(4, Math.min(INLINE_W - INLINE_TIP_W - 4, readoutX + 12));
-  const tipY = Math.max(2, Math.min(INLINE_H - INLINE_TIP_H - 2, readoutY - INLINE_TIP_H - 8));
+  const readoutX = readout ? px(readout.freqHz) : 0;
+  const readoutY = readout ? py(readout.gainDb) : 0;
+  const tipX = Math.max(4, Math.min(viewW - INLINE_TIP_W - 4, readoutX + 12));
+  const tipY = Math.max(2, Math.min(viewH - INLINE_TIP_H - 2, readoutY - INLINE_TIP_H - 8));
 
   return (
     <section className="lunac-tuning__inline-curve" aria-label="实时频响曲线">
@@ -2350,12 +2391,11 @@ function InlineResponseCurve({
           精调 / FR 拟合
         </button>
       </header>
-      <div className="lunac-tuning__inline-curve-canvas">
+      <div className="lunac-tuning__inline-curve-canvas" ref={canvasRef}>
         <svg
           ref={svgRef}
           className="lunac-tuning__inline-curve-svg"
-          viewBox={`0 0 ${INLINE_W} ${INLINE_H}`}
-          preserveAspectRatio="none"
+          viewBox={`0 0 ${viewW} ${viewH}`}
           role="img"
           aria-label="实时频率响应曲线"
         >
@@ -2363,8 +2403,8 @@ function InlineResponseCurve({
             className="lunac-tuning__inline-curve-bg"
             x={0}
             y={0}
-            width={INLINE_W}
-            height={INLINE_H}
+            width={viewW}
+            height={viewH}
           />
           {[-range, -range / 2, 0, range / 2, range].map((db) => (
             <line
@@ -2375,19 +2415,19 @@ function InlineResponseCurve({
                   : "lunac-tuning__inline-curve-grid"
               }
               x1={INLINE_PAD_X}
-              x2={INLINE_W - INLINE_PAD_X}
-              y1={inlineGraphY(db, range)}
-              y2={inlineGraphY(db, range)}
+              x2={viewW - INLINE_PAD_X}
+              y1={py(db)}
+              y2={py(db)}
             />
           ))}
           {[100, 1_000, 10_000].map((freqHz) => (
             <line
               key={`freq-${freqHz}`}
               className="lunac-tuning__inline-curve-grid"
-              x1={inlineGraphX(freqHz)}
-              x2={inlineGraphX(freqHz)}
+              x1={px(freqHz)}
+              x2={px(freqHz)}
               y1={INLINE_PAD_Y}
-              y2={INLINE_H - INLINE_PAD_Y}
+              y2={viewH - INLINE_PAD_Y}
             />
           ))}
           <path className="lunac-tuning__inline-curve-path" d={curvePath} />
@@ -2399,8 +2439,8 @@ function InlineResponseCurve({
               data-active={
                 dragIndex === index || hoverIndex === index ? "true" : "false"
               }
-              cx={inlineGraphX(band.freqHz)}
-              cy={inlineGraphY(band.gainDb, range)}
+              cx={px(band.freqHz)}
+              cy={py(band.gainDb)}
               r={dragIndex === index || hoverIndex === index ? 6.5 : 4.5}
               onPointerEnter={() => setHoverIndex(index)}
               onPointerLeave={() =>
@@ -2425,8 +2465,8 @@ function InlineResponseCurve({
             className="lunac-tuning__inline-curve-tip"
             data-testid="tuning-inline-curve-tip"
             style={{
-              left: `${((tipX / INLINE_W) * 100).toFixed(2)}%`,
-              top: `${((tipY / INLINE_H) * 100).toFixed(2)}%`,
+              left: `${((tipX / viewW) * 100).toFixed(2)}%`,
+              top: `${((tipY / viewH) * 100).toFixed(2)}%`,
             }}
           >
             <span>{`${formatHzLabel(readout.freqHz)} / ${signedDb(readout.gainDb, 1)}`}</span>
@@ -4319,7 +4359,11 @@ export function TuningWindow({
           />
 
           <div className="lunac-tuning__matrix-wrap">
-            <div className="lunac-tuning__matrix" data-bands={targetBands.length}>
+            <div
+              className="lunac-tuning__matrix"
+              data-bands={targetBands.length}
+              data-fit={targetBands.length <= 14 ? "true" : "false"}
+            >
               {targetBands.map((filter, index) => (
                 <div
                   className="lunac-tuning__band"
@@ -4470,126 +4514,134 @@ export function TuningWindow({
             <strong>工具</strong>
           </header>
 
-          <div className="lunac-tuning__utility-stepper">
-            <span className="lunac-tuning__effect-label">整体偏移</span>
-            <div className="lunac-tuning__stepper-controls" role="group" aria-label="整体偏移">
+          <div className="lunac-tuning__utility-scroll">
+            <div className="lunac-tuning__channel-target">
+              <span className="lunac-tuning__effect-label">声道目标</span>
+              <VirtualSpeakerMiniRadar
+                activeNodeId={radarSpeakerId}
+                onSelectNode={(node) => {
+                  setRadarSpeakerId(node ? node.id : null);
+                  if (!node) {
+                    setChannelTarget("all");
+                    return;
+                  }
+                  setChannelTarget(
+                    node.azimuthDeg < 0 ? "left" : node.azimuthDeg > 0 ? "right" : "all",
+                  );
+                }}
+              />
+              <div
+                className="lunac-tuning__speaker-list"
+                role="radiogroup"
+                aria-label="声道目标"
+              >
+                {SPEAKER_TARGET_ROWS.map((row) => {
+                  const active =
+                    row.id === "all"
+                      ? channelTarget === "all" && radarSpeakerId === null
+                      : radarSpeakerId === row.id;
+                  return (
+                    <button
+                      key={row.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-label={row.label}
+                      className="lunac-tuning__speaker-option"
+                      data-active={active ? "true" : "false"}
+                      onClick={() => {
+                        setRadarSpeakerId(row.id === "all" ? null : row.id);
+                        setChannelTarget(row.target);
+                      }}
+                    >
+                      {row.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="lunac-tuning__utility-spatial">
+              <span className="lunac-tuning__effect-label">空间音效</span>
               <button
                 type="button"
-                className="lunac-tuning__mini-button"
-                aria-label="整体 -1 dB"
-                title="整体 -1 dB"
-                onClick={() => nudgeAll(-1)}
+                className="lunac-tuning__glass-button lunac-tuning__spatial-toggle"
+                aria-label="空间音效开关"
+                data-active={spatialOpen ? "true" : "false"}
+                data-testid="tuning-open-spatial"
+                onClick={() => setSpatialOpen(true)}
               >
-                -1
-              </button>
-              <button
-                type="button"
-                className="lunac-tuning__mini-button"
-                aria-label="整体 +1 dB"
-                title="整体 +1 dB"
-                onClick={() => nudgeAll(1)}
-              >
-                +1
+                空间音效 7.1
               </button>
             </div>
           </div>
 
-          <div className="lunac-tuning__utility-pair">
-            <button
-              type="button"
-              className="lunac-tuning__glass-button"
-              aria-label="导入 EAPO"
-              title="导入 EAPO"
-              data-testid="tuning-eapo-import"
-              onClick={() => openEapo("import")}
-            >
-              导入
-            </button>
-            <button
-              type="button"
-              className="lunac-tuning__glass-button"
-              aria-label="导出 EAPO"
-              title="导出 EAPO"
-              data-testid="tuning-eapo-export"
-              onClick={() => openEapo("export")}
-            >
-              导出
-            </button>
-          </div>
-
-          <div className="lunac-tuning__channel-target">
-            <span className="lunac-tuning__effect-label">声道目标</span>
-            <div role="radiogroup" aria-label="声道目标">
-              {(
-                [
-                  { id: "all", label: "全部声道" },
-                  { id: "left", label: "左声道 (L)" },
-                  { id: "right", label: "右声道 (R)" },
-                ] as const
-              ).map((target) => (
+          <div className="lunac-tuning__utility-foot">
+            <div className="lunac-tuning__utility-stepper">
+              <span className="lunac-tuning__effect-label">整体偏移</span>
+              <div className="lunac-tuning__stepper-controls" role="group" aria-label="整体偏移">
                 <button
-                  key={target.id}
                   type="button"
-                  role="radio"
-                  aria-checked={channelTarget === target.id}
-                  aria-label={target.label}
-                  className="lunac-tuning__segment"
-                  data-active={channelTarget === target.id ? "true" : "false"}
-                  onClick={() => {
-                    setRadarSpeakerId(null);
-                    setChannelTarget(target.id);
-                  }}
+                  className="lunac-tuning__mini-button"
+                  aria-label="整体 -1 dB"
+                  title="整体 -1 dB"
+                  onClick={() => nudgeAll(-1)}
                 >
-                  {target.label}
+                  -1
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className="lunac-tuning__mini-button"
+                  aria-label="整体 +1 dB"
+                  title="整体 +1 dB"
+                  onClick={() => nudgeAll(1)}
+                >
+                  +1
+                </button>
+              </div>
             </div>
-            <VirtualSpeakerMiniRadar
-              activeNodeId={radarSpeakerId}
-              onSelectNode={(node) => {
-                setRadarSpeakerId(node ? node.id : null);
-                if (!node) {
-                  setChannelTarget("all");
-                  return;
-                }
-                setChannelTarget(
-                  node.azimuthDeg < 0 ? "left" : node.azimuthDeg > 0 ? "right" : "all",
-                );
-              }}
-            />
-          </div>
 
-          <div className="lunac-tuning__utility-spatial">
-            <span className="lunac-tuning__effect-label">空间音效</span>
-            <button
-              type="button"
-              className="lunac-tuning__glass-button lunac-tuning__spatial-toggle"
-              aria-label="空间音效开关"
-              data-active={spatialOpen ? "true" : "false"}
-              data-testid="tuning-open-spatial"
-              onClick={() => setSpatialOpen(true)}
-            >
-              空间音效 7.1
-            </button>
-          </div>
+            <div className="lunac-tuning__utility-pair">
+              <button
+                type="button"
+                className="lunac-tuning__glass-button"
+                aria-label="导入 EAPO"
+                title="导入 EAPO"
+                data-testid="tuning-eapo-import"
+                onClick={() => openEapo("import")}
+              >
+                导入
+              </button>
+              <button
+                type="button"
+                className="lunac-tuning__glass-button"
+                aria-label="导出 EAPO"
+                title="导出 EAPO"
+                data-testid="tuning-eapo-export"
+                onClick={() => openEapo("export")}
+              >
+                导出
+              </button>
+            </div>
 
-          <div className="lunac-tuning__utility-buttons lunac-tuning__utility-buttons--prominent">
-            <button
-              type="button"
-              className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
-              data-testid="tuning-open-graph"
-              onClick={() => setGraphOpen(true)}
-            >
-              频响曲线
-            </button>
-            <button
-              type="button"
-              className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
-              data-testid="tuning-open-effects"
-              onClick={() => setEffectsOpen(true)}
-            >
-              效果器面板
-            </button>
+            <div className="lunac-tuning__utility-buttons lunac-tuning__utility-buttons--prominent">
+              <button
+                type="button"
+                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                data-testid="tuning-open-graph"
+                onClick={() => setGraphOpen(true)}
+              >
+                频响曲线
+              </button>
+              <button
+                type="button"
+                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                data-testid="tuning-open-effects"
+                onClick={() => setEffectsOpen(true)}
+              >
+                效果器面板
+              </button>
+            </div>
           </div>
         </aside>
       </div>

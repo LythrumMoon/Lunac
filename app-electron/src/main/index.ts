@@ -600,11 +600,11 @@ const hotUpdateRestart = new HotUpdateRestartController({
   checkNow: () => {
     hotUpdate?.checkNow();
   },
-  stopDaemon: () => daemon?.stop(),
+  // G1：热更新 / 重启换壳用 `{ handover: true }` 平滑交接（默认输出留在 CABLE）。
+  stopDaemon: (options) => daemon?.stop(options),
   interruptSessions: () => interruptActiveSessions(600),
-  restoreSystemAudio: () => {
+  restoreSystemProxyAndPauseMusic: () => {
     pauseMusicPlaybackNow();
-    restoreGlobalAudioNow();
     restoreSystemProxyNow();
   },
   markQuitting: () => {
@@ -1226,7 +1226,8 @@ async function restartAfterSelfUpdate(receipt: SelfUpdateRunReceipt): Promise<bo
     dryRun: isSmoke,
     onBeforeExit: () => {
       quitting = true;
-      daemon?.stop();
+      // 自更新后换壳重启：平滑交接，不把默认输出切回扬声器。
+      daemon?.stop({ handover: true });
     },
   });
 }
@@ -3297,7 +3298,8 @@ app.on("will-quit", () => {
   petController = null;
   hotUpdate?.stop();
   hotUpdate = null;
-  daemon?.stop();
+  // 真正退出 Lunac：常规退出（停桥并把默认输出还原回物理扬声器）。
+  daemon?.stop({ handover: false });
   tray?.destroy();
   tray = null;
 });

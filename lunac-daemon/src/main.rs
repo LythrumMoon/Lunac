@@ -19,8 +19,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -37,6 +37,13 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// saw a failed fetch it used to swallow, and the answer never reached
 /// `chat.db`. 16 MiB covers the worst case a session can legally carry.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// `POST /shutdown` 带 `{"handover":true}` 时置位：退出收尾只停桥、不把 Windows
+/// 默认输出还原回物理扬声器，供热更新 / 重启换壳无缝交接。
+static HANDOVER_ON_EXIT: AtomicBool = AtomicBool::new(false);
+/// `run()` 的停机信号与监听端口，供 HTTP 路由 `POST /shutdown` 触发优雅退出。
+static SHUTDOWN_SIGNAL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static SHUTDOWN_PORT: AtomicU16 = AtomicU16::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -167,6 +174,8 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("flush handshake: {e}"))?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _ = SHUTDOWN_SIGNAL.set(shutdown.clone());
+    SHUTDOWN_PORT.store(port, Ordering::SeqCst);
     spawn_stdin_watch(shutdown.clone(), port);
     if let Some(parent) = args.parent_pid {
         spawn_parent_watch(shutdown.clone(), parent, port);
@@ -308,7 +317,12 @@ fn run() -> Result<(), String> {
     // 声音了（桥没了、默认设备还指着虚拟声卡）。
     // Batch 14 + 17：优雅退出时停桥并把 Windows 默认播放设备切回原始物理扬声器，
     // 但保留磁盘上的 audio_mode，以便下次启动且 DSP 开启时自动重新接管。
-    lunac_core::global_audio::shutdown_keep_mode(&root);
+    if HANDOVER_ON_EXIT.load(Ordering::SeqCst) {
+        // G1：热更新 / 重启换壳交接 —— 只停桥释放设备句柄，默认输出留在 CABLE 上。
+        lunac_core::global_audio::shutdown_for_handover(&root);
+    } else {
+        lunac_core::global_audio::shutdown_keep_mode(&root);
+    }
     // Batch C（BE-1）：退出时若系统代理还开着（宿主 `before-quit` 的通知没赶上 /
     // daemon 是被信号收掉的），在这里兜底还原启用前的备份快照。
     routes::proxy::restore_on_exit(&root);
@@ -628,6 +642,22 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
         return Ok(());
     }
 
+    // G1：优雅退出 / 热更新平滑交接入口。`{"handover":true}` = 只停桥不还原默认
+    // 输出（新 daemon 毫秒级接管 CABLE 桥）；缺省 / false = 常规退出（还原物理默认输出）。
+    if request.method == "POST" && path == "/shutdown" {
+        let handover = serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()
+            .and_then(|value| value.get("handover").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        HANDOVER_ON_EXIT.store(handover, Ordering::SeqCst);
+        write_response(&mut stream, "200 OK", r#"{"ok":true}"#)?;
+        stream.shutdown(Shutdown::Both).ok();
+        if let Some(signal) = SHUTDOWN_SIGNAL.get() {
+            request_shutdown(signal, SHUTDOWN_PORT.load(Ordering::SeqCst));
+        }
+        return Ok(());
+    }
+
     if request.method == "GET" && path == "/ws/events" {
         if !ws::is_upgrade(&request.headers) {
             write_response(&mut stream, "400 Bad Request", r#"{"error":"websocket_upgrade_required"}"#)?;
@@ -882,6 +912,39 @@ mod tests {
         );
         handle.join().expect("join");
         assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
+    }
+
+    /// G1: `POST /shutdown` accepts an optional `{ "handover": bool }` body and
+    /// records it for the exit path (`shutdown_for_handover` vs regular shutdown).
+    #[test]
+    fn shutdown_route_accepts_handover_flag() {
+        let token = "test-token";
+        for handover in [true, false] {
+            let (port, handle) = spawn_once(token);
+            let body = format!(r#"{{"handover":{handover}}}"#);
+            let response = raw_request(
+                port,
+                &format!(
+                    "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            handle.join().expect("join");
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.contains(r#"{"ok":true}"#), "{response}");
+            assert_eq!(HANDOVER_ON_EXIT.load(Ordering::SeqCst), handover);
+        }
+        // 没有 body 时默认常规退出（不交接）。
+        let (port, handle) = spawn_once(token);
+        let response = raw_request(
+            port,
+            &format!(
+                "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        handle.join().expect("join");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(!HANDOVER_ON_EXIT.load(Ordering::SeqCst));
     }
 
     /// Regression: a multi-megabyte transcript POST used to be rejected before

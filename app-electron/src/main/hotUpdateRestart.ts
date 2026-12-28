@@ -49,11 +49,19 @@ export interface HotUpdateRestartOptions {
   getStatus: () => HotUpdateStatus | null;
   /** Re-validate manifest + staged daemon (`hotUpdate.checkNow()`). */
   checkNow: () => void;
-  stopDaemon: () => void;
+  /**
+   * Stop the daemon. Hot update / relaunch passes `{ handover: true }` so the
+   * daemon stops its bridge WITHOUT restoring the Windows default output
+   * (the next daemon re-takes the CABLE bridge within milliseconds).
+   */
+  stopDaemon: (options?: { handover?: boolean }) => void | Promise<void>;
   /** Wait-for-idle interrupt of active sessions right before stopping daemon. */
   interruptSessions: () => Promise<unknown>;
-  /** Pause music and restore global audio / system proxy. */
-  restoreSystemAudio: () => void;
+  /**
+   * Pause music and restore the system proxy snapshot. Never restores the
+   * global-audio default output: on hot update it stays on `CABLE In 16ch`.
+   */
+  restoreSystemProxyAndPauseMusic: () => void;
   markQuitting: () => void;
   /** Injectable wait (tests); defaults to the shared timer-unref'd delay. */
   wait?: (ms: number) => Promise<void>;
@@ -124,12 +132,14 @@ export class HotUpdateRestartController {
   registerIpc(ipc: IpcMain): void {
     // Batch 11：设置 → 常规 → 更新 里热更新完成后的「立即重启」。重启前先让
     // daemon 干净收尾（§禁用 6.64 不静默重启：按钮由用户点）。
-    ipc.handle("lunac:app-relaunch", (): boolean => {
+    ipc.handle("lunac:app-relaunch", async (): Promise<boolean> => {
       if (this.options.isSmoke) {
         return false;
       }
       this.options.markQuitting();
-      this.options.stopDaemon();
+      this.options.restoreSystemProxyAndPauseMusic();
+      // G1：平滑交接 —— 停桥但保持系统默认输出在 CABLE 上，新 daemon 毫秒级接管。
+      await this.options.stopDaemon({ handover: true });
       // 统一走脱离父进程的换壳脚本：哪怕没有 `.staging`，它也等旧进程全退后再
       // `Start-Process` 重新拉起，绝不依赖会撞单实例锁的 `app.relaunch()`。
       if (this.spawnSwap(true)) {
@@ -206,8 +216,10 @@ export class HotUpdateRestartController {
       } catch {
         // 连不上的 daemon 绝不能阻塞重启。
       }
-      this.options.restoreSystemAudio();
-      this.options.stopDaemon();
+      // G1：热更新 / 重启换壳不还原系统默认音频（保持默认输出在 CABLE In 16ch），
+      // 只停播音乐、还原系统代理，再让旧 daemon 平滑交接停桥。
+      this.options.restoreSystemProxyAndPauseMusic();
+      await this.options.stopDaemon({ handover: true });
 
       this.emit({
         active: true,

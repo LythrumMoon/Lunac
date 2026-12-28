@@ -861,11 +861,29 @@
   flex-direction: column;
   gap: 10px;
   min-height: 0;
-  overflow-y: auto;
+  overflow: hidden;
   border: 1px solid var(--lunac-tuning-line);
   border-radius: 12px;
   background: linear-gradient(180deg, rgba(22, 27, 35, 0.62), rgba(10, 13, 18, 0.5));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.lunac-tuning__utility-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.lunac-tuning__utility-foot {
+  display: flex;
+  flex: none;
+  margin-top: auto;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 10px;
 }
 
 .lunac-tuning__column-head,
@@ -1017,6 +1035,7 @@
   min-height: 0;
   overflow-x: auto;
   overflow-y: auto;
+  scroll-behavior: smooth;
 }
 
 .lunac-tuning__matrix {
@@ -1025,6 +1044,18 @@
   gap: 6px;
   min-width: max-content;
   padding: 10px;
+}
+
+/* ≤ 14 段：推子列在中央容器内均匀舒展，右侧不留大片空白。 */
+.lunac-tuning__matrix[data-fit="true"] {
+  width: 100%;
+  min-width: 0;
+}
+
+.lunac-tuning__matrix[data-fit="true"] > .lunac-tuning__band {
+  width: auto;
+  min-width: 54px;
+  flex: 1 1 0;
 }
 
 .lunac-tuning__band {
@@ -1426,8 +1457,8 @@
 }
 
 .lunac-tuning__utility-buttons--prominent {
-  margin-top: auto;
-  padding-bottom: 10px;
+  margin-top: 0;
+  padding-bottom: 0;
 }
 
 .lunac-tuning__glass-button {
@@ -1508,7 +1539,7 @@
   z-index: 80;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: 52px 24px 88px;
   background:
     radial-gradient(circle at 50% 30%, rgba(127, 147, 170, 0.14), transparent 55%),
     rgba(5, 7, 10, 0.68);
@@ -1521,7 +1552,7 @@
 .lunac-tuning__overlay-card {
   display: flex;
   width: min(920px, calc(100vw - 48px));
-  max-height: calc(100vh - 48px);
+  max-height: 100%;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid rgba(220, 226, 234, 0.28);
@@ -1705,6 +1736,15 @@
   padding: 0 0 10px;
 }
 
+.lunac-tuning__graph-range {
+  display: inline-flex;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid var(--lunac-tuning-line);
+  border-radius: 7px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.45);
+}
+
 .lunac-tuning__graph-source {
   overflow: hidden;
   max-width: 220px;
@@ -1769,19 +1809,27 @@
 
 .lunac-tuning__effects-grid {
   display: grid;
+  flex: 1 1 auto;
   min-height: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  padding: 14px 16px 16px;
+  align-content: start;
+  gap: 10px;
+  padding: 10px 12px 12px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 奇数张卡片的末项自动跨两列，网格保持对称。 */
+.lunac-tuning__effects-grid > .lunac-tuning__effect-card:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .lunac-tuning__effect-card {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 14px;
+  gap: 6px;
+  padding: 10px 12px;
   border: 1px solid rgba(220, 226, 234, 0.14);
   border-radius: 12px;
   background:
@@ -1802,8 +1850,8 @@
 
 .lunac-tuning__knob {
   display: grid;
-  width: 104px;
-  height: 104px;
+  width: 68px;
+  height: 68px;
   place-items: center;
   border-radius: 50%;
   outline: none;
@@ -1817,8 +1865,8 @@
 
 .lunac-tuning__knob-dial {
   position: relative;
-  width: 96px;
-  height: 96px;
+  width: 62px;
+  height: 62px;
   border: 1px solid rgba(238, 243, 249, 0.5);
   border-radius: 50%;
   background:
@@ -1846,18 +1894,18 @@
 .lunac-tuning__knob-marker {
   position: absolute;
   left: 50%;
-  top: 7px;
-  width: 3px;
-  height: 16px;
-  margin-left: -1.5px;
+  top: 4px;
+  width: 2px;
+  height: 11px;
+  margin-left: -1px;
   border-radius: 2px;
   background: linear-gradient(180deg, #eef3f9, var(--lunac-tuning-slate));
   box-shadow: 0 0 6px rgba(220, 226, 234, 0.7);
 }
 
 .lunac-tuning__delay-input {
-  width: 90px;
-  height: 26px;
+  width: 78px;
+  height: 24px;
   text-align: center;
 }
 
@@ -2160,6 +2208,7 @@
 
 .lunac-tuning__panel-head {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 10px;
 }
@@ -2408,7 +2457,7 @@
 .lunac-tuning__spatial-panel {
   display: flex;
   width: min(720px, calc(100vw - 48px));
-  max-height: calc(100vh - 48px);
+  max-height: 100%;
   flex-direction: column;
   overflow: hidden;
   border: var(--lunac-border-width) solid var(--lunac-border);
@@ -2500,4 +2549,114 @@
   white-space: nowrap;
   pointer-events: none;
   transform: translate(-50%, -118%);
+}
+
+/* ------------------------------------------------------------------ */
+/* Slice G2: utility column anchors, compact speaker list, one-line FR  */
+/* drag bar and compact 4x2 effects grid. Tokens only.                  */
+/* ------------------------------------------------------------------ */
+
+.lunac-tuning__speaker-list {
+  display: flex;
+  max-height: 112px;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px;
+  overflow-y: auto;
+  border: 1px solid var(--lunac-tuning-line);
+  border-radius: 8px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.4);
+}
+
+.lunac-tuning__speaker-option {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.lunac-tuning__speaker-option:hover {
+  background: rgba(var(--lunac-tuning-silver-rgb), 0.08);
+  color: var(--lunac-tuning-silver);
+}
+
+.lunac-tuning__speaker-option[data-active="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.55);
+  background: rgba(var(--lunac-tuning-steel-rgb), 0.18);
+  color: var(--lunac-tuning-text-bright);
+}
+
+.lunac-tuning__effect-sublabel {
+  align-self: flex-start;
+  color: var(--lunac-tuning-silver-dim);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.lunac-tuning__delay-knob-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+}
+
+.lunac-tuning__delay-meta {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lunac-tuning__delay-meta .lunac-tuning__effect-hint {
+  text-align: left;
+}
+
+/* 放大版频曲线：1 行紧凑 FR 拖放条，纵向空间全让给画布。 */
+.lunac-tuning__dropzone--bar {
+  min-height: 0;
+  margin: 10px 16px 0;
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 6px 10px;
+}
+
+.lunac-tuning__dropzone--bar .lunac-tuning__dropzone-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__panel-head {
+  order: 0;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__dropzone--bar {
+  order: 1;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__graph-tools {
+  order: 2;
+  padding: 10px 16px 0;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__graph-body {
+  order: 3;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-tuning__graph-panel .lunac-tuning__graph {
+  max-height: none;
 }

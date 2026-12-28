@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import { request as httpRequest } from "node:http";
 
 import {
   daemonStagingPath,
@@ -10,6 +11,68 @@ export interface DaemonHandshake {
   port: number;
   token: string;
   pid: number;
+}
+
+export interface StopDaemonOptions {
+  /**
+   * `true` = 平滑交接（热更新 / 重启换壳）：daemon 只停桥释放设备句柄，不把
+   * Windows 默认输出还原回物理扬声器，新 daemon 毫秒级接管 CABLE 桥。
+   * `false` / 缺省 = 常规退出（停桥 + 还原物理默认输出）。
+   */
+  handover?: boolean;
+}
+
+/**
+ * G1: 通过 loopback `POST /shutdown` 让 daemon 优雅停机（带 `{ handover }`）。
+ * 返回 `true` = daemon 已确认收到停机指令（此时绝不能再关 stdin，否则 EOF 路径
+ * 会在没有 handover 标志的情况下抢跑）；`false` = 没送达，调用方回退 stdin EOF。
+ */
+function postShutdown(
+  handshake: DaemonHandshake,
+  handover: boolean,
+  timeoutMs = 1_200,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (accepted: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(accepted);
+    };
+    const body = JSON.stringify({ handover });
+    try {
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port: handshake.port,
+          path: "/shutdown",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+            Authorization: `Bearer ${handshake.token}`,
+          },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          res.resume();
+          res.on("end", () => done(status >= 200 && status < 300));
+          res.on("error", () => done(false));
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy();
+        done(false);
+      });
+      req.on("error", () => done(false));
+      req.end(body);
+    } catch {
+      done(false);
+    }
+  });
 }
 
 export type SpawnImpl = (
@@ -129,42 +192,33 @@ export class DaemonProcess {
     });
   }
 
-  stop(): void {
-    const child = this.child;
-    this.child = null;
-    this.current = null;
-    if (!child) {
-      return;
-    }
-    try {
-      child.stdin.end();
-    } catch {
-      // ignore
-    }
-    setTimeout(() => {
-      try {
-        if (!child.killed) {
-          child.kill();
-        }
-      } catch {
-        // ignore
-      }
-    }, 1_500);
+  /**
+   * G1: graceful stop with an optional handover hint. Sends
+   * `POST /shutdown { handover }` and waits up to 1500ms for the daemon to exit
+   * on its own; only a daemon that misses that window is force-killed.
+   * Never rejects, so the legacy synchronous call style (`daemon.stop()`) keeps
+   * working while callers that care (hot update / relaunch) can await it.
+   */
+  stop(options: StopDaemonOptions = {}): Promise<void> {
+    return this.stopGracefully(1_500, options);
   }
 
   /**
-   * 包 2: graceful stop used by the hot-swap path. Closing stdin is the
-   * documented "shut down" signal for `lunac-daemon`; only a daemon that does
-   * not exit within `graceMs` is force-killed. Resolves when the child is gone,
-   * so the exe file is no longer held open by the OS.
+   * 包 2: graceful stop used by the hot-swap path. Prefers `POST /shutdown`
+   * (carries the `handover` flag); falling back to stdin EOF only when that
+   * request never reached the daemon. Only a daemon that does not exit within
+   * `graceMs` is force-killed. Resolves when the child is gone, so the exe file
+   * is no longer held open by the OS.
    */
-  stopGracefully(graceMs = 1_500): Promise<void> {
+  stopGracefully(graceMs = 1_500, options: StopDaemonOptions = {}): Promise<void> {
     const child = this.child;
+    const handshake = this.current;
     this.child = null;
     this.current = null;
     if (!child) {
       return Promise.resolve();
     }
+    const handover = Boolean(options.handover);
     return new Promise<void>((resolve) => {
       let settled = false;
       const done = (): void => {
@@ -177,7 +231,7 @@ export class DaemonProcess {
       };
       const timer = setTimeout(() => {
         try {
-          if (!child.killed) {
+          if (!child.killed && child.exitCode === null) {
             child.kill();
           }
         } catch {
@@ -187,11 +241,22 @@ export class DaemonProcess {
       }, graceMs);
       timer.unref?.();
       child.once("exit", done);
-      try {
-        child.stdin.end();
-      } catch {
-        done();
+      const closeStdin = (): void => {
+        try {
+          child.stdin.end();
+        } catch {
+          done();
+        }
+      };
+      if (!handshake) {
+        closeStdin();
+        return;
       }
+      void postShutdown(handshake, handover).then((accepted) => {
+        if (!accepted) {
+          closeStdin();
+        }
+      });
     });
   }
 
