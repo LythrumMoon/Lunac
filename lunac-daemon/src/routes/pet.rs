@@ -1145,6 +1145,8 @@ fn voice_config_patch(value: &Value) -> Value {
     copy(&mut patch, &["language", "textLang"], "textLang");
     copy(&mut patch, &["device"], "device");
     copy(&mut patch, &["autostart", "autoStart"], "autoStart");
+    copy(&mut patch, &["rate", "speed"], "speed");
+    copy(&mut patch, &["volume"], "volume");
     Value::Object(patch)
 }
 

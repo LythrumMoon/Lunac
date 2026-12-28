@@ -246,6 +246,20 @@ interface PetStateResponse {
 export interface VoiceStatus {
   /** 后端 `pet_voice` 引擎名：`gpt_sovits` / `zipvoice` / `edge-tts`。 */
   engine?: string;
+  /**
+   * 切片 V1：`/api/pet/status` 的 `voiceStatus` 同时带出 `config/pet/voice.json`
+   * 里磁盘已保存的语音配置，重新打开控制台时用它回填语音页（含 `voiceExtra`），
+   * 否则参考音频 / 参考文本 / 引擎 / 端点等会被空默认值重置。
+   */
+  enabled?: boolean;
+  speed?: number;
+  volume?: number;
+  referenceAudio?: string;
+  referenceText?: string;
+  sampleSteps?: number;
+  textLang?: string;
+  device?: string;
+  autoStart?: boolean;
   assetsReady?: boolean;
   serverReady?: boolean;
   canSpeak?: boolean;
@@ -1028,6 +1042,12 @@ export function PetConsole({
   );
   const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(externalVoice ?? DEFAULT_VOICE);
   const [voiceExtra, setVoiceExtra] = useState(VOICE_DEFAULTS);
+  /**
+   * 切片 V1：用户是否显式改过参考音频（手输 / 选文件 / 点清空）。
+   * 只有显式改过时，空值才允许下发给后端把磁盘上的 `referenceAudio` 清掉；
+   * 否则空值只是「还没回填」，下发会把已保存的参考音频覆盖清空。
+   */
+  const voiceRefAudioEdited = useRef(false);
   const [voiceState, setVoiceState] = useState<VoiceStatus>({});
   const [resume, setResume] = useState(externalResume ?? true);
   const [personaId, setPersonaId] = useState(externalPersonaId ?? "");
@@ -1471,11 +1491,103 @@ export function PetConsole({
         if (Number.isFinite(loadedCooldown) && loadedCooldown > 0) {
           setProactiveCooldownSecs(Math.round(loadedCooldown));
         }
-        if (payload.voice) {
-          setVoiceDraft({ ...DEFAULT_VOICE, ...payload.voice });
-        }
+        // 切片 V1：重开控制台时必须把磁盘上的语音配置整份回填。以前只写了
+        // `voiceDraft`（开关 / 语速 / 音量），漏掉 `voiceExtra`（参考音频、参考
+        // 文本、引擎、端点、步数、语言、设备、自启动），于是空默认值把正确配置
+        // 重置掉，再点试听/保存还会把 `config/pet/voice.json` 覆盖清空。
+        const savedVoice = payload.voice as
+          | (Partial<VoiceSettings> & Record<string, unknown>)
+          | undefined;
+        const savedStatus = payload.voiceStatus as
+          | (VoiceStatus & Record<string, unknown>)
+          | undefined;
         if (payload.voiceStatus) {
           setVoiceState(payload.voiceStatus);
+        }
+        if (savedVoice || savedStatus) {
+          const readText = (...values: unknown[]): string => {
+            for (const value of values) {
+              if (typeof value === "string" && value.trim()) {
+                return value;
+              }
+            }
+            return "";
+          };
+          const readPositive = (...values: unknown[]): number | undefined => {
+            for (const value of values) {
+              if (typeof value === "boolean" || value === null || value === undefined || value === "") {
+                continue;
+              }
+              const num = typeof value === "number" ? value : Number(value);
+              if (Number.isFinite(num) && num > 0) {
+                return num;
+              }
+            }
+            return undefined;
+          };
+          const draft: VoiceSettings = { ...DEFAULT_VOICE, ...(savedVoice ?? {}) };
+          if (typeof savedVoice?.enabled !== "boolean" && typeof savedStatus?.enabled === "boolean") {
+            draft.enabled = savedStatus.enabled;
+          }
+          const statusRate = readPositive(savedStatus?.speed);
+          if (typeof savedVoice?.rate !== "number" && statusRate !== undefined) {
+            draft.rate = statusRate;
+          }
+          const statusVolume = readPositive(savedStatus?.volume);
+          if (typeof savedVoice?.volume !== "number" && statusVolume !== undefined) {
+            draft.volume = statusVolume;
+          }
+          setVoiceDraft(draft);
+
+          const extraPatch: Partial<typeof VOICE_DEFAULTS> = {};
+          const savedEngineId = voiceEngineId(
+            readText(savedVoice?.engine, savedStatus?.engine),
+          );
+          if (savedEngineId) {
+            extraPatch.engine = savedEngineId;
+          }
+          const savedRefAudio = readText(savedVoice?.refAudio, savedStatus?.referenceAudio);
+          if (savedRefAudio) {
+            extraPatch.refAudio = savedRefAudio;
+          }
+          const savedRefText = readText(savedVoice?.refText, savedStatus?.referenceText);
+          if (savedRefText) {
+            extraPatch.refText = savedRefText;
+          }
+          const savedEndpoint = readText(savedVoice?.endpoint, savedStatus?.serverUrl);
+          if (savedEndpoint) {
+            extraPatch.endpoint = savedEndpoint;
+          }
+          const savedSteps = readPositive(savedVoice?.steps, savedStatus?.sampleSteps);
+          if (savedSteps !== undefined) {
+            extraPatch.steps = savedSteps;
+          }
+          const savedLanguage = readText(savedVoice?.language, savedStatus?.textLang);
+          if (savedLanguage) {
+            extraPatch.language = savedLanguage;
+          }
+          const savedDevice = readText(savedVoice?.device, savedStatus?.device);
+          if (savedDevice) {
+            extraPatch.device = savedDevice;
+          }
+          const savedAutoStart =
+            typeof savedVoice?.autostart === "boolean"
+              ? savedVoice.autostart
+              : typeof savedVoice?.autoStart === "boolean"
+                ? savedVoice.autoStart
+                : typeof savedStatus?.autoStart === "boolean"
+                  ? savedStatus.autoStart
+                  : undefined;
+          if (savedAutoStart !== undefined) {
+            extraPatch.autostart = savedAutoStart;
+          }
+          const savedTypingSpeed = readPositive(savedVoice?.typingSpeed);
+          if (savedTypingSpeed !== undefined) {
+            extraPatch.typingSpeed = savedTypingSpeed;
+          }
+          if (Object.keys(extraPatch).length > 0) {
+            setVoiceExtra((current) => ({ ...current, ...extraPatch }));
+          }
         }
         if (payload.persona) {
           setPersonaId(payload.persona.activePetPersonaId ?? "");
@@ -1610,6 +1722,7 @@ export function PetConsole({
     }
     setLastDir(path.replace(/[\\/][^\\/]*$/, ""));
     if (kind === "voice") {
+      voiceRefAudioEdited.current = true;
       setVoiceExtra((current) => ({ ...current, refAudio: path }));
       return;
     }
@@ -1849,13 +1962,26 @@ export function PetConsole({
       flash("已保存语音设置");
       return;
     }
-    petPost("/api/pet/voice", { ...voiceDraft, ...voiceExtra })
+    petPost("/api/pet/voice", { ...voiceDraft, ...voiceExtraPayload() })
       .then(() => {
         if (mounted.current) {
           flash("已保存语音设置");
         }
       })
       .catch((error: Error) => reportFailure("保存语音设置", error));
+  };
+
+  /**
+   * 切片 V1：空字符串的 `refAudio` 不能下发给后端——`voice_config_patch` 会把它
+   * 当成有效值写进 `config/pet/voice.json`，把磁盘上已保存的参考音频清空。
+   * 挂载已完整回填，只有非空（已保存或用户显式填写）时才下发该字段。
+   */
+  const voiceExtraPayload = () => {
+    const payload: Record<string, unknown> = { ...voiceExtra };
+    if (!String(voiceExtra.refAudio ?? "").trim() && !voiceRefAudioEdited.current) {
+      delete payload.refAudio;
+    }
+    return payload;
   };
 
   const voiceService = (action: "start" | "stop" | "preview") => {
@@ -1870,7 +1996,7 @@ export function PetConsole({
       speak?: { ok?: boolean; error?: string };
     }>("/api/pet/voice/service", {
       action,
-      ...voiceExtra,
+      ...voiceExtraPayload(),
     })
       .then((payload) => {
         if (!mounted.current) {
@@ -3370,9 +3496,10 @@ export function PetConsole({
                       aria-label="参考音频"
                       placeholder="选择一个 wav"
                       value={voiceExtra.refAudio}
-                      onChange={(event) =>
-                        setVoiceExtra({ ...voiceExtra, refAudio: event.target.value })
-                      }
+                      onChange={(event) => {
+                        voiceRefAudioEdited.current = true;
+                        setVoiceExtra({ ...voiceExtra, refAudio: event.target.value });
+                      }}
                     />
                     <button
                       type="button"
@@ -3385,7 +3512,10 @@ export function PetConsole({
                       <button
                         type="button"
                         className="lunac-pet-btn"
-                        onClick={() => setVoiceExtra({ ...voiceExtra, refAudio: "" })}
+                        onClick={() => {
+                          voiceRefAudioEdited.current = true;
+                          setVoiceExtra({ ...voiceExtra, refAudio: "" });
+                        }}
                       >
                         清空
                       </button>
