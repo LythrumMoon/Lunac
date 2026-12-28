@@ -109,7 +109,7 @@ mod imp {
     extern "system" {
         fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
         fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
-        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
         fn FreeLibrary(hModule: *mut c_void) -> i32;
     }
 
@@ -588,7 +588,7 @@ mod imp {
     fn symbol(module: *mut c_void, name: &str) -> Option<*const c_void> {
         let c_name = CString::new(name).ok()?;
         // SAFETY：`module` 是 `LoadLibraryW` 返回的有效句柄，`c_name` 以 NUL 结尾。
-        let proc = unsafe { GetProcAddress(module, c_name.as_ptr()) };
+        let proc = unsafe { GetProcAddress(module, c_name.as_ptr() as *const u8) };
         if proc.is_null() {
             None
         } else {

@@ -1364,6 +1364,12 @@ fn pick_fallback_output_id(
 /// `IMMDevice` endpoint，**绝不用 cpal 的设备 ID**——`set_windows_default_output`
 /// 内部走 `resolve_render_endpoint`，只认 IMMDevice ID / 友好名。
 fn restore_fallback_default_output(root: &Path) -> Result<bool, String> {
+    // T1：别的活跃进程正在托管全局音频桥 ⇒ `CABLE Input` 是它要的默认设备，
+    // 绝不是崩溃残留。此时切回物理扬声器会和它的守护互相拉扯（用户听到一卡）。
+    if another_process_holds_bridge() {
+        eprintln!("[global-audio] another Lunac process owns the global bridge; skip restoring default output");
+        return Ok(false);
+    }
     if !current_default_is_vbcable() {
         return Ok(false);
     }
@@ -1526,12 +1532,125 @@ fn pid_is_alive(_pid: u32) -> bool {
     false
 }
 
+// ── 跨进程具名互斥锁：防止第二个实例误切扬声器（T1）─────────────────────
+//
+// 正式实例开着全局调音时，Windows 默认输出停在 `CABLE Input`。这时再起一个
+// `lunac-daemon`（冒烟测试 / 隔离端口 / 临时子进程），它自己没开全局模式，
+// 启动时的 `recover_default_output_on_startup` 会把 `CABLE Input` 当成崩溃残留
+// 切回物理扬声器；正式实例的守护随即又把它抢回 `CABLE Input` —— 用户体感就是
+// 「瞬间来回切换一卡」。
+//
+// 仲裁用一块跨进程具名的内核互斥锁：谁托管全局音频桥谁就持有它（进程退出 / 被强杀
+// 由内核自动回收，不留陈旧锁），别的进程 `OpenMutexW` 探到「有人在托管」就直接放弃
+// 恢复默认播放设备。非 Windows 平台整块是空实现（恒为「没人托管」）。
+#[cfg(windows)]
+const BRIDGE_ACTIVE_MUTEX_NAME: &str = "Local\\LunacGlobalAudioBridgeActive";
+/// `OpenMutexW` 的最小权限：只探测对象是否存在，不需要 `MUTEX_MODIFY_STATE`。
+#[cfg(windows)]
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+
+/// 本进程持有的具名互斥锁句柄（0 = 未持有）。
+#[cfg(windows)]
+static BRIDGE_ACTIVE_MUTEX: Mutex<usize> = Mutex::new(0);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: isize, initial_owner: i32, name: *const u16) -> isize;
+    fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+/// 互斥锁名的 UTF-16 零结尾形式（Win32 只吃 UTF-16）。
+#[cfg(windows)]
+fn bridge_mutex_name_wide() -> Vec<u16> {
+    BRIDGE_ACTIVE_MUTEX_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 登记「本进程正在托管全局音频桥」：首次调用创建 / 打开具名互斥锁并一直持有到停桥。
+/// 幂等；非 Windows 平台是空实现。
+#[cfg(windows)]
+fn acquire_bridge_mutex() {
+    let Ok(mut slot) = BRIDGE_ACTIVE_MUTEX.lock() else {
+        return;
+    };
+    if *slot != 0 {
+        return;
+    }
+    let name = bridge_mutex_name_wide();
+    let handle = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
+    if handle != 0 {
+        *slot = handle as usize;
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_bridge_mutex() {}
+
+/// 停桥收尾：关闭本进程持有的互斥锁句柄，允许别的进程重新托管。幂等。
+#[cfg(windows)]
+fn release_bridge_mutex() {
+    let Ok(mut slot) = BRIDGE_ACTIVE_MUTEX.lock() else {
+        return;
+    };
+    let handle = *slot;
+    if handle == 0 {
+        return;
+    }
+    unsafe {
+        CloseHandle(handle as isize);
+    }
+    *slot = 0;
+}
+
+#[cfg(not(windows))]
+fn release_bridge_mutex() {}
+
+/// 是否有**另一个**活跃 Lunac 进程正托管着全局音频桥。
+///
+/// 本进程自己已经持锁时恒为 `false`（那是自己，不算「别人」）；否则拿 `OpenMutexW`
+/// 探一下同名互斥锁是否存在：存在说明有活跃进程在托管桥，探到后立刻关闭探测句柄，
+/// 绝不抢占所有权。非 Windows 平台恒为 `false`。
+#[cfg(windows)]
+pub fn another_process_holds_bridge() -> bool {
+    let owned = BRIDGE_ACTIVE_MUTEX
+        .lock()
+        .map(|slot| *slot != 0)
+        .unwrap_or(false);
+    if owned {
+        return false;
+    }
+    let name = bridge_mutex_name_wide();
+    let probe = unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, 0, name.as_ptr()) };
+    if probe == 0 {
+        return false;
+    }
+    unsafe {
+        CloseHandle(probe);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn another_process_holds_bridge() -> bool {
+    false
+}
+
 /// daemon 启动时的自愈：上一次进程崩掉（或被强杀）可能把系统默认播放设备留在
 /// 虚拟声卡上。只要持久化里有「接管前」的记录，而当前持久化的音频模式不是
 /// 主动开启的 `global`，就自动恢复回原始物理设备，避免用户开机没声音。
 ///
 /// 返回 `true` = 确实做了一次恢复。
 pub fn recover_default_output_on_startup(root: &Path) -> bool {
+    // T1：另一个活跃 Lunac 进程正托管全局音频桥时，`CABLE Input` 是它在用的正确
+    // 状态而不是崩溃残留 —— 这里碰一下默认设备就会和它的守护来回抢，直接放弃。
+    if another_process_holds_bridge() {
+        eprintln!("[global-audio] another Lunac process owns the global bridge; skip restoring default output");
+        return false;
+    }
     let cfg = load_config(root);
     if cfg.audio_mode == "global" {
         // 上次就是主动开着全局模式：那不是残留，不碰。
@@ -1679,6 +1798,8 @@ fn stop_bridge() {
         }
         bridge.running.store(false, Ordering::SeqCst);
     }
+    // T1：本进程不再托管全局音频桥，把具名互斥锁一并交还（幂等）。
+    release_bridge_mutex();
 }
 
 #[derive(Debug, Clone)]
@@ -2690,6 +2811,9 @@ fn start_bridge(
     output_stream
         .play()
         .map_err(|e| format!("启动输出流失败：{e}"))?;
+    // T1：桥真正跑起来 ⇒ 本进程正式托管全局音频桥，拿住跨进程互斥锁，
+    // 让随后启动的其他 Lunac 实例（冒烟测试 / 临时子进程）不敢乱动默认播放设备。
+    acquire_bridge_mutex();
     Ok((input_stream, output_stream))
 }
 
@@ -2968,10 +3092,10 @@ pub fn set_mode(
     // `was_already_exact_cable` 恒为 true，流重建永远被跳过 -> 开机后必须手动重选扬声器）。
     let cable_16ch = is_vbcable_16ch(&cable_playback_name);
     let was_already_exact_cable = current_default_is_exact_cable(cable_16ch);
-    if let Err(message) = switch_default_output_to_cable(cable_16ch) {
-        return Err(GlobalAudioError::new("DEFAULT_OUTPUT_FAILED", message));
-    }
     if !was_already_exact_cable {
+        if let Err(message) = switch_default_output_to_cable(cable_16ch) {
+            return Err(GlobalAudioError::new("DEFAULT_OUTPUT_FAILED", message));
+        }
         // Audiosrv 需要时间完成路由与混音格式激活，之后再打开 WASAPI 采集流。
         std::thread::sleep(Duration::from_millis(350));
     }
@@ -4454,5 +4578,22 @@ mod tests {
         std::fs::write(root.join("config/tuning/spatial.json"), "{ not json").unwrap();
         assert!(load_spatial_config(&root).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T1：本进程自己持锁时 `another_process_holds_bridge()` 必须为 `false`
+    /// （「持有者是我」不等于「别的进程在托管」），释放后也必须是 `false`。
+    #[test]
+    fn bridge_mutex_guard_does_not_claim_other_process_when_owned_by_self() {
+        release_bridge_mutex();
+        acquire_bridge_mutex();
+        assert!(
+            !another_process_holds_bridge(),
+            "本进程自己持有互斥锁时不能被当成别的进程"
+        );
+        release_bridge_mutex();
+        assert!(
+            !another_process_holds_bridge(),
+            "释放后没有任何进程托管全局音频桥，应返回 false"
+        );
     }
 }
