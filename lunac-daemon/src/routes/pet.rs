@@ -431,6 +431,10 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
         })
     {
         lunac_core::pet_proactive::set_enabled(enabled);
+        // Slice B1：重新打开主动反应时，顺带把低功耗感知线程拉起来（隐藏态仍深睡）。
+        if enabled {
+            lunac_core::pet_perception::ensure_started();
+        }
     }
 
     // Keep `pet-state.json` in sync for older daemon consumers / tests. Merge
@@ -870,8 +874,43 @@ fn proactive_test(body: &[u8]) -> Response {
 }
 
 /// `POST /api/pet/proactive/drain` — 取走尚未投递的事件（并标记已投递）。
+///
+/// Slice B1：同时带回活体感知的三项旁路数据 —— 0 Token 视线轻瞥目标、键鼠活跃
+/// 判定、情感调制快照。原有 `ok` / `events` 字段一字不动。
 fn proactive_drain() -> Response {
-    Response::ok(json_value(lunac_core::pet_proactive::drain_or_idle_json()))
+    let mut payload = json_value(lunac_core::pet_proactive::drain_or_idle_json());
+    if let Some(map) = payload.as_object_mut() {
+        let glance = match lunac_core::pet_perception::take_pending_glance() {
+            Some(command) => command.to_json(),
+            None => Value::Null,
+        };
+        map.insert("glance".to_string(), glance);
+        map.insert(
+            "typingActive".to_string(),
+            json!(lunac_core::pet_perception::is_user_actively_typing(1500)),
+        );
+        map.insert(
+            "affect".to_string(),
+            lunac_core::pet_perception::affect_snapshot().to_json(),
+        );
+    }
+    Response::ok(payload)
+}
+
+/// `POST /api/pet/proactive/visibility` — 桌宠窗口可见性开关（Slice B1）。
+///
+/// 只有 `visible && proactive.enabled` 时后台感知才工作；隐藏即刻深度休眠。
+fn proactive_visibility(body: &[u8]) -> Response {
+    let payload = body_json(body).unwrap_or_else(|_| json!({}));
+    let visible = payload
+        .get("visible")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    lunac_core::pet_perception::set_pet_visible(visible);
+    if visible {
+        lunac_core::pet_perception::ensure_started();
+    }
+    Response::ok(json!({ "ok": true, "visible": visible }))
 }
 
 fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
@@ -1401,6 +1440,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "proactive/events") => proactive_events(),
         ("POST", "proactive/test") => proactive_test(body),
         ("POST", "proactive/drain") => proactive_drain(),
+        ("POST", "proactive/visibility") => proactive_visibility(body),
         ("GET", "voice") => voice_get(root),
         ("POST", "voice") => voice_post(root, body),
         ("POST", "voice/service") => voice_service(root, body),
@@ -1577,6 +1617,57 @@ mod tests {
             serde_json::from_str(&dispatch(&root, "GET", "proactive/events", "", b"").body).unwrap();
         assert_eq!(after["pending"], false, "drain 之后不该再有未投递事件");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Slice B1：`proactive/drain` 在原有字段之外带回 glance / typingActive / affect。
+    #[test]
+    fn proactive_drain_reports_glance_typing_and_affect() {
+        let drained: Value =
+            serde_json::from_str(&dispatch(Path::new("."), "POST", "proactive/drain", "", b"{}").body)
+                .unwrap();
+        assert_eq!(drained["ok"], true);
+        assert!(drained["events"].is_array(), "原有 events 字段必须保留");
+        assert!(
+            drained["glance"].is_null() || drained["glance"].is_object(),
+            "glance 只能是 null 或对象：{}",
+            drained["glance"]
+        );
+        assert!(drained["typingActive"].is_boolean(), "typingActive 必须是布尔");
+        for key in ["care", "curiosity", "dnd"] {
+            let value = drained["affect"][key].as_f64().unwrap_or(f64::NAN);
+            assert!(
+                (0.0..=1.0).contains(&value),
+                "affect.{key} 必须在 0..=1 之间，实际 {}",
+                drained["affect"][key]
+            );
+        }
+    }
+
+    /// Slice B1：可见性路由来回透传 `visible`，隐藏后感知线程进入休眠。
+    #[test]
+    fn proactive_visibility_route_round_trips() {
+        let shown = dispatch(
+            Path::new("."),
+            "POST",
+            "proactive/visibility",
+            "/api/pet/proactive/visibility",
+            br#"{"visible":true}"#,
+        );
+        assert_eq!(shown.status, "200 OK");
+        let body: Value = serde_json::from_str(&shown.body).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["visible"], true);
+
+        let hidden = dispatch(
+            Path::new("."),
+            "POST",
+            "proactive/visibility",
+            "/api/pet/proactive/visibility",
+            br#"{"visible":false}"#,
+        );
+        let body: Value = serde_json::from_str(&hidden.body).unwrap();
+        assert_eq!(body["visible"], false);
+        lunac_core::pet_perception::set_pet_visible(false);
     }
 
     /// Batch B：`POST /api/pet/config` 携带 `proactiveCooldownSecs` / `proactiveEnabled`

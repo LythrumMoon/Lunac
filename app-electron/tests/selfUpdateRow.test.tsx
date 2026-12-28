@@ -230,3 +230,88 @@ describe("SelfUpdateRow Batch 4B", () => {
     await waitFor(() => expect(triggerSelfHotUpdate).toHaveBeenCalled());
   });
 });
+
+describe("SelfUpdateRow Slice A1 上游状态", () => {
+  it("已绑定源码时后台静默复检一次上游状态，并刷新为落后上游", async () => {
+    const getSelfUpdateStatus = vi
+      .fn()
+      .mockResolvedValueOnce(makeSnapshot({ found: true, sourceDir: "D:\\Lunac\\core" }))
+      .mockResolvedValue(
+        makeSnapshot({
+          found: true,
+          sourceDir: "D:\\Lunac\\core",
+          upstreamState: "behind",
+          upstreamAhead: 2,
+        }),
+      );
+    (window as unknown as { lunac: unknown }).lunac = { getSelfUpdateStatus };
+
+    render(<SelfUpdateRow />);
+
+    const sourceRow = await screen.findByTestId("self-update-source-row");
+    await waitFor(() =>
+      expect(getSelfUpdateStatus).toHaveBeenCalledWith({ fetchUpstream: true }),
+    );
+    await waitFor(() => expect(sourceRow.textContent).toContain("落后上游 2 个提交"));
+    // 首次读快照 + 后台复检，各一次。
+    expect(getSelfUpdateStatus).toHaveBeenCalledTimes(2);
+    const pullBtn = screen.getByTestId("self-update-pull-source-btn");
+    expect(pullBtn.textContent).toContain("拉取源码 (+2)");
+    expect(pullBtn.getAttribute("data-state")).toBe("ready");
+  });
+
+  it("未绑定源码时不触发上游复检", async () => {
+    const getSelfUpdateStatus = vi.fn().mockResolvedValue(makeSnapshot({ found: false }));
+    (window as unknown as { lunac: unknown }).lunac = { getSelfUpdateStatus };
+
+    render(<SelfUpdateRow />);
+
+    await screen.findByTestId("self-update-source-row");
+    expect(getSelfUpdateStatus).toHaveBeenCalledTimes(1);
+    expect(getSelfUpdateStatus).not.toHaveBeenCalledWith({ fetchUpstream: true });
+  });
+
+  it("按 upstreamState 展示简洁后缀与按钮文案", async () => {
+    const cases: Array<{
+      upstreamState: LunacSelfUpdateSnapshot["upstreamState"];
+      upstreamAhead: number;
+      desc: string;
+      label: string;
+      dataState: string;
+    }> = [
+      { upstreamState: "synced", upstreamAhead: 0, desc: "与上游一致", label: "同步上游", dataState: "up-to-date" },
+      { upstreamState: "behind", upstreamAhead: 3, desc: "落后上游 3 个提交", label: "拉取源码 (+3)", dataState: "ready" },
+      { upstreamState: "ahead", upstreamAhead: 0, desc: "本地有未推送改动", label: "拉取源码", dataState: "idle" },
+      { upstreamState: "diverged", upstreamAhead: 2, desc: "与上游分叉（落后 2）", label: "拉取源码", dataState: "idle" },
+      { upstreamState: "offline", upstreamAhead: 0, desc: "离线（仅本地状态）", label: "拉取源码", dataState: "idle" },
+      { upstreamState: undefined, upstreamAhead: 0, desc: "", label: "拉取源码", dataState: "idle" },
+    ];
+
+    for (const entry of cases) {
+      const snapshot = makeSnapshot({
+        found: true,
+        sourceDir: "D:\\Lunac\\core",
+        upstreamState: entry.upstreamState,
+        upstreamAhead: entry.upstreamAhead,
+      });
+      (window as unknown as { lunac: unknown }).lunac = {
+        getSelfUpdateStatus: vi.fn().mockResolvedValue(snapshot),
+      };
+
+      render(<SelfUpdateRow />);
+
+      const sourceRow = await screen.findByTestId("self-update-source-row");
+      await waitFor(() => expect(sourceRow.textContent).toContain("D:\\Lunac\\core"));
+      if (entry.desc) {
+        expect(sourceRow.textContent).toContain(`D:\\Lunac\\core · ${entry.desc}`);
+      } else {
+        // 状态未知时不追加任何后缀。
+        expect(sourceRow.textContent).not.toContain(" · ");
+      }
+      const pullBtn = screen.getByTestId("self-update-pull-source-btn");
+      expect(pullBtn.textContent).toContain(entry.label);
+      expect(pullBtn.getAttribute("data-state")).toBe(entry.dataState);
+      cleanup();
+    }
+  });
+});

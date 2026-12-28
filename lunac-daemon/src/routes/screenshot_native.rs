@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::{query_param, Response};
 
-/// `GET /api/tools/screenshot[/windows][?exclude_pid=<u32>]`
+/// `GET /api/tools/screenshot[/windows][?exclude_pid=<u32>][&exclude_hwnd=<hwnd1,hwnd2,...>]`
 pub fn dispatch(_root: &Path, method: &str, rest: &str, target: &str, _body: &[u8]) -> Response {
     let action = rest.trim_matches('/');
     if method == "GET" && (action.is_empty() || action == "windows") {
@@ -20,21 +20,42 @@ pub fn dispatch(_root: &Path, method: &str, rest: &str, target: &str, _body: &[u
         let exclude_pid = query_param(target, "exclude_pid")
             .and_then(|value| value.trim().parse::<u32>().ok())
             .unwrap_or(0);
+        // Slice A2：按 HWND 精准排除（十进制无符号整数列表）。主进程只传截屏覆层窗
+        // 与预览浮窗的 HWND，不再用 exclude_pid 误杀同进程的效率工具箱 / 设置窗等。
+        let exclude_hwnds = parse_exclude_hwnds(query_param(target, "exclude_hwnd").as_deref());
         return Response::ok(json!({
             "ok": true,
-            "windows": enumerate_windows(exclude_pid),
+            "windows": enumerate_windows(exclude_pid, &exclude_hwnds),
         }));
     }
     Response::error("404 Not Found", "unknown screenshot action")
 }
 
+/// 解析 `exclude_hwnd=123,456`：空白项与非十进制项一律忽略（客户端不该因为
+/// 一个坏数字让整条枚举失败）。
+fn parse_exclude_hwnds(raw: Option<&str>) -> Vec<isize> {
+    let mut handles = Vec::new();
+    for part in raw.unwrap_or("").split(',') {
+        let text = part.trim();
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(value) = text.parse::<usize>() {
+            if let Ok(hwnd) = isize::try_from(value) {
+                handles.push(hwnd);
+            }
+        }
+    }
+    handles
+}
+
 #[cfg(windows)]
-fn enumerate_windows(exclude_pid: u32) -> Vec<serde_json::Value> {
-    imp::enumerate(exclude_pid)
+fn enumerate_windows(exclude_pid: u32, exclude_hwnds: &[isize]) -> Vec<serde_json::Value> {
+    imp::enumerate(exclude_pid, exclude_hwnds)
 }
 
 #[cfg(not(windows))]
-fn enumerate_windows(_exclude_pid: u32) -> Vec<serde_json::Value> {
+fn enumerate_windows(_exclude_pid: u32, _exclude_hwnds: &[isize]) -> Vec<serde_json::Value> {
     Vec::new()
 }
 
@@ -85,12 +106,15 @@ mod imp {
 
     struct EnumState {
         exclude_pid: u32,
+        /// Slice A2：按 HWND 精准排除的窗口（覆层窗 / 预览浮窗）。
+        exclude_hwnds: Vec<isize>,
         windows: Vec<Value>,
     }
 
-    pub(super) fn enumerate(exclude_pid: u32) -> Vec<Value> {
+    pub(super) fn enumerate(exclude_pid: u32, exclude_hwnds: &[isize]) -> Vec<Value> {
         let mut state = EnumState {
             exclude_pid,
+            exclude_hwnds: exclude_hwnds.to_vec(),
             windows: Vec::new(),
         };
         // EnumWindows 按真实 Z-order 从最前窗口回调到最后窗口。
@@ -108,14 +132,18 @@ mod imp {
         if state.windows.len() >= MAX_WINDOWS {
             return 0;
         }
-        if let Some(entry) = inspect_window(hwnd, state.exclude_pid) {
+        if let Some(entry) = inspect_window(hwnd, state.exclude_pid, &state.exclude_hwnds) {
             state.windows.push(entry);
         }
         // 返回 1 继续枚举下一个窗口。
         1
     }
 
-    unsafe fn inspect_window(hwnd: isize, exclude_pid: u32) -> Option<Value> {
+    unsafe fn inspect_window(hwnd: isize, exclude_pid: u32, exclude_hwnds: &[isize]) -> Option<Value> {
+        // 0. Slice A2：调用方点名的窗口（截屏覆层 / 预览浮窗）直接跳过。
+        if exclude_hwnds.contains(&hwnd) {
+            return None;
+        }
         // 1. 只保留可见且非最小化的顶层窗口。
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return None;
@@ -229,5 +257,24 @@ mod tests {
         assert_eq!(response.status, "200 OK");
         assert!(response.body.contains("\"ok\":true"));
         assert!(response.body.contains("\"windows\":["));
+    }
+
+    #[test]
+    fn windows_route_accepts_exclude_hwnd_list() {
+        let response = dispatch(
+            Path::new("."),
+            "GET",
+            "windows",
+            "/api/tools/screenshot/windows?exclude_hwnd=123,456",
+            b"",
+        );
+        assert_eq!(response.status, "200 OK");
+        assert_eq!(response.content_type, "application/json");
+        assert!(response.body.contains("\"ok\":true"));
+        assert!(response.body.contains("\"windows\":["));
+        // 解析：合法十进制项保留，空白与非法项丢弃。
+        assert_eq!(parse_exclude_hwnds(Some("123,456")), vec![123, 456]);
+        assert_eq!(parse_exclude_hwnds(Some(" 123 , ,abc,-9,0x10")), vec![123]);
+        assert_eq!(parse_exclude_hwnds(None), Vec::<isize>::new());
     }
 }

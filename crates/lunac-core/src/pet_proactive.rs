@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::screen_diff::NormalizedRect;
+
 /// 冷却默认值（秒）——5 分钟。
 pub const DEFAULT_COOLDOWN_SECS: u64 = 300;
 /// 冷却下限（秒）。低于它等于没有闸门，事件一来就会刷屏。
@@ -39,7 +41,7 @@ pub const KINDS: [&str; 7] = [
 ];
 
 /// 一条主动事件。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProactiveEvent {
     pub id: u64,
     pub kind: String,
@@ -47,18 +49,32 @@ pub struct ProactiveEvent {
     pub message: String,
     pub at: u64,
     pub delivered: bool,
+    /// 事件关联的脏区（可选，Slice B1：感知引擎的转折摘要会带上它）。
+    pub roi: Option<NormalizedRect>,
 }
 
 impl ProactiveEvent {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "kind": self.kind,
             "title": self.title,
             "message": self.message,
             "at": self.at,
             "delivered": self.delivered,
-        })
+        });
+        if let (Some(roi), Some(map)) = (self.roi, value.as_object_mut()) {
+            map.insert(
+                "roi".to_string(),
+                json!({
+                    "x": roi.x,
+                    "y": roi.y,
+                    "width": roi.width,
+                    "height": roi.height,
+                }),
+            );
+        }
+        value
     }
 }
 
@@ -130,6 +146,17 @@ impl ProactiveState {
     /// `"test"` 同时绕过两条：它是用户在控制台亲手点的「测一下」，本来就是显式请求，
     /// 关着开关时点它也得有反应，否则那颗按钮就是个死键。
     pub fn record(&mut self, kind: &str, summary: &str, now: u64) -> Option<ProactiveEvent> {
+        self.record_with_roi(kind, summary, None, now)
+    }
+
+    /// 记一条带脏区的事件（Slice B1）。闸门口径与 `record` 完全一致。
+    pub fn record_with_roi(
+        &mut self,
+        kind: &str,
+        summary: &str,
+        roi: Option<NormalizedRect>,
+        now: u64,
+    ) -> Option<ProactiveEvent> {
         let kind = normalize_kind(kind);
         let is_test = kind == "test";
         if !self.enabled && !is_test {
@@ -147,6 +174,7 @@ impl ProactiveState {
             kind: kind.clone(),
             at: now,
             delivered: false,
+            roi,
         };
         self.last_fired_at = Some(now);
         self.last_reason = kind;
@@ -194,6 +222,7 @@ impl ProactiveState {
             message: heartbeat_message(now),
             at: now,
             delivered: true,
+            roi: None,
         };
         self.last_fired_at = Some(now);
         self.last_reason = "heartbeat".to_string();
@@ -335,6 +364,21 @@ pub fn template_message(kind: &str, summary: &str) -> String {
 pub fn record_event(kind: &str, summary: &str) -> Option<ProactiveEvent> {
     let now = now_secs();
     with_state(|state| state.record(kind, summary, now))
+}
+
+/// 记一条带脏区的主动事件（进程级，Slice B1）。
+pub fn record_with_roi(
+    kind: &str,
+    summary: &str,
+    roi: Option<NormalizedRect>,
+) -> Option<ProactiveEvent> {
+    let now = now_secs();
+    with_state(|state| state.record_with_roi(kind, summary, roi, now))
+}
+
+/// 主动反应总开关当前是否打开（桌宠隐藏 / 关闭时感知线程据此深度休眠）。
+pub fn is_enabled() -> bool {
+    with_state(|state| state.enabled)
 }
 
 /// 关掉 / 打开事件闸。控制台把 `proactive.enabled` 同步进来。

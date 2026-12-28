@@ -125,8 +125,11 @@ export interface ScreenshotOverlayDeps {
   /**
    * Slice 2：从 daemon `GET /api/tools/screenshot/windows` 取真实窗口边界
    * （纯 Win32 FFI 枚举，<2ms）。不给 / 失败时覆层拿不到吸附目标。
+   *
+   * Slice A2：参数是本次要排除的 HWND 逗号列表（覆层窗 / 预览浮窗），
+   * 拿不到句柄时为 `undefined`，实现方据此安全省略 `exclude_hwnd`。
    */
-  windowRects?: () => Promise<WindowSnapRect[]>;
+  windowRects?: (excludeHwnd?: string) => Promise<WindowSnapRect[]>;
 }
 
 /** 覆层页面回传的裁剪结果。 */
@@ -136,6 +139,45 @@ export interface OverlayCommit {
   height: number;
   /** `ocr` = 用户点了「OCR 识别」，除了落盘还要提示直达 OCR。 */
   ocr?: boolean;
+}
+
+/**
+ * Slice A2：把 BrowserWindow 的原生窗口句柄（Win32 HWND）读成十进制字符串，用于
+ * daemon `exclude_hwnd=` 的精准排除。8 字节（64 位）走 `readBigUInt64LE`，4 字节
+ * （32 位）走 `readUInt32LE`；测试桩没有 `getNativeWindowHandle` / 句柄读不出来
+ * 一律返回 `null`（调用方据此安全省略该参数）。
+ */
+export function nativeHandleToDecimal(
+  win: { getNativeWindowHandle?: () => unknown } | null | undefined,
+): string | null {
+  if (!win || typeof win.getNativeWindowHandle !== "function") {
+    return null;
+  }
+  let handle: unknown;
+  try {
+    handle = win.getNativeWindowHandle();
+  } catch {
+    return null;
+  }
+  const buffer = handle as {
+    length?: unknown;
+    readBigUInt64LE?: (offset: number) => bigint;
+    readUInt32LE?: (offset: number) => number;
+  } | null;
+  if (!buffer || typeof buffer.length !== "number") {
+    return null;
+  }
+  try {
+    if (buffer.length >= 8 && typeof buffer.readBigUInt64LE === "function") {
+      return buffer.readBigUInt64LE(0).toString();
+    }
+    if (buffer.length >= 4 && typeof buffer.readUInt32LE === "function") {
+      return String(buffer.readUInt32LE(0));
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -296,6 +338,8 @@ export class ScreenshotOverlayController {
     }
     try {
       const win = this.createOverlayWindow(electron, this.primaryBounds(electron));
+      // Slice A2：预热窗常驻隐藏，隐藏态必须开后台节流省电（显示前再关掉）。
+      this.setBackgroundThrottling(win, true);
       if (typeof win.webContents?.on === "function") {
         win.webContents.on("did-finish-load", () => {
           if (this.overlay === win && !win.isDestroyed()) {
@@ -411,6 +455,8 @@ export class ScreenshotOverlayController {
     if (win && this.overlayWarm && !win.isDestroyed()) {
       // 预热窗只隐藏不销毁：下一次截屏直接复用（壳页面与 preload 桥都在）。
       try {
+        // Slice A2：隐藏态开后台节流（省电），下一次显示前再关掉。
+        this.setBackgroundThrottling(win, true);
         win.hide?.();
       } catch {
         // 隐藏失败不影响下一次 setBounds + show。
@@ -418,6 +464,22 @@ export class ScreenshotOverlayController {
       return;
     }
     this.destroyOverlay();
+  }
+
+  /**
+   * Slice A2：覆层窗隐藏态省电。`setBackgroundThrottling(true)` 让常驻隐藏的预热窗
+   * 不再占着渲染循环；每次显示覆层前调 `false`，保证首帧照常绘制。测试桩 / 旧版
+   * Electron 没有这个方法时静默跳过。
+   */
+  private setBackgroundThrottling(win: import("electron").BrowserWindow | null, throttled: boolean): void {
+    try {
+      const contents = win?.webContents as unknown as {
+        setBackgroundThrottling?: (enabled: boolean) => void;
+      } | null;
+      contents?.setBackgroundThrottling?.(throttled);
+    } catch {
+      // 节流开关拿不到不影响截屏主流程。
+    }
   }
 
   /** 删掉 `openOverlay` 写出的临时 HTML；缺失 / 被占用都不算错误。 */
@@ -726,14 +788,10 @@ export class ScreenshotOverlayController {
     bounds: { x: number; y: number; width: number; height: number };
     scaleFactor?: number;
   }): Promise<WindowSnapRect[]> {
-    const provider = this.deps.windowRects;
-    if (!provider) {
-      return [];
-    }
     let timer: NodeJS.Timeout | null = null;
     try {
       const raw = await Promise.race([
-        provider(),
+        this.fetchWindowRects(),
         new Promise<WindowSnapRect[]>((resolve) => {
           timer = setTimeout(() => resolve([]), SNAP_TIMEOUT_MS);
           timer.unref?.();
@@ -747,6 +805,38 @@ export class ScreenshotOverlayController {
         clearTimeout(timer);
       }
     }
+  }
+
+  /**
+   * Slice A2：当前需要从窗口枚举里排除的 HWND 列表（覆层窗 + 预览浮窗），十进制
+   * 逗号分隔；一个句柄都拿不到（测试桩 / 非 Windows）返回 `undefined`，由实现方
+   * 安全省略 `exclude_hwnd`。
+   */
+  private excludeHwndParam(): string | undefined {
+    const handles: string[] = [];
+    const overlay = nativeHandleToDecimal(this.overlay);
+    if (overlay) {
+      handles.push(overlay);
+    }
+    const preview = nativeHandleToDecimal(this.preview);
+    if (preview && !handles.includes(preview)) {
+      handles.push(preview);
+    }
+    return handles.length ? handles.join(",") : undefined;
+  }
+
+  /**
+   * Slice A2：取真实窗口边界时，把覆层窗（与预览浮窗）的 HWND 拼成 `exclude_hwnd`
+   * 交给 daemon，**不再按进程 PID 排除**——否则同进程的效率工具箱 / AI 窗口 /
+   * 设置窗这些前景窗口会被一起误杀，覆层就吸附不到它们。
+   */
+  private fetchWindowRects(): Promise<WindowSnapRect[]> {
+    const provider = this.deps.windowRects;
+    if (!provider) {
+      return Promise.resolve<WindowSnapRect[]>([]);
+    }
+    const excludeHwnd = this.excludeHwndParam();
+    return excludeHwnd === undefined ? provider() : provider(excludeHwnd);
   }
 
   /**
@@ -778,6 +868,8 @@ export class ScreenshotOverlayController {
     this.closePreview();
     this.overlayDir = saveDir ?? "";
     this.overlayMode = mode;
+    // Slice A2：显示前关掉后台节流，首帧立刻绘制。
+    this.setBackgroundThrottling(win, false);
     try {
       contents.send(OVERLAY_FRAME_CHANNEL, {
         dataUrl: frame.dataUrl,
@@ -826,6 +918,8 @@ export class ScreenshotOverlayController {
     const win = this.createOverlayWindow(electron, bounds);
     win.once("ready-to-show", () => {
       if (!win.isDestroyed()) {
+        // Slice A2：显示前关掉后台节流（隐藏 / 预热期间是开着的）。
+        this.setBackgroundThrottling(win, false);
         win.setBounds(bounds);
         win.show();
         win.focus();
@@ -1062,6 +1156,14 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
   var barPos = null;
   // 跟随鼠标胶囊的最后坐标与是否已收到过鼠标事件（没动过鼠标前不显示）。
   var cursorX = 0, cursorY = 0, cursorSeen = false;
+  // Slice A2：光标处命中的窗口列表（按 Z-order 从最前景到最后景）与滚轮切层深度。
+  var hoverHits = [];
+  var lastHitsKey = "";
+  var snapDepth = 0;
+  // 返回截屏态后的一次性胶囊提示（开始新框选 / 选工具后清掉）。
+  var snapHint = "";
+  // 当前活跃的内联文字输入框（Esc 阶梯第 1 级用）。
+  var activeTextInput = null;
 
   // 颜色一律从 CSS 变量读，不在脚本里写死色值。
   var rootStyle = getComputedStyle(document.documentElement);
@@ -1097,7 +1199,7 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     if (barPos || !cursorSeen) { cursorPill.style.display = "none"; return; }
     var hint = tool
       ? "当前工具：" + (TOOL_LABELS[tool] || tool) + "（右键切换）"
-      : "右键打开工具栏 · 移到窗口单击直接截取";
+      : (snapHint || "右键打开工具栏 · 移到窗口单击直接截取");
     cursorPill.textContent =
       "X: " + Math.round(cursorX) + "  Y: " + Math.round(cursorY) + " · " + hint;
     placePill(cursorPill, cursorX, cursorY);
@@ -1119,6 +1221,13 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     barPos = { x: x, y: y };
     cursorPill.style.display = "none";
     renderBar();
+  }
+
+  // 收起工具浮窗并把跟随胶囊放回来（Esc 阶梯第 2 级 / 「返回截屏」按钮都走它）。
+  function closeBar() {
+    barPos = null;
+    bar.style.display = "none";
+    paintCursorPill();
   }
 
   // 紧凑矩形矩阵工具栏：工具 3 列矩阵 / 调色板 + 取色器 / 线宽 / 撤销清空（+ 完成）。
@@ -1217,6 +1326,13 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
         className: "wide", title: "完成并复制到剪贴板（Enter）", onClick: finish
       }));
     }
+    // Slice A2：极简切换按钮——一键退出绘图模式回到「框选截屏」态（鼠标党不用记 Esc）。
+    if (tool !== null) {
+      actionRow.appendChild(addButton("返回截屏", {
+        className: "wide", title: "退出绘图模式，回到框选截屏（Esc）",
+        onClick: function(){ closeBar(); exitToolToSnap(""); }
+      }));
+    }
     bar.appendChild(actionRow);
 
     bar.style.display = "flex";
@@ -1228,14 +1344,40 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
   function undo(){ shapes.pop(); paintNow(); if (barPos) renderBar(); }
   function clearShapes(){ shapes.length = 0; paintNow(); if (barPos) renderBar(); }
 
-  // 应用窗口边界自动吸附：WINDOW_RECTS 已按 Z-order 排好，命中第一个包含指针的矩形，
-  // 也就是指针下最顶层的那个应用窗口的真实渲染边界。
-  function findSnapWindow(x, y) {
+  // 应用窗口边界自动吸附：WINDOW_RECTS 已按 Z-order 排好。Slice A2 起返回光标处
+  // 命中的**所有**窗口（从最前景到最后景），比它靠后的那层由滚轮切层选中。
+  function coversScreen(r) {
+    var W = window.innerWidth || 1, H = window.innerHeight || 1;
+    return r.x <= 1 && r.y <= 1 && r.w >= W - 2 && r.h >= H - 2;
+  }
+
+  function findSnapWindows(x, y) {
+    var hits = [];
     for (var i = 0; i < WINDOW_RECTS.length; i++) {
       var r = WINDOW_RECTS[i];
-      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return r;
+      if (x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h) continue;
+      // 完全覆盖整屏的桌面壳（Progman / WorkerW 之类）不参与命中。
+      if (coversScreen(r)) continue;
+      hits.push(r);
     }
-    return null;
+    return hits;
+  }
+
+  // 光标换到另一叠窗口（命中集合变化）时，把滚轮层级重置回最前景。
+  function hitSnapWindows(x, y) {
+    var hits = findSnapWindows(x, y);
+    var key = "";
+    for (var i = 0; i < hits.length; i++) {
+      key += hits[i].x + "," + hits[i].y + "," + hits[i].w + "," + hits[i].h + ";";
+    }
+    if (key !== lastHitsKey) { lastHitsKey = key; snapDepth = 0; }
+    hoverHits = hits;
+    return hits;
+  }
+
+  function pickSnapHit(hits) {
+    if (!hits || !hits.length) return null;
+    return hits[snapDepth % hits.length];
   }
 
   function renderWinSnap(r) {
@@ -1252,8 +1394,12 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     winSnap.style.width = r.w + "px";
     winSnap.style.height = r.h + "px";
     badge.style.display = "block";
+    // 重叠 / 内嵌窗口时提示可滚轮切层（当前层号 / 总层数）。
+    var depth = hoverHits.length > 1
+      ? "（滚轮切层 " + ((snapDepth % hoverHits.length) + 1) + "/" + hoverHits.length + "）"
+      : "";
     badge.textContent = (r.title ? r.title + " · " : "") + Math.round(r.w) + " × " + Math.round(r.h) +
-      "（单击截取此窗口 / 按住拖动自由框选）";
+      depth + "（单击截取此窗口 / 按住拖动自由框选）";
     badge.style.left = r.x + "px";
     badge.style.top = Math.max(4, r.y - 24) + "px";
   }
@@ -1264,7 +1410,9 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     start = { x: event.clientX, y: event.clientY };
     rect = { x: start.x, y: start.y, w: 0, h: 0 };
     // 单击（几乎没拖动）时按点击当下的 Z-order 命中窗口，不用旧的悬停缓存。
-    hoveredWin = findSnapWindow(event.clientX, event.clientY);
+    // Slice A2：命中列表 + 滚轮切层深度共同决定「单击到底截哪一个窗口」。
+    snapHint = "";
+    hoveredWin = pickSnapHit(hitSnapWindows(event.clientX, event.clientY));
     winSnap.style.display = "none";
     sel.style.display = "none"; badge.style.display = "none";
     mask.style.display = "block";
@@ -1279,7 +1427,7 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
       return;
     }
     if (!dragging || !start) {
-      if (!rect && !tool) renderWinSnap(findSnapWindow(event.clientX, event.clientY));
+      if (!rect && !tool) renderWinSnap(pickSnapHit(hitSnapWindows(event.clientX, event.clientY)));
       return;
     }
     var x = Math.min(start.x, event.clientX);
@@ -1342,8 +1490,19 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
   }
 
   function textFont(shape) {
-    var lw = shape.width || 4;
-    return Math.round(14 + lw * 2) + "px \\"Microsoft YaHei UI\\", sans-serif";
+    return textSize(shape) + "px \\"Microsoft YaHei UI\\", sans-serif";
+  }
+
+  // Slice A2：文字字号随线宽联动（细 14px / 中 20px / 粗 28px），输入框与绘制共用。
+  function textSize(shape) {
+    var lw = (shape && shape.width) || 4;
+    if (lw >= 7) return 28;
+    if (lw >= 4) return 20;
+    return 14;
+  }
+
+  function textLineHeight(shape) {
+    return Math.round(textSize(shape) * 1.3);
   }
 
   // 马赛克：把底图对应区域先缩到小块再原样放大（盖在标注层上即可）。
@@ -1410,7 +1569,12 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     } else if (shape.kind === "text") {
       ctx.fillStyle = stroke;
       ctx.font = textFont(shape);
-      ctx.fillText(shape.text, shape.x, shape.y);
+      // Slice A2：多行文本按换行符逐行渲染（实时预览与最终导出共用这段代码）。
+      var tlines = String(shape.text == null ? "" : shape.text).split("\\n");
+      var tstep = textLineHeight(shape);
+      for (var ti = 0; ti < tlines.length; ti++) {
+        ctx.fillText(tlines[ti], shape.x, shape.y + ti * tstep);
+      }
     }
   }
 
@@ -1439,34 +1603,64 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     rafId = raf(function(){ rafId = 0; paintNow(); });
   }
 
+  /** 拆掉正在编辑的文字输入框（不落笔）。 */
+  function cancelTextInput() {
+    var box = activeTextInput;
+    activeTextInput = null;
+    if (box && box.parentNode) box.parentNode.removeChild(box);
+  }
+
   /** 内联文本输入：window.prompt 在 Electron 里不可用。 */
   function typeText(x, y) {
-    var input = document.createElement("input");
-    input.type = "text";
-    input.placeholder = "输入标注文字，回车确认";
+    cancelTextInput();
+    var size = textSize({ width: lineWidth });
+    // Slice A2：自适应多行 textarea（rows=1，随内容增高）；字号随线宽联动，
+    // 文字颜色实时取当前选色器的颜色。
+    var input = document.createElement("textarea");
+    input.rows = 1;
+    input.placeholder = "输入标注文字（回车确认 · Shift+Enter 换行 · Esc 取消）";
     input.style.cssText =
-      "position:absolute;left:" + x + "px;top:" + y + "px;z-index:9;font:16px " +
-      "'Microsoft YaHei UI',sans-serif;padding:2px 4px;border-radius:4px;" +
+      "position:absolute;left:" + x + "px;top:" + y + "px;z-index:9;min-width:140px;" +
+      "font:" + size + "px 'Microsoft YaHei UI',sans-serif;line-height:1.3;" +
+      "padding:2px 4px;border-radius:4px;resize:none;overflow:hidden;" +
       "border:1px solid " + rootStyle.getPropertyValue("--lunac-selection") + ";" +
       "background:" + rootStyle.getPropertyValue("--lunac-surface") + ";" +
-      "color:" + rootStyle.getPropertyValue("--lunac-text") + ";";
+      "color:" + colorValue(color) + ";";
+    var openedAt = Date.now();
+    activeTextInput = input;
     stage.appendChild(input);
-    input.focus();
+    function autoGrow() {
+      input.style.height = "auto";
+      input.style.height = Math.max(size + 10, input.scrollHeight || 0) + "px";
+    }
+    autoGrow();
+    // 点击瞬间会有一次落焦前的误触发 blur：用 rAF 聚焦，并在创建后 150ms 内
+    // 忽略 blur，避免刚点下去输入框就被自己关掉。
+    var raf = window.requestAnimationFrame || function(cb){ return setTimeout(cb, 16); };
+    raf(function(){ if (activeTextInput === input) { try { input.focus(); } catch (e) {} } });
     function done(accept) {
-      var text = accept ? input.value.trim() : "";
+      if (activeTextInput === input) activeTextInput = null;
+      var text = accept ? String(input.value == null ? "" : input.value).replace(/\\s+$/, "") : "";
       if (input.parentNode) input.parentNode.removeChild(input);
       if (text) {
-        shapes.push({ kind: "text", x: x, y: y, text: text, color: color, width: lineWidth });
+        shapes.push({ kind: "text", x: x, y: y + size, text: text, color: color, width: lineWidth });
         paintNow();
-        if (barPos) renderBar();
+        if (barPos !== null) renderBar();
       }
+      paintCursorPill();
     }
+    input.addEventListener("input", autoGrow);
     input.addEventListener("keydown", function(ev){
       ev.stopPropagation();
-      if (ev.key === "Enter") done(true);
-      if (ev.key === "Escape") done(false);
+      if (ev.key === "Escape") { ev.preventDefault(); done(false); return; }
+      // Enter 确认，Shift+Enter 换行。
+      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); done(true); return; }
     });
-    input.addEventListener("blur", function(){ done(true); });
+    input.addEventListener("blur", function(){
+      // 创建后 150ms 内的 blur 是误触发，直接忽略。
+      if (Date.now() - openedAt < 150) return;
+      if (activeTextInput === input) done(true);
+    });
   }
 
   function inside(event){
@@ -1495,10 +1689,17 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
         var mctx = measureCanvas.getContext("2d");
         if (mctx) {
           mctx.font = textFont(shape);
-          var tw = mctx.measureText(shape.text).width;
-          var th = 14 + (shape.width || 4) * 2;
-          minX = Math.min(minX, shape.x); minY = Math.min(minY, shape.y - th);
-          maxX = Math.max(maxX, shape.x + tw); maxY = Math.max(maxY, shape.y + 6);
+          // Slice A2：多行文字逐行量宽度（外接框要能包住全部行）。
+          var tsize = textSize(shape);
+          var tstep = textLineHeight(shape);
+          var tlines = String(shape.text == null ? "" : shape.text).split("\\n");
+          for (var ti = 0; ti < tlines.length; ti++) {
+            var tw = mctx.measureText(tlines[ti]).width;
+            minX = Math.min(minX, shape.x);
+            minY = Math.min(minY, shape.y - tsize + ti * tstep);
+            maxX = Math.max(maxX, shape.x + tw);
+            maxY = Math.max(maxY, shape.y + 6 + ti * tstep);
+          }
         }
         continue;
       }
@@ -1583,6 +1784,8 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     rect = null; dragging = false; movingRect = false; start = null; moveOffset = null;
     drawing = null; shapes = []; hoveredWin = null; tool = null; barPos = null;
     bar.style.display = "none";
+    hoverHits = []; lastHitsKey = ""; snapDepth = 0; snapHint = "";
+    cancelTextInput();
     winSnap.style.display = "none";
     sel.style.display = "none"; badge.style.display = "none";
     rectPill.style.display = "none";
@@ -1656,11 +1859,61 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     if (rect && inside(event)) finish();
   });
 
+  // --- Slice A2：Esc 阶梯式回退 ---------------------------------------------------
+
+  // 第 3 级：退出绘图模式并立刻回到「框选截屏」态，已画的标注全部保留。
+  function exitToolToSnap(hint) {
+    tool = null;
+    hoverHits = [];
+    lastHitsKey = "";
+    snapDepth = 0;
+    snapHint = hint || "";
+    if (barPos !== null) renderBar();
+    paintCursorPill();
+  }
+
+  // 第 4 级：清空选区并恢复全屏吸附态（已画的标注保留）。
+  function clearSelection() {
+    rect = null;
+    dragging = false; movingRect = false; start = null; moveOffset = null;
+    hoveredWin = null;
+    sel.style.display = "none";
+    winSnap.style.display = "none";
+    badge.style.display = "none";
+    rectPill.style.display = "none";
+    mask.style.display = "block";
+    if (barPos !== null) renderBar();
+  }
+
   document.addEventListener("keydown", function(event){
-    if (event.key === "Escape") { cancel(); return; }
+    if (event.key === "Escape") {
+      // 严格 5 级阶梯：文字输入 → 右键工具栏 → 绘图模式 → 选区 → 退出覆层。
+      if (activeTextInput) { cancelTextInput(); return; }
+      if (barPos !== null) { closeBar(); return; }
+      if (tool !== null) {
+        exitToolToSnap("已返回截屏 · 拖动框选或单击窗口");
+        toast("已返回截屏 · 拖动框选或单击窗口");
+        return;
+      }
+      if (rect !== null) { clearSelection(); return; }
+      cancel();
+      return;
+    }
     if (event.key === "Enter") { finish(); return; }
     if (event.key === "z" && (event.ctrlKey || event.metaKey)) undo();
   });
+
+  // 重叠 / 内嵌窗口滚轮切层：未框选且未激活绘图工具时，滚轮在光标处命中的多个窗口
+  // 之间循环切换高亮（最前景 → 背景大窗 → 回到最前景）。
+  window.addEventListener("wheel", function(event){
+    if (dragging || movingRect || rect || tool) return;
+    var hits = hoverHits.length ? hoverHits : findSnapWindows(cursorX, cursorY);
+    if (hits.length < 2) return;
+    if (event.preventDefault) event.preventDefault();
+    hoverHits = hits;
+    snapDepth = (snapDepth + (event.deltaY > 0 ? 1 : -1) + hits.length) % hits.length;
+    renderWinSnap(hits[snapDepth]);
+  }, { passive: false });
 
   window.addEventListener("resize", function(){ paintNow(); });
 

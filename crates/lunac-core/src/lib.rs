@@ -135,6 +135,9 @@ pub mod ocr;
 mod pet_model_file;
 pub mod pet;
 pub mod pet_proactive;
+// Slice B1：桌宠活体主动反应感知引擎（低功耗感知线程 + 64 条行为状态板 +
+// 情感调制 + 零空闲转折触发的 64×36 抓屏配额）。
+pub mod pet_perception;
 mod pet_asr;
 pub mod pet_voice;
 mod plan_archive;

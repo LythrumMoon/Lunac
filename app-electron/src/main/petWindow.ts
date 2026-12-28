@@ -586,6 +586,24 @@ export class PetWindowController {
     return this.pushIncremental("setParam", params);
   }
 
+  /**
+   * Slice B2：活体视线轻瞥。把归一化 `[0,1]` 的目标方向推给显示窗，页面在自己
+   * 既有的每帧循环里叠加 1.8s 衰减的视线偏移（先瞥向目标 1.1s，再 0.7s 回正），
+   * 不弹气泡、不新建 rAF 循环。窗体未打开 / 已销毁时静默忽略。
+   */
+  sendGlance(nx: number, ny: number): void {
+    const window = this.window;
+    if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
+      return;
+    }
+    const fx = Number.isFinite(nx) ? Math.min(1, Math.max(0, nx)) : 0.5;
+    const fy = Number.isFinite(ny) ? Math.min(1, Math.max(0, ny)) : 0.5;
+    const code =
+      `(function(){try{if(typeof window.__lunacPetGlance!=="function"){return false;}` +
+      `window.__lunacPetGlance(${fx},${fy});return true;}catch(e){return false;}})()`;
+    this.runScript(window, code);
+  }
+
   /** Hotkey table change push without reload. */
   updateHotkeys(hotkeys: unknown[]): boolean {
     this.config = { ...this.config, hotkeys };

@@ -5792,6 +5792,28 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     window.__lunacPetSubtitle(next ? '已贴边待命，鼠标移近即可探头' : '已回到桌面工作台', 2600);
   };
 
+  // ── Slice B2：活体视线轻瞥 `window.__lunacPetGlance(nx, ny)` ──
+  // 主进程在跨阈值主动事件 / 0 Token 瞥视时调它。`nx` / `ny` 是归一化 `[0,1]`，
+  // 这里只把方向记进游标状态并「踢」一下**已有**的每帧循环（`tapEnsureLoop`），
+  // 不新建任何 requestAnimationFrame 循环 ⇒ 额外 GPU 开销 0，也不弹气泡。
+  window.__lunacPetGlanceState = window.__lunacPetGlanceState ||
+    { on: false, t0: 0, x: 0, y: 0, last: {}, addLast: {} };
+  window.__lunacPetGlance = function (nx, ny) {
+    var x = Number(nx), y = Number(ny);
+    if (!isFinite(x)) x = 0.5;
+    if (!isFinite(y)) y = 0.5;
+    x = x < 0 ? 0 : (x > 1 ? 1 : x);
+    y = y < 0 ? 0 : (y > 1 ? 1 : y);
+    var st = window.__lunacPetGlanceState;
+    st.x = x * 2 - 1;
+    st.y = y * 2 - 1;
+    st.t0 = 0;
+    st.on = true;
+    if (typeof window.__lunacPetGlanceKick === 'function') {
+      try { window.__lunacPetGlanceKick(); } catch (e) {}
+    }
+  };
+
   // 原型 4：纯线性 SVG 5 键环状轮盘
   var radial = document.createElement('div');
   radial.className = 'lp3-radial';
@@ -6400,16 +6422,78 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     tap.last = 0;
     tap.raf = requestAnimationFrame(tapTick);
   }
+
+  // ── Slice B2：活体视线轻瞥（0 Token / 0 额外 rAF）───────────────────────
+  // 挂在**已有**的 `tapTick` 每帧循环上：只在 1.8s 瞥视窗口内让循环保持存活，
+  // 每次只写四个参数的**增量**（`ParamEyeBallX/Y` 幅度 0.75、`ParamAngleX/Y`
+  // 幅度 ±10°）：先 1.1s 平滑瞥向目标方向，再 0.7s 平滑回正到 0，窗口结束即撤掉
+  // 增量（delta 归零 ⇒ 参数回到引擎自己的值）。
+  var GLANCE = window.__lunacPetGlanceState ||
+    (window.__lunacPetGlanceState = { on: false, t0: 0, x: 0, y: 0, last: {}, addLast: {} });
+  var GLANCE_HOLD_MS = 1100;
+  var GLANCE_BACK_MS = 700;
+  var GLANCE_TOTAL_MS = GLANCE_HOLD_MS + GLANCE_BACK_MS;
+  function glanceEase(u) {
+    u = u < 0 ? 0 : (u > 1 ? 1 : u);
+    return u * u * (3 - 2 * u);
+  }
+  function glanceEnvelope(t) {
+    if (t <= GLANCE_HOLD_MS) return glanceEase(t / 480);
+    return 1 - glanceEase((t - GLANCE_HOLD_MS) / GLANCE_BACK_MS);
+  }
+  function glanceWrite(id, delta) {
+    if (!handle || typeof handle.setParameter !== 'function') return;
+    try {
+      var prev = Number(GLANCE.last[id]) || 0;
+      if (Math.abs(prev - delta) < 1e-5) return;
+      var cur = typeof handle.getParameter === 'function' ? Number(handle.getParameter(id)) : NaN;
+      if (!isFinite(cur)) return;
+      // 只把「上一帧自己写进去的那份」扣掉：写 `base + delta` 就是纯增量。
+      var base = cur;
+      var lastAdd = GLANCE.addLast[id];
+      if (lastAdd !== undefined && lastAdd !== null && Math.abs(cur - lastAdd) < 1e-4) base = cur - prev;
+      var next = base + delta;
+      handle.setParameter(id, next);
+      GLANCE.last[id] = delta;
+      GLANCE.addLast[id] = next;
+    } catch (e) {}
+  }
+  function glanceApply(now) {
+    if (!GLANCE.on) return false;
+    if (!handle) { GLANCE.on = false; return false; }
+    if (!(GLANCE.t0 > 0)) GLANCE.t0 = now;
+    var t = now - GLANCE.t0;
+    if (!isFinite(t) || t < 0) { GLANCE.t0 = now; t = 0; }
+    if (t >= GLANCE_TOTAL_MS) {
+      glanceWrite('ParamEyeBallX', 0);
+      glanceWrite('ParamEyeBallY', 0);
+      glanceWrite('ParamAngleX', 0);
+      glanceWrite('ParamAngleY', 0);
+      GLANCE.on = false;
+      GLANCE.last = {};
+      GLANCE.addLast = {};
+      return false;
+    }
+    var env = glanceEnvelope(t);
+    glanceWrite('ParamEyeBallX', 0.75 * GLANCE.x * env);
+    glanceWrite('ParamEyeBallY', 0.75 * GLANCE.y * env);
+    glanceWrite('ParamAngleX', 10 * GLANCE.x * env);
+    glanceWrite('ParamAngleY', 10 * GLANCE.y * env);
+    return true;
+  }
+  window.__lunacPetGlanceKick = function () { tapEnsureLoop(); };
   function tapTick(now) {
     tap.raf = 0;
     if (!handle) {
       // 模型被卸了：停表。弹簧留在原处，下次挂载时由 `tapResolve` 清掉。
       tap.handleRef = null;
       tap.last = 0;
+      GLANCE.on = false;
       return;
     }
     tapResolve();
-    if (!tapEnabled || !tap.mode) { tap.last = 0; return; }
+    var glanceOn = glanceApply(now);
+    if ((!tapEnabled || !tap.mode) && !glanceOn) { tap.last = 0; return; }
     var last = tap.last || now;
     var dt = (now - last) / 1000;
     tap.last = now;
@@ -6446,7 +6530,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       tapWrite(id, sp.x, sp);
       active += 1;
     }
-    if (active > 0) tap.raf = requestAnimationFrame(tapTick);
+    if (active > 0 || glanceOn) tap.raf = requestAnimationFrame(tapTick);
     else tap.last = 0;
   }
   /// 5 个区域（自上而下按归一化 y 划分）各自对应的参数增量。

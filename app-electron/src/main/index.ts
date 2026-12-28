@@ -294,7 +294,14 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
     screenshotOverlay = new ScreenshotOverlayController({
       root: resolveRoot(),
       notify: broadcastScreenshotSaved,
-      windowRects: fetchScreenshotWindowRects,
+      // Slice A2/B2：覆层给的是一串逗号分隔的 HWND，主进程按数组口径转交给
+      // `fetchScreenshotWindowRects(options)`（`exclude_hwnd=` 的唯一出口）。
+      windowRects: (excludeHwnd?: string) =>
+        fetchScreenshotWindowRects(
+          excludeHwnd
+            ? { excludeHwnds: excludeHwnd.split(",").map((item) => item.trim()) }
+            : undefined,
+        ),
       onOpenHistory: () => {
         void pool?.open("plugin:toolbox");
       },
@@ -304,21 +311,32 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
 }
 
 /**
- * Slice 2：从 daemon 取真实窗口边界（纯 Win32 FFI，<2ms），供截屏覆层自动吸附。
+ * Slice 2 / Slice A2：从 daemon 取真实窗口边界（纯 Win32 FFI，<2ms），供截屏覆层自动吸附。
  *
- * `exclude_pid` 传主进程自身 PID，跳过 Lunac 自己的透明覆层窗。无握手 / 请求
- * 失败一律退回空数组：覆层退化成无吸附的普通框选，绝不阻塞热键唤起。
+ * `exclude_hwnd` 只排除调用方点名的那些窗口（覆层窗 / 预览浮窗）——**不再按进程
+ * PID 排除**：同进程的效率工具箱 / AI 窗口 / 设置窗本来正是用户想吸附的前景窗口，
+ * 用 `exclude_pid` 会把它们一并误杀。没传 `excludeHwnds` 时请求不带任何排除参数。
+ * 无握手 / 请求失败一律退回空数组：覆层退化成无吸附的普通框选，绝不阻塞热键唤起。
  */
-async function fetchScreenshotWindowRects(): Promise<
+async function fetchScreenshotWindowRects(options?: {
+  excludeHwnds?: string[];
+}): Promise<
   Array<{ x: number; y: number; w: number; h: number; title: string }>
 > {
   const handshake = daemon?.handshake;
   if (!handshake) {
     return [];
   }
+  const excludeHwnds = (options?.excludeHwnds ?? [])
+    .map((item) => String(item ?? "").trim())
+    .filter((item) => item.length > 0);
+  const query =
+    excludeHwnds.length > 0
+      ? `?exclude_hwnd=${encodeURIComponent(excludeHwnds.join(","))}`
+      : "";
   try {
     const response = await fetch(
-      `http://127.0.0.1:${handshake.port}/api/tools/screenshot/windows?exclude_pid=${process.pid}`,
+      `http://127.0.0.1:${handshake.port}/api/tools/screenshot/windows${query}`,
       { headers: { Authorization: `Bearer ${handshake.token}` } },
     );
     if (!response.ok) {
@@ -1449,6 +1467,8 @@ function getPetController(): PetWindowController {
         return;
       }
       publishPetState({ visible: false }, false);
+      // Slice B2：同步桌宠可见态给 Rust 低功耗感知线程（隐藏即停手，零误触）。
+      void postPetRoute("/api/pet/proactive/visibility", { visible: false });
       void stopPetSession();
     },
     onHostAction: (action) => {
@@ -1520,11 +1540,81 @@ function getPetController(): PetWindowController {
   return petController;
 }
 
+/** Slice B2：归一化 ROI（`0..1`，相对主屏），主动事件可携带。 */
+interface ProactiveRoi {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Slice B2：主动事件里的 `roi` 只有结构全部合法才认，坏数据一律丢弃。 */
+function normalizeProactiveRoi(raw: unknown): ProactiveRoi | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const item = raw as Record<string, unknown>;
+  const x = Number(item.x);
+  const y = Number(item.y);
+  const width = Number(item.width);
+  const height = Number(item.height);
+  if (![x, y, width, height].every((value) => Number.isFinite(value))) {
+    return null;
+  }
+  if (x < 0 || y < 0 || x > 1 || y > 1 || !(width > 0) || !(height > 0)) {
+    return null;
+  }
+  const clampedWidth = Math.min(width, 1 - x);
+  const clampedHeight = Math.min(height, 1 - y);
+  if (!(clampedWidth > 0) || !(clampedHeight > 0)) {
+    return null;
+  }
+  return { x, y, width: clampedWidth, height: clampedHeight };
+}
+
+/** Slice B2：collabOverlay 圈选时长（1.5s 后自动 `hide()` 归零 GPU）。 */
+const PROACTIVE_HIGHLIGHT_MS = 1500;
+
 /**
- * Batch A：桌宠主动搭话的兜底投递。daemon 把攒下的主动消息排在
+ * Slice B2：把归一化 ROI 落到主屏 DIP 坐标，交给惰性的 `collabOverlay` 画一圈
+ * 柔和线性圈选；计时结束控制器自己 `hide()`，空闲 GPU 仍为 0。
+ */
+function highlightProactiveRoi(roi: ProactiveRoi, label?: string): void {
+  try {
+    const bounds = screen.getPrimaryDisplay().bounds;
+    const rect = {
+      x: Math.round(bounds.x + roi.x * bounds.width),
+      y: Math.round(bounds.y + roi.y * bounds.height),
+      width: Math.round(roi.width * bounds.width),
+      height: Math.round(roi.height * bounds.height),
+    };
+    if (!(rect.width > 0) || !(rect.height > 0)) {
+      return;
+    }
+    getCollabOverlay().showHighlight({
+      rect,
+      coordSpace: "dip",
+      durationMs: PROACTIVE_HIGHLIGHT_MS,
+      label,
+    });
+  } catch {
+    // 圈选画不出来绝不影响主动事件本身。
+  }
+}
+
+/**
+ * Batch A / Slice B2：桌宠主动反应的兜底投递。daemon 把攒下的主动消息排在
  * `/api/pet/proactive/drain` 上，主进程每 3s 取一次（只有显示窗开着才真的发请求，
- * 关窗后空转零开销），把最后一条有正文的事件交给渲染进程气泡。任何异常都静默
- * 吞掉，绝不能拖垮主进程。
+ * 关窗后空转零开销），并在同一份载荷里带上：
+ *
+ *   · `glance`（`{ x, y, reason? } | null`）—— 0 Token 视线轻瞥，桌宠只温柔瞥一眼
+ *     目标方向，**不弹气泡**；
+ *   · `typingActive` —— 用户正在高频输入 ⇒ 非 `test` 的主动事件整条**礼貌撤回**
+ *     （不瞥、不弹、不圈选），绝不打断心流；
+ *   · 每条事件可带的归一化 `roi` —— 先让桌宠看向目标区域，再按需用 `collabOverlay`
+ *     画 1.5s 柔和圈选，同时把事件正文推给桌宠 `#galBox` 显示。
+ *
+ * 任何异常都静默吞掉，绝不能拖垮主进程；daemon 还没提供的新字段一律按缺省处理。
  */
 async function drainPetProactiveEvents(): Promise<void> {
   if (isSmoke || !petController?.isOpen) {
@@ -1546,13 +1636,45 @@ async function drainPetProactiveEvents(): Promise<void> {
     if (!response.ok) {
       return;
     }
-    const payload = (await response.json()) as { events?: Array<{ message?: unknown }> } | null;
+    const payload = (await response.json()) as {
+      events?: Array<{ kind?: unknown; title?: unknown; message?: unknown; roi?: unknown }>;
+      glance?: { x?: unknown; y?: unknown; reason?: unknown } | null;
+      typingActive?: unknown;
+      overlayEnabled?: unknown;
+    } | null;
+    if (!petController?.isOpen) {
+      return;
+    }
+    const typingActive = payload?.typingActive === true;
+    const overlayEnabled = payload?.overlayEnabled !== false;
+    // 0 Token 视线轻瞥：高频输入期间连这一眼都省掉，安静陪着就好。
+    const glance = payload?.glance ?? null;
+    if (glance && !typingActive) {
+      const gx = Number(glance.x);
+      const gy = Number(glance.y);
+      if (Number.isFinite(gx) && Number.isFinite(gy)) {
+        petController?.sendGlance(gx, gy);
+      }
+    }
     const events = Array.isArray(payload?.events) ? payload.events : [];
-    if (events.length === 0 || !petController?.isOpen) {
+    if (events.length === 0) {
       return;
     }
     let spoken: string | null = null;
     for (const event of events) {
+      const kind = typeof event?.kind === "string" ? event.kind : "";
+      // 心流礼貌撤回：非 `test` 的主动事件在用户高频输入时整条跳过。
+      if (kind !== "test" && typingActive) {
+        continue;
+      }
+      const roi = normalizeProactiveRoi(event?.roi);
+      if (roi) {
+        petController?.sendGlance(roi.x + roi.width / 2, roi.y + roi.height / 2);
+        if (overlayEnabled) {
+          const title = typeof event?.title === "string" ? event.title.trim() : "";
+          highlightProactiveRoi(roi, title || undefined);
+        }
+      }
       const message = typeof event?.message === "string" ? event.message.trim() : "";
       if (message) {
         spoken = message;
@@ -1907,6 +2029,8 @@ function hidePetByUser(): void {
   const snapshot = petSnapshotPayload();
   petController?.close();
   publishPetState({ ...snapshot, visible: false }, false);
+  // Slice B2：桌宠藏起来了，感知线程立刻退回低功耗（不再攒主动事件 / 瞥视）。
+  void postPetRoute("/api/pet/proactive/visibility", { visible: false });
   void postPetConfig({ ...snapshot, visible: false }).catch(() => undefined);
   void stopPetSession();
 }
@@ -1950,6 +2074,8 @@ function openPetWindow(rawConfig?: unknown): boolean {
   const window = controller.open(petHostUrl(daemon?.handshake ?? null));
   publishPetState(petStateFields(controller.currentConfig), false);
   if (controller.currentConfig.visible !== false) {
+    // Slice B2：显示窗真的亮起来了，才把可见态同步给 Rust 低功耗感知线程。
+    void postPetRoute("/api/pet/proactive/visibility", { visible: true });
     void postPetConfig({ visible: true }).catch(() => undefined);
   }
   // 切片 1：显示桌宠时从权威 `/api/pet/config` **只读**回填全量配置，把隐藏前的

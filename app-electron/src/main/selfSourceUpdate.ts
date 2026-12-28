@@ -577,6 +577,11 @@ export interface RunProcessOptions {
   /** `.cmd` 包装器（Windows 的 npm）必须走 shell 才能执行。 */
   shell?: boolean;
   onLine?: (line: string) => void;
+  /**
+   * 超时毫秒数：到点强制结束子进程并按 `code: -2` 返回。
+   * 用于 `git fetch` 这类弱网 / 断网下会无限阻塞的网络操作。
+   */
+  timeoutMs?: number;
 }
 
 export type RunProcess = (
@@ -590,11 +595,16 @@ export const defaultRunProcess: RunProcess = (command, args, options) =>
   new Promise<ProcessResult>((resolve) => {
     const tail: string[] = [];
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const finish = (code: number) => {
       if (settled) {
         return;
       }
       settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       resolve({ code, tail });
     };
     const collect = (chunk: string) => {
@@ -627,6 +637,19 @@ export const defaultRunProcess: RunProcess = (command, args, options) =>
     child.stderr?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => collect(chunk));
     child.stderr?.on("data", (chunk: string) => collect(chunk));
+    const timeoutMs = options.timeoutMs;
+    if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        collect(`已超时（${timeoutMs}ms），结束子进程`);
+        try {
+          child.kill();
+        } catch (error) {
+          // allow-silent: 进程可能已自行退出，杀不掉也不影响超时结局。
+          void error;
+        }
+        finish(-2);
+      }, timeoutMs);
+    }
     child.on("error", (error) => {
       collect(describeError(error));
       finish(-1);
@@ -724,6 +747,22 @@ export interface SelfUpdateSnapshot {
   localAhead: number;
   /** 是否存在合并冲突风险：`(dirty || localAhead > 0) && upstreamAhead > 0`。 */
   hasConflictRisk: boolean;
+  /**
+   * 源码目录相对上游（GitHub）的状态（纯只读派生，不参与 `hasUpdate` 判定）：
+   *   `offline`  fetch 失败 / 超时，只能用本地已知引用
+   *   `diverged` 有冲突风险（本地脏或已领先，且上游也领先）
+   *   `behind`   上游领先本地
+   *   `ahead`    本地脏或领先上游
+   *   `synced`   成功读取 rev-list 且两侧均为 0
+   *   `unknown`  其余情况
+   */
+  upstreamState?:
+    | "synced"
+    | "behind"
+    | "ahead"
+    | "diverged"
+    | "offline"
+    | "unknown";
 }
 
 export function emptySelfUpdateSnapshot(
@@ -790,11 +829,48 @@ interface WorktreeState {
 interface AheadBehind {
   localAhead: number;
   upstreamAhead: number;
+  /** 上游侧数据可信：fetch 成功（或未要求 fetch）且 `rev-list` 成功。 */
+  upstreamChecked: boolean;
+  /** 要求了 `fetchUpstream` 但 `git fetch` 失败 / 超时（弱网、断网）。 */
+  upstreamOffline: boolean;
 }
 
 function parseCount(raw: string): number {
   const value = Number.parseInt(raw.trim(), 10);
   return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** `git fetch` 的超时上限（毫秒）：弱网 / 断网下绝不能让界面一直等。 */
+export const UPSTREAM_FETCH_TIMEOUT_MS = 5000;
+
+/**
+ * 由 fetch / rev-list 的结果推导源码目录的上游状态（纯函数，便于单测）。
+ * 判定顺序固定：离线 → 分叉 → 落后 → 领先 → 一致 → 未知。
+ */
+export function deriveUpstreamState(input: {
+  upstreamOffline: boolean;
+  upstreamChecked: boolean;
+  hasConflictRisk: boolean;
+  localAhead: number;
+  upstreamAhead: number;
+  dirty: boolean;
+}): NonNullable<SelfUpdateSnapshot["upstreamState"]> {
+  if (input.upstreamOffline) {
+    return "offline";
+  }
+  if (input.hasConflictRisk) {
+    return "diverged";
+  }
+  if (input.upstreamAhead > 0) {
+    return "behind";
+  }
+  if (input.localAhead > 0 || input.dirty) {
+    return "ahead";
+  }
+  if (input.upstreamChecked) {
+    return "synced";
+  }
+  return "unknown";
 }
 
 /**
@@ -807,21 +883,29 @@ async function readAheadBehind(
   env: NodeJS.ProcessEnv,
   fetchUpstream: boolean,
 ): Promise<AheadBehind> {
-  const git = (args: string[]) => run("git", args, { cwd: sourceDir, env });
+  const git = (args: string[], timeoutMs?: number) =>
+    run("git", args, timeoutMs ? { cwd: sourceDir, env, timeoutMs } : { cwd: sourceDir, env });
+  let upstreamOffline = false;
   if (fetchUpstream) {
     // 断网 / 超时都属于常见情况：fetch 失败优雅降级为当前已知状态。
     // allow-silent: fetch 非 0 时继续用本地已有的 remote 引用统计。
-    await git(["fetch", "--quiet"]);
+    const fetched = await git(["fetch", "--quiet"], UPSTREAM_FETCH_TIMEOUT_MS);
+    upstreamOffline = fetched.code !== 0;
   }
   const counts = await git(["rev-list", "--left-right", "--count", "HEAD...@{u}"]);
   if (counts.code !== 0) {
-    return { localAhead: 0, upstreamAhead: 0 };
+    return { localAhead: 0, upstreamAhead: 0, upstreamChecked: false, upstreamOffline };
   }
   const line = counts.tail.join(" ").trim();
   // `git rev-list --left-right --count HEAD...@{u}` 输出 `<left>\t<right>`：
   // 左侧是 HEAD 独有（本地领先），右侧是上游独有（上游领先）。
   const [left, right] = line.split(/\s+/);
-  return { localAhead: parseCount(left ?? ""), upstreamAhead: parseCount(right ?? "") };
+  return {
+    localAhead: parseCount(left ?? ""),
+    upstreamAhead: parseCount(right ?? ""),
+    upstreamChecked: !upstreamOffline,
+    upstreamOffline,
+  };
 }
 
 /** 读源码仓库当前的提交与脏文件列表（只跑 `rev-parse` + `status` 两条 git）。 */
@@ -905,13 +989,22 @@ export async function inspectSourceUpdate(
     fingerprint === config.lastDeployedFingerprint;
   // 纯本地对齐口径：只看本地源码与已对齐记录，绝不掺杂 upstreamAhead。
   const hasUpdate = !deployedWorktree && !tiersAreEmpty(tiers) && (dirty || commitChanged);
-  const { localAhead, upstreamAhead } = await readAheadBehind(
+  const { localAhead, upstreamAhead, upstreamChecked, upstreamOffline } = await readAheadBehind(
     sourceDir,
     run,
     env,
     options.fetchUpstream === true,
   );
   const hasConflictRisk = (dirty || localAhead > 0) && upstreamAhead > 0;
+  // 上游状态只作展示：`hasUpdate` 仍严格走上面的纯本地对齐口径。
+  const upstreamState = deriveUpstreamState({
+    upstreamOffline,
+    upstreamChecked,
+    hasConflictRisk,
+    localAhead,
+    upstreamAhead,
+    dirty,
+  });
   return {
     ...snapshot,
     sourceCommit,
@@ -923,6 +1016,7 @@ export async function inspectSourceUpdate(
     localAhead,
     upstreamAhead,
     hasConflictRisk,
+    upstreamState,
     summary: describeSelfUpdateSnapshot({ sourceCommit, lastDeployedCommit: config.lastDeployedCommit, dirty, tiers, hasUpdate }),
   };
 }

@@ -11,7 +11,7 @@
  * 纯用户环境（没有源码仓库）如实显示「未检测到」，不弹窗、不轮询。
  */
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   appendUpdatingOverlayLog,
@@ -98,6 +98,52 @@ export function selfUpdateActionLabel(
   return "本地热更新";
 }
 
+/**
+ * 上游状态 → 源码目录行的简短后缀（纯文本 + 中点分隔）。
+ * 未绑定源码或状态未知时不给后缀，绝不写冗长说明。
+ */
+export function selfUpdateUpstreamSuffix(
+  upstreamState: LunacSelfUpdateSnapshot["upstreamState"],
+  upstreamAhead: number,
+): string {
+  switch (upstreamState) {
+    case "synced":
+      return " · 与上游一致";
+    case "behind":
+      return ` · 落后上游 ${upstreamAhead} 个提交`;
+    case "ahead":
+      return " · 本地有未推送改动";
+    case "diverged":
+      return ` · 与上游分叉（落后 ${upstreamAhead}）`;
+    case "offline":
+      return " · 离线（仅本地状态）";
+    default:
+      return "";
+  }
+}
+
+/** 「拉取源码」按钮文案：落后上游时带上提交数，已一致时改为「同步上游」复检。 */
+export function selfUpdatePullSourceLabel(options: {
+  pulling?: boolean;
+  found?: boolean;
+  upstreamState?: LunacSelfUpdateSnapshot["upstreamState"];
+  upstreamAhead?: number;
+}): string {
+  if (options.pulling) {
+    return "拉取中...";
+  }
+  if (!options.found) {
+    return "拉取源码";
+  }
+  if (options.upstreamState === "behind") {
+    return `拉取源码 (+${options.upstreamAhead ?? 0})`;
+  }
+  if (options.upstreamState === "synced") {
+    return "同步上游";
+  }
+  return "拉取源码";
+}
+
 export interface SelfUpdateRowProps {
   /** 发行版（GitHub Releases）是否有更新；有则优先显示「发行版下载」。 */
   releaseHasUpdate?: boolean;
@@ -146,6 +192,8 @@ export function SelfUpdateRow({
   const [note, setNote] = useState("");
   const [pullingSource, setPullingSource] = useState(false);
   const [needsRestart, setNeedsRestart] = useState(false);
+  /** 上游状态后台静默复检只做一次（不阻塞首帧，失败也不弹错）。 */
+  const upstreamProbeRef = useRef(false);
   /** Hot-Update V2：专属进度覆盖层的模式（compile = 编译热推；restart = 应用并重启）。 */
   const [overlayMode, setOverlayMode] = useState<"compile" | "restart" | null>(null);
   // 覆盖层是否展开以模块 store 为准（设置窗宿主里点「关闭」也能同步解开按钮锁）。
@@ -188,6 +236,28 @@ export function SelfUpdateRow({
       off?.();
     };
   }, []);
+
+  // Slice A1：已绑定源码目录时，首帧渲染完成后在后台静默问一次上游状态
+  // （主进程侧 `git fetch` 自带 5s 超时），拿到后直接刷新快照，失败保持原样。
+  const sourceFound = snapshot?.found === true;
+  useEffect(() => {
+    if (!sourceFound || upstreamProbeRef.current) {
+      return;
+    }
+    upstreamProbeRef.current = true;
+    let cancelled = false;
+    void Promise.resolve(window.lunac?.getSelfUpdateStatus?.({ fetchUpstream: true }))
+      .then((next) => {
+        if (!cancelled && next) {
+          setSnapshot(next);
+          setRunning(Boolean(next.running));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceFound]);
 
   // 挂载 / 卸载时清理模块级覆盖层 store，避免上一次更新残留的状态跨页面遗留。
   useEffect(() => {
@@ -485,6 +555,22 @@ export function SelfUpdateRow({
   const upstreamAhead = snapshot?.upstreamAhead ?? 0;
   const sourceDirLabel = snapshot?.sourceDir || "";
   const defaultSourceDir = snapshot?.defaultSourceDir ?? "<Lunac目录>\\core";
+  const upstreamState = snapshot?.upstreamState;
+  const upstreamSuffix = selfUpdateUpstreamSuffix(upstreamState, upstreamAhead);
+  const pullSourceLabel = selfUpdatePullSourceLabel({
+    pulling: pullingSource,
+    found: snapshot?.found === true,
+    upstreamState,
+    upstreamAhead,
+  });
+  const pullSourceState =
+    snapshot?.found !== true
+      ? "idle"
+      : upstreamState === "behind"
+        ? "ready"
+        : upstreamState === "synced"
+          ? "up-to-date"
+          : "idle";
 
   return (
     <div className="lunac-self-update-row" data-testid="self-update-row">
@@ -560,7 +646,7 @@ export function SelfUpdateRow({
           源码目录
           <span className="lunac-settings-open-row__desc">
             {snapshot?.found
-              ? sourceDirLabel || "已绑定"
+              ? `${sourceDirLabel || "已绑定"}${upstreamSuffix}`
               : `未下载（默认位置：${defaultSourceDir}）`}
           </span>
         </span>
@@ -569,10 +655,11 @@ export function SelfUpdateRow({
             type="button"
             className="lunac-settings-pill-btn"
             data-testid="self-update-pull-source-btn"
+            data-state={pullSourceState}
             disabled={busy || pullingSource}
             onClick={() => void pullSource()}
           >
-            {pullingSource ? "拉取中..." : "拉取源码"}
+            {pullSourceLabel}
           </button>
           {snapshot?.found ? (
             <button

@@ -94,6 +94,14 @@ export interface SelfUpdateSnapshot {
   upstreamAhead: number;
   localAhead: number;
   hasConflictRisk: boolean;
+  /** 源码目录相对上游（GitHub）的状态（只读展示，不参与 `hasUpdate` 判定）。 */
+  upstreamState?:
+    | "synced"
+    | "behind"
+    | "ahead"
+    | "diverged"
+    | "offline"
+    | "unknown";
 }
 
 /** 统一低频更新：GitHub Releases 检测 / 下载状态（文案留在渲染层）。 */

@@ -12,6 +12,7 @@ import {
   classifySelfUpdateTiers,
   computeWorktreeFingerprint,
   defaultRunProcess,
+  deriveUpstreamState,
   detectSourceRepo,
   defaultCoreSourceDir,
   downloadSourceRepo,
@@ -31,6 +32,7 @@ import {
   selfUpdateEnv,
   syncSourceWithStrategy,
   tierCodes,
+  UPSTREAM_FETCH_TIMEOUT_MS,
   writeSelfUpdateConfig,
   type RunProcess,
 } from "../src/main/selfSourceUpdate";
@@ -68,7 +70,7 @@ function seedSourceRepo(root: string): string {
   return root;
 }
 
-type Call = { command: string; args: string[]; cwd: string };
+type Call = { command: string; args: string[]; cwd: string; timeoutMs?: number };
 
 /** 假子进程：按脚本返回退出码，并记录每次调用。 */
 function fakeRun(handler: (call: Call) => { code: number; tail: string[] }): {
@@ -77,7 +79,12 @@ function fakeRun(handler: (call: Call) => { code: number; tail: string[] }): {
 } {
   const calls: Call[] = [];
   const run: RunProcess = async (command, args, options) => {
-    const call = { command, args: [...args], cwd: options.cwd };
+    const call = {
+      command,
+      args: [...args],
+      cwd: options.cwd,
+      timeoutMs: options.timeoutMs,
+    };
     calls.push(call);
     const result = handler(call);
     for (const line of result.tail) {
@@ -1056,4 +1063,164 @@ describe("selfSourceUpdate · 构建 / 测试 / 运行态垃圾排除", () => {
     expect(after.dirty).toBe(true);
     expect(after.hasUpdate).toBe(false);
   });
+});
+
+describe("selfSourceUpdate · Slice A1 源码目录上游状态", () => {
+  /** 造一个按脚本响应 git 子命令的源码仓。 */
+  function upstreamCase(state: {
+    fetchCode?: number;
+    revList?: string | null;
+    dirtyLines?: string[];
+  }) {
+    const root = freshDir("upstream-root");
+    const repo = seedSourceRepo(freshDir("upstream-repo"));
+    const { run, calls } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: ["abc1234"] };
+      }
+      if (call.args[0] === "status") {
+        return { code: 0, tail: state.dirtyLines ?? [] };
+      }
+      if (call.args[0] === "fetch") {
+        return { code: state.fetchCode ?? 0, tail: [] };
+      }
+      if (call.args[0] === "rev-list") {
+        return typeof state.revList === "string"
+          ? { code: 0, tail: [state.revList] }
+          : { code: 128, tail: ["fatal: no upstream configured"] };
+      }
+      return { code: 0, tail: [] };
+    });
+    return { root, repo, run, calls };
+  }
+
+  it("git fetch 带上 5s 超时；两侧均为 0 判为 synced，且不污染 hasUpdate", async () => {
+    const { root, repo, run, calls } = upstreamCase({ revList: "0\t0" });
+    const snapshot = await inspectSourceUpdate(root, repo, {
+      runProcess: run,
+      env: {},
+      fetchUpstream: true,
+    });
+    expect(snapshot.upstreamState).toBe("synced");
+    expect(snapshot.hasUpdate).toBe(false);
+    const fetchCall = calls.find((call) => call.args[0] === "fetch");
+    expect(fetchCall?.timeoutMs).toBe(UPSTREAM_FETCH_TIMEOUT_MS);
+    expect(UPSTREAM_FETCH_TIMEOUT_MS).toBe(5000);
+  });
+
+  it("上游领先判为 behind", async () => {
+    const { root, repo, run } = upstreamCase({ revList: "0\t3" });
+    const snapshot = await inspectSourceUpdate(root, repo, {
+      runProcess: run,
+      env: {},
+      fetchUpstream: true,
+    });
+    expect(snapshot.upstreamState).toBe("behind");
+    expect(snapshot.upstreamAhead).toBe(3);
+  });
+
+  it("本地领先或有未提交改动判为 ahead", async () => {
+    const committed = upstreamCase({ revList: "2\t0" });
+    expect(
+      (
+        await inspectSourceUpdate(committed.root, committed.repo, {
+          runProcess: committed.run,
+          env: {},
+          fetchUpstream: true,
+        })
+      ).upstreamState,
+    ).toBe("ahead");
+
+    const dirtyCase = upstreamCase({
+      revList: "0\t0",
+      dirtyLines: [" M app-electron/src/renderer/a.tsx"],
+    });
+    const dirtySnapshot = await inspectSourceUpdate(dirtyCase.root, dirtyCase.repo, {
+      runProcess: dirtyCase.run,
+      env: {},
+      fetchUpstream: true,
+    });
+    expect(dirtySnapshot.dirty).toBe(true);
+    expect(dirtySnapshot.upstreamState).toBe("ahead");
+  });
+
+  it("本地脏且上游领先判为 diverged（hasConflictRisk 仍为 true）", async () => {
+    const { root, repo, run } = upstreamCase({
+      revList: "0\t2",
+      dirtyLines: [" M app-electron/src/renderer/a.tsx"],
+    });
+    const snapshot = await inspectSourceUpdate(root, repo, {
+      runProcess: run,
+      env: {},
+      fetchUpstream: true,
+    });
+    expect(snapshot.hasConflictRisk).toBe(true);
+    expect(snapshot.upstreamState).toBe("diverged");
+  });
+
+  it("fetch 超时（code -2）判为 offline，且优先于落后 / 分叉", async () => {
+    const offline = upstreamCase({ fetchCode: -2, revList: "0\t0" });
+    const snapshot = await inspectSourceUpdate(offline.root, offline.repo, {
+      runProcess: offline.run,
+      env: {},
+      fetchUpstream: true,
+    });
+    expect(snapshot.upstreamState).toBe("offline");
+
+    // 离线时即使本地还有脏文件 / 陈旧引用，也如实报 offline。
+    const offlineDirty = upstreamCase({
+      fetchCode: -2,
+      revList: "0\t4",
+      dirtyLines: [" M app-electron/src/renderer/a.tsx"],
+    });
+    expect(
+      (
+        await inspectSourceUpdate(offlineDirty.root, offlineDirty.repo, {
+          runProcess: offlineDirty.run,
+          env: {},
+          fetchUpstream: true,
+        })
+      ).upstreamState,
+    ).toBe("offline");
+  });
+
+  it("rev-list 读不到上游分支时退回 unknown", async () => {
+    const { root, repo, run } = upstreamCase({ revList: null });
+    const snapshot = await inspectSourceUpdate(root, repo, { runProcess: run, env: {} });
+    expect(snapshot.upstreamState).toBe("unknown");
+    expect(snapshot.upstreamAhead).toBe(0);
+    expect(snapshot.localAhead).toBe(0);
+  });
+
+  it("deriveUpstreamState：判定顺序固定（offline > diverged > behind > ahead > synced）", () => {
+    const base = {
+      upstreamOffline: false,
+      upstreamChecked: true,
+      hasConflictRisk: false,
+      localAhead: 0,
+      upstreamAhead: 0,
+      dirty: false,
+    };
+    expect(deriveUpstreamState({ ...base, upstreamOffline: true, upstreamChecked: false })).toBe(
+      "offline",
+    );
+    expect(deriveUpstreamState({ ...base, hasConflictRisk: true, upstreamAhead: 2 })).toBe(
+      "diverged",
+    );
+    expect(deriveUpstreamState({ ...base, upstreamAhead: 2 })).toBe("behind");
+    expect(deriveUpstreamState({ ...base, localAhead: 1 })).toBe("ahead");
+    expect(deriveUpstreamState({ ...base, dirty: true })).toBe("ahead");
+    expect(deriveUpstreamState(base)).toBe("synced");
+    expect(deriveUpstreamState({ ...base, upstreamChecked: false })).toBe("unknown");
+  });
+
+  it("defaultRunProcess：超时后结束子进程并返回 code -2", async () => {
+    const dir = freshDir("timeout-proc");
+    const result = await defaultRunProcess(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 30000)"],
+      { cwd: dir, timeoutMs: 250 },
+    );
+    expect(result.code).toBe(-2);
+  }, 20000);
 });

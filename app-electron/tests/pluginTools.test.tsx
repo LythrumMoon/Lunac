@@ -155,9 +155,8 @@ describe("ScreenshotPane", () => {
     const onSendToOcr = vi.fn();
     render(<ScreenshotPane showHead={false} onSendToOcr={onSendToOcr} />);
     expect(SHOT_MODES.map((mode) => mode.id)).toEqual([
-      "fullscreen",
-      "window",
       "region",
+      "fullscreen",
       "delayed",
     ]);
     expect(SHOT_TOOLS.map((tool) => tool.id)).toEqual([
@@ -194,7 +193,7 @@ describe("ScreenshotPane", () => {
     const dialog = screen.getByRole("dialog", { name: "热键设定" });
     expect(within(dialog).getByText("区域截屏")).toBeTruthy();
     expect(within(dialog).getByText("全屏截屏")).toBeTruthy();
-    expect(within(dialog).getByText("活动窗口")).toBeTruthy();
+    expect(within(dialog).queryByText("活动窗口")).toBeNull();
     expect(within(dialog).getByText("延时截屏")).toBeTruthy();
 
     const region = within(dialog).getByRole("button", { name: "区域截屏 热键" });

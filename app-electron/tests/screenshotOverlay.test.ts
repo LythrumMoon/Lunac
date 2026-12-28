@@ -9,6 +9,7 @@ import {
   SCREENSHOT_DELAY_MS,
   ScreenshotOverlayController,
   captureBytes,
+  nativeHandleToDecimal,
   overlayHtml,
   previewHtml,
 } from "../src/main/screenshotOverlay";
@@ -77,6 +78,49 @@ describe("screenshot overlay main-process module", () => {
     expect(html).toContain("__lunacShotCommit");
     expect(html).toContain("__lunacShotCancel");
     expect(html).toContain('type: "chunk"');
+  });
+
+  it("Slice A2: reads a native window handle as a decimal string, or null when unavailable", () => {
+    // 64 位（8 字节小端）走 readBigUInt64LE。
+    expect(
+      nativeHandleToDecimal({ getNativeWindowHandle: () => ({ length: 8, readBigUInt64LE: () => BigInt("393216") }) }),
+    ).toBe("393216");
+    // 32 位（4 字节小端）走 readUInt32LE。
+    expect(
+      nativeHandleToDecimal({ getNativeWindowHandle: () => ({ length: 4, readUInt32LE: () => 456 }) }),
+    ).toBe("456");
+    // 测试桩没有 getNativeWindowHandle / 句柄读不出来：返回 null，调用方安全省略参数。
+    expect(nativeHandleToDecimal({})).toBeNull();
+    expect(nativeHandleToDecimal(null)).toBeNull();
+    expect(nativeHandleToDecimal(undefined)).toBeNull();
+    expect(nativeHandleToDecimal({ getNativeWindowHandle: () => ({ length: 0 }) })).toBeNull();
+    expect(
+      nativeHandleToDecimal({
+        getNativeWindowHandle: () => {
+          throw new Error("boom");
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("Slice A2: exposes the Esc ladder, wheel layer switching and the multiline text box", () => {
+    const html = overlayHtml({ mode: "region", png: "AAAA" });
+    // Esc 阶梯第 3 级：绘图态按 Esc 回到框选截屏并提示已返回。
+    expect(html).toContain("已返回截屏 · 拖动框选或单击窗口");
+    // 右键矩阵工具栏底行的「返回截屏」按钮。
+    expect(html).toContain("返回截屏");
+    // 重叠 / 内嵌窗口滚轮切层：命中列表 + wheel 监听 + 层号提示。
+    expect(html).toContain("function findSnapWindows");
+    expect(html).toContain('window.addEventListener("wheel"');
+    expect(html).toContain("滚轮切层 ");
+    // 自适应多行 textarea（rows=1）+ 字号随线宽联动 + 150ms blur 宽限。
+    expect(html).toContain('createElement("textarea")');
+    expect(html).toContain("input.rows = 1");
+    expect(html).toContain("Shift+Enter 换行");
+    expect(html).toContain("openedAt");
+    expect(html).toContain("if (lw >= 7) return 28;");
+    // 多行文本按换行符逐行渲染（输出的 JS 里是转义后的 \\n）。
+    expect(html).toContain('.split("\\n")');
   });
 
   it("BATCH15: tags every saved payload with the screenshot mode", async () => {
@@ -321,5 +365,82 @@ describe("screenshot overlay main-process module", () => {
     // 只有退出应用（dispose）才真正销毁预热窗。
     controller.dispose();
     expect(warm.destroyed).toBe(1);
+  });
+
+  it("Slice A2: hands the overlay HWND to the window-rect provider instead of a PID", async () => {
+    const calls: Array<string | undefined> = [];
+    const throttled: boolean[] = [];
+    const readyCallbacks: Array<() => void> = [];
+    class HandleWindow {
+      webContents = {
+        on: () => {},
+        send: () => {},
+        focus: () => {},
+        setBackgroundThrottling: (flag: boolean) => {
+          throttled.push(flag);
+        },
+      };
+      loadURL = () => Promise.resolve();
+      loadFile = () => Promise.resolve();
+      setAlwaysOnTop = () => {};
+      once = (_channel: string, cb: () => void) => {
+        readyCallbacks.push(cb);
+      };
+      on = () => {};
+      isDestroyed = () => false;
+      setBounds = () => {};
+      show = () => {};
+      hide = () => {};
+      focus = () => {};
+      destroy = () => {};
+      getNativeWindowHandle = () => ({
+        length: 8,
+        readBigUInt64LE: () => BigInt("393216"),
+      });
+    }
+    const controller = new ScreenshotOverlayController({
+      root: "C:/tmp/root",
+      electron: {
+        BrowserWindow: HandleWindow as unknown as never,
+        screen: {
+          getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+          getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 } }),
+          getDisplayNearestPoint: () => ({
+            id: 1,
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            scaleFactor: 1,
+          }),
+        },
+        desktopCapturer: {
+          getSources: async () => [
+            { display_id: "1", thumbnail: { toDataURL: () => PNG_DATA_URL } },
+          ],
+        },
+      } as never,
+      delayMs: 0,
+      previewMs: 0,
+      windowRects: async (excludeHwnd?: string) => {
+        calls.push(excludeHwnd);
+        return [];
+      },
+      save: () => ({ ok: true, path: "C:/tmp/root/shot.png" }),
+      notify: () => {},
+    });
+    // 预热窗一创建就打开后台节流（隐藏态省电）。
+    controller.warmup();
+    expect(throttled).toEqual([true]);
+    // 每次隐藏预热窗也重新打开节流。
+    controller.cancelOverlay();
+    expect(throttled).toEqual([true, true]);
+    const started = await controller.start("region", "ModuleData/screenshot/");
+    expect(started.ok).toBe(true);
+    // 取窗口边界时给出去的是覆层窗的 HWND 十进制串，不是进程 PID。
+    expect(calls[0]).toBe("393216");
+    // 显示覆层前关掉后台节流（首帧照常绘制）。
+    for (const cb of readyCallbacks) {
+      cb();
+    }
+    expect(throttled).toEqual([true, true, false]);
+    controller.dispose();
   });
 });
