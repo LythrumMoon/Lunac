@@ -8,15 +8,18 @@ import {
   SELF_UPDATE_CONFIG_RELATIVE,
   SOURCE_DIR_ENV,
   SOURCE_MARKERS,
+  alignLocalSourceFingerprint,
   classifySelfUpdateTiers,
   computeWorktreeFingerprint,
   defaultRunProcess,
   detectSourceRepo,
   defaultCoreSourceDir,
   downloadSourceRepo,
+  filterTrackedSourceFiles,
   findSourceRoot,
   hasPendingRestartStaging,
   inspectSourceUpdate,
+  isIgnoredArtifactPath,
   isSourceRepo,
   npmCommand,
   parsePorcelainPath,
@@ -94,6 +97,7 @@ describe("selfSourceUpdate · 配置持久化", () => {
       lastDeployedCommit: null,
       lastDeployedAt: null,
       lastDeployedFingerprint: null,
+      lastAlignedVersion: null,
     });
     expect(parseSelfUpdateConfig("null").sourceDir).toBeNull();
 
@@ -121,13 +125,17 @@ describe("selfSourceUpdate · 配置持久化", () => {
 
   it("computeWorktreeFingerprint：顺序无关，内容 / 提交 / 文件集合变了就变", () => {
     const dir = freshDir("fingerprint-unit");
-    fs.writeFileSync(path.join(dir, "a.txt"), "12345");
-    const first = computeWorktreeFingerprint(dir, "abc", ["a.txt", "missing.txt"]);
+    const sourceRel = "app-electron/src/renderer/a.tsx";
+    const missingRel = "app-electron/src/main/missing.ts";
+    const sourceFile = path.join(dir, "app-electron", "src", "renderer", "a.tsx");
+    fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+    fs.writeFileSync(sourceFile, "12345");
+    const first = computeWorktreeFingerprint(dir, "abc", [sourceRel, missingRel]);
     expect(first).toMatch(/^[0-9a-f]{16}$/);
-    expect(computeWorktreeFingerprint(dir, "abc", ["missing.txt", "a.txt"])).toBe(first);
-    expect(computeWorktreeFingerprint(dir, "abd", ["a.txt", "missing.txt"])).not.toBe(first);
-    fs.writeFileSync(path.join(dir, "a.txt"), "123456");
-    expect(computeWorktreeFingerprint(dir, "abc", ["a.txt", "missing.txt"])).not.toBe(first);
+    expect(computeWorktreeFingerprint(dir, "abc", [missingRel, sourceRel])).toBe(first);
+    expect(computeWorktreeFingerprint(dir, "abd", [sourceRel, missingRel])).not.toBe(first);
+    fs.writeFileSync(sourceFile, "123456");
+    expect(computeWorktreeFingerprint(dir, "abc", [sourceRel, missingRel])).not.toBe(first);
     expect(computeWorktreeFingerprint(dir, "abc", [])).not.toBe(first);
     expect(computeWorktreeFingerprint(dir, null, [])).toBe(computeWorktreeFingerprint(dir, "", []));
   });
@@ -933,5 +941,119 @@ describe("selfSourceUpdate · syncSourceWithStrategy", () => {
     expect(result).toEqual({ ok: true, backupBranch: undefined });
     const args = calls.map((c) => c.args.join(" "));
     expect(args).toContain("reset --hard origin/main");
+  });
+});
+
+describe("selfSourceUpdate · 构建 / 测试 / 运行态垃圾排除", () => {
+  it("isIgnoredArtifactPath：目录段与后缀双向命中，大小写不敏感", () => {
+    expect(isIgnoredArtifactPath(".scratch/note.md")).toBe(true);
+    expect(isIgnoredArtifactPath("lunac-daemon/state/lunac.db")).toBe(true);
+    expect(isIgnoredArtifactPath("app-electron/node_modules/react/index.js")).toBe(true);
+    expect(isIgnoredArtifactPath("lunac-daemon/target/release/lunac-daemon.exe")).toBe(true);
+    expect(isIgnoredArtifactPath("app-electron/dist/bundle.js")).toBe(true);
+    expect(isIgnoredArtifactPath("crates/lunac-core/__pycache__/x.pyc")).toBe(true);
+    expect(isIgnoredArtifactPath("Build/output.txt")).toBe(true);
+    expect(isIgnoredArtifactPath("app-electron/src/renderer/App.tsx")).toBe(false);
+    expect(isIgnoredArtifactPath("lunac-daemon/src/main.rs")).toBe(false);
+    expect(isIgnoredArtifactPath("docs/readme.md")).toBe(false);
+  });
+
+  it("filterTrackedSourceFiles：只留真实源码，噪声全丢", () => {
+    const files = [
+      "app-electron/src/renderer/App.tsx",
+      "app-electron/src/main/index.ts",
+      "app-electron/index.html",
+      "lunac-daemon/src/main.rs",
+      "crates/lunac-core/src/lib.rs",
+      "docs/readme.md",
+      ".scratch/note.md",
+      "lunac-daemon/state/lunac.db",
+      "app-electron/node_modules/react/index.js",
+    ];
+    expect(filterTrackedSourceFiles(files)).toEqual([
+      "app-electron/src/renderer/App.tsx",
+      "app-electron/src/main/index.ts",
+      "app-electron/index.html",
+      "lunac-daemon/src/main.rs",
+      "crates/lunac-core/src/lib.rs",
+    ]);
+  });
+
+  it("classifySelfUpdateTiers：垃圾路径不落任何层级", () => {
+    expect(
+      classifySelfUpdateTiers([
+        ".scratch/note.md",
+        "lunac-daemon/state/lunac.db",
+        "app-electron/src/renderer/logs/run.log",
+      ]),
+    ).toEqual({ renderer: false, daemon: false, main: false });
+    expect(classifySelfUpdateTiers(["lunac-daemon/state/lunac.db", "crates/x/src/a.rs"]).daemon).toBe(
+      true,
+    );
+  });
+
+  it("inspectSourceUpdate：只有运行态垃圾时不算脏、不报更新", async () => {
+    const root = freshDir("garbage-inspect");
+    const repo = seedSourceRepo(freshDir("repo-garbage"));
+    const { run } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: ["abc1234"] };
+      }
+      if (call.args[0] === "status") {
+        return { code: 0, tail: ["?? .scratch/note.md", "?? lunac-daemon/state/lunac.db"] };
+      }
+      return { code: 0, tail: [] };
+    });
+    const snapshot = await inspectSourceUpdate(root, repo, { runProcess: run });
+    expect(snapshot.dirty).toBe(false);
+    expect(snapshot.changedFiles).toEqual([]);
+    expect(snapshot.hasUpdate).toBe(false);
+  });
+
+  it("工作树指纹只跟真实源码走：垃圾文件增删改都不动指纹", () => {
+    const root = freshDir("fingerprint-garbage");
+    const junk = path.join(root, ".scratch", "note.md");
+    fs.mkdirSync(path.dirname(junk), { recursive: true });
+    fs.writeFileSync(junk, "v1\n");
+    const source = path.join(root, "app-electron", "src", "renderer", "a.tsx");
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, "v1\n");
+
+    const dirty = [".scratch/note.md", "app-electron/src/renderer/a.tsx"];
+    const before = computeWorktreeFingerprint(root, "abc1234", dirty);
+    fs.writeFileSync(junk, "v2-changed\n");
+    expect(computeWorktreeFingerprint(root, "abc1234", dirty)).toBe(before);
+    fs.writeFileSync(source, "v2-changed\n");
+    expect(computeWorktreeFingerprint(root, "abc1234", dirty)).not.toBe(before);
+  });
+
+  it("alignLocalSourceFingerprint：本地对齐后复检回到「已是最新」", async () => {
+    const root = freshDir("align-local");
+    const repo = seedSourceRepo(freshDir("repo-align"));
+    const dirtyRel = "app-electron/src/renderer/a.tsx";
+    const dirtyFile = path.join(repo, dirtyRel);
+    fs.mkdirSync(path.dirname(dirtyFile), { recursive: true });
+    fs.writeFileSync(dirtyFile, "v1\n");
+    const { run } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: ["abc1234"] };
+      }
+      if (call.args[0] === "status") {
+        return { code: 0, tail: [` M ${dirtyRel}`, "?? .scratch/note.md"] };
+      }
+      return { code: 0, tail: [] };
+    });
+
+    expect((await inspectSourceUpdate(root, repo, { runProcess: run })).hasUpdate).toBe(true);
+    const aligned = await alignLocalSourceFingerprint(root, repo, {
+      currentVersion: "2.0.1",
+      runProcess: run,
+    });
+    expect(aligned.lastAlignedVersion).toBe("2.0.1");
+    expect(aligned.lastDeployedFingerprint).toBeTruthy();
+    expect(aligned.lastDeployedAt).toBeTruthy();
+    const after = await inspectSourceUpdate(root, repo, { runProcess: run });
+    expect(after.dirty).toBe(true);
+    expect(after.hasUpdate).toBe(false);
   });
 });

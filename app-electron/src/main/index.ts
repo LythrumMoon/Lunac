@@ -76,10 +76,12 @@ import {
   checkGithubRelease,
   downloadReleaseAsset,
   isCachedInstallerPath,
+  markPendingPostInstallAlign,
   readUpdateState,
   type DownloadProgress,
   type ReleaseUpdateStatus,
 } from "./releaseUpdater";
+import { alignLocalSourceOnBoot, pullSourceForSelfUpdate } from "./selfUpdateIpc";
 import {
   createElectronCollabOverlayController,
   type CollabOverlayController,
@@ -292,12 +294,60 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
     screenshotOverlay = new ScreenshotOverlayController({
       root: resolveRoot(),
       notify: broadcastScreenshotSaved,
+      windowRects: fetchScreenshotWindowRects,
       onOpenHistory: () => {
         void pool?.open("plugin:toolbox");
       },
     });
   }
   return screenshotOverlay;
+}
+
+/**
+ * Slice 2：从 daemon 取真实窗口边界（纯 Win32 FFI，<2ms），供截屏覆层自动吸附。
+ *
+ * `exclude_pid` 传主进程自身 PID，跳过 Lunac 自己的透明覆层窗。无握手 / 请求
+ * 失败一律退回空数组：覆层退化成无吸附的普通框选，绝不阻塞热键唤起。
+ */
+async function fetchScreenshotWindowRects(): Promise<
+  Array<{ x: number; y: number; w: number; h: number; title: string }>
+> {
+  const handshake = daemon?.handshake;
+  if (!handshake) {
+    return [];
+  }
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${handshake.port}/api/tools/screenshot/windows?exclude_pid=${process.pid}`,
+      { headers: { Authorization: `Bearer ${handshake.token}` } },
+    );
+    if (!response.ok) {
+      return [];
+    }
+    const payload = (await response.json()) as { windows?: unknown };
+    const rows = Array.isArray(payload?.windows) ? payload.windows : [];
+    const rects: Array<{ x: number; y: number; w: number; h: number; title: string }> = [];
+    for (const row of rows) {
+      const item = row as {
+        x?: unknown;
+        y?: unknown;
+        w?: unknown;
+        h?: unknown;
+        title?: unknown;
+      };
+      const x = Number(item?.x);
+      const y = Number(item?.y);
+      const w = Number(item?.w);
+      const h = Number(item?.h);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !(w > 0) || !(h > 0)) {
+        continue;
+      }
+      rects.push({ x, y, w, h, title: typeof item?.title === "string" ? item.title : "" });
+    }
+    return rects;
+  } catch {
+    return [];
+  }
 }
 
 /** F4: lazily create the detached preview window controller. */
@@ -1065,6 +1115,8 @@ async function openUnifiedInstaller(): Promise<{ ok: boolean; error?: string }> 
     return { ok: false, error: "installer-missing" };
   }
   try {
+    // 安装包一旦拉起就以新版本运行：记下待对齐版本，重启后自动本地对齐一次。
+    markPendingPostInstallAlign(root, readUpdateState(root).latestVersion);
     const failure = await shell.openPath(cached);
     return failure ? { ok: false, error: failure } : { ok: true };
   } catch (error) {
@@ -2263,6 +2315,16 @@ async function bootstrap(): Promise<void> {
       return true;
     },
   );
+  // 源码拉取（未绑定先克隆，已绑定拉上游；冲突风险交渲染层三选一）。
+  ipcMain.handle("lunac:self-update-pull-source", () =>
+    pullSourceForSelfUpdate({
+      lunacRoot: resolveRoot(),
+      currentVersion: app.getVersion(),
+      runStatus: selfUpdateRun,
+      detectSourceDir: () => detectSourceRepo(resolveRoot(), []),
+      snapshot: (sourceDir) => selfUpdateSnapshot(sourceDir, false),
+    }),
+  );
   // 统一低频更新：GitHub Releases（6 小时节流）+ 开发者本地源码热更新并行检测。
   ipcMain.handle(
     "lunac:update-check",
@@ -2975,9 +3037,22 @@ async function bootstrap(): Promise<void> {
   // None of the below can affect the first paint, so it runs BOOT_DEFER_MS after
   // boot. On login auto-start this is the difference between "tray + hotkey at
   // once" and "nothing responds for a few seconds".
+  // Slice 3：截屏极速唤起——启动就绪后延迟 1.5s 预热一个常驻隐藏的覆层窗
+  // （只加载一次极简壳页面，不含大图、不写临时文件），热键唤起时直接把画面帧
+  // 推给这个已加载完的窗，省掉 BrowserWindow 冷启动。smoke 模式不预热。
+  if (!isSmoke) {
+    deferBootWork("screenshot-overlay-warmup", () => {
+      getScreenshotOverlay().warmup();
+    });
+  }
+
   deferBootWork("source-update-probe", async () => {
     // Lazy source-repo detection: only the self-update pane needs it, and it
     // walks the disk.
+    // 发行版刚装完：对齐一次本地源码指纹，界面直接回到「已是最新」。
+    if (await alignLocalSourceOnBoot(resolveRoot(), app.getVersion())) {
+      console.log("[boot] source-update aligned after release install");
+    }
     const snapshot = await selfUpdateSnapshot();
     console.log(`[boot] source-update phase=${snapshot.phase}`);
   });

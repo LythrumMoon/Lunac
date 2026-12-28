@@ -10,8 +10,10 @@ import {
   UPDATE_STATE_RELATIVE,
   checkGithubRelease,
   compareSemver,
+  consumePostInstallAlign,
   downloadReleaseAsset,
   isCachedInstallerPath,
+  markPendingPostInstallAlign,
   parseSemver,
   parseUpdateState,
   pickReleaseAsset,
@@ -23,6 +25,7 @@ import {
   type DownloadProgress,
   type ReleaseUpdateStatus,
 } from "../src/main/releaseUpdater";
+import { writeSelfUpdateConfig } from "../src/main/selfSourceUpdate";
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "lunac-release-updater-test-"));
 
@@ -380,5 +383,26 @@ describe("downloadReleaseAsset · 流式落盘", () => {
     expect(isCachedInstallerPath(root, path.join(root, "evil.exe"))).toBe(false);
     expect(isCachedInstallerPath(root, path.join(updateCacheDir(root), "..", "..", "evil.exe"))).toBe(false);
     expect(isCachedInstallerPath(root, updateCacheDir(root))).toBe(false);
+  });
+});
+
+describe("consumePostInstallAlign · 发行版安装后的本地对齐标记", () => {
+  it("pending 标记消费一次即清空，第二次不再触发", () => {
+    const root = freshDir("post-install-pending");
+    markPendingPostInstallAlign(root, "2.0.1");
+    expect(readUpdateState(root).pendingPostInstallAlignVersion).toBe("2.0.1");
+    expect(consumePostInstallAlign(root, "2.0.1")).toBe(true);
+    expect(readUpdateState(root).pendingPostInstallAlignVersion).toBeNull();
+    expect(consumePostInstallAlign(root, "2.0.1")).toBe(false);
+  });
+
+  it("无 pending 时按已对齐版本号兜底：新版本首次启动对齐一次", () => {
+    const root = freshDir("post-install-version");
+    writeSelfUpdateConfig(root, { lastAlignedVersion: "2.0.0" });
+    expect(consumePostInstallAlign(root, "2.0.0")).toBe(false);
+    expect(consumePostInstallAlign(root, "2.1.0")).toBe(true);
+    // 对齐完成（lastAlignedVersion 追上当前版本）后不再重复触发。
+    writeSelfUpdateConfig(root, { lastAlignedVersion: "2.1.0" });
+    expect(consumePostInstallAlign(root, "2.1.0")).toBe(false);
   });
 });

@@ -114,6 +114,23 @@ export interface SelfUpdateRowProps {
   hotUpdateRunning?: boolean;
 }
 
+/** 「拉取源码」桥接（主进程 `lunac:self-update-pull-source`）。 */
+interface PullSourceBridge {
+  pullSelfUpdateSource?: () => Promise<{
+    ok: boolean;
+    alreadyUpToDate?: boolean;
+    needsConflictChoice?: boolean;
+    sourceDir?: string;
+    backupBranch?: string;
+    error?: string;
+    snapshot?: LunacSelfUpdateSnapshot;
+  } | null>;
+}
+
+function pullSourceBridge(): PullSourceBridge {
+  return (window.lunac ?? {}) as unknown as PullSourceBridge;
+}
+
 export function SelfUpdateRow({
   releaseHasUpdate = false,
   releaseLatestVersion = null,
@@ -127,7 +144,7 @@ export function SelfUpdateRow({
   const [running, setRunning] = useState(false);
   const [checking, setChecking] = useState(false);
   const [note, setNote] = useState("");
-  const [downloadingSource, setDownloadingSource] = useState(false);
+  const [pullingSource, setPullingSource] = useState(false);
   const [needsRestart, setNeedsRestart] = useState(false);
   /** Hot-Update V2：专属进度覆盖层的模式（compile = 编译热推；restart = 应用并重启）。 */
   const [overlayMode, setOverlayMode] = useState<"compile" | "restart" | null>(null);
@@ -277,39 +294,41 @@ export function SelfUpdateRow({
     }
   };
 
-  // Batch 4B：本地干净但落后上游时，主热更新按钮先自动合并上游再编译。
-  const runHotUpdateWithUpstreamSync = async () => {
-    if ((snapshot?.upstreamAhead ?? 0) > 0 && !snapshot?.hasConflictRisk) {
-      const merged = await window.lunac?.syncSelfUpdateSource?.("merge");
-      if (merged?.snapshot) {
-        setSnapshot(merged.snapshot);
-      }
-      if (!merged?.ok) {
-        setNote(merged?.error || "同步上游源码失败");
-        return;
-      }
-    }
-    await runHotUpdate();
-  };
-
-  const downloadSource = async () => {
-    setDownloadingSource(true);
+  /** 拉取源码：未绑定先克隆，已绑定则拉上游。冲突风险交给下方三选一。 */
+  const pullSource = async () => {
+    setPullingSource(true);
     setNote("");
     try {
-      const receipt = await window.lunac?.downloadSelfUpdateSource?.();
+      const receipt = await pullSourceBridge().pullSelfUpdateSource?.();
       if (receipt?.snapshot) {
         setSnapshot(receipt.snapshot);
         setRunning(Boolean(receipt.snapshot.running));
       }
-      if (!receipt?.ok) {
-        setNote(receipt?.error || "下载源码失败");
-      } else {
-        setNote(`源码已下载到 ${receipt.sourceDir || receipt.snapshot?.sourceDir || "本地"}`);
+      if (!receipt) {
+        setNote("拉取源码失败");
+        return;
       }
+      if (receipt.needsConflictChoice) {
+        setNote(
+          `本地改动与上游更新可能冲突（落后上游 ${
+            receipt.snapshot?.upstreamAhead ?? 0
+          } 个提交），请选择下方处理方式`,
+        );
+        return;
+      }
+      if (!receipt.ok) {
+        setNote(receipt.error || "拉取源码失败");
+        return;
+      }
+      if (receipt.alreadyUpToDate) {
+        setNote("源码已是最新");
+        return;
+      }
+      setNote("已拉取最新源码，可点击上方热更新");
     } catch {
-      setNote("下载源码失败");
+      setNote("拉取源码失败");
     } finally {
-      setDownloadingSource(false);
+      setPullingSource(false);
     }
   };
 
@@ -501,15 +520,26 @@ export function SelfUpdateRow({
             >
               发行版下载{releaseLatestVersion ? ` ${releaseLatestVersion}` : ""}
             </button>
+          ) : snapshot?.found && snapshot.hasUpdate ? (
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-run-btn"
+              data-state="ready"
+              disabled={busy}
+              onClick={() => void runHotUpdate()}
+            >
+              {selfUpdateActionLabel(snapshot?.tiers, running)}
+            </button>
           ) : (
             <button
               type="button"
               className="lunac-settings-pill-btn"
               data-testid="self-update-run-btn"
-              disabled={busy || !snapshot?.found || (!snapshot?.hasUpdate && upstreamAhead <= 0)}
-              onClick={() => void runHotUpdateWithUpstreamSync()}
+              data-state="up-to-date"
+              disabled
             >
-              {selfUpdateActionLabel(snapshot?.tiers, running)}
+              已是最新
             </button>
           )}
           <button
@@ -535,6 +565,15 @@ export function SelfUpdateRow({
           </span>
         </span>
         <span className="lunac-settings-row__actions">
+          <button
+            type="button"
+            className="lunac-settings-pill-btn"
+            data-testid="self-update-pull-source-btn"
+            disabled={busy || pullingSource}
+            onClick={() => void pullSource()}
+          >
+            {pullingSource ? "拉取中..." : "拉取源码"}
+          </button>
           {snapshot?.found ? (
             <button
               type="button"
@@ -545,22 +584,12 @@ export function SelfUpdateRow({
             >
               在工作区预览
             </button>
-          ) : (
-            <button
-              type="button"
-              className="lunac-settings-pill-btn"
-              data-testid="self-update-download-source-btn"
-              disabled={busy || downloadingSource}
-              onClick={() => void downloadSource()}
-            >
-              {downloadingSource ? "下载中..." : "下载源码"}
-            </button>
-          )}
+          ) : null}
           <button
             type="button"
             className="lunac-settings-link-btn"
             data-testid="self-update-pick-source-btn"
-            disabled={busy || downloadingSource}
+            disabled={busy || pullingSource}
             onClick={() => void pickSourceDir()}
           >
             更改目录

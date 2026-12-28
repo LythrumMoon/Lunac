@@ -225,6 +225,20 @@ if (windowKind === "screenshot-overlay") {
   contextBridge.exposeInMainWorld("__lunacShotCancel", (): void => {
     void ipcRenderer.invoke("lunac:screenshot-overlay-cancel");
   });
+  //
+  // Slice 3：覆层窗改成启动后预热的常驻隐藏窗，画面帧不再塞进 HTML 里重新
+  // 载入，而由主进程 `lunac:shot-frame` 瞬时推给已经加载好的壳页面。这里把订阅
+  // 能力暴露给覆层页（`onScreenshotFrame` 为对外名字，`__lunacShotOnFrame`
+  // 为内部别名，两个名字都挂，老壳 / 新壳都能用）。
+  const onScreenshotFrame = (callback: (payload: unknown) => void): (() => void) => {
+    const listener = (_event: unknown, payload: unknown): void => {
+      callback(payload);
+    };
+    ipcRenderer.on("lunac:shot-frame", listener);
+    return () => ipcRenderer.removeListener("lunac:shot-frame", listener);
+  };
+  contextBridge.exposeInMainWorld("onScreenshotFrame", onScreenshotFrame);
+  contextBridge.exposeInMainWorld("__lunacShotOnFrame", onScreenshotFrame);
 }
 
 contextBridge.exposeInMainWorld("lunac", {
@@ -286,6 +300,19 @@ contextBridge.exposeInMainWorld("lunac", {
   /** 在聊天窗口的预览面板中打开源码目录。 */
   openSourceInPreview: (sourceDir: string): Promise<boolean> =>
     ipcRenderer.invoke("lunac:self-update-preview-source", sourceDir),
+  /**
+   * 拉取源码：未绑定源码目录时克隆到默认 `<lunacRoot>/core`；已绑定时拉取上游最新提交。
+   * 冲突风险交给渲染层三选一，绝不擅自覆盖本地改动。
+   */
+  pullSelfUpdateSource: (): Promise<{
+    ok: boolean;
+    alreadyUpToDate?: boolean;
+    needsConflictChoice?: boolean;
+    sourceDir?: string;
+    backupBranch?: string;
+    error?: string;
+    snapshot?: SelfUpdateSnapshot;
+  } | null> => ipcRenderer.invoke("lunac:self-update-pull-source"),
   onOpenPreviewExternal: (handler: (payload: { path: string }) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: { path: string }) => handler(payload);
     ipcRenderer.on("lunac:open-preview-external", listener);

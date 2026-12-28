@@ -21,8 +21,17 @@ import { FilePickerModal } from "../chat/FilePickerModal";
 import { OCR_CAPTURE_ROUTE } from "./OcrWindow";
 import { loadConvertPickerEntries as loadPickerEntries } from "../../utils/pickerEntries";
 
-/** 截屏模式：全屏 / 活动窗口 / 区域框选 / 延时截屏。 */
-export type ShotMode = "fullscreen" | "window" | "region" | "delayed";
+/**
+ * 截屏模式：区域框选 / 全屏 / 延时截屏。
+ *
+ * Slice 3：「活动窗口」不再单独成模式——它已经并入「区域框选」（覆层里鼠标移到
+ * 哪个应用窗口就吸附哪个窗口，单击即截该窗口）。老历史 / 老热键里的 `window`
+ * 由 `asShotMode` 自动归一化成 `region`。
+ */
+export type ShotMode = "fullscreen" | "region" | "delayed";
+
+/** 老配置里可能还留着的历史模式（只读兼容，不再对外提供入口）。 */
+export type LegacyShotMode = ShotMode | "window";
 
 /** 延时可选秒数。 */
 export type ShotDelay = 3 | 5;
@@ -37,9 +46,8 @@ export interface ShotModeDef {
 }
 
 export const SHOT_MODES: ReadonlyArray<ShotModeDef> = [
+  { id: "region", label: "区域框选", hint: "自动吸附应用窗口边界，或拖动自由框选" },
   { id: "fullscreen", label: "全屏", hint: "截取整个主屏幕" },
-  { id: "window", label: "活动窗口", hint: "截取当前活动窗口" },
-  { id: "region", label: "区域框选", hint: "拖动鼠标框选一块区域" },
   { id: "delayed", label: "延时截屏", hint: "等待倒计时结束后再截" },
 ];
 
@@ -60,18 +68,16 @@ export const SHOT_COLORS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "ink", label: "正文色" },
 ];
 
-/** 热键设定弹窗里的四行：区域 / 全屏 / 活动窗口 / 延时。 */
+/** 热键设定弹窗里的三行：区域 / 全屏 / 延时（活动窗口已并入区域截屏）。 */
 export const SHOT_HOTKEY_ROWS: ReadonlyArray<{ mode: ShotMode; label: string }> = [
   { mode: "region", label: "区域截屏" },
   { mode: "fullscreen", label: "全屏截屏" },
-  { mode: "window", label: "活动窗口" },
   { mode: "delayed", label: "延时截屏" },
 ];
 
 export const DEFAULT_SHOT_HOTKEYS: Readonly<Record<ShotMode, string>> = {
   region: "Ctrl+Alt+A",
   fullscreen: "Ctrl+Alt+F",
-  window: "Ctrl+Alt+W",
   delayed: "Ctrl+Alt+D",
 };
 
@@ -219,11 +225,12 @@ export interface ShotHistoryEntry {
   mode: ShotMode;
 }
 
-/** 把未知值收敛成合法 `ShotMode`（老历史缺 `mode` 时按区域截屏归一）。 */
+/**
+ * 把未知值收敛成合法 `ShotMode`：老历史缺 `mode`、或是旧的 `window` 模式，
+ * 一律按区域框选归一（活动窗口已经并入区域框选的自动吸附）。
+ */
 function asShotMode(value: unknown): ShotMode {
-  return value === "fullscreen" || value === "window" || value === "delayed" || value === "region"
-    ? value
-    : "region";
+  return value === "fullscreen" || value === "delayed" ? value : "region";
 }
 
 function readHistory(): ShotHistoryEntry[] {

@@ -70,8 +70,8 @@ describe("SelfUpdateRow Batch 4B", () => {
     expect(relaunchApp).toHaveBeenCalledTimes(1);
   });
 
-  it("shows download + pick buttons in the source row when no source repo is found", async () => {
-    const downloadSelfUpdateSource = vi.fn().mockResolvedValue({
+  it("shows pull + pick buttons in the source row when no source repo is found", async () => {
+    const pullSelfUpdateSource = vi.fn().mockResolvedValue({
       ok: true,
       sourceDir: "D:\\Lunac\\core",
       snapshot: makeSnapshot({ found: true, sourceDir: "D:\\Lunac\\core" }),
@@ -81,7 +81,7 @@ describe("SelfUpdateRow Batch 4B", () => {
     );
     (window as unknown as { lunac: unknown }).lunac = {
       getSelfUpdateStatus: vi.fn().mockResolvedValue(makeSnapshot({ found: false })),
-      downloadSelfUpdateSource,
+      pullSelfUpdateSource,
       pickSelfUpdateSourceDir,
     };
 
@@ -91,13 +91,13 @@ describe("SelfUpdateRow Batch 4B", () => {
     expect(sourceRow.textContent).toContain("源码目录");
     expect(sourceRow.textContent).toContain("未下载（默认位置：D:\\Lunac\\core）");
 
-    const downloadBtn = screen.getByTestId("self-update-download-source-btn");
+    const pullBtn = screen.getByTestId("self-update-pull-source-btn");
     const pickBtn = screen.getByTestId("self-update-pick-source-btn");
-    expect(downloadBtn.textContent).toContain("下载源码");
+    expect(pullBtn.textContent).toContain("拉取源码");
     expect(pickBtn.textContent).toContain("更改目录");
 
-    fireEvent.click(downloadBtn);
-    await waitFor(() => expect(downloadSelfUpdateSource).toHaveBeenCalledTimes(1));
+    fireEvent.click(pullBtn);
+    await waitFor(() => expect(pullSelfUpdateSource).toHaveBeenCalledTimes(1));
 
     fireEvent.click(pickBtn);
     await waitFor(() => expect(pickSelfUpdateSourceDir).toHaveBeenCalledTimes(1));
@@ -118,7 +118,8 @@ describe("SelfUpdateRow Batch 4B", () => {
 
     const sourceRow = await screen.findByTestId("self-update-source-row");
     expect(sourceRow.textContent).toContain("D:\\Lunac\\core");
-    expect(screen.queryByTestId("self-update-download-source-btn")).toBeNull();
+    // 已绑定源码时同样有「拉取源码」，并额外多出「工作区预览」。
+    expect(screen.getByTestId("self-update-pull-source-btn").textContent).toContain("拉取源码");
 
     const previewBtn = screen.getByTestId("self-update-preview-source-btn");
     expect(previewBtn.textContent).toContain("在工作区预览");
@@ -126,6 +127,57 @@ describe("SelfUpdateRow Batch 4B", () => {
     await waitFor(() =>
       expect(openSourceInPreview).toHaveBeenCalledWith("D:\\Lunac\\core"),
     );
+  });
+
+  it("shows an up-to-date main button when there is no local update and no restart", async () => {
+    const triggerSelfHotUpdate = vi.fn();
+    (window as unknown as { lunac: unknown }).lunac = {
+      getSelfUpdateStatus: vi.fn().mockResolvedValue(
+        makeSnapshot({ found: true, sourceDir: "D:\\Lunac\\core", hasUpdate: false }),
+      ),
+      triggerSelfHotUpdate,
+    };
+
+    render(<SelfUpdateRow />);
+
+    const runBtn = await screen.findByTestId("self-update-run-btn");
+    expect(runBtn.textContent).toContain("已是最新");
+    expect(runBtn.getAttribute("data-state")).toBe("up-to-date");
+    expect((runBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(triggerSelfHotUpdate).not.toHaveBeenCalled();
+  });
+
+  it("runs the hot update directly when a local update is available", async () => {
+    const triggerSelfHotUpdate = vi.fn().mockResolvedValue({
+      ok: true,
+      needsRestartForMain: false,
+      tiers: { renderer: true, daemon: false, main: false },
+      snapshot: makeSnapshot({ found: true, sourceDir: "D:\\Lunac\\core", hasUpdate: false }),
+      lastError: null,
+    });
+    const syncSelfUpdateSource = vi.fn();
+    (window as unknown as { lunac: unknown }).lunac = {
+      getSelfUpdateStatus: vi.fn().mockResolvedValue(
+        makeSnapshot({
+          found: true,
+          sourceDir: "D:\\Lunac\\core",
+          hasUpdate: true,
+          tiers: { renderer: true, daemon: false, main: false },
+          upstreamAhead: 2,
+        }),
+      ),
+      triggerSelfHotUpdate,
+      syncSelfUpdateSource,
+    };
+
+    render(<SelfUpdateRow />);
+
+    const runBtn = await screen.findByTestId("self-update-run-btn");
+    expect(runBtn.textContent).toContain("热更新（立即可用）");
+    fireEvent.click(runBtn);
+    await waitFor(() => expect(triggerSelfHotUpdate).toHaveBeenCalledTimes(1));
+    // 本地已对齐口径：主按钮不再自动合并上游。
+    expect(syncSelfUpdateSource).not.toHaveBeenCalled();
   });
 
   it("renders the conflict triage bar and wires each strategy button", async () => {

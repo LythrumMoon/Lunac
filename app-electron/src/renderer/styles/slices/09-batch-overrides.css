@@ -2579,8 +2579,14 @@
 .lunac-self-update-row {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
   min-width: 0;
+}
+
+/* Slice 1：更新行与源码目录行之间只保留源码目录行的单条 border-top，
+   否则两行的边框隔着缝隙并行，看起来像两条分界线。 */
+.lunac-self-update-row > .lunac-settings-open-row {
+  border-bottom: 0;
 }
 
 .lunac-self-update-row .lunac-settings-row__actions {
@@ -2591,6 +2597,14 @@
 .lunac-self-update-row .lunac-settings-row__actions button {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+/* Slice 1：完成态主按钮（已是最新）弱化，与可执行态拉开层级。 */
+.lunac-self-update-row .lunac-settings-pill-btn[data-state="up-to-date"]:disabled {
+  border-color: var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: default;
 }
 
 .lunac-self-update-row__progress {

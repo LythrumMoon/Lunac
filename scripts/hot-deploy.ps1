@@ -145,6 +145,59 @@ function Copy-FileAtomic {
 # SHA-256(commit || 逐个脏文件 "\n<相对路径>|<size>:<整数 mtimeMs>") 取前 16 位 hex。
 # 两边的输入、排序（序数）与字节编码（无 BOM UTF-8）必须一字不差，否则应用内
 # 热推后仍会反复误报「有更新」。
+# 只统计真实源码文件：与 selfSourceUpdate.filterTrackedSourceFiles 同口径过滤掉
+# 构建 / 测试 / 运行态垃圾（node_modules / target / state / *.db / *.log ...）。
+$script:IgnoredArtifactDirs = @(
+  "node_modules", "dist", "out", "release", "build", "target", ".dart_tool",
+  ".gradle", ".idea", ".vscode", "__pycache__", ".pytest_cache", ".mypy_cache",
+  ".venv", "venv", "coverage", "test-results", "playwright-report", ".next",
+  ".nuxt", ".turbo", ".cache", "cache", "state", "logs", "tmp", "temp",
+  ".scratch", "scratch", "deriveddata", "pods"
+)
+$script:IgnoredArtifactSuffixes = @(
+  ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log", ".tmp", ".bak",
+  ".pid", ".tsbuildinfo", ".pyc", ".pyo", ".class", ".o", ".obj", ".pdb",
+  ".ilk", ".exp", ".lib", ".a", ".so", ".dll", ".exe", ".dmg", ".appimage",
+  ".msi", ".nupkg", ".vsix", ".flutter-plugins", ".flutter-plugins-dependencies"
+)
+$script:TrackedSourcePrefixes = @(
+  "app-electron/src/renderer/", "app-electron/index.html",
+  "app-electron/src/main/", "app-electron/src/preload/",
+  "app-electron/src/shared/", "lunac-daemon/", "crates/"
+)
+
+function Test-IgnoredArtifactPath {
+  param([string]$RawPath)
+  $candidate = $RawPath.Trim().Replace("\", "/")
+  if ($candidate.StartsWith("./")) { $candidate = $candidate.Substring(2) }
+  $candidate = $candidate.ToLowerInvariant()
+  if (-not $candidate) { return $false }
+  $segments = @($candidate.Split("/") | Where-Object { $_.Length -gt 0 })
+
+  foreach ($segment in $segments) {
+    if ($script:IgnoredArtifactDirs -contains $segment) { return $true }
+  }
+  $basename = $segments[$segments.Length - 1]
+  foreach ($suffix in $script:IgnoredArtifactSuffixes) {
+    if ($basename.EndsWith($suffix)) { return $true }
+  }
+  return $false
+}
+
+function Test-TrackedSourcePath {
+  param([string]$RawPath)
+  if (Test-IgnoredArtifactPath -RawPath $RawPath) { return $false }
+  $candidate = $RawPath.Trim().Replace("\", "/")
+  if ($candidate.StartsWith("./")) { $candidate = $candidate.Substring(2) }
+  $candidate = $candidate.ToLowerInvariant()
+  if (-not $candidate) { return $false }
+  foreach ($prefix in $script:TrackedSourcePrefixes) {
+    $bare = $prefix.TrimEnd("/")
+    if ($candidate -eq $bare -or $candidate.StartsWith($prefix)) { return $true }
+  }
+  return $false
+}
+
 function Get-WorktreeFingerprint {
   param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
@@ -169,7 +222,9 @@ function Get-WorktreeFingerprint {
       $candidate = $candidate.Substring($arrow + 4).Trim()
     }
     $candidate = $candidate.Trim('"')
-    if ($candidate) { $paths.Add($candidate) }
+    if (-not $candidate) { continue }
+    if (-not (Test-TrackedSourcePath -RawPath $candidate)) { continue }
+    $paths.Add($candidate)
   }
   $paths.Sort([System.StringComparer]::Ordinal)
   foreach ($relative in $paths) {

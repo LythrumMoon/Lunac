@@ -17,6 +17,7 @@ pub mod pet;
 pub mod pet_v4;
 pub mod proxy;
 pub mod sandbox;
+pub mod screenshot_native;
 pub mod settings;
 pub mod terminal;
 pub mod tools_misc;
@@ -221,6 +222,12 @@ fn dispatch_scoped(
         return tuning::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/tools/") {
+        // Slice 2：`/api/tools/screenshot[/windows]` 走 Win32 原生窗口枚举，
+        // 其余 `/api/tools/*`（ocr / convert / memo / plugin-console）仍归 tools_misc。
+        if rest == "screenshot" || rest.starts_with("screenshot/") {
+            let action = rest.trim_start_matches("screenshot").trim_start_matches('/');
+            return screenshot_native::dispatch(root, method, action, target, body);
+        }
         return tools_misc::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/market/") {

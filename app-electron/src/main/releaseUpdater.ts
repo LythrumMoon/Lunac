@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { describeError } from "./selfSourceUpdate";
+import { describeError, readSelfUpdateConfig } from "./selfSourceUpdate";
 
 /**
  * 统一低频更新系统 —— GitHub Releases 检测 + 安装包下载。
@@ -180,6 +180,11 @@ export interface UpdateState {
   releaseUrl: string | null;
   sha256: string | null;
   cachedInstallerPath: string | null;
+  /**
+   * 已触发发行版安装包安装、等待重启后自动本地对齐的版本号。
+   * 消费一次即清空（见 `consumePostInstallAlign`）。
+   */
+  pendingPostInstallAlignVersion?: string | null;
 }
 
 export const EMPTY_UPDATE_STATE: UpdateState = {
@@ -190,6 +195,7 @@ export const EMPTY_UPDATE_STATE: UpdateState = {
   releaseUrl: null,
   sha256: null,
   cachedInstallerPath: null,
+  pendingPostInstallAlignVersion: null,
 };
 
 export interface ReleaseUpdateStatus extends UpdateState {
@@ -244,6 +250,7 @@ export function parseUpdateState(raw: string): UpdateState {
     releaseUrl: asTrimmedString(record.releaseUrl),
     sha256: asTrimmedString(record.sha256),
     cachedInstallerPath: asTrimmedString(record.cachedInstallerPath),
+    pendingPostInstallAlignVersion: asTrimmedString(record.pendingPostInstallAlignVersion),
   };
 }
 
@@ -266,6 +273,37 @@ export function writeUpdateState(lunacRoot: string, patch: Partial<UpdateState>)
     // 状态只是节流缓存；写失败不该让更新检测整体失败。
   }
   return next;
+}
+
+/** 记下「安装包已落地 / 已触发安装」，重启后的新版本要自动做一次本地源码对齐。 */
+export function markPendingPostInstallAlign(
+  lunacRoot: string,
+  version?: string | null,
+): UpdateState {
+  const target = asTrimmedString(version ?? null) ?? readUpdateState(lunacRoot).latestVersion;
+  return writeUpdateState(lunacRoot, { pendingPostInstallAlignVersion: target });
+}
+
+/**
+ * 消费「发行版安装后的本地对齐」标记：返回 `true` 表示这次启动需要对齐一次。
+ *
+ * 两条来源：
+ *   1. `update-state.json` 里的 `pendingPostInstallAlignVersion`（安装包落地 / 触发安装时写入）；
+ *   2. `self-update.json` 里记录的上次对齐版本低于当前运行版本（覆盖式安装兜底）。
+ * 命中即清掉 pending 标记；对齐成功后 `lastAlignedVersion` 被写成当前版本，不再重复触发。
+ */
+export function consumePostInstallAlign(lunacRoot: string, currentVersion: string): boolean {
+  const state = readUpdateState(lunacRoot);
+  const pending = asTrimmedString(state.pendingPostInstallAlignVersion ?? null);
+  if (pending) {
+    writeUpdateState(lunacRoot, { pendingPostInstallAlignVersion: null });
+    return true;
+  }
+  const aligned = asTrimmedString(readSelfUpdateConfig(lunacRoot).lastAlignedVersion ?? null);
+  if (aligned && compareSemver(currentVersion, aligned) > 0) {
+    return true;
+  }
+  return false;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -574,6 +612,9 @@ export async function downloadReleaseAsset(
     safeUnlink(tmp);
     return { ok: false, error: describeError(error) };
   }
-  writeUpdateState(lunacRoot, { cachedInstallerPath: target });
+  writeUpdateState(lunacRoot, {
+    cachedInstallerPath: target,
+    pendingPostInstallAlignVersion: status.latestVersion,
+  });
   return { ok: true, path: target };
 }

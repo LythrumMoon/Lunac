@@ -139,6 +139,11 @@ export interface SelfUpdateConfig {
    * 旧 `self-update.json` 缺该字段时按 `null` 解析（向后兼容）。
    */
   lastDeployedFingerprint: string | null;
+  /**
+   * 上次与运行态对齐时的 Lunac 版本（安装发行版后自动本地对齐一次用）。
+   * 旧 `self-update.json` 缺该字段时按 `null` 解析（向后兼容）。
+   */
+  lastAlignedVersion: string | null;
 }
 
 export const EMPTY_SELF_UPDATE_CONFIG: SelfUpdateConfig = {
@@ -146,6 +151,7 @@ export const EMPTY_SELF_UPDATE_CONFIG: SelfUpdateConfig = {
   lastDeployedCommit: null,
   lastDeployedAt: null,
   lastDeployedFingerprint: null,
+  lastAlignedVersion: null,
 };
 
 export function selfUpdateConfigPath(lunacRoot: string): string {
@@ -169,6 +175,7 @@ export function parseSelfUpdateConfig(raw: string): SelfUpdateConfig {
     lastDeployedCommit: asTrimmedString(record.lastDeployedCommit),
     lastDeployedAt: asTrimmedString(record.lastDeployedAt),
     lastDeployedFingerprint: asTrimmedString(record.lastDeployedFingerprint),
+    lastAlignedVersion: asTrimmedString(record.lastAlignedVersion),
   };
 }
 
@@ -214,7 +221,9 @@ export function computeWorktreeFingerprint(
 ): string {
   const hash = crypto.createHash("sha256");
   hash.update(sourceCommit ?? "");
-  for (const relative of [...dirtyFiles].sort()) {
+  // 只把真实源码文件算进指纹：运行态垃圾（`.scratch/`、`*.db`、`node_modules/`…）
+  // 不参与，否则指纹永远在变、界面永远提示需要热更新。
+  for (const relative of filterTrackedSourceFiles(dirtyFiles).sort()) {
     let entry = "deleted";
     try {
       const stat = fs.statSync(path.join(sourceDir, relative));
@@ -226,6 +235,37 @@ export function computeWorktreeFingerprint(
     hash.update(`\n${relative}|${entry}`);
   }
   return hash.digest("hex").slice(0, 16);
+}
+
+/**
+ * 本地源码对齐：把当前源码仓的提交 + 工作树指纹记为「已对齐」。
+ *
+ * 用于「安装新版发行版后自动对齐一次」：运行态刚被发行版覆盖，此时本地源码
+ * 就是新的基线，写一次对齐记录即可让界面回到「已是最新」。
+ */
+export async function alignLocalSourceFingerprint(
+  lunacRoot: string,
+  sourceDir: string | null,
+  options: {
+    currentVersion?: string | null;
+    runProcess?: RunProcess;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<SelfUpdateConfig> {
+  if (!sourceDir) {
+    return readSelfUpdateConfig(lunacRoot);
+  }
+  const run = options.runProcess ?? defaultRunProcess;
+  const env = options.env ?? process.env;
+  const { sourceCommit, dirtyFiles } = await readWorktreeState(sourceDir, run, env);
+  const fingerprint = computeWorktreeFingerprint(sourceDir, sourceCommit, dirtyFiles);
+  return writeSelfUpdateConfig(lunacRoot, {
+    sourceDir,
+    lastDeployedCommit: sourceCommit,
+    lastDeployedAt: new Date().toISOString(),
+    lastDeployedFingerprint: fingerprint,
+    lastAlignedVersion: asTrimmedString(options.currentVersion ?? null),
+  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -329,6 +369,103 @@ export interface SelfUpdateTiers {
 
 export const EMPTY_TIERS: SelfUpdateTiers = { renderer: false, daemon: false, main: false };
 
+/* -------------------------------------------------------------------------- */
+/* 构建 / 测试 / 运行态垃圾过滤（本地对齐只认真实源码）                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 任一目录段命中即忽略：覆盖 Electron / Node / Flutter / Dart / Rust / Python /
+ * Java / Go / C++ 生态的构建目录、测试产物目录与运行态目录。
+ */
+const IGNORED_ARTIFACT_DIRS: ReadonlySet<string> = new Set([
+  "node_modules",
+  "dist",
+  "out",
+  "release",
+  "build",
+  "target",
+  ".dart_tool",
+  ".gradle",
+  ".idea",
+  ".vscode",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".venv",
+  "venv",
+  "coverage",
+  "test-results",
+  "playwright-report",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  ".cache",
+  "cache",
+  "state",
+  "logs",
+  "tmp",
+  "temp",
+  ".scratch",
+  "scratch",
+  "deriveddata",
+  "pods",
+]);
+
+/** 文件名后缀命中即忽略：二进制、数据库、日志、缓存与打包产物。 */
+const IGNORED_ARTIFACT_SUFFIXES: readonly string[] = [
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".sqlite",
+  ".sqlite3",
+  ".log",
+  ".tmp",
+  ".bak",
+  ".pid",
+  ".tsbuildinfo",
+  ".pyc",
+  ".pyo",
+  ".class",
+  ".o",
+  ".obj",
+  ".pdb",
+  ".ilk",
+  ".exp",
+  ".lib",
+  ".a",
+  ".so",
+  ".dll",
+  ".exe",
+  ".dmg",
+  ".appimage",
+  ".msi",
+  ".nupkg",
+  ".vsix",
+  ".flutter-plugins",
+  ".flutter-plugins-dependencies",
+];
+
+/**
+ * 判断仓库相对路径是否属于构建 / 测试 / 运行态垃圾（大小写不敏感）。
+ *
+ * 这类文件在开发者机器上长期存在（`.scratch/`、`lunac-daemon/state/*.db`、
+ * `node_modules/`…），一旦算进层级判定与工作树指纹，界面就会永远提示需要更新。
+ */
+export function isIgnoredArtifactPath(rawPath: string): boolean {
+  const candidate = normalizeRepoPath(rawPath);
+  if (!candidate) {
+    return false;
+  }
+  const segments = candidate.split("/").filter((segment) => segment.length > 0);
+  for (const segment of segments) {
+    if (IGNORED_ARTIFACT_DIRS.has(segment)) {
+      return true;
+    }
+  }
+  const basename = segments[segments.length - 1] ?? "";
+  return IGNORED_ARTIFACT_SUFFIXES.some((suffix) => basename.endsWith(suffix));
+}
+
 /** 前端渲染层产物来源（`npm run build` 的输入）。 */
 const RENDERER_PREFIXES = ["app-electron/src/renderer/", "app-electron/index.html"];
 /** 主进程 / preload 打进 `app.asar`，只能靠重启覆盖。 */
@@ -369,7 +506,7 @@ export function classifySelfUpdateTiers(changedPaths: readonly string[]): SelfUp
   const tiers: SelfUpdateTiers = { ...EMPTY_TIERS };
   for (const raw of changedPaths) {
     const candidate = normalizeRepoPath(raw);
-    if (!candidate) {
+    if (!candidate || isIgnoredArtifactPath(candidate)) {
       continue;
     }
     if (matchesPrefix(candidate, DAEMON_PREFIXES)) {
@@ -391,6 +528,22 @@ export function classifySelfUpdateTiers(changedPaths: readonly string[]): SelfUp
 
 export function tiersAreEmpty(tiers: SelfUpdateTiers): boolean {
   return !tiers.renderer && !tiers.daemon && !tiers.main;
+}
+
+/**
+ * 只保留真实源码文件：既不是构建 / 测试 / 运行态垃圾，也确实落入
+ * `renderer` / `daemon` / `main` 任一层级。脏判定与工作树指纹一律用它。
+ */
+export function filterTrackedSourceFiles(files: readonly string[]): string[] {
+  return files.filter((file) => {
+    if (!file || !file.trim()) {
+      return false;
+    }
+    if (isIgnoredArtifactPath(file)) {
+      return false;
+    }
+    return !tiersAreEmpty(classifySelfUpdateTiers([file]));
+  });
 }
 
 /** 稳定层级编码（用于去重键与日志，不含任何界面文案）。 */
@@ -728,10 +881,12 @@ export async function inspectSourceUpdate(
   const git = (args: string[]) => run("git", args, { cwd: sourceDir, env });
 
   const { sourceCommit, dirtyFiles } = await readWorktreeState(sourceDir, run, env);
-  const dirty = dirtyFiles.length > 0;
+  // 只认真实源码脏文件：构建 / 测试 / 运行态垃圾不参与脏判定与指纹。
+  const trackedDirtyFiles = filterTrackedSourceFiles(dirtyFiles);
+  const dirty = trackedDirtyFiles.length > 0;
   const fingerprint = computeWorktreeFingerprint(sourceDir, sourceCommit, dirtyFiles);
 
-  let changedFiles = [...dirtyFiles];
+  let changedFiles = [...trackedDirtyFiles];
   if (sourceCommit && sourceCommit !== config.lastDeployedCommit) {
     const diff = config.lastDeployedCommit
       ? await git(["diff", "--name-only", `${config.lastDeployedCommit}..HEAD`])
@@ -740,7 +895,7 @@ export async function inspectSourceUpdate(
       const committed = diff.tail
         .map((line) => line.trim())
         .filter((line) => line.length > 0);
-      changedFiles = [...new Set([...committed, ...dirtyFiles])];
+      changedFiles = [...new Set([...committed, ...trackedDirtyFiles])];
     }
   }
 
@@ -748,6 +903,7 @@ export async function inspectSourceUpdate(
   const commitChanged = Boolean(sourceCommit) && sourceCommit !== config.lastDeployedCommit;
   const deployedWorktree = Boolean(config.lastDeployedFingerprint) &&
     fingerprint === config.lastDeployedFingerprint;
+  // 纯本地对齐口径：只看本地源码与已对齐记录，绝不掺杂 upstreamAhead。
   const hasUpdate = !deployedWorktree && !tiersAreEmpty(tiers) && (dirty || commitChanged);
   const { localAhead, upstreamAhead } = await readAheadBehind(
     sourceDir,
