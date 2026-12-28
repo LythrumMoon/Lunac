@@ -10,7 +10,7 @@
 //   · `biquad::design` 只管**数学上会炸**的入参。
 //   ⇒ 换个调用方（比如将来 AI 直接下参数）也绕不过这两道。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::biquad::Kind;
 
@@ -40,6 +40,17 @@ pub const MAX_STEREO_DELAY_US: f64 = 50_000.0;
 /// 立体声宽度上限。1.0 = 原始宽度，0.0 = 完全单声道，2.0 = 侧信号翻倍。
 pub const MAX_STEREO_WIDTH: f64 = 2.0;
 
+/// EQ 段数安全上限：32 段（旧 16 段配置照旧合法，超出直接拒绝）。
+pub const MAX_EQ_BANDS: usize = 32;
+
+/// 限幅与动态压缩器的合法区间（与其它字段同一套 `check_range` 口径）。
+pub const MIN_LIMITER_CEILING_DB: f64 = -24.0;
+pub const MIN_LIMITER_THRESHOLD_DB: f64 = -60.0;
+pub const MIN_LIMITER_RATIO: f64 = 1.0;
+pub const MAX_LIMITER_RATIO: f64 = 20.0;
+/// 超低频激励截止频率上限（Hz）。
+pub const MAX_SUB_BASS_CUTOFF_HZ: f64 = 500.0;
+
 /// 交叉馈送（crossfeed）的实现口径。
 ///
 /// 两种都是「把对侧信号混一点进来压低耳机听感的左右分离」，差别只在网络形式：
@@ -66,6 +77,122 @@ pub struct Filter {
     pub gain_db: f64,
     /// 一阶类型用不上 Q，这里给的是 `DEFAULT_Q`（不参与设计）。
     pub q: f64,
+}
+
+/// 限幅与动态压缩：硬/软膝盖峰值限幅 + 平滑包络压缩防炸耳。
+///
+/// `ceiling_db` 是绝对峰值天花板，`threshold_db` 以上按 `ratio` 压缩。
+/// 缺省 `enabled = false` ⇒ 老配置逐位直通。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimiterConfig {
+    pub enabled: bool,
+    pub ceiling_db: f64,
+    pub threshold_db: f64,
+    pub ratio: f64,
+}
+
+impl Default for LimiterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ceiling_db: -0.5,
+            threshold_db: -12.0,
+            ratio: 4.0,
+        }
+    }
+}
+
+/// 等响度补偿：低音量时用轻量化低 / 高频 shelf 柔和补偿。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoudnessConfig {
+    pub enabled: bool,
+    /// 0.0..=1.0：补偿强度。
+    pub amount: f64,
+}
+
+impl Default for LoudnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            amount: 0.0,
+        }
+    }
+}
+
+/// 电子管温润染色：轻微不对称软削波，偶次谐波润色。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TubeWarmthConfig {
+    pub enabled: bool,
+    /// 0.0..=1.0：驱动量（越大染色与软削波越明显）。
+    pub drive: f64,
+}
+
+impl Default for TubeWarmthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            drive: 0.0,
+        }
+    }
+}
+
+/// 超低频激励：低通谐波增强下潜而不轰头。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubBassConfig {
+    pub enabled: bool,
+    /// 0.0..=1.0：激励强度。
+    pub amount: f64,
+    /// 低通截止频率（Hz），缺省 85。
+    pub cutoff_hz: f64,
+}
+
+impl Default for SubBassConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            amount: 0.0,
+            cutoff_hz: 85.0,
+        }
+    }
+}
+
+/// 虚拟扬声器阵列里的一枚扬声器（空间引擎与前端雷达图共用的读写结构）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VirtualSpeaker {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub azimuth: f64,
+    pub elevation: f64,
+    pub distance: f64,
+    pub feed: String,
+    pub gain_db: f64,
+    pub delay_ms: f64,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+impl Default for VirtualSpeaker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            role: String::new(),
+            azimuth: 0.0,
+            elevation: 0.0,
+            distance: 1.0,
+            feed: String::new(),
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            mute: false,
+            solo: false,
+        }
+    }
 }
 
 /// 一条效果链。**顺序即处理顺序**。
@@ -107,6 +234,16 @@ pub struct ChainConfig {
     pub stereo_width: f64,
     /// 自动预增益：按滤波器组的正向最大增益反推 preamp，避免削波。
     pub auto_preamp: bool,
+    /// 限幅与动态压缩。
+    pub limiter: LimiterConfig,
+    /// 等响度补偿。
+    pub loudness: LoudnessConfig,
+    /// 电子管温润染色。
+    pub tube_warmth: TubeWarmthConfig,
+    /// 超低频激励。
+    pub sub_bass: SubBassConfig,
+    /// 虚拟扬声器阵列（可选；旧配置为空数组）。
+    pub virtual_speakers: Vec<VirtualSpeaker>,
 }
 
 impl Default for ChainConfig {
@@ -130,6 +267,11 @@ impl Default for ChainConfig {
             crossfeed_strength: 0.5,
             stereo_width: 1.0,
             auto_preamp: false,
+            limiter: LimiterConfig::default(),
+            loudness: LoudnessConfig::default(),
+            tube_warmth: TubeWarmthConfig::default(),
+            sub_bass: SubBassConfig::default(),
+            virtual_speakers: Vec::new(),
         }
     }
 }
@@ -175,6 +317,14 @@ impl ChainConfig {
         // 等间距/自定义间距的 peaking；展开成既有段后，链、渲染、测量、±0.1dB 判据全部
         // 天然复用，`ChainConfig` 的结构也不必动（配置层加字段不影响下游与老配置）。
         filters.extend(expand_graphic_eq(&raw.graphic_eq, nyquist)?);
+        // 段数安全上限 32 段（兼容旧 16 段配置）：再多意味着把整条 EQ 塞进实时内环，
+        // 既拖慢逐样本处理，也多半是配置写错了。
+        if filters.len() > MAX_EQ_BANDS {
+            return Err(format!(
+                "滤波器段数 {} 超过上限 {MAX_EQ_BANDS} 段，请删掉用不上的段",
+                filters.len()
+            ));
+        }
 
         if !raw.delay_ms.is_finite() || raw.delay_ms < 0.0 || raw.delay_ms > MAX_DELAY_MS {
             return Err(format!(
@@ -248,6 +398,72 @@ impl ChainConfig {
         check_range("crossfeed_strength", raw.crossfeed_strength, 0.0, 1.0)?;
         check_range("stereo_width", raw.stereo_width, 0.0, MAX_STEREO_WIDTH)?;
 
+        // ── 新增 4 枚效果器 + 虚拟扬声器阵列（缺省中性，旧配置不受影响）──
+        check_range(
+            "limiter.ceiling_db",
+            raw.limiter.ceiling_db,
+            MIN_LIMITER_CEILING_DB,
+            0.0,
+        )?;
+        check_range(
+            "limiter.threshold_db",
+            raw.limiter.threshold_db,
+            MIN_LIMITER_THRESHOLD_DB,
+            0.0,
+        )?;
+        check_range(
+            "limiter.ratio",
+            raw.limiter.ratio,
+            MIN_LIMITER_RATIO,
+            MAX_LIMITER_RATIO,
+        )?;
+        check_range("loudness.amount", raw.loudness.amount, 0.0, 1.0)?;
+        check_range("tube_warmth.drive", raw.tube_warmth.drive, 0.0, 1.0)?;
+        check_range("sub_bass.amount", raw.sub_bass.amount, 0.0, 1.0)?;
+        let max_cutoff = MAX_SUB_BASS_CUTOFF_HZ.min(nyquist);
+        if !raw.sub_bass.cutoff_hz.is_finite()
+            || raw.sub_bass.cutoff_hz <= 0.0
+            || raw.sub_bass.cutoff_hz > max_cutoff
+        {
+            return Err(format!(
+                "sub_bass.cutoff_hz 必须落在 (0, {max_cutoff}] 之间，收到 {}",
+                raw.sub_bass.cutoff_hz
+            ));
+        }
+        for (i, speaker) in raw.virtual_speakers.iter().enumerate() {
+            let n = i + 1;
+            check_range(
+                &format!("virtual_speakers 第 {n} 个 azimuth"),
+                speaker.azimuth,
+                -180.0,
+                180.0,
+            )?;
+            check_range(
+                &format!("virtual_speakers 第 {n} 个 elevation"),
+                speaker.elevation,
+                -90.0,
+                90.0,
+            )?;
+            check_range(
+                &format!("virtual_speakers 第 {n} 个 distance"),
+                speaker.distance,
+                0.0,
+                50.0,
+            )?;
+            check_range(
+                &format!("virtual_speakers 第 {n} 个 gain_db"),
+                speaker.gain_db,
+                -MAX_GAIN_DB,
+                MAX_GAIN_DB,
+            )?;
+            check_range(
+                &format!("virtual_speakers 第 {n} 个 delay_ms"),
+                speaker.delay_ms,
+                0.0,
+                MAX_DELAY_MS,
+            )?;
+        }
+
         Ok(ChainConfig {
             preamp_db: raw.preamp_db,
             filters,
@@ -264,6 +480,11 @@ impl ChainConfig {
             crossfeed_strength: raw.crossfeed_strength,
             stereo_width: raw.stereo_width,
             auto_preamp: raw.auto_preamp,
+            limiter: raw.limiter,
+            loudness: raw.loudness,
+            tube_warmth: raw.tube_warmth,
+            sub_bass: raw.sub_bass,
+            virtual_speakers: raw.virtual_speakers,
         })
     }
 
@@ -423,6 +644,21 @@ struct RawConfig {
     /// 自动预增益。
     #[serde(default)]
     auto_preamp: bool,
+    /// 限幅与动态压缩（缺省中性）。
+    #[serde(default)]
+    limiter: LimiterConfig,
+    /// 等响度补偿（缺省中性）。
+    #[serde(default)]
+    loudness: LoudnessConfig,
+    /// 电子管温润染色（缺省中性）。
+    #[serde(default)]
+    tube_warmth: TubeWarmthConfig,
+    /// 超低频激励（缺省中性）。
+    #[serde(default)]
+    sub_bass: SubBassConfig,
+    /// 虚拟扬声器阵列（可选）。
+    #[serde(default)]
+    virtual_speakers: Vec<VirtualSpeaker>,
 }
 
 fn default_crossfeed_strength() -> f64 {
@@ -1025,5 +1261,103 @@ mod tests {
         parse(&format!(r#"{{ "stereo_width": {MAX_STEREO_WIDTH} }}"#)).unwrap();
         parse(&format!(r#"{{ "left_damping_db": {} }}"#, -MAX_DAMPING_DB)).unwrap();
         assert!(parse(&format!(r#"{{ "left_delay_us": {} }}"#, MAX_STEREO_DELAY_US + 1.0)).is_err());
+    }
+
+    // ── 32 段 EQ 与新增 4 枚效果器 / 虚拟扬声器阵列 ──────────────────
+
+    #[test]
+    fn eq_accepts_up_to_thirty_two_bands_and_rejects_more() {
+        let bands = |n: usize| -> String {
+            let items: Vec<String> = (0..n)
+                .map(|i| {
+                    let freq = 40.0 * 1.15_f64.powi(i as i32);
+                    format!(r#"{{ "kind": "peaking", "freq_hz": {freq:.3}, "gain_db": 1.0, "q": 2.0 }}"#)
+                })
+                .collect();
+            format!(r#"{{ "filters": [{}] }}"#, items.join(","))
+        };
+        // 旧 16 段配置照旧合法。
+        assert_eq!(parse(&bands(16)).unwrap().len(), 16);
+        // 上限 32 段正好合法，越过一段就拒。
+        assert_eq!(parse(&bands(MAX_EQ_BANDS)).unwrap().len(), MAX_EQ_BANDS);
+        let err = parse(&bands(MAX_EQ_BANDS + 1)).unwrap_err();
+        assert!(err.contains("32"), "错误里要说明上限：{err}");
+    }
+
+    #[test]
+    fn new_effects_default_to_neutral_and_are_validated() {
+        let cfg = parse("{}").unwrap();
+        assert_eq!(cfg.limiter, LimiterConfig::default());
+        assert!(!cfg.limiter.enabled);
+        assert_eq!(cfg.limiter.ceiling_db, -0.5);
+        assert_eq!(cfg.limiter.threshold_db, -12.0);
+        assert_eq!(cfg.limiter.ratio, 4.0);
+        assert_eq!(cfg.loudness.amount, 0.0);
+        assert_eq!(cfg.tube_warmth.drive, 0.0);
+        assert_eq!(cfg.sub_bass.cutoff_hz, 85.0);
+        assert!(cfg.virtual_speakers.is_empty());
+
+        // 缺字段用缺省值填充（向后兼容手写的稀疏配置）。
+        let partial = parse(
+            r#"{
+                "limiter": { "enabled": true },
+                "loudness": { "enabled": true, "amount": 0.5 },
+                "tube_warmth": { "enabled": true, "drive": 0.4 },
+                "sub_bass": { "enabled": true, "amount": 0.6, "cutoff_hz": 90 }
+            }"#,
+        )
+        .unwrap();
+        assert!(partial.limiter.enabled);
+        assert_eq!(partial.limiter.ratio, 4.0);
+        assert_eq!(partial.loudness.amount, 0.5);
+        assert_eq!(partial.tube_warmth.drive, 0.4);
+        assert_eq!(partial.sub_bass.cutoff_hz, 90.0);
+
+        // 越界一律报错并点名字段。
+        for (field, json) in [
+            ("ceiling_db", r#"{ "limiter": { "ceiling_db": 3.0 } }"#),
+            ("threshold_db", r#"{ "limiter": { "threshold_db": -80.0 } }"#),
+            ("ratio", r#"{ "limiter": { "ratio": 0.5 } }"#),
+            ("amount", r#"{ "loudness": { "amount": 1.5 } }"#),
+            ("drive", r#"{ "tube_warmth": { "drive": -0.1 } }"#),
+            ("cutoff_hz", r#"{ "sub_bass": { "cutoff_hz": 900.0 } }"#),
+        ] {
+            let e = parse(json).unwrap_err();
+            assert!(e.contains(field), "{json} 应被拒且点出 {field}，收到：{e}");
+        }
+        // 拼错的字段不能静默忽略。
+        assert!(parse(r#"{ "limiter": { "celing_db": -1.0 } }"#).is_err());
+    }
+
+    #[test]
+    fn virtual_speakers_round_trip_and_reject_out_of_range_fields() {
+        let cfg = parse(
+            r#"{
+                "virtual_speakers": [
+                    { "id": "fl", "name": "Front Left", "role": "front",
+                      "azimuth": -30, "elevation": 0, "distance": 1.0,
+                      "feed": "FL", "gain_db": -2.5, "delay_ms": 0.3,
+                      "mute": false, "solo": true }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.virtual_speakers.len(), 1);
+        let s = &cfg.virtual_speakers[0];
+        assert_eq!(s.id, "fl");
+        assert_eq!(s.role, "front");
+        assert_eq!(s.azimuth, -30.0);
+        assert_eq!(s.feed, "FL");
+        assert_eq!(s.gain_db, -2.5);
+        assert_eq!(s.delay_ms, 0.3);
+        assert!(s.solo && !s.mute);
+        // 省略的字段走缺省值。
+        let sparse = parse(r#"{ "virtual_speakers": [ { "id": "c" } ] }"#).unwrap();
+        assert_eq!(sparse.virtual_speakers[0].distance, 1.0);
+        assert_eq!(sparse.virtual_speakers[0].gain_db, 0.0);
+        // 越界值必须拒绝。
+        assert!(parse(r#"{ "virtual_speakers": [ { "azimuth": 400 } ] }"#).is_err());
+        assert!(parse(r#"{ "virtual_speakers": [ { "elevation": 100 } ] }"#).is_err());
+        assert!(parse(r#"{ "virtual_speakers": [ { "gain_db": 99 } ] }"#).is_err());
     }
 }

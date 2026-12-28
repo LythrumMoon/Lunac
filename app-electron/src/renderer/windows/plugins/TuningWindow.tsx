@@ -46,7 +46,7 @@ import {
 } from "../chat/FilePickerModal";
 import { MicVoiceprintPane } from "./MicVoiceprintPane";
 import { SoundboardVoiceFxPane } from "./SoundboardVoiceFxPane";
-import { SpatialAudioPane } from "./SpatialAudioPane";
+import { SpatialAudioPane, VirtualSpeakerMiniRadar } from "./SpatialAudioPane";
 import "../../styles/tuning.css";
 
 export const TUNING_KINDS = [
@@ -131,7 +131,7 @@ export interface VbCableDownloadProgress {
   error?: string | null;
 }
 
-const MAX_BANDS = 16;
+const MAX_BANDS = 32;
 const MIN_FREQ = 20;
 const MAX_FREQ = 20_000;
 const MAX_GAIN = 30;
@@ -197,9 +197,57 @@ export interface TuningState {
   crossfeedStrength?: number;
   stereoWidth?: number;
   autoPreamp?: boolean;
+  limiter?: TuningLimiterConfig;
+  loudness?: TuningLoudnessConfig;
+  tubeWarmth?: TuningTubeWarmthConfig;
+  subBass?: TuningSubBassConfig;
 }
 
 export type TuningCrossfeedMode = "off" | "jan_meier" | "chu_moy";
+
+/** 限幅与动态压缩（对齐 `tuning-engine` 的 `LimiterConfig`）。 */
+export interface TuningLimiterConfig {
+  enabled: boolean;
+  ceilingDb: number;
+  thresholdDb: number;
+  ratio: number;
+}
+
+/** 等响度补偿（对齐 `LoudnessConfig`）。 */
+export interface TuningLoudnessConfig {
+  enabled: boolean;
+  amount: number;
+}
+
+/** 电子管温润染色（对齐 `TubeWarmthConfig`）。 */
+export interface TuningTubeWarmthConfig {
+  enabled: boolean;
+  drive: number;
+}
+
+/** 超低频激励（对齐 `SubBassConfig`）。 */
+export interface TuningSubBassConfig {
+  enabled: boolean;
+  amount: number;
+  cutoffHz: number;
+}
+
+export const DEFAULT_LIMITER: TuningLimiterConfig = {
+  enabled: false,
+  ceilingDb: -0.5,
+  thresholdDb: -12,
+  ratio: 4,
+};
+
+export const DEFAULT_LOUDNESS: TuningLoudnessConfig = { enabled: false, amount: 0 };
+
+export const DEFAULT_TUBE_WARMTH: TuningTubeWarmthConfig = { enabled: false, drive: 0 };
+
+export const DEFAULT_SUB_BASS: TuningSubBassConfig = {
+  enabled: false,
+  amount: 0,
+  cutoffHz: 85,
+};
 
 export interface TuningMeter {
   peakL: number;
@@ -519,6 +567,10 @@ export const DEFAULT_TUNING: TuningState = {
   crossfeedStrength: 0.5,
   stereoWidth: 1,
   autoPreamp: false,
+  limiter: { ...DEFAULT_LIMITER },
+  loudness: { ...DEFAULT_LOUDNESS },
+  tubeWarmth: { ...DEFAULT_TUBE_WARMTH },
+  subBass: { ...DEFAULT_SUB_BASS },
 };
 
 export function clampTuningDb(value: number): number {
@@ -577,7 +629,11 @@ export function formatMegabytes(bytes: number | undefined): string {
 export const METER_FLOOR_DB = -60;
 export const METER_POLL_MS = 250;
 
-const DB_LABELS = [0, -12, -24, -36, -48, -60] as const;
+/** 电平表刻度：电平柱自左（静音 -60 dB）向右（0 dB）增长，刻度必须同向。 */
+const DB_LABELS = [-60, -48, -36, -24, -12, 0] as const;
+
+/** 接近 0 dB 时电平柱进入削波预警色。 */
+export const METER_HOT_DB = -3;
 
 export function meterScalePercent(db: number): number {
   if (!Number.isFinite(db)) {
@@ -1561,6 +1617,10 @@ function EffectsPanel({
   const balance = clampBalance(state.balance ?? 0);
   const crossfeedMode = state.crossfeedMode ?? "off";
   const stereoWidth = clampStereoWidth(state.stereoWidth ?? 1);
+  const limiter = state.limiter ?? DEFAULT_LIMITER;
+  const loudness = state.loudness ?? DEFAULT_LOUDNESS;
+  const tubeWarmth = state.tubeWarmth ?? DEFAULT_TUBE_WARMTH;
+  const subBass = state.subBass ?? DEFAULT_SUB_BASS;
   const stereoWidthLabel =
     stereoWidth < 0.995
       ? `${Math.round(stereoWidth * 100)}% 单声道`
@@ -1687,7 +1747,7 @@ function EffectsPanel({
             </div>
           </section>
 
-          <section className="lunac-tuning__effect-card lunac-tuning__effect-card--planned">
+          <section className="lunac-tuning__effect-card">
             <span className="lunac-tuning__effect-label">立体声平衡</span>
             <div className="lunac-tuning__phase-row">
               <input
@@ -1713,7 +1773,7 @@ function EffectsPanel({
                 format={(v) => String(Number(v.toFixed(2)))}
                 onCommit={(next) => onPhase2Change({ balance: clampBalance(next) })}
               />
-              <span className="lunac-tuning__effect-hint">
+              <span className="lunac-tuning__phase-value" data-testid="tuning-balance-value">
                 {balance < -0.005 ? "偏左" : balance > 0.005 ? "偏右" : "居中"}
               </span>
             </div>
@@ -1898,6 +1958,252 @@ function EffectsPanel({
             </div>
             <span className="lunac-tuning__effect-hint">0% 单声道，100% 原声，200% 展宽</span>
           </section>
+
+          <section className="lunac-tuning__effect-card">
+            <header className="lunac-tuning__effect-head">
+              <span className="lunac-tuning__effect-label">限幅与动态压缩</span>
+              <button
+                type="button"
+                className="lunac-tuning__segmented-toggle"
+                aria-label="限幅与动态压缩开关"
+                aria-pressed={limiter.enabled}
+                data-active={limiter.enabled ? "true" : "false"}
+                onClick={() =>
+                  onPhase2Change({ limiter: { ...limiter, enabled: !limiter.enabled } }, true)
+                }
+              >
+                {limiter.enabled ? "启用" : "旁通"}
+              </button>
+            </header>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">峰值天花板</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="限幅峰值天花板"
+                type="range"
+                min={-6}
+                max={0}
+                step={0.1}
+                disabled={!limiter.enabled}
+                value={limiter.ceilingDb}
+                onChange={(event) =>
+                  onPhase2Change({
+                    limiter: {
+                      ...limiter,
+                      ceilingDb: clampMasterDb(Number(event.target.value), -6, 0),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {signedDb(limiter.ceilingDb, 1)}
+              </span>
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">压缩阈值</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="限幅压缩阈值"
+                type="range"
+                min={-40}
+                max={0}
+                step={0.5}
+                disabled={!limiter.enabled}
+                value={limiter.thresholdDb}
+                onChange={(event) =>
+                  onPhase2Change({
+                    limiter: {
+                      ...limiter,
+                      thresholdDb: clampMasterDb(Number(event.target.value), -40, 0),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {signedDb(limiter.thresholdDb, 1)}
+              </span>
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">压缩比</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="限幅压缩比"
+                type="range"
+                min={1}
+                max={20}
+                step={0.5}
+                disabled={!limiter.enabled}
+                value={limiter.ratio}
+                onChange={(event) =>
+                  onPhase2Change({
+                    limiter: {
+                      ...limiter,
+                      ratio: clampMasterDb(Number(event.target.value), 1, 20),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">{`${limiter.ratio.toFixed(1)} : 1`}</span>
+            </div>
+            <span className="lunac-tuning__effect-hint">阈值以上按压缩比收敛，天花板为绝对峰值</span>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <header className="lunac-tuning__effect-head">
+              <span className="lunac-tuning__effect-label">等响度补偿</span>
+              <button
+                type="button"
+                className="lunac-tuning__segmented-toggle"
+                aria-label="等响度补偿开关"
+                aria-pressed={loudness.enabled}
+                data-active={loudness.enabled ? "true" : "false"}
+                onClick={() =>
+                  onPhase2Change(
+                    { loudness: { ...loudness, enabled: !loudness.enabled } },
+                    true,
+                  )
+                }
+              >
+                {loudness.enabled ? "启用" : "旁通"}
+              </button>
+            </header>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">补偿强度</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="等响度补偿强度"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                disabled={!loudness.enabled}
+                value={Math.round(clampUnit(loudness.amount) * 100)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    loudness: {
+                      ...loudness,
+                      amount: clampUnit(Number(event.target.value) / 100),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {`${Math.round(clampUnit(loudness.amount) * 100)}%`}
+              </span>
+            </div>
+            <span className="lunac-tuning__effect-hint">低电平下柔和补偿低频与高频听感</span>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <header className="lunac-tuning__effect-head">
+              <span className="lunac-tuning__effect-label">电子管温润染色</span>
+              <button
+                type="button"
+                className="lunac-tuning__segmented-toggle"
+                aria-label="电子管温润染色开关"
+                aria-pressed={tubeWarmth.enabled}
+                data-active={tubeWarmth.enabled ? "true" : "false"}
+                onClick={() =>
+                  onPhase2Change(
+                    { tubeWarmth: { ...tubeWarmth, enabled: !tubeWarmth.enabled } },
+                    true,
+                  )
+                }
+              >
+                {tubeWarmth.enabled ? "启用" : "旁通"}
+              </button>
+            </header>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">驱动量</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="电子管驱动量"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                disabled={!tubeWarmth.enabled}
+                value={Math.round(clampUnit(tubeWarmth.drive) * 100)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    tubeWarmth: {
+                      ...tubeWarmth,
+                      drive: clampUnit(Number(event.target.value) / 100),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {`${Math.round(clampUnit(tubeWarmth.drive) * 100)}%`}
+              </span>
+            </div>
+            <span className="lunac-tuning__effect-hint">轻微不对称软削波，偶次谐波润色</span>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <header className="lunac-tuning__effect-head">
+              <span className="lunac-tuning__effect-label">超低频激励</span>
+              <button
+                type="button"
+                className="lunac-tuning__segmented-toggle"
+                aria-label="超低频激励开关"
+                aria-pressed={subBass.enabled}
+                data-active={subBass.enabled ? "true" : "false"}
+                onClick={() =>
+                  onPhase2Change({ subBass: { ...subBass, enabled: !subBass.enabled } }, true)
+                }
+              >
+                {subBass.enabled ? "启用" : "旁通"}
+              </button>
+            </header>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">激励强度</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="超低频激励强度"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                disabled={!subBass.enabled}
+                value={Math.round(clampUnit(subBass.amount) * 100)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    subBass: {
+                      ...subBass,
+                      amount: clampUnit(Number(event.target.value) / 100),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {`${Math.round(clampUnit(subBass.amount) * 100)}%`}
+              </span>
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">低通截止</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="超低频低通截止"
+                type="range"
+                min={40}
+                max={160}
+                step={1}
+                disabled={!subBass.enabled}
+                value={subBass.cutoffHz}
+                onChange={(event) =>
+                  onPhase2Change({
+                    subBass: {
+                      ...subBass,
+                      cutoffHz: clampMasterDb(Number(event.target.value), 40, 160),
+                    },
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">{`${Math.round(subBass.cutoffHz)} Hz`}</span>
+            </div>
+            <span className="lunac-tuning__effect-hint">提升下潜而不轰头，截止频率缺省 85 Hz</span>
+          </section>
         </div>
       </section>
     </div>
@@ -1907,6 +2213,230 @@ function EffectsPanel({
 /* ------------------------------------------------------------------------- */
 /* Main window                                                               */
 /* ------------------------------------------------------------------------- */
+
+/* ------------------------------------------------------------------------- */
+/* Inline live frequency response curve                                      */
+/* ------------------------------------------------------------------------- */
+
+const INLINE_W = 760;
+const INLINE_H = 150;
+const INLINE_PAD_X = 12;
+const INLINE_PAD_Y = 14;
+const INLINE_TIP_W = 186;
+const INLINE_TIP_H = 40;
+
+function inlineGraphX(freqHz: number): number {
+  const ratio =
+    Math.log(Math.max(MIN_FREQ, freqHz) / MIN_FREQ) / Math.log(MAX_FREQ / MIN_FREQ);
+  return INLINE_PAD_X + Math.max(0, Math.min(1, ratio)) * (INLINE_W - INLINE_PAD_X * 2);
+}
+
+function inlineGraphY(db: number, range: number): number {
+  const clamped = Math.max(-range, Math.min(range, db));
+  const ratio = (range - clamped) / (range * 2);
+  return INLINE_PAD_Y + ratio * (INLINE_H - INLINE_PAD_Y * 2);
+}
+
+function formatHzLabel(value: number): string {
+  if (value >= 1_000) {
+    const k = value / 1_000;
+    return `${k >= 10 ? k.toFixed(0) : k.toFixed(1)} kHz`;
+  }
+  return `${Math.round(value)} Hz`;
+}
+
+interface InlineResponseCurveProps {
+  bands: TuningFilter[];
+  state: TuningState;
+  sampleRate: number;
+  onBandChange: (index: number, patch: Partial<TuningFilter>) => void;
+  onOpenFull: () => void;
+}
+
+/**
+ * 中央内嵌的精简频响曲线：默认 ±12 dB，可一键切到 ±30 dB；拖拽控制点改增益，
+ * 在控制点上滚轮直接改 Q，悬停 / 拖拽时显示 Freq / dB / Q 精确读数。
+ */
+function InlineResponseCurve({
+  bands,
+  state,
+  sampleRate,
+  onBandChange,
+  onOpenFull,
+}: InlineResponseCurveProps) {
+  const [range, setRange] = useState<12 | 30>(12);
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+
+  const points = useMemo(
+    () => computeFrequencyResponse(bands, state, sampleRate, true, true),
+    [bands, state, sampleRate],
+  );
+  const curvePath = points
+    .map(
+      (point, index) =>
+        `${index === 0 ? "M" : "L"}${inlineGraphX(point.freqHz).toFixed(2)} ${inlineGraphY(
+          point.db,
+          range,
+        ).toFixed(2)}`,
+    )
+    .join(" ");
+
+  useEffect(() => {
+    if (dragIndex === null) {
+      return;
+    }
+    const move = (event: PointerEvent) => {
+      const svg = svgRef.current;
+      if (!svg) {
+        return;
+      }
+      const rect = svg.getBoundingClientRect();
+      if (rect.height <= 0) {
+        return;
+      }
+      const y = ((event.clientY - rect.top) / rect.height) * INLINE_H;
+      const ratio = (y - INLINE_PAD_Y) / (INLINE_H - INLINE_PAD_Y * 2);
+      onBandChange(dragIndex, { gainDb: clampTuningDb(range - ratio * range * 2) });
+    };
+    const up = () => setDragIndex(null);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+  }, [dragIndex, onBandChange, range]);
+
+  const readoutIndex = dragIndex ?? hoverIndex;
+  const readout = readoutIndex === null ? null : bands[readoutIndex] ?? null;
+  const readoutX = readout ? inlineGraphX(readout.freqHz) : 0;
+  const readoutY = readout ? inlineGraphY(readout.gainDb, range) : 0;
+  const tipX = Math.max(4, Math.min(INLINE_W - INLINE_TIP_W - 4, readoutX + 12));
+  const tipY = Math.max(2, Math.min(INLINE_H - INLINE_TIP_H - 2, readoutY - INLINE_TIP_H - 8));
+
+  return (
+    <section className="lunac-tuning__inline-curve" aria-label="实时频响曲线">
+      <header className="lunac-tuning__inline-curve-head">
+        <span className="lunac-tuning__inline-curve-title">实时频响</span>
+        <div
+          className="lunac-tuning__inline-curve-range"
+          role="radiogroup"
+          aria-label="频响纵轴范围"
+        >
+          {([12, 30] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              role="radio"
+              aria-checked={range === option}
+              aria-label={`频响纵轴 ±${option} dB`}
+              className="lunac-tuning__segment lunac-tuning__inline-curve-option"
+              data-active={range === option ? "true" : "false"}
+              onClick={() => setRange(option)}
+            >
+              {`±${option} dB`}
+            </button>
+          ))}
+        </div>
+        <span className="lunac-tuning__spacer" />
+        <button
+          type="button"
+          className="lunac-tuning__mini-button"
+          aria-label="展开精调曲线"
+          onClick={onOpenFull}
+        >
+          精调 / FR 拟合
+        </button>
+      </header>
+      <div className="lunac-tuning__inline-curve-canvas">
+        <svg
+          ref={svgRef}
+          className="lunac-tuning__inline-curve-svg"
+          viewBox={`0 0 ${INLINE_W} ${INLINE_H}`}
+          preserveAspectRatio="none"
+          role="img"
+          aria-label="实时频率响应曲线"
+        >
+          <rect
+            className="lunac-tuning__inline-curve-bg"
+            x={0}
+            y={0}
+            width={INLINE_W}
+            height={INLINE_H}
+          />
+          {[-range, -range / 2, 0, range / 2, range].map((db) => (
+            <line
+              key={`db-${db}`}
+              className={
+                db === 0
+                  ? "lunac-tuning__inline-curve-grid lunac-tuning__inline-curve-grid--zero"
+                  : "lunac-tuning__inline-curve-grid"
+              }
+              x1={INLINE_PAD_X}
+              x2={INLINE_W - INLINE_PAD_X}
+              y1={inlineGraphY(db, range)}
+              y2={inlineGraphY(db, range)}
+            />
+          ))}
+          {[100, 1_000, 10_000].map((freqHz) => (
+            <line
+              key={`freq-${freqHz}`}
+              className="lunac-tuning__inline-curve-grid"
+              x1={inlineGraphX(freqHz)}
+              x2={inlineGraphX(freqHz)}
+              y1={INLINE_PAD_Y}
+              y2={INLINE_H - INLINE_PAD_Y}
+            />
+          ))}
+          <path className="lunac-tuning__inline-curve-path" d={curvePath} />
+          {bands.map((band, index) => (
+            <circle
+              key={band.id}
+              className="lunac-tuning__inline-curve-dot"
+              data-on={band.on ? "true" : "false"}
+              data-active={
+                dragIndex === index || hoverIndex === index ? "true" : "false"
+              }
+              cx={inlineGraphX(band.freqHz)}
+              cy={inlineGraphY(band.gainDb, range)}
+              r={dragIndex === index || hoverIndex === index ? 6.5 : 4.5}
+              onPointerEnter={() => setHoverIndex(index)}
+              onPointerLeave={() =>
+                setHoverIndex((current) => (current === index ? null : current))
+              }
+              onPointerDown={(event) => {
+                event.preventDefault();
+                setDragIndex(index);
+              }}
+              onDoubleClick={() => onBandChange(index, { gainDb: 0 })}
+              onWheel={(event) => {
+                const factor = event.deltaY > 0 ? 0.9 : 1.1;
+                onBandChange(index, {
+                  q: Math.max(0.1, Math.min(18, band.q * factor)),
+                });
+              }}
+            />
+          ))}
+        </svg>
+        {readout ? (
+          <div
+            className="lunac-tuning__inline-curve-tip"
+            data-testid="tuning-inline-curve-tip"
+            style={{
+              left: `${((tipX / INLINE_W) * 100).toFixed(2)}%`,
+              top: `${((tipY / INLINE_H) * 100).toFixed(2)}%`,
+            }}
+          >
+            <span>{`${formatHzLabel(readout.freqHz)} / ${signedDb(readout.gainDb, 1)}`}</span>
+            <span>{`Q ${readout.q.toFixed(2)}`}</span>
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
 
 interface LiveMeterProps {
   meter: TuningMeter | null;
@@ -1923,10 +2453,15 @@ function MeterBar({
   peakDb: number;
   rmsDb: number;
 }) {
+  const hot = Number.isFinite(peakDb) && peakDb >= METER_HOT_DB;
   return (
-    <div className="lunac-tuning__meter-row" data-testid={`tuning-meter-${channel}`}>
+    <div
+      className="lunac-tuning__meter-row"
+      data-testid={`tuning-meter-${channel}`}
+      data-hot={hot ? "true" : "false"}
+    >
       <span className="lunac-tuning__meter-label">{channel}</span>
-      <div className="lunac-tuning__meter-track" aria-hidden="true">
+      <div className="lunac-tuning__meter-track" data-hot={hot ? "true" : "false"} aria-hidden="true">
         <span
           className="lunac-tuning__meter-rms"
           data-testid={`tuning-meter-${channel}-rms`}
@@ -1941,6 +2476,7 @@ function MeterBar({
       <span
         className="lunac-tuning__meter-readout"
         data-testid={`tuning-meter-${channel}-db`}
+        data-hot={hot ? "true" : "false"}
       >
         {meterDbText(peakDb)}
       </span>
@@ -1950,7 +2486,16 @@ function MeterBar({
 
 function LiveMeter({ meter, autoPreamp, onToggleAutoPreamp }: LiveMeterProps) {
   const active = meter ?? EMPTY_METER;
-  const clipped = active.clippedSamples > 0;
+  // 「削波 N」点击归零：记住点击那一刻的累计计数，只显示此后新增的削波。
+  const [clearedAt, setClearedAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (clearedAt !== null && active.clippedSamples < clearedAt) {
+      setClearedAt(null);
+    }
+  }, [active.clippedSamples, clearedAt]);
+  const visibleClips =
+    clearedAt === null ? active.clippedSamples : Math.max(0, active.clippedSamples - clearedAt);
+  const clipped = visibleClips > 0;
   return (
     <div className="lunac-tuning__meter" data-testid="tuning-meter" aria-label="实时电平表">
       <div className="lunac-tuning__meter-bars">
@@ -1963,13 +2508,17 @@ function LiveMeter({ meter, autoPreamp, onToggleAutoPreamp }: LiveMeterProps) {
         </div>
       </div>
       <div className="lunac-tuning__meter-badges">
-        <span
+        <button
+          type="button"
           className="lunac-tuning__meter-clip"
           data-testid="tuning-meter-clip"
           data-active={clipped ? "true" : "false"}
+          aria-label="削波计数归零"
+          title="点击归零削波计数"
+          onClick={() => setClearedAt(active.clippedSamples)}
         >
-          {clipped ? `削波 ${active.clippedSamples}` : "削波 0"}
-        </span>
+          {clipped ? `削波 ${visibleClips}` : "削波 0"}
+        </button>
         <button
           type="button"
           className="lunac-tuning__segmented-toggle"
@@ -2406,14 +2955,12 @@ export interface TuningWindowProps {
   studioApi?: Partial<AudioStudioApi>;
 }
 
-/** One functional area of the tuning window (roadmap A1-A4). */
-export type TuningSubTab = "output" | "spatial" | "mic" | "soundboard";
+/** One functional area of the tuning window: 输出调音 / 麦克风与声效 两页。 */
+export type TuningSubTab = "output" | "mic_fx";
 
 export const TUNING_SUB_TABS: ReadonlyArray<{ id: TuningSubTab; label: string }> = [
   { id: "output", label: "输出调音" },
-  { id: "spatial", label: "空间音效 7.1" },
-  { id: "mic", label: "麦克风与声纹" },
-  { id: "soundboard", label: "音效板与变声" },
+  { id: "mic_fx", label: "麦克风与声效" },
 ];
 
 /** Merge an injected A1-A4 adapter over the real daemon client. */
@@ -2458,6 +3005,8 @@ export function TuningWindow({
   const [status, setStatus] = useState<"loading" | "online" | "offline">("loading");
   const [presetName, setPresetName] = useState("");
   const [channelTarget, setChannelTarget] = useState<TuningChannelTarget>("all");
+  /** Node picked on the mini radar; kept in sync with `channelTarget`. */
+  const [radarSpeakerId, setRadarSpeakerId] = useState<string | null>(null);
   const [openKind, setOpenKind] = useState<number | null>(null);
   const [graphOpen, setGraphOpen] = useState(false);
   const [effectsOpen, setEffectsOpen] = useState(false);
@@ -2481,6 +3030,9 @@ export function TuningWindow({
     FilePickerModal: ComponentType<FilePickerModalProps>;
   } | null>(null);
   const [subTab, setSubTab] = useState<TuningSubTab>("output");
+  const [resetArmed, setResetArmed] = useState(false);
+  const [spatialOpen, setSpatialOpen] = useState(false);
+  const [dragBand, setDragBand] = useState<number | null>(null);
   const activeStudioApi = useMemo(
     () => resolveStudioApi(studioApi),
     [studioApi],
@@ -2796,6 +3348,44 @@ export function TuningWindow({
       },
       true,
     );
+  };
+
+  /** 拖拽排序：把 `from` 段移动到 `to` 位置（频段顺序即落盘顺序）。 */
+  const moveBand = (from: number, to: number) => {
+    const current = stateRef.current;
+    const bands = bandsForState(current, channelTarget);
+    if (from === to || from < 0 || to < 0 || from >= bands.length || to >= bands.length) {
+      return;
+    }
+    const next = [...bands];
+    const moved = next[from];
+    if (!moved) {
+      return;
+    }
+    next.splice(from, 1);
+    next.splice(to, 0, moved);
+    applyState(
+      { ...stateWithBands(current, channelTarget, next), preset: "custom" },
+      true,
+    );
+  };
+
+  useEffect(() => {
+    if (!resetArmed) {
+      return;
+    }
+    const timer = window.setTimeout(() => setResetArmed(false), 3_200);
+    return () => window.clearTimeout(timer);
+  }, [resetArmed]);
+
+  /** 恢复默认：二次确认，避免手滑把整条链清空。 */
+  const handleResetClick = () => {
+    if (!resetArmed) {
+      setResetArmed(true);
+      return;
+    }
+    setResetArmed(false);
+    resetConsole();
   };
 
   const applyMaster = (patch: Partial<TuningState>) => {
@@ -3144,6 +3734,30 @@ export function TuningWindow({
     }
   };
 
+  /** 覆盖保存当前自定义预设：把面板上的整条链写回同名预设。 */
+  const overwritePreset = (id: string) => {
+    const row = presetRows.find((entry) => (entry.id ?? entry.name) === id);
+    const name = row?.name ?? id;
+    const client = apiRef.current;
+    if (client) {
+      client
+        .savePreset(name, true)
+        .then((saved) => {
+          stateRef.current = saved;
+          setState(saved);
+          refreshPresets();
+          setStatus("online");
+        })
+        .catch(() => setStatus("offline"));
+      return;
+    }
+    setLocalPresets((current) => ({
+      ...current,
+      [id]: { ...stateRef.current, preset: id },
+    }));
+    applyState({ ...stateRef.current, preset: id }, true);
+  };
+
   const changeDelay = (value: number, commit = false) => {
     const next = {
       ...stateRef.current,
@@ -3251,6 +3865,19 @@ export function TuningWindow({
   const statusLabel =
     status === "online" ? "实时" : status === "loading" ? "连接中" : "离线预览";
 
+  /** 内嵌频响曲线用的采样率：只信后端 / 探针报上来的真实值。 */
+  const curveSampleRate =
+    globalStatus?.outputSampleRate ||
+    globalStatus?.inputSampleRate ||
+    backendResponse?.sampleRate ||
+    probe?.sampleRate ||
+    48_000;
+
+  const activeCustomPreset =
+    presetRows.find(
+      (row) => (row.id ?? row.name) === state.preset && !row.builtin,
+    ) ?? null;
+
   const activeBufferProfile: BufferProfile = globalStatus?.bufferProfile ?? "standard";
   // Batch 14：扬声器下拉只列真实物理输出，虚拟声卡（CABLE / VB-Audio）永远不会
   // 混进来，也就不会出现「切扬声器自动跳回虚拟声卡」。
@@ -3296,6 +3923,7 @@ export function TuningWindow({
         </header>
       ) : null}
 
+      <div className="lunac-tuning__topbar">
       <div
         className="lunac-tuning__subtabs"
         role="tablist"
@@ -3472,6 +4100,7 @@ export function TuningWindow({
           </>
         ) : null}
       </div>
+      </div>
 
       {subTab === "output" ? (
       <>
@@ -3526,6 +4155,16 @@ export function TuningWindow({
             );
           })}
         </div>
+
+        <span
+          className="lunac-tuning__master-preamp"
+          data-testid="tuning-auto-preamp-readout"
+          data-on={state.autoPreamp ? "true" : "false"}
+          title="Auto Preamp 当前补偿量"
+        >
+          <em>Auto Preamp</em>
+          {signedDb(-Math.abs(meter?.autoPreampReductionDb ?? 0), 1)}
+        </span>
 
         <div className="lunac-tuning__master-power">
           <button
@@ -3587,7 +4226,7 @@ export function TuningWindow({
             <input
               className="lunac-tuning__text-input"
               aria-label="预设名称"
-              placeholder="预设名称"
+              placeholder="另存为预设名称"
               value={presetName}
               onChange={(event) => setPresetName(event.target.value)}
               onKeyDown={(event) => {
@@ -3600,9 +4239,30 @@ export function TuningWindow({
               type="button"
               className="lunac-tuning__mini-button"
               aria-label="保存"
+              title="另存为新预设"
               onClick={savePreset}
             >
-              保存
+              另存为
+            </button>
+          </div>
+          <div className="lunac-tuning__preset-overwrite-row">
+            <button
+              type="button"
+              className="lunac-tuning__glass-button lunac-tuning__preset-overwrite"
+              aria-label="覆盖保存"
+              title={
+                activeCustomPreset
+                  ? `覆盖保存到 ${activeCustomPreset.name}`
+                  : "内置预设不可覆盖"
+              }
+              disabled={!activeCustomPreset}
+              onClick={() => {
+                if (activeCustomPreset) {
+                  overwritePreset(activeCustomPreset.id ?? activeCustomPreset.name);
+                }
+              }}
+            >
+              覆盖保存
             </button>
           </div>
         </aside>
@@ -3631,12 +4291,71 @@ export function TuningWindow({
             >
               -
             </button>
+            <button
+              type="button"
+              className="lunac-tuning__icon-button lunac-tuning__reset-button"
+              aria-label="恢复默认"
+              title={resetArmed ? "再点一次确认恢复默认" : "恢复默认"}
+              data-armed={resetArmed ? "true" : "false"}
+              data-testid="tuning-reset"
+              onClick={handleResetClick}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4.5 12a7.5 7.5 0 1 0 2.6-5.7" />
+                <path d="M4 4.6V9h4.4" />
+              </svg>
+            </button>
+            {resetArmed ? (
+              <span className="lunac-tuning__reset-hint">再点一次确认</span>
+            ) : null}
           </header>
+
+          <InlineResponseCurve
+            bands={targetBands}
+            state={state}
+            sampleRate={curveSampleRate}
+            onBandChange={setBand}
+            onOpenFull={() => setGraphOpen(true)}
+          />
 
           <div className="lunac-tuning__matrix-wrap">
             <div className="lunac-tuning__matrix" data-bands={targetBands.length}>
               {targetBands.map((filter, index) => (
-                <div className="lunac-tuning__band" key={filter.id}>
+                <div
+                  className="lunac-tuning__band"
+                  key={filter.id}
+                  data-dragging={dragBand === index ? "true" : "false"}
+                  onDragOver={(event) => {
+                    if (dragBand !== null) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    if (dragBand !== null && dragBand !== index) {
+                      moveBand(dragBand, index);
+                    }
+                    setDragBand(null);
+                  }}
+                >
+                  <span
+                    className="lunac-tuning__band-handle"
+                    draggable
+                    role="button"
+                    tabIndex={-1}
+                    aria-label={`拖动调整频段 ${index + 1} 顺序`}
+                    title="拖动调整频段顺序"
+                    onDragStart={(event) => {
+                      setDragBand(index);
+                      event.dataTransfer.effectAllowed = "move";
+                      event.dataTransfer.setData("text/plain", String(index));
+                    }}
+                    onDragEnd={() => setDragBand(null)}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M9 7h.01M15 7h.01M9 12h.01M15 12h.01M9 17h.01M15 17h.01" />
+                    </svg>
+                  </span>
                   <DraftNumberInput
                     className="lunac-tuning__band-freq"
                     aria-label={`频段 ${index + 1} 频率`}
@@ -3662,7 +4381,6 @@ export function TuningWindow({
                         setBand(index, { gainDb: clampTuningDb(Number(event.target.value)) })
                       }
                     />
-                    <span className="lunac-tuning__fader-value">{signedDb(filter.gainDb, 0)}</span>
                   </div>
                   <div className="lunac-tuning__band-values">
                     <label>
@@ -3752,48 +4470,50 @@ export function TuningWindow({
             <strong>工具</strong>
           </header>
 
-          <div className="lunac-tuning__utility-buttons">
-            <button
-              type="button"
-              className="lunac-tuning__glass-button"
-              aria-label="恢复默认"
-              onClick={resetConsole}
-            >
-              恢复默认
-            </button>
-            <button
-              type="button"
-              className="lunac-tuning__glass-button"
-              aria-label="整体 +1 dB"
-              onClick={() => nudgeAll(1)}
-            >
-              整体 +1 dB
-            </button>
-            <button
-              type="button"
-              className="lunac-tuning__glass-button"
-              aria-label="整体 -1 dB"
-              onClick={() => nudgeAll(-1)}
-            >
-              整体 -1 dB
-            </button>
+          <div className="lunac-tuning__utility-stepper">
+            <span className="lunac-tuning__effect-label">整体偏移</span>
+            <div className="lunac-tuning__stepper-controls" role="group" aria-label="整体偏移">
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="整体 -1 dB"
+                title="整体 -1 dB"
+                onClick={() => nudgeAll(-1)}
+              >
+                -1
+              </button>
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="整体 +1 dB"
+                title="整体 +1 dB"
+                onClick={() => nudgeAll(1)}
+              >
+                +1
+              </button>
+            </div>
+          </div>
+
+          <div className="lunac-tuning__utility-pair">
             <button
               type="button"
               className="lunac-tuning__glass-button"
               aria-label="导入 EAPO"
+              title="导入 EAPO"
               data-testid="tuning-eapo-import"
               onClick={() => openEapo("import")}
             >
-              导入 EAPO
+              导入
             </button>
             <button
               type="button"
               className="lunac-tuning__glass-button"
               aria-label="导出 EAPO"
+              title="导出 EAPO"
               data-testid="tuning-eapo-export"
               onClick={() => openEapo("export")}
             >
-              导出 EAPO
+              导出
             </button>
           </div>
 
@@ -3815,12 +4535,42 @@ export function TuningWindow({
                   aria-label={target.label}
                   className="lunac-tuning__segment"
                   data-active={channelTarget === target.id ? "true" : "false"}
-                  onClick={() => setChannelTarget(target.id)}
+                  onClick={() => {
+                    setRadarSpeakerId(null);
+                    setChannelTarget(target.id);
+                  }}
                 >
                   {target.label}
                 </button>
               ))}
             </div>
+            <VirtualSpeakerMiniRadar
+              activeNodeId={radarSpeakerId}
+              onSelectNode={(node) => {
+                setRadarSpeakerId(node ? node.id : null);
+                if (!node) {
+                  setChannelTarget("all");
+                  return;
+                }
+                setChannelTarget(
+                  node.azimuthDeg < 0 ? "left" : node.azimuthDeg > 0 ? "right" : "all",
+                );
+              }}
+            />
+          </div>
+
+          <div className="lunac-tuning__utility-spatial">
+            <span className="lunac-tuning__effect-label">空间音效</span>
+            <button
+              type="button"
+              className="lunac-tuning__glass-button lunac-tuning__spatial-toggle"
+              aria-label="空间音效开关"
+              data-active={spatialOpen ? "true" : "false"}
+              data-testid="tuning-open-spatial"
+              onClick={() => setSpatialOpen(true)}
+            >
+              空间音效 7.1
+            </button>
           </div>
 
           <div className="lunac-tuning__utility-buttons lunac-tuning__utility-buttons--prominent">
@@ -3857,39 +4607,54 @@ export function TuningWindow({
       </>
       ) : null}
 
-      {subTab === "spatial" ? (
+      {subTab === "mic_fx" ? (
         <div
-          className="lunac-tuning__subpanel"
+          className="lunac-tuning__subpanel lunac-tuning__bento"
           role="tabpanel"
-          id="tuning-subpanel-spatial"
-          aria-labelledby="tuning-subtab-spatial"
+          id="tuning-subpanel-mic_fx"
+          aria-labelledby="tuning-subtab-mic_fx"
         >
-          <SpatialAudioPane api={activeStudioApi} />
+          <div className="lunac-tuning__bento-cell">
+            <MicVoiceprintPane
+              api={activeStudioApi}
+              onPauseGlobalOutput={selectInternal}
+            />
+          </div>
+          <div className="lunac-tuning__bento-cell">
+            <SoundboardVoiceFxPane api={activeStudioApi} />
+          </div>
         </div>
       ) : null}
 
-      {subTab === "mic" ? (
+      {spatialOpen ? (
         <div
-          className="lunac-tuning__subpanel"
-          role="tabpanel"
-          id="tuning-subpanel-mic"
-          aria-labelledby="tuning-subtab-mic"
+          className="lunac-tuning__overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="空间音效"
         >
-          <MicVoiceprintPane
-            api={activeStudioApi}
-            onPauseGlobalOutput={selectInternal}
-          />
-        </div>
-      ) : null}
-
-      {subTab === "soundboard" ? (
-        <div
-          className="lunac-tuning__subpanel"
-          role="tabpanel"
-          id="tuning-subpanel-soundboard"
-          aria-labelledby="tuning-subtab-soundboard"
-        >
-          <SoundboardVoiceFxPane api={activeStudioApi} />
+          <section className="lunac-tuning__spatial-panel">
+            <header className="lunac-tuning__panel-head">
+              <div>
+                <span className="lunac-tuning__kicker">SPATIAL 7.1</span>
+                <strong>空间音效</strong>
+              </div>
+              <span className="lunac-tuning__spacer" />
+              <button
+                type="button"
+                className="lunac-tuning__icon-button"
+                aria-label="关闭空间音效"
+                onClick={() => setSpatialOpen(false)}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            </header>
+            <div className="lunac-tuning__spatial-body">
+              <SpatialAudioPane api={activeStudioApi} />
+            </div>
+          </section>
         </div>
       ) : null}
 

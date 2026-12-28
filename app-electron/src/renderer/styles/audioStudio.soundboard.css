@@ -3,8 +3,27 @@
  * Appended to `audioStudio.shared.css`; same --lunac-* tokens.
  */
 
+/* Trigger pad on the compact soundboard (2-3 columns). */
+.lunac-audio-studio__clip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-accent-rgb), 0.04);
+}
+
+.lunac-audio-studio__clip[data-playing="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+}
+
 .lunac-audio-studio--board .lunac-audio-studio__clip-grid {
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 6px;
+  min-width: 0;
 }
 
 .lunac-audio-studio--board .lunac-audio-studio__pill-row {

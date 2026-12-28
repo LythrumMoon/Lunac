@@ -7,7 +7,15 @@
  * the custom `FilePickerModal`).
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import {
   audioStudioApi,
@@ -54,19 +62,6 @@ const MODE_OPTIONS: ReadonlyArray<{ value: SpatialMode; label: string }> = [
   { value: "native_71", label: "原生 7.1 双耳" },
 ];
 
-const RING_CENTER = 120;
-const RING_RADIUS = 86;
-const LFE_RADIUS = 34;
-
-function speakerPoint(angleDeg: number, radius: number): { x: number; y: number } {
-  const radians = (angleDeg * Math.PI) / 180;
-  // Screen coordinates: negative Y is "in front", X grows to the right.
-  return {
-    x: RING_CENTER + Math.sin(radians) * radius,
-    y: RING_CENTER - Math.cos(radians) * radius,
-  };
-}
-
 function loadEntries(path: string): Promise<FilePickerListing> {
   return loadDaemonPickerEntries(path);
 }
@@ -86,6 +81,562 @@ const EMPTY_CONFIG: SpatialConfig = {
   presetId: "default",
   wetDry: 1,
 };
+
+/* ------------------------------------------------------------------ */
+/* Virtual speaker mini radar (exported, embedded by TuningWindow)      */
+/* ------------------------------------------------------------------ */
+
+export interface VirtualSpeakerNode {
+  id: string;
+  label: string;
+  /** Degrees clockwise from straight ahead; negative is the left channel. */
+  azimuthDeg: number;
+  /** 0..1 fraction of the radar radius; 1 sits on the outer ring. */
+  distance: number;
+  solo: boolean;
+  muted: boolean;
+}
+
+export interface VirtualSpeakerMiniRadarProps {
+  /** Controlled active node id; omit to let the radar track it internally. */
+  activeNodeId?: string | null;
+  /** Fired on node click / drag end (`null` = the「全部」reset chip). */
+  onSelectNode?: (node: VirtualSpeakerNode | null) => void;
+}
+
+const RADAR_STORAGE_KEY = "lunac.spatial.virtualSpeakers.v1";
+const RADAR_VIEW = 168;
+const RADAR_CENTER = 84;
+const RADAR_RADIUS = 62;
+const RADAR_MIN_DISTANCE = 0.2;
+
+/** Seeds the radar from the 7.1 ring (LFE carries no azimuth, so it is skipped). */
+const RADAR_DEFAULT_NODES: readonly VirtualSpeakerNode[] = SPEAKERS.filter(
+  (speaker) => !speaker.lfe,
+).map((speaker) => ({
+  id: speaker.key,
+  label: speaker.label,
+  azimuthDeg: speaker.angleDeg,
+  distance: Math.abs(speaker.angleDeg) > 60 ? 0.86 : 0.76,
+  solo: false,
+  muted: false,
+}));
+
+/** Instances share one layout, so every commit notifies the other radars. */
+const radarSubscribers = new Set<() => void>();
+
+function notifyRadarSubscribers(): void {
+  radarSubscribers.forEach((listener) => listener());
+}
+
+function normalizeAzimuth(value: number): number {
+  let deg = value % 360;
+  if (deg > 180) {
+    deg -= 360;
+  }
+  if (deg <= -180) {
+    deg += 360;
+  }
+  return deg;
+}
+
+function clampRadarDistance(value: number): number {
+  return Math.max(RADAR_MIN_DISTANCE, Math.min(1, value));
+}
+
+function radarPoint(node: { azimuthDeg: number; distance: number }): { x: number; y: number } {
+  const radians = (node.azimuthDeg * Math.PI) / 180;
+  const radius = clampRadarDistance(node.distance) * RADAR_RADIUS;
+  // Screen coordinates: negative Y is "in front", X grows to the right.
+  return {
+    x: RADAR_CENTER + Math.sin(radians) * radius,
+    y: RADAR_CENTER - Math.cos(radians) * radius,
+  };
+}
+
+function formatAzimuth(azimuthDeg: number): string {
+  return `${azimuthDeg > 0 ? "+" : ""}${azimuthDeg}°`;
+}
+
+function readSpeakerNodes(): VirtualSpeakerNode[] {
+  const fallback = RADAR_DEFAULT_NODES.map((node) => ({ ...node }));
+  try {
+    const raw = window.localStorage?.getItem(RADAR_STORAGE_KEY);
+    if (!raw) {
+      return fallback;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return fallback;
+    }
+    const nodes: VirtualSpeakerNode[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "object" || item === null) {
+        continue;
+      }
+      const record = item as Record<string, unknown>;
+      const id = typeof record.id === "string" ? record.id.trim() : "";
+      const label = typeof record.label === "string" ? record.label.trim() : "";
+      const azimuth = Number(record.azimuthDeg);
+      const distance = Number(record.distance);
+      if (!id || !label || !Number.isFinite(azimuth) || !Number.isFinite(distance)) {
+        continue;
+      }
+      nodes.push({
+        id,
+        label,
+        azimuthDeg: Math.round(normalizeAzimuth(azimuth)),
+        distance: clampRadarDistance(distance),
+        solo: record.solo === true,
+        muted: record.muted === true,
+      });
+    }
+    return nodes.length > 0 ? nodes : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function persistSpeakerNodes(nodes: readonly VirtualSpeakerNode[]): void {
+  try {
+    window.localStorage?.setItem(RADAR_STORAGE_KEY, JSON.stringify(nodes));
+  } catch {
+    /* Storage disabled: the radar keeps working from in-memory state. */
+  }
+}
+
+const RADAR_WRAP_STYLE: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+  minWidth: 0,
+};
+const RADAR_SVG_STYLE: CSSProperties = {
+  display: "block",
+  width: "100%",
+  maxWidth: 196,
+  height: "auto",
+  margin: "0 auto",
+  touchAction: "none",
+};
+const RADAR_READOUT_STYLE: CSSProperties = {
+  margin: 0,
+  fontSize: 11,
+  color: "var(--lunac-text-muted)",
+  textAlign: "center",
+};
+const RADAR_ACTIONS_STYLE: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  gap: 6,
+  minWidth: 0,
+};
+const RADAR_LIST_STYLE: CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "repeat(auto-fill, minmax(136px, 1fr))",
+  gap: 4,
+  minWidth: 0,
+};
+const RADAR_ROW_STYLE: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 4,
+  minWidth: 0,
+};
+const RADAR_ROW_PICK_STYLE: CSSProperties = {
+  display: "flex",
+  alignItems: "baseline",
+  justifyContent: "space-between",
+  gap: 6,
+  flex: "1 1 auto",
+  minWidth: 0,
+};
+
+function radarPillStyle(active: boolean): CSSProperties {
+  return {
+    padding: "4px 8px",
+    borderRadius: 999,
+    border:
+      "var(--lunac-border-width) solid " +
+      (active ? "rgba(var(--lunac-accent-rgb), 0.6)" : "var(--lunac-border)"),
+    background: active ? "rgba(var(--lunac-accent-rgb), 0.18)" : "var(--lunac-surface-raised)",
+    color: active ? "var(--lunac-text)" : "var(--lunac-text-muted)",
+    fontFamily: "inherit",
+    fontSize: 11,
+    lineHeight: 1.2,
+    cursor: "pointer",
+    minWidth: 0,
+    textAlign: "left",
+  };
+}
+
+function radarFlagStyle(active: boolean, danger: boolean): CSSProperties {
+  const rgb = danger ? "--lunac-danger-rgb" : "--lunac-accent-rgb";
+  return {
+    flex: "0 0 auto",
+    width: 20,
+    height: 20,
+    padding: 0,
+    borderRadius: 999,
+    border:
+      "var(--lunac-border-width) solid " +
+      (active ? `rgba(var(${rgb}), 0.6)` : "var(--lunac-border)"),
+    background: active ? `rgba(var(${rgb}), 0.2)` : "transparent",
+    color: active ? "var(--lunac-text)" : "var(--lunac-text-muted)",
+    fontFamily: "inherit",
+    fontSize: 10,
+    fontWeight: 600,
+    lineHeight: 1,
+    cursor: "pointer",
+  };
+}
+
+/**
+ * Compact circular sound-field radar: click a node to retarget the tuning
+ * channel, drag it to rewrite azimuth / distance, `S` solos, `M` mutes.
+ * Every layout edit is written straight to `localStorage`.
+ */
+export function VirtualSpeakerMiniRadar({
+  activeNodeId,
+  onSelectNode,
+}: VirtualSpeakerMiniRadarProps) {
+  const [nodes, setNodes] = useState<VirtualSpeakerNode[]>(() => readSpeakerNodes());
+  const [internalActiveId, setInternalActiveId] = useState<string | null>(null);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const nodesRef = useRef<VirtualSpeakerNode[]>(nodes);
+  const dragRef = useRef<string | null>(null);
+  const writingRef = useRef(false);
+
+  const activeId = activeNodeId !== undefined ? activeNodeId : internalActiveId;
+  const activeNode = nodes.find((node) => node.id === activeId) ?? null;
+
+  useEffect(() => {
+    const listener = () => {
+      if (writingRef.current || dragRef.current) {
+        return;
+      }
+      const next = readSpeakerNodes();
+      nodesRef.current = next;
+      setNodes(next);
+    };
+    radarSubscribers.add(listener);
+    return () => {
+      radarSubscribers.delete(listener);
+    };
+  }, []);
+
+  const commit = useCallback((next: VirtualSpeakerNode[]) => {
+    nodesRef.current = next;
+    setNodes(next);
+    writingRef.current = true;
+    persistSpeakerNodes(next);
+    notifyRadarSubscribers();
+    writingRef.current = false;
+  }, []);
+
+  const selectNode = useCallback(
+    (node: VirtualSpeakerNode | null) => {
+      if (activeNodeId === undefined) {
+        setInternalActiveId(node ? node.id : null);
+      }
+      onSelectNode?.(node);
+    },
+    [activeNodeId, onSelectNode],
+  );
+
+  const patchNode = useCallback(
+    (id: string, patch: Partial<VirtualSpeakerNode>) => {
+      commit(nodesRef.current.map((node) => (node.id === id ? { ...node, ...patch } : node)));
+    },
+    [commit],
+  );
+
+  const handleAdd = useCallback(() => {
+    const used = new Set(nodesRef.current.map((node) => node.id));
+    let index = nodesRef.current.length + 1;
+    let id = `sp-${index}`;
+    while (used.has(id)) {
+      index += 1;
+      id = `sp-${index}`;
+    }
+    const created: VirtualSpeakerNode = {
+      id,
+      label: `S${index}`,
+      azimuthDeg: Math.round(normalizeAzimuth(index * 45)),
+      distance: 0.82,
+      solo: false,
+      muted: false,
+    };
+    commit([...nodesRef.current, created]);
+  }, [commit]);
+
+  const handleRemove = useCallback(
+    (id: string) => {
+      if (nodesRef.current.length <= 1) {
+        return;
+      }
+      const next = nodesRef.current.filter((node) => node.id !== id);
+      commit(next);
+      if (activeId === id) {
+        selectNode(next.length > 0 ? next[0] : null);
+      }
+    },
+    [activeId, commit, selectNode],
+  );
+
+  const handleNodePointerDown = useCallback(
+    (event: ReactPointerEvent<SVGGElement>, node: VirtualSpeakerNode) => {
+      event.preventDefault();
+      dragRef.current = node.id;
+      setDragId(node.id);
+      svgRef.current?.setPointerCapture?.(event.pointerId);
+      selectNode(node);
+    },
+    [selectNode],
+  );
+
+  const moveDraggedNode = useCallback((clientX: number, clientY: number) => {
+    const id = dragRef.current;
+    const svg = svgRef.current;
+    if (!id || !svg) {
+      return;
+    }
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
+    const x = ((clientX - rect.left) / rect.width) * RADAR_VIEW;
+    const y = ((clientY - rect.top) / rect.height) * RADAR_VIEW;
+    const dx = x - RADAR_CENTER;
+    const dy = y - RADAR_CENTER;
+    const distance = clampRadarDistance(Math.hypot(dx, dy) / RADAR_RADIUS);
+    const azimuthDeg = Math.round(normalizeAzimuth((Math.atan2(dx, -dy) * 180) / Math.PI));
+    const next = nodesRef.current.map((node) =>
+      node.id === id ? { ...node, azimuthDeg, distance } : node,
+    );
+    nodesRef.current = next;
+    setNodes(next);
+  }, []);
+
+  const handleSvgPointerMove = useCallback(
+    (event: ReactPointerEvent<SVGSVGElement>) => {
+      if (!dragRef.current) {
+        return;
+      }
+      moveDraggedNode(event.clientX, event.clientY);
+    },
+    [moveDraggedNode],
+  );
+
+  const handleSvgPointerUp = useCallback(
+    (event: ReactPointerEvent<SVGSVGElement>) => {
+      const id = dragRef.current;
+      if (!id) {
+        return;
+      }
+      dragRef.current = null;
+      setDragId(null);
+      svgRef.current?.releasePointerCapture?.(event.pointerId);
+      writingRef.current = true;
+      persistSpeakerNodes(nodesRef.current);
+      notifyRadarSubscribers();
+      writingRef.current = false;
+      const dragged = nodesRef.current.find((node) => node.id === id) ?? null;
+      if (dragged) {
+        selectNode(dragged);
+      }
+    },
+    [selectNode],
+  );
+
+  return (
+    <div style={RADAR_WRAP_STYLE}>
+      <svg
+        ref={svgRef}
+        viewBox={`0 0 ${RADAR_VIEW} ${RADAR_VIEW}`}
+        role="img"
+        aria-label="虚拟扬声器迷你声场雷达"
+        style={RADAR_SVG_STYLE}
+        onPointerMove={handleSvgPointerMove}
+        onPointerUp={handleSvgPointerUp}
+        onPointerCancel={handleSvgPointerUp}
+      >
+        <circle
+          className="lunac-audio-studio__ring-track"
+          cx={RADAR_CENTER}
+          cy={RADAR_CENTER}
+          r={RADAR_RADIUS}
+        />
+        <circle
+          className="lunac-audio-studio__ring-track-inner"
+          cx={RADAR_CENTER}
+          cy={RADAR_CENTER}
+          r={RADAR_RADIUS * 0.62}
+        />
+        <circle
+          className="lunac-audio-studio__ring-track-inner"
+          cx={RADAR_CENTER}
+          cy={RADAR_CENTER}
+          r={RADAR_RADIUS * 0.32}
+        />
+        <line
+          x1={RADAR_CENTER - RADAR_RADIUS}
+          y1={RADAR_CENTER}
+          x2={RADAR_CENTER + RADAR_RADIUS}
+          y2={RADAR_CENTER}
+          stroke="rgba(var(--lunac-accent-rgb), 0.12)"
+          strokeWidth={1}
+        />
+        <line
+          x1={RADAR_CENTER}
+          y1={RADAR_CENTER - RADAR_RADIUS}
+          x2={RADAR_CENTER}
+          y2={RADAR_CENTER + RADAR_RADIUS}
+          stroke="rgba(var(--lunac-accent-rgb), 0.12)"
+          strokeWidth={1}
+        />
+        <g className="lunac-audio-studio__head">
+          <circle cx={RADAR_CENTER} cy={RADAR_CENTER} r={11} />
+          <path d={`M ${RADAR_CENTER - 4} ${RADAR_CENTER + 3} a 4 4 0 0 0 8 0`} />
+        </g>
+        <text
+          className="lunac-audio-studio__ring-caption"
+          x={RADAR_CENTER}
+          y={RADAR_CENTER - RADAR_RADIUS - 6}
+          textAnchor="middle"
+        >
+          前
+        </text>
+        {nodes.map((node) => {
+          const point = radarPoint(node);
+          const active = node.id === activeId;
+          return (
+            <g
+              key={node.id}
+              className="lunac-audio-studio__speaker"
+              data-active={active}
+              data-dragging={node.id === dragId}
+              style={{
+                cursor: "pointer",
+                touchAction: "none",
+                opacity: node.muted ? 0.45 : 1,
+              }}
+              onPointerDown={(event) => handleNodePointerDown(event, node)}
+            >
+              <circle cx={point.x} cy={point.y} r={11} />
+              <text x={point.x} y={point.y + 3} textAnchor="middle">
+                {node.label}
+              </text>
+              {node.solo ? (
+                <circle
+                  cx={point.x}
+                  cy={point.y}
+                  r={14}
+                  fill="none"
+                  stroke="rgba(var(--lunac-accent-rgb), 0.55)"
+                  strokeWidth={1}
+                />
+              ) : null}
+              {node.muted ? (
+                <line
+                  x1={point.x - 7}
+                  y1={point.y + 7}
+                  x2={point.x + 7}
+                  y2={point.y - 7}
+                  stroke="var(--lunac-danger)"
+                  strokeWidth={1.2}
+                  strokeLinecap="round"
+                />
+              ) : null}
+            </g>
+          );
+        })}
+      </svg>
+
+      <p style={RADAR_READOUT_STYLE}>
+        {activeNode
+          ? `${activeNode.label} · 方位 ${formatAzimuth(activeNode.azimuthDeg)} · 距离 ${Math.round(
+              activeNode.distance * 100,
+            )}%`
+          : "当前目标：全部声道"}
+      </p>
+
+      <div style={RADAR_ACTIONS_STYLE}>
+        <button
+          type="button"
+          className="lunac-audio-studio__chip"
+          aria-pressed={activeId === null}
+          style={radarPillStyle(activeId === null)}
+          onClick={() => selectNode(null)}
+        >
+          全部
+        </button>
+        <button
+          type="button"
+          className="lunac-audio-studio__button"
+          style={{ padding: "4px 10px", fontSize: 11 }}
+          onClick={handleAdd}
+        >
+          + 新增扬声器
+        </button>
+      </div>
+
+      <div style={RADAR_LIST_STYLE}>
+        {nodes.map((node) => (
+          <div key={node.id} style={RADAR_ROW_STYLE}>
+            <button
+              type="button"
+              className="lunac-audio-studio__chip"
+              aria-pressed={node.id === activeId}
+              aria-label={`切换到 ${node.label} 声道`}
+              style={{ ...radarPillStyle(node.id === activeId), ...RADAR_ROW_PICK_STYLE }}
+              onClick={() => selectNode(node)}
+            >
+              <span>{node.label}</span>
+              <span>
+                {formatAzimuth(node.azimuthDeg)} · {Math.round(node.distance * 100)}%
+              </span>
+            </button>
+            <button
+              type="button"
+              className="lunac-audio-studio__chip"
+              aria-pressed={node.solo}
+              aria-label={`独奏 ${node.label}`}
+              title="独奏"
+              style={radarFlagStyle(node.solo, false)}
+              onClick={() => patchNode(node.id, { solo: !node.solo, muted: !node.solo ? false : node.muted })}
+            >
+              S
+            </button>
+            <button
+              type="button"
+              className="lunac-audio-studio__chip"
+              aria-pressed={node.muted}
+              aria-label={`静音 ${node.label}`}
+              title="静音"
+              style={radarFlagStyle(node.muted, true)}
+              onClick={() => patchNode(node.id, { muted: !node.muted, solo: !node.muted ? false : node.solo })}
+            >
+              M
+            </button>
+            <button
+              type="button"
+              className="lunac-audio-studio__chip"
+              aria-label={`移除扬声器 ${node.label}`}
+              style={radarFlagStyle(false, false)}
+              disabled={nodes.length <= 1}
+              onClick={() => handleRemove(node.id)}
+            >
+              删
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 export function SpatialAudioPane({
   api = audioStudioApi,
@@ -225,56 +776,7 @@ export function SpatialAudioPane({
             <span className="lunac-audio-studio__card-title">扬声器布局</span>
             <span className="lunac-audio-studio__card-meta">{modeLabel}</span>
           </div>
-          <svg
-            className="lunac-audio-studio__ring"
-            viewBox="0 0 240 240"
-            role="img"
-            aria-label="7.1 扬声器环形布局示意图"
-          >
-            <circle
-              className="lunac-audio-studio__ring-track"
-              cx={RING_CENTER}
-              cy={RING_CENTER}
-              r={RING_RADIUS}
-            />
-            <circle
-              className="lunac-audio-studio__ring-track-inner"
-              cx={RING_CENTER}
-              cy={RING_CENTER}
-              r={RING_RADIUS - 18}
-            />
-            <g className="lunac-audio-studio__head">
-              <circle cx={RING_CENTER} cy={RING_CENTER} r={17} />
-              <path d={`M ${RING_CENTER - 8} ${RING_CENTER + 4} a 8 8 0 0 0 16 0`} />
-              <path d={`M ${RING_CENTER - 5} ${RING_CENTER - 6} h 3`} />
-              <path d={`M ${RING_CENTER + 2} ${RING_CENTER - 6} h 3`} />
-            </g>
-            <text
-              className="lunac-audio-studio__ring-caption"
-              x={RING_CENTER}
-              y={RING_CENTER + 46}
-              textAnchor="middle"
-            >
-              听者
-            </text>
-            {SPEAKERS.map((speaker) => {
-              const radius = speaker.lfe ? LFE_RADIUS : RING_RADIUS;
-              const point = speakerPoint(speaker.angleDeg, radius);
-              return (
-                <g
-                  key={speaker.key}
-                  className="lunac-audio-studio__speaker"
-                  data-active={config.enabled}
-                  data-mode={config.mode}
-                >
-                  <circle cx={point.x} cy={point.y} r={speaker.lfe ? 13 : 15} />
-                  <text x={point.x} y={point.y + 4} textAnchor="middle">
-                    {speaker.label}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
+          <VirtualSpeakerMiniRadar />
           <p className="lunac-audio-studio__hint">
             立体声虚拟环绕可配合免费 VB-Cable 2 声道输出；原生 7.1 双耳需要游戏侧把输出设为 7.1 声道。
           </p>

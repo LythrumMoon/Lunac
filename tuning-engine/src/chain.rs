@@ -14,8 +14,9 @@
 
 use crate::biquad::{Biquad, State};
 use crate::config::{
-    ChainConfig, CrossfeedMode, Filter, MAX_DAMPING_DB, MAX_PREAMP_DB, MAX_STEREO_DELAY_US,
-    MAX_STEREO_WIDTH,
+    ChainConfig, CrossfeedMode, Filter, MAX_DAMPING_DB, MAX_LIMITER_RATIO, MAX_PREAMP_DB,
+    MAX_STEREO_DELAY_US, MAX_STEREO_WIDTH, MAX_SUB_BASS_CUTOFF_HZ, MIN_LIMITER_CEILING_DB,
+    MIN_LIMITER_RATIO, MIN_LIMITER_THRESHOLD_DB,
 };
 use crate::measure::{self, Response};
 use crate::wav::Audio;
@@ -109,6 +110,32 @@ struct Phase2Params {
     /// 峰值包络的释放系数（~300ms）与 RMS 的滑动系数（~100ms）。
     peak_decay: f64,
     rms_alpha: f64,
+    // ── 新增 4 枚效果器（缺省全部中性，完全被跳过）──
+    /// 限幅与动态压缩。
+    limiter: bool,
+    /// 绝对峰值天花板（线性）。
+    limiter_ceiling: f64,
+    /// 压缩阈值（线性）。
+    limiter_threshold: f64,
+    /// 压缩比（>= 1）。
+    limiter_ratio: f64,
+    /// 限幅器包络释放系数（~120ms）。
+    limiter_cream_release: f64,
+    /// 等响度补偿。
+    loudness: bool,
+    loudness_amount: f64,
+    /// 等响度补偿的一阶低 / 高架权重（预换算成 `1 - exp(-2πfc/fs)`）。
+    loudness_low_alpha: f64,
+    loudness_high_alpha: f64,
+    /// 电子管温润染色。
+    tube_warmth: bool,
+    tube_drive: f64,
+    /// 超低频激励。
+    sub_bass: bool,
+    sub_bass_amount: f64,
+    /// 超低频激励的基频提取 / 谐波高通权重（预换算）。
+    sub_bass_low_alpha: f64,
+    sub_bass_high_alpha: f64,
 }
 
 impl Phase2Params {
@@ -131,6 +158,21 @@ impl Phase2Params {
             limiter_release: release_coeff(0.3, sample_rate),
             peak_decay: peak_decay(sample_rate),
             rms_alpha: release_coeff(0.1, sample_rate),
+            limiter: false,
+            limiter_ceiling: 0.966,
+            limiter_threshold: 1.0,
+            limiter_ratio: 1.0,
+            limiter_cream_release: release_coeff(0.12, sample_rate),
+            loudness: false,
+            loudness_amount: 0.0,
+            loudness_low_alpha: 0.0,
+            loudness_high_alpha: 0.0,
+            tube_warmth: false,
+            tube_drive: 0.0,
+            sub_bass: false,
+            sub_bass_amount: 0.0,
+            sub_bass_low_alpha: 0.0,
+            sub_bass_high_alpha: 0.0,
         }
     }
 }
@@ -321,6 +363,43 @@ fn build_phase2(cfg: &ChainConfig, sample_rate: f64) -> Result<Phase2Params, Str
     // **本样本的 k** 现算（`crossfeed_frame` 里那个 `norm`）—— 存一个配置期的常量，
     // 开 / 关的斜坡中途就会算出 `(1 + k_t)/(1 + k_0)`，正是要消灭的那种台阶。
 
+    // 交叉馈送的低通系数 `alpha`：`1 - exp(-2πfc/fs)`（与 biquad 无关的一阶）
+    // 限幅与动态压缩（与 config 同一套 check_range 口径，挡住绕过 config 的调用）。
+    crate::config::check_range(
+        "limiter.ceiling_db",
+        cfg.limiter.ceiling_db,
+        MIN_LIMITER_CEILING_DB,
+        0.0,
+    )?;
+    crate::config::check_range(
+        "limiter.threshold_db",
+        cfg.limiter.threshold_db,
+        MIN_LIMITER_THRESHOLD_DB,
+        0.0,
+    )?;
+    crate::config::check_range(
+        "limiter.ratio",
+        cfg.limiter.ratio,
+        MIN_LIMITER_RATIO,
+        MAX_LIMITER_RATIO,
+    )?;
+    crate::config::check_range("loudness.amount", cfg.loudness.amount, 0.0, 1.0)?;
+    crate::config::check_range("tube_warmth.drive", cfg.tube_warmth.drive, 0.0, 1.0)?;
+    crate::config::check_range("sub_bass.amount", cfg.sub_bass.amount, 0.0, 1.0)?;
+    let max_cutoff = MAX_SUB_BASS_CUTOFF_HZ.min(sample_rate / 2.0);
+    if !cfg.sub_bass.cutoff_hz.is_finite()
+        || cfg.sub_bass.cutoff_hz <= 0.0
+        || cfg.sub_bass.cutoff_hz > max_cutoff
+    {
+        return Err(format!(
+            "sub_bass.cutoff_hz 必须落在 (0, {max_cutoff}] 之间，收到 {}",
+            cfg.sub_bass.cutoff_hz
+        ));
+    }
+    let one_pole_alpha = |hz: f64| -> f64 {
+        1.0 - (-2.0 * std::f64::consts::PI * hz / sample_rate).exp()
+    };
+
     Ok(Phase2Params {
         left_gain,
         right_gain,
@@ -336,6 +415,21 @@ fn build_phase2(cfg: &ChainConfig, sample_rate: f64) -> Result<Phase2Params, Str
         limiter_release: release_coeff(0.3, sample_rate),
         peak_decay: peak_decay(sample_rate),
         rms_alpha: release_coeff(0.1, sample_rate),
+        limiter: cfg.limiter.enabled,
+        limiter_ceiling: db_to_linear(cfg.limiter.ceiling_db),
+        limiter_threshold: db_to_linear(cfg.limiter.threshold_db),
+        limiter_ratio: cfg.limiter.ratio.max(1.0),
+        limiter_cream_release: release_coeff(0.12, sample_rate),
+        loudness: cfg.loudness.enabled,
+        loudness_amount: cfg.loudness.amount.clamp(0.0, 1.0),
+        loudness_low_alpha: one_pole_alpha(120.0),
+        loudness_high_alpha: one_pole_alpha(6_000.0),
+        tube_warmth: cfg.tube_warmth.enabled,
+        tube_drive: cfg.tube_warmth.drive.clamp(0.0, 1.0),
+        sub_bass: cfg.sub_bass.enabled,
+        sub_bass_amount: cfg.sub_bass.amount.clamp(0.0, 1.0),
+        sub_bass_low_alpha: one_pole_alpha(cfg.sub_bass.cutoff_hz),
+        sub_bass_high_alpha: one_pole_alpha((cfg.sub_bass.cutoff_hz * 1.6).max(40.0)),
     })
 }
 
@@ -594,6 +688,18 @@ pub struct ChainRuntime {
     /// 限幅器当前增益（1.0 = 不衰减）与它折算出的衰减量。
     limiter_gain: f64,
     auto_preamp_reduction_db: f64,
+    // ── 新增 4 枚效果器（逐声道状态，全部在 `new` 里按声道数预分配）──
+    /// 限幅与动态压缩的平滑包络（线性增益，1.0 = 不压缩）。
+    cream_limiter_gain: f64,
+    /// 超低频激励：基频低通 / 谐波高通的一阶状态。
+    sub_lp: Vec<f64>,
+    sub_hp: Vec<f64>,
+    /// 等响度补偿：低频 / 高频提取的一阶状态。
+    loud_lp: Vec<f64>,
+    loud_hp: Vec<f64>,
+    /// 电子管染色：一阶直流阻断器状态（消除不对称削波产生的直流偏置）。
+    tube_dc_x: Vec<f64>,
+    tube_dc_y: Vec<f64>,
     // ── 电平表 ──
     peak_l: f64,
     peak_r: f64,
@@ -691,6 +797,13 @@ impl ChainRuntime {
             cf_pos: 0,
             limiter_gain: 1.0,
             auto_preamp_reduction_db: 0.0,
+            cream_limiter_gain: 1.0,
+            sub_lp: vec![0.0; channels],
+            sub_hp: vec![0.0; channels],
+            loud_lp: vec![0.0; channels],
+            loud_hp: vec![0.0; channels],
+            tube_dc_x: vec![0.0; channels],
+            tube_dc_y: vec![0.0; channels],
             peak_l: 0.0,
             peak_r: 0.0,
             ms_l: 0.0,
@@ -975,9 +1088,121 @@ impl ChainRuntime {
                 }
             }
         }
+        // ⑨′ 新增 4 枚效果器：全部「关着就整段跳过」，中性配置仍逐位直通。
+        //     顺序：超低频激励 → 电子管染色 → 等响度补偿 → 限幅压缩（最后一道安全阀）。
+        if self.p2.sub_bass {
+            self.apply_sub_bass(frame);
+        }
+        if self.p2.tube_warmth {
+            self.apply_tube_warmth(frame);
+        }
+        if self.p2.loudness {
+            self.apply_loudness(frame);
+        }
+        if self.p2.limiter {
+            self.apply_limiter(frame);
+        }
         // ⑩ 电平表：**在送出链之后**看样本（越界的才叫 clipped）。
         self.update_meter(frame);
         Ok(())
+    }
+
+    /// 超低频激励：把截止频率以下的基频做非线性激励，再把新生的高频谐波
+    /// 经一阶高通后混回。下潜更清晰而不抬高基频 ⇒ 不轰头。
+    fn apply_sub_bass(&mut self, frame: &mut [f64]) {
+        let amount = self.p2.sub_bass_amount;
+        if amount <= 0.0 {
+            return;
+        }
+        let lp_alpha = self.p2.sub_bass_low_alpha;
+        let hp_alpha = self.p2.sub_bass_high_alpha;
+        let n = frame.len().min(self.sub_lp.len());
+        for i in 0..n {
+            let x = frame[i];
+            let lp = self.sub_lp[i] + lp_alpha * (x - self.sub_lp[i]);
+            self.sub_lp[i] = lp;
+            // 对称软剖波产生谐波；减掉原基频只留新生的增量。
+            let shaped = (lp * 2.0).tanh() * 0.5;
+            let harmonic = shaped - lp;
+            let hp_lp = self.sub_hp[i] + hp_alpha * (harmonic - self.sub_hp[i]);
+            self.sub_hp[i] = hp_lp;
+            frame[i] = x + amount * 0.8 * (harmonic - hp_lp);
+        }
+    }
+
+    /// 电子管温潦染色：轻微不对称软剖波，偶次谐波润色。
+    fn apply_tube_warmth(&mut self, frame: &mut [f64]) {
+        let drive = self.p2.tube_drive;
+        if drive <= 0.0 {
+            return;
+        }
+        let gain = 1.0 + drive * 3.0;
+        let bias = 0.25 * drive;
+        let bias_tanh = bias.tanh();
+        let makeup = 1.0 + 0.15 * drive;
+        let n = frame.len().min(self.tube_dc_x.len());
+        for i in 0..n {
+            // 抬一个正向偏压再做 tanh，正 / 负半周不对称 ⇒ 偶次谐波为主的润色；
+            // 减去静态工作点并过一阶 DC Blocker，彻底消除直流偏置。
+            let driven = frame[i] * gain + bias;
+            let raw = ((driven.tanh() - bias_tanh) / gain) * makeup;
+            let y = raw - self.tube_dc_x[i] + 0.985 * self.tube_dc_y[i];
+            self.tube_dc_x[i] = raw;
+            self.tube_dc_y[i] = y;
+            frame[i] = y;
+        }
+    }
+
+    /// 等响度补偿：低音量时对低频 / 高频做柔和的一阶架式补偿。
+    fn apply_loudness(&mut self, frame: &mut [f64]) {
+        let amount = self.p2.loudness_amount;
+        if amount <= 0.0 {
+            return;
+        }
+        let low_alpha = self.p2.loudness_low_alpha;
+        let high_alpha = self.p2.loudness_high_alpha;
+        let n = frame.len().min(self.loud_lp.len());
+        for i in 0..n {
+            let x = frame[i];
+            let low = self.loud_lp[i] + low_alpha * (x - self.loud_lp[i]);
+            self.loud_lp[i] = low;
+            let hp_lp = self.loud_hp[i] + high_alpha * (x - self.loud_hp[i]);
+            self.loud_hp[i] = hp_lp;
+            let high = x - hp_lp;
+            frame[i] = x + amount * (0.45 * low + 0.25 * high);
+        }
+    }
+
+    /// 限幅与动态压缩：阈值以上按 ratio 压缩（平滑包络），天花板绝对硬顶。
+    fn apply_limiter(&mut self, frame: &mut [f64]) {
+        let ceiling = self.p2.limiter_ceiling.max(1e-6);
+        let threshold = self.p2.limiter_threshold.min(ceiling).max(1e-6);
+        let ratio = self.p2.limiter_ratio.max(1.0);
+        let peak = frame.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+        let target = if peak <= threshold {
+            1.0
+        } else {
+            let compressed = threshold * (peak / threshold).powf(1.0 / ratio);
+            (compressed / peak).clamp(0.0, 1.0)
+        };
+        if target < self.cream_limiter_gain {
+            // 瞬时起音：不等包络把絃耳峰值放过去。
+            self.cream_limiter_gain = target;
+        } else {
+            self.cream_limiter_gain += self.p2.limiter_cream_release * (target - self.cream_limiter_gain);
+        }
+        // 天花板硬顶：无论包络怎么走，输出峰值绝不越过 ceiling。
+        let ceiling_gain = if peak > ceiling && peak > 0.0 {
+            ceiling / peak
+        } else {
+            1.0
+        };
+        let g = self.cream_limiter_gain.min(ceiling_gain);
+        if g < 1.0 {
+            for x in frame.iter_mut() {
+                *x *= g;
+            }
+        }
     }
 
     /// 一步出链增益（线性）：`ChainRuntime::preamp` 被外部**直接改写**时（宿主那条裸
@@ -1183,6 +1408,18 @@ impl ChainRuntime {
         self.cf_direct_lp_r = 0.0;
         self.limiter_gain = 1.0;
         self.auto_preamp_reduction_db = 0.0;
+        self.cream_limiter_gain = 1.0;
+        for v in self
+            .sub_lp
+            .iter_mut()
+            .chain(self.sub_hp.iter_mut())
+            .chain(self.loud_lp.iter_mut())
+            .chain(self.loud_hp.iter_mut())
+            .chain(self.tube_dc_x.iter_mut())
+            .chain(self.tube_dc_y.iter_mut())
+        {
+            *v = 0.0;
+        }
         self.settle_params();
         self.reset_meter();
     }
@@ -2369,5 +2606,93 @@ mod tests {
         rt.process_interleaved(&mut buf).unwrap();
         assert_eq!(buf, a.samples);
         assert_eq!(rt.smoothing_tau_secs(), SMOOTHING_TAU_SECS);
+    }
+
+    // ── 新增 4 枚效果器（限幅 / 等响度 / 电子管染色 / 超低频激励）──────
+
+    #[test]
+    fn new_effects_are_bit_exact_passthrough_when_disabled() {
+        // 旧配置（不带新字段）⇔ 全部关：即使把参数填满，只要 enabled=false 就必须逐位直通。
+        let c = cfg(
+            r#"{
+                "limiter": { "enabled": false, "ceiling_db": -0.5, "threshold_db": -12, "ratio": 4 },
+                "loudness": { "enabled": false, "amount": 1.0 },
+                "tube_warmth": { "enabled": false, "drive": 1.0 },
+                "sub_bass": { "enabled": false, "amount": 1.0, "cutoff_hz": 85 }
+            }"#,
+        );
+        let a = two_tones(1024, 0.7);
+        let mut buf = a.samples.clone();
+        run_frames(&c, 2, &mut buf);
+        assert_eq!(buf, a.samples);
+    }
+
+    #[test]
+    fn limiter_keeps_the_peak_below_its_ceiling() {
+        let c = cfg(
+            r#"{ "limiter": { "enabled": true, "ceiling_db": -0.5, "threshold_db": -12, "ratio": 4 } }"#,
+        );
+        let a = two_tones(4096, 0.9);
+        let out = render(&a, &c).unwrap();
+        let peak = out
+            .samples
+            .iter()
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let ceiling = 10f64.powf(-0.5 / 20.0);
+        assert!(peak <= ceiling + 1e-9, "峰值 {peak} 越过了天花板 {ceiling}");
+        assert!(peak < 0.9, "压缩器应真的把峰值压下来");
+    }
+
+    #[test]
+    fn tube_warmth_and_loudness_and_sub_bass_change_the_sound_stably() {
+        // 电子管染色：输出有变化、无直流偏置、峰值有界。
+        let tube = cfg(r#"{ "tube_warmth": { "enabled": true, "drive": 0.8 } }"#);
+        let tone_1k = tone(FS, 1, 1000.0, 4096, 0.5);
+        let warm = render(&tone_1k, &tube).unwrap();
+        assert_ne!(warm.samples, tone_1k.samples);
+        let dc: f64 = warm.samples.iter().sum::<f64>() / warm.samples.len() as f64;
+        assert!(dc.abs() < 1e-3, "不对称削波不能留下直流偏置：{dc}");
+        assert!(warm
+            .samples
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1.2));
+
+        // 等响度补偿：低频纯音的 RMS 必须变大（低架式柔和补偿）。
+        let loud = cfg(r#"{ "loudness": { "enabled": true, "amount": 1.0 } }"#);
+        let low = tone(FS, 1, 100.0, 8192, 0.3);
+        let boosted = render(&low, &loud).unwrap();
+        let rms = |s: &[f64]| (s.iter().map(|v| v * v).sum::<f64>() / s.len() as f64).sqrt();
+        let tail = |s: &[f64]| s[s.len() / 2..].to_vec();
+        assert!(
+            rms(&tail(&boosted.samples)) > rms(&tail(&low.samples)) * 1.05,
+            "等响度补偿应抬高低频能量"
+        );
+
+        // 超低频激励：55Hz 输入经过激励后必须出现高通谐波（波形不再只是原正弦）。
+        let sub = cfg(
+            r#"{ "sub_bass": { "enabled": true, "amount": 1.0, "cutoff_hz": 85 } }"#,
+        );
+        let deep = tone(FS, 1, 55.0, 8192, 0.5);
+        let excited = render(&deep, &sub).unwrap();
+        assert!(excited.samples.iter().all(|v| v.is_finite()));
+        let diff = excited
+            .samples
+            .iter()
+            .zip(deep.samples.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff > 1e-4, "超低频激励应真的加了新生谐波");
+    }
+
+    #[test]
+    fn programmatic_out_of_range_effect_params_are_rejected_by_build() {
+        let mut bad = ChainConfig::default();
+        bad.limiter.enabled = true;
+        bad.limiter.ratio = 0.5;
+        assert!(Chain::build(&bad, FS as f64).is_err());
+        let mut bad = ChainConfig::default();
+        bad.sub_bass.enabled = true;
+        bad.sub_bass.cutoff_hz = 9_000.0;
+        assert!(Chain::build(&bad, FS as f64).is_err());
     }
 }

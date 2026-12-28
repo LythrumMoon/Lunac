@@ -208,13 +208,17 @@ fn run() -> Result<(), String> {
     let audio_shutdown = shutdown.clone();
     thread::spawn(move || {
         let tuning_raw = lunac_core::tuning::get_json(&audio_root);
+        // `get_json` 的响应形态是 `{ok, error, data}`，DSP 开关在 `data.enabled`
+        // （对应 `config/tuning/tuning.json` 顶层的 `enabled` 字段）。旧实现找的是
+        // `state.enabled` / 顶层 `enabled`，两个都不存在 ⇒ 永远读成 false，全局
+        // DSP 重启后永远不自启。
         let dsp_enabled = serde_json::from_str::<serde_json::Value>(&tuning_raw)
             .ok()
             .and_then(|v| {
-                v.get("state")
-                    .and_then(|s| s.get("enabled"))
+                v.pointer("/data/enabled")
+                    .or_else(|| v.pointer("/state/enabled"))
                     .or_else(|| v.get("enabled"))
-                    .and_then(serde_json::Value::as_bool)
+                    .and_then(|b| b.as_bool())
             })
             .unwrap_or(false);
         let global_configured = lunac_core::global_audio::is_global_mode_configured(&audio_root);

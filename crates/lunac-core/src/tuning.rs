@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tuning_engine::chain::Chain;
-use tuning_engine::config::ChainConfig;
+use tuning_engine::config::{
+    ChainConfig, LimiterConfig, LoudnessConfig, SubBassConfig, TubeWarmthConfig, VirtualSpeaker,
+    MAX_EQ_BANDS,
+};
 
 /// 校验用的采样率（v1 同口径）。
 const VALIDATE_RATE: f64 = 44_100.0;
@@ -120,6 +123,22 @@ fn default_crossfeed_strength() -> f64 {
 
 fn default_stereo_width() -> f64 {
     1.0
+}
+
+fn is_default_limiter(x: &LimiterConfig) -> bool {
+    *x == LimiterConfig::default()
+}
+
+fn is_default_loudness(x: &LoudnessConfig) -> bool {
+    *x == LoudnessConfig::default()
+}
+
+fn is_default_tube_warmth(x: &TubeWarmthConfig) -> bool {
+    *x == TubeWarmthConfig::default()
+}
+
+fn is_default_sub_bass(x: &SubBassConfig) -> bool {
+    *x == SubBassConfig::default()
 }
 
 fn yes() -> bool {
@@ -228,6 +247,22 @@ pub struct TuningConfig {
     /// 自动预增益（按滤波器组正向最大增益反推 preamp）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_preamp: bool,
+    // ── 新增 4 枚效果器 + 虚拟扬声器阵列（缺省中性不落盘，旧配置不受影响）──
+    /// 限幅与动态压缩。
+    #[serde(default, skip_serializing_if = "is_default_limiter")]
+    pub limiter: LimiterConfig,
+    /// 等响度补偿。
+    #[serde(default, skip_serializing_if = "is_default_loudness")]
+    pub loudness: LoudnessConfig,
+    /// 电子管温潦染色。
+    #[serde(default, skip_serializing_if = "is_default_tube_warmth")]
+    pub tube_warmth: TubeWarmthConfig,
+    /// 超低频激励。
+    #[serde(default, skip_serializing_if = "is_default_sub_bass")]
+    pub sub_bass: SubBassConfig,
+    /// 虚拟扬声器阵列（供空间引擎与前端雷达图读写）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_speakers: Vec<VirtualSpeaker>,
 }
 
 impl TuningConfig {
@@ -255,6 +290,11 @@ impl TuningConfig {
             crossfeed_strength: DEFAULT_CROSSFEED_STRENGTH,
             stereo_width: 1.0,
             auto_preamp: false,
+            limiter: LimiterConfig::default(),
+            loudness: LoudnessConfig::default(),
+            tube_warmth: TubeWarmthConfig::default(),
+            sub_bass: SubBassConfig::default(),
+            virtual_speakers: Vec::new(),
         }
     }
 
@@ -568,7 +608,13 @@ fn migrate_tuning(mut cfg: TuningConfig) -> TuningConfig {
         && is_crossfeed_off(&cfg.crossfeed_mode)
         && cfg.crossfeed_strength == DEFAULT_CROSSFEED_STRENGTH
         && cfg.stereo_width == 1.0
-        && !cfg.auto_preamp;
+        && !cfg.auto_preamp
+        // 新增 4 枚效果器 / 虚拟扬声器阵列同样算「用户手改过的设置」。
+        && cfg.limiter == LimiterConfig::default()
+        && cfg.loudness == LoudnessConfig::default()
+        && cfg.tube_warmth == TubeWarmthConfig::default()
+        && cfg.sub_bass == SubBassConfig::default()
+        && cfg.virtual_speakers.is_empty();
     if !untouched {
         return cfg;
     }
@@ -667,6 +713,29 @@ fn effective_json(root: &Path, cfg: &TuningConfig) -> String {
     );
     out.insert("stereo_width".into(), serde_json::json!(cfg.stereo_width));
     out.insert("auto_preamp".into(), serde_json::json!(cfg.auto_preamp));
+    // 新增 4 枚效果器：结构与引擎 `RawConfig` 同形（snake_case，缺字段由 serde default 补）。
+    out.insert(
+        "limiter".into(),
+        serde_json::to_value(&cfg.limiter).unwrap_or(serde_json::Value::Null),
+    );
+    out.insert(
+        "loudness".into(),
+        serde_json::to_value(&cfg.loudness).unwrap_or(serde_json::Value::Null),
+    );
+    out.insert(
+        "tube_warmth".into(),
+        serde_json::to_value(&cfg.tube_warmth).unwrap_or(serde_json::Value::Null),
+    );
+    out.insert(
+        "sub_bass".into(),
+        serde_json::to_value(&cfg.sub_bass).unwrap_or(serde_json::Value::Null),
+    );
+    if !cfg.virtual_speakers.is_empty() {
+        out.insert(
+            "virtual_speakers".into(),
+            serde_json::to_value(&cfg.virtual_speakers).unwrap_or(serde_json::Value::Null),
+        );
+    }
     let cond: Vec<serde_json::Value> = cfg
         .if_else
         .iter()
@@ -795,6 +864,44 @@ fn dto(root: &Path) -> serde_json::Value {
         "crossfeedStrength": cfg.crossfeed_strength,
         "stereoWidth": cfg.stereo_width,
         "autoPreamp": cfg.auto_preamp,
+        "limiter": {
+            "enabled": cfg.limiter.enabled,
+            "ceilingDb": cfg.limiter.ceiling_db,
+            "thresholdDb": cfg.limiter.threshold_db,
+            "ratio": cfg.limiter.ratio,
+        },
+        "loudness": {
+            "enabled": cfg.loudness.enabled,
+            "amount": cfg.loudness.amount,
+        },
+        "tubeWarmth": {
+            "enabled": cfg.tube_warmth.enabled,
+            "drive": cfg.tube_warmth.drive,
+        },
+        "subBass": {
+            "enabled": cfg.sub_bass.enabled,
+            "amount": cfg.sub_bass.amount,
+            "cutoffHz": cfg.sub_bass.cutoff_hz,
+        },
+        "virtualSpeakers": cfg
+            .virtual_speakers
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "role": s.role,
+                    "azimuth": s.azimuth,
+                    "elevation": s.elevation,
+                    "distance": s.distance,
+                    "feed": s.feed,
+                    "gainDb": s.gain_db,
+                    "delayMs": s.delay_ms,
+                    "mute": s.mute,
+                    "solo": s.solo,
+                })
+            })
+            .collect::<Vec<_>>(),
         "channels": shared.last_channels.load(Ordering::Relaxed) as usize,
         "condDb": cond_db,
         "response": { "sampleRate": rate, "freqs": freqs, "db": db },
@@ -1113,7 +1220,7 @@ pub fn set_chain_json(root: &Path, payload: &str) -> String {
     // 缺字段的补丁基线必须是**内存里**那份配置：`config/tuning.json` 可能因为中性值
     // 不落盘（如 `crossfeed_strength = 0.5`）而是旧的一份，拿它当基线会把刚设的值冲掉。
     let prev = shared(root).snapshot();
-    let filters: Vec<TuningFilter> = match value.get("filters").or_else(|| value.get("bands")) {
+    let mut filters: Vec<TuningFilter> = match value.get("filters").or_else(|| value.get("bands")) {
         None | Some(serde_json::Value::Null) => prev.filters.clone(),
         Some(serde_json::Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
@@ -1127,6 +1234,15 @@ pub fn set_chain_json(root: &Path, payload: &str) -> String {
         }
         Some(_) => return fail("filters 形状不对：必须是数组"),
     };
+    // 段数裁剪安全上限 32 段（兼容旧 16 段配置）：超出的段丢弃并记日志，
+    // 绝不把无限长的滤波器串送进实时内环。
+    if filters.len() > MAX_EQ_BANDS {
+        eprintln!(
+            "[lunac-tuning] filters 收到 {} 段，超过安全上限 {MAX_EQ_BANDS} 段，已裁剪",
+            filters.len()
+        );
+        filters.truncate(MAX_EQ_BANDS);
+    }
     let graphic_eq = match from_value("graphicEq") {
         serde_json::Value::Null => Vec::new(),
         other => match serde_json::from_value::<Vec<serde_json::Value>>(other) {
@@ -1218,7 +1334,124 @@ fn patch_phase2(cfg: &mut TuningConfig, value: &serde_json::Value) -> Result<(),
             .as_bool()
             .ok_or_else(|| "autoPreamp 必须是布尔值".to_string())?;
     }
+    if let Some(raw) = pick(&["limiter"]) {
+        patch_limiter(&mut cfg.limiter, raw)?;
+    }
+    if let Some(raw) = pick(&["loudness"]) {
+        patch_loudness(&mut cfg.loudness, raw)?;
+    }
+    if let Some(raw) = pick(&["tubeWarmth", "tube_warmth"]) {
+        patch_tube_warmth(&mut cfg.tube_warmth, raw)?;
+    }
+    if let Some(raw) = pick(&["subBass", "sub_bass"]) {
+        patch_sub_bass(&mut cfg.sub_bass, raw)?;
+    }
+    if let Some(raw) = pick(&["virtualSpeakers", "virtual_speakers"]) {
+        cfg.virtual_speakers = parse_virtual_speakers(raw)?;
+    }
     Ok(())
+}
+
+/// 取对象里的某个字段（多个候选键名依次尝试：camelCase / snake_case 都认）。
+fn key_of<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a serde_json::Value> {
+    keys.iter().find_map(|key| value.get(*key))
+}
+
+fn patch_limiter(target: &mut LimiterConfig, raw: &serde_json::Value) -> Result<(), String> {
+    if !raw.is_object() {
+        return Err("limiter 必须是对象".to_string());
+    }
+    if let Some(v) = key_of(raw, &["enabled"]) {
+        target.enabled = v
+            .as_bool()
+            .ok_or_else(|| "limiter.enabled 必须是布尔值".to_string())?;
+    }
+    if let Some(v) = key_of(raw, &["ceilingDb", "ceiling_db"]) {
+        target.ceiling_db = number_or(v, target.ceiling_db, "limiter.ceilingDb")?;
+    }
+    if let Some(v) = key_of(raw, &["thresholdDb", "threshold_db"]) {
+        target.threshold_db = number_or(v, target.threshold_db, "limiter.thresholdDb")?;
+    }
+    if let Some(v) = key_of(raw, &["ratio"]) {
+        target.ratio = number_or(v, target.ratio, "limiter.ratio")?;
+    }
+    Ok(())
+}
+
+fn patch_loudness(target: &mut LoudnessConfig, raw: &serde_json::Value) -> Result<(), String> {
+    if !raw.is_object() {
+        return Err("loudness 必须是对象".to_string());
+    }
+    if let Some(v) = key_of(raw, &["enabled"]) {
+        target.enabled = v
+            .as_bool()
+            .ok_or_else(|| "loudness.enabled 必须是布尔值".to_string())?;
+    }
+    if let Some(v) = key_of(raw, &["amount"]) {
+        target.amount = number_or(v, target.amount, "loudness.amount")?;
+    }
+    Ok(())
+}
+
+fn patch_tube_warmth(
+    target: &mut TubeWarmthConfig,
+    raw: &serde_json::Value,
+) -> Result<(), String> {
+    if !raw.is_object() {
+        return Err("tubeWarmth 必须是对象".to_string());
+    }
+    if let Some(v) = key_of(raw, &["enabled"]) {
+        target.enabled = v
+            .as_bool()
+            .ok_or_else(|| "tubeWarmth.enabled 必须是布尔值".to_string())?;
+    }
+    if let Some(v) = key_of(raw, &["drive"]) {
+        target.drive = number_or(v, target.drive, "tubeWarmth.drive")?;
+    }
+    Ok(())
+}
+
+fn patch_sub_bass(target: &mut SubBassConfig, raw: &serde_json::Value) -> Result<(), String> {
+    if !raw.is_object() {
+        return Err("subBass 必须是对象".to_string());
+    }
+    if let Some(v) = key_of(raw, &["enabled"]) {
+        target.enabled = v
+            .as_bool()
+            .ok_or_else(|| "subBass.enabled 必须是布尔值".to_string())?;
+    }
+    if let Some(v) = key_of(raw, &["amount"]) {
+        target.amount = number_or(v, target.amount, "subBass.amount")?;
+    }
+    if let Some(v) = key_of(raw, &["cutoffHz", "cutoff_hz"]) {
+        target.cutoff_hz = number_or(v, target.cutoff_hz, "subBass.cutoffHz")?;
+    }
+    Ok(())
+}
+
+fn parse_virtual_speakers(raw: &serde_json::Value) -> Result<Vec<VirtualSpeaker>, String> {
+    let Some(items) = raw.as_array() else {
+        return Err("virtualSpeakers 必须是数组".to_string());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("virtualSpeakers 第 {i} 项必须是对象"));
+        };
+        // 前端可能用 camelCase（gainDb / delayMs）：补一份 snake_case 别名再交给 serde。
+        let mut map = obj.clone();
+        for (camel, snake) in [("gainDb", "gain_db"), ("delayMs", "delay_ms")] {
+            if !map.contains_key(snake) {
+                if let Some(v) = obj.get(camel).cloned() {
+                    map.insert(snake.to_string(), v);
+                }
+            }
+        }
+        let speaker: VirtualSpeaker = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|e| format!("virtualSpeakers 第 {i} 项形状不对：{e}"))?;
+        out.push(speaker);
+    }
+    Ok(out)
 }
 
 /// 把当前链存成用户预设。
@@ -2007,6 +2240,113 @@ Delay: 12.5 ms
                 .unwrap();
         assert_eq!(broken["ok"], false, "越过 Nyquist 的频点必须被拒");
         assert_eq!(current(&root).unwrap().delay_ms, 12.5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── 32 段 EQ 上限 + 新增 4 枚效果器 + 虚拟扬声器阵列（Slice T1）──
+
+    #[test]
+    fn eq_band_cap_is_thirty_two_and_set_chain_trims_the_excess() {
+        let root = temp_root("eq-32-cap");
+        let bands: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "kind": "peaking",
+                    "freq_hz": 40.0 * 1.1_f64.powi(i),
+                    "gain_db": 1.0,
+                    "q": 2.0,
+                    "on": true,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({ "preampDb": 0.0, "filters": bands });
+        let response: serde_json::Value =
+            serde_json::from_str(&set_chain_json(&root, &payload.to_string())).unwrap();
+        assert_eq!(response["ok"], true, "{}", response);
+        let filters = response["data"]["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), MAX_EQ_BANDS, "超过 32 段的部分必须被裁剪");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_effects_are_neutral_by_default_and_do_not_touch_old_configs() {
+        let cfg = default_tuning_config();
+        assert_eq!(cfg.limiter, LimiterConfig::default());
+        assert_eq!(cfg.sub_bass.cutoff_hz, 85.0);
+        assert!(cfg.virtual_speakers.is_empty());
+        // 中性值不落盘：旧配置文件格式一个字节都不多。
+        let text = serde_json::to_string(&cfg).unwrap();
+        for key in ["limiter", "loudness", "tube_warmth", "sub_bass", "virtual_speakers"] {
+            assert!(!text.contains(key), "中性值不该写进文件：{key} 出现在 {text}");
+        }
+        // 老配置（只有 enabled）读进来落到同样的缺省值。
+        let legacy: TuningConfig = serde_json::from_str(r#"{ "enabled": true }"#).unwrap();
+        assert_eq!(legacy.limiter.ceiling_db, -0.5);
+        assert_eq!(legacy.limiter.threshold_db, -12.0);
+        assert_eq!(legacy.limiter.ratio, 4.0);
+        assert_eq!(legacy.sub_bass.cutoff_hz, 85.0);
+        // 只开了新效果器、没有任何滤波器的配置不能被预设展开盖掉。
+        let mut only = default_tuning_config();
+        only.preset = "bass".into();
+        only.sub_bass.enabled = true;
+        only.sub_bass.amount = 0.5;
+        let migrated = migrate_tuning(only);
+        assert!(migrated.sub_bass.enabled, "手开的效果器不能被预设擦掉");
+        assert!(migrated.filters.is_empty(), "没调滤波器就不该展开预设");
+    }
+
+    #[test]
+    fn new_effects_patch_dto_and_reach_the_engine() {
+        let root = temp_root("new-effects-engine");
+        let mut cfg = default_tuning_config();
+        let payload = serde_json::json!({
+            "limiter": { "enabled": true, "ceilingDb": -1.0, "thresholdDb": -10.0, "ratio": 6.0 },
+            "loudness": { "enabled": true, "amount": 0.4 },
+            "tubeWarmth": { "enabled": true, "drive": 0.3 },
+            "subBass": { "enabled": true, "amount": 0.5, "cutoffHz": 90 },
+            "virtualSpeakers": [
+                { "id": "fl", "name": "Front Left", "role": "front", "azimuth": -30,
+                  "elevation": 0, "distance": 1.2, "feed": "FL", "gainDb": -2.0,
+                  "delayMs": 0.2, "mute": false, "solo": true }
+            ],
+        });
+        patch_phase2(&mut cfg, &payload).expect("新效果器补丁应被接受");
+        assert!(cfg.limiter.enabled);
+        assert_eq!(cfg.limiter.ceiling_db, -1.0);
+        assert_eq!(cfg.loudness.amount, 0.4);
+        assert_eq!(cfg.tube_warmth.drive, 0.3);
+        assert_eq!(cfg.sub_bass.cutoff_hz, 90.0);
+        assert_eq!(cfg.virtual_speakers.len(), 1);
+        assert_eq!(cfg.virtual_speakers[0].gain_db, -2.0);
+        assert!(cfg.virtual_speakers[0].solo && !cfg.virtual_speakers[0].mute);
+
+        // 生效到引擎：effective_json 里的蛇形字段被 ChainConfig 接受。
+        let json = effective_json(&root, &cfg);
+        let parsed = ChainConfig::from_json(&json, VALIDATE_RATE).expect("引擎应接受新效果器字段");
+        assert!(parsed.limiter.enabled);
+        assert_eq!(parsed.limiter.ratio, 6.0);
+        assert_eq!(parsed.loudness.amount, 0.4);
+        assert_eq!(parsed.tube_warmth.drive, 0.3);
+        assert_eq!(parsed.sub_bass.cutoff_hz, 90.0);
+        assert_eq!(parsed.virtual_speakers.len(), 1);
+        assert_eq!(parsed.virtual_speakers[0].feed, "FL");
+        build_chain(&root, &cfg, VALIDATE_RATE).expect("整条链应能编出来");
+
+        // 越界值必须被拒（由 build_chain 报错，不能静默落到引擎）。
+        let mut bad = cfg.clone();
+        bad.loudness.amount = 2.0;
+        assert!(build_chain(&root, &bad, VALIDATE_RATE).is_err());
+        let mut bad_speaker = cfg.clone();
+        bad_speaker.virtual_speakers[0].azimuth = 400.0;
+        assert!(build_chain(&root, &bad_speaker, VALIDATE_RATE).is_err());
+
+        // DTO 必须暴露 camelCase 结构与虚拟扬声器数组（值取决于进程内共享状态，这里只查形状）。
+        let state: serde_json::Value = serde_json::from_str(&get_json(&root)).unwrap();
+        let data = &state["data"];
+        assert!(data["limiter"].get("ceilingDb").is_some());
+        assert!(data["tubeWarmth"].get("drive").is_some());
+        assert!(data["subBass"].get("cutoffHz").is_some());
+        assert!(data["virtualSpeakers"].is_array());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

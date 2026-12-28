@@ -29,12 +29,12 @@
 //! 的 `Start-Process -Verb RunAs -Wait` 启动，宿主进程带 `CREATE_NO_WINDOW`：
 //! 只弹 UAC，不闪黑框；用户拒绝授权时如实报错（而不是假装安装成功）。
 
-use std::collections::VecDeque;
+use std::cell::UnsafeCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rodio::cpal;
 use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -42,6 +42,7 @@ use rodio::cpal::{FromSample, Sample, SizedSample};
 use serde::{Deserialize, Serialize};
 use tuning_engine::chain::ChainRuntime;
 use tuning_engine::convolution::Convolver;
+use tuning_engine::spatial::{SpatialConfig, SpatialMode, SpatialVirtualizer};
 
 use crate::tuning::{self, TuningShared};
 
@@ -83,9 +84,19 @@ const PROFILE_LOW_LATENCY: &str = "low_latency";
 /// 标准档：25ms 目标填充 / 65ms 上限。
 const STANDARD_TARGET_MS: u32 = 25;
 const STANDARD_MAX_MS: u32 = 65;
-/// 低延迟档：12ms 目标填充 / 35ms 上限。
-const LOW_LATENCY_TARGET_MS: u32 = 12;
+/// 低延迟档：自适应水线从 14ms 起步，欠载 +2ms（封顶 22ms），
+/// 连续 10 秒 0 欠载再缓慢 -1ms 回调至 14ms。
+const LOW_LATENCY_TARGET_MS: u32 = 14;
+const LOW_LATENCY_MAX_TARGET_MS: u32 = 22;
 const LOW_LATENCY_MAX_MS: u32 = 35;
+/// 自适应水线步长与稳定窗。
+const JITTER_STEP_UP_MS: u32 = 2;
+const JITTER_STEP_DOWN_MS: u32 = 1;
+const JITTER_STABLE_WINDOW: Duration = Duration::from_secs(10);
+/// 无锁环形缓冲容量（2 的幂次 f32 样本数；96kHz 立体声约 340ms，足够覆盖 65ms 上限）。
+const RING_CAPACITY: usize = 65_536;
+/// 空间音效配置（`spatial.json`）轮询间隔：前端开关必须立即生效，又不破实时热路径。
+const SPATIAL_POLL_INTERVAL: Duration = Duration::from_millis(400);
 /// 欠载 / 恢复时的增益渐变长度（48kHz 下约 2.7ms）。
 const FADE_FRAMES: u32 = 128;
 const FADE_STEP: f32 = 1.0 / FADE_FRAMES as f32;
@@ -98,6 +109,90 @@ const PI_KI: f64 = 0.0005;
 const STREAM_RESTART_DELAY: Duration = Duration::from_millis(350);
 /// 设备暂时不可用时的退避上限。
 const STREAM_MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+// ── Windows MMCSS「Pro Audio」实时线程优先级 ────────────────────────────
+//
+// WASAPI 回调线程默认与普通线程抢 CPU。MMCSS（Multimedia Class Scheduler）
+// 会给注册成 "Pro Audio" 的线程更高的调度优先级与更小的调度间隔；不注册的话，
+// 编译器 / 浏览器瞬时吃满 CPU 时回环就会欠载爆音。每个流在自己的回调线程首帧
+// 注册一次，guard 随 handler 活着（drop 时自动还原）。
+mod audio_boost {
+    /// 已注册的 MMCSS「Pro Audio」线程句柄（drop 时还原）。
+    pub struct ProAudioGuard {
+        #[cfg(windows)]
+        handle: *mut core::ffi::c_void,
+    }
+
+    #[cfg(windows)]
+    unsafe impl Send for ProAudioGuard {}
+
+    #[cfg(windows)]
+    #[link(name = "avrt")]
+    extern "system" {
+        fn AvSetMmThreadCharacteristicsW(
+            task_name: *const u16,
+            task_index: *mut u32,
+        ) -> *mut core::ffi::c_void;
+        fn AvRevertMmThreadCharacteristics(task_handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[cfg(windows)]
+    impl ProAudioGuard {
+        pub fn acquire() -> Option<Self> {
+            let wide: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut task_index: u32 = 0;
+            let handle = unsafe { AvSetMmThreadCharacteristicsW(wide.as_ptr(), &mut task_index) };
+            if handle.is_null() {
+                None
+            } else {
+                Some(Self { handle })
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ProAudioGuard {
+        fn drop(&mut self) {
+            unsafe {
+                AvRevertMmThreadCharacteristics(self.handle);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    impl ProAudioGuard {
+        pub fn acquire() -> Option<Self> {
+            None
+        }
+    }
+}
+
+/// 回调线程首帧注册一次 MMCSS Pro Audio（失败则不重试，不阻塞音频线程）。
+struct RealtimeBoost {
+    tried: bool,
+    guard: Option<audio_boost::ProAudioGuard>,
+}
+
+impl RealtimeBoost {
+    fn new() -> Self {
+        Self {
+            tried: false,
+            guard: None,
+        }
+    }
+
+    fn ensure(&mut self) {
+        if self.tried {
+            return;
+        }
+        self.tried = true;
+        self.guard = audio_boost::ProAudioGuard::acquire();
+        #[cfg(windows)]
+        if self.guard.is_none() {
+            eprintln!("[global-audio] MMCSS Pro Audio unavailable on this callback thread, keeping normal priority");
+        }
+    }
+}
 
 // ── 名称匹配（纯函数，便于单测）────────────────────────────────────
 
@@ -1090,6 +1185,59 @@ struct BridgeSpec {
     buffer_profile: String,
 }
 
+/// 空间音效配置（`spatial.json`）路径：优先 `config/tuning/spatial.json`，回退旧扁平 `config/spatial.json`。
+fn spatial_config_path(root: &Path) -> PathBuf {
+    crate::paths::config_read_path(root, "tuning", "spatial.json")
+}
+
+/// 宽松读 `spatial.json`（camelCase / snake_case 都认，缺字段走缺省）。
+/// 文件不存在 / 不是合法 JSON 一律返回 `None`（不启用空间音效）。
+fn load_spatial_config(root: &Path) -> Option<SpatialConfig> {
+    let path = spatial_config_path(root);
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let get = |keys: &[&str]| keys.iter().find_map(|key| value.get(*key));
+    let enabled = get(&["enabled"])
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return Some(SpatialConfig::default());
+    }
+    let mode = get(&["mode"])
+        .and_then(serde_json::Value::as_str)
+        .and_then(SpatialMode::parse)
+        .unwrap_or_default();
+    let preset_id = get(&["presetId", "preset_id"])
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "studio_near".to_string());
+    let hrir_path = get(&["hrirPath", "hrir_path"])
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let path = Path::new(s);
+            if path.is_absolute() {
+                s.to_string()
+            } else {
+                root.join(path).to_string_lossy().into_owned()
+            }
+        });
+    let wet_dry = get(&["wetDry", "wet_dry"])
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.85)
+        .clamp(0.0, 1.0);
+    Some(SpatialConfig {
+        enabled: true,
+        mode,
+        preset_id,
+        hrir_path,
+        wet_dry,
+    })
+}
+
 /// 采集回调的 DSP 状态（版本号热换链，与播放源同一套纪律）。
 struct DspState {
     root: PathBuf,
@@ -1097,6 +1245,12 @@ struct DspState {
     seen: u64,
     rt: Option<ChainRuntime>,
     conv: Option<Vec<Convolver>>,
+    /// 空间音效双耳虚拟器（`spatial.json` 开启时才有值）。
+    spatial: Option<SpatialVirtualizer>,
+    /// 上一次读到 `spatial.json` 的修改时间（无文件 / 读不到为 `None`）。
+    spatial_mtime: Option<SystemTime>,
+    /// 上一次轮询 `spatial.json` 的时间。
+    spatial_checked_at: Option<Instant>,
     channels: usize,
     in_rate: u32,
     out_channels: usize,
@@ -1132,6 +1286,9 @@ impl DspState {
             seen: 0,
             rt: None,
             conv: None,
+            spatial: None,
+            spatial_mtime: None,
+            spatial_checked_at: None,
             channels,
             in_rate,
             out_channels,
@@ -1145,12 +1302,19 @@ impl DspState {
     }
 
     /// 版本号没变就是一次宽松原子读；变了才拿锁、读盘、重建链。
+    /// 空间音效配置（`spatial.json`）另按 `SPATIAL_POLL_INTERVAL` 轮询 mtime，
+    /// 前端开关无需重启就能立即真实生效。
     fn retune(&mut self) {
         let version = self.shared.version.load(Ordering::Relaxed);
-        if version == self.seen {
-            return;
+        let chain_changed = version != self.seen;
+        if chain_changed {
+            self.seen = version;
+            self.rebuild_chain();
         }
-        self.seen = version;
+        self.refresh_spatial(chain_changed);
+    }
+
+    fn rebuild_chain(&mut self) {
         self.rt = None;
         self.conv = None;
         let cfg = self.shared.snapshot();
@@ -1184,10 +1348,41 @@ impl DspState {
         }
     }
 
+    /// 按轮询间隔重读 `spatial.json`；mtime 没变就不重建双耳虚拟器。
+    fn refresh_spatial(&mut self, force: bool) {
+        if !force
+            && self
+                .spatial_checked_at
+                .is_some_and(|at| at.elapsed() < SPATIAL_POLL_INTERVAL)
+        {
+            return;
+        }
+        self.spatial_checked_at = Some(Instant::now());
+        let path = spatial_config_path(&self.root);
+        let mtime = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if !force && mtime == self.spatial_mtime {
+            return;
+        }
+        self.spatial_mtime = mtime;
+        self.spatial = None;
+        let Some(config) = load_spatial_config(&self.root) else {
+            return;
+        };
+        if !config.enabled {
+            return;
+        }
+        match SpatialVirtualizer::new(&config, self.in_rate as f64) {
+            Ok(virtualizer) => self.spatial = Some(virtualizer),
+            Err(e) => eprintln!("[lunac-global] 空间音效没建起来，本次按直通跑（{e}）"),
+        }
+    }
+
     /// 把当前积累的一帧做完 DSP 并追加到 `batch`。
     ///
     /// **不拿锁**：调用方（`InputHandler::on_data`）会把整个回调的帧都攒进同一个
-    /// batch，最后只锁一次环形缓冲。`retune()` 也由调用方在每个回调开头做一次。
+    /// batch，最后只写一次无锁环形缓冲。`retune()` 也由调用方在每个回调开头做一次。
     fn flush_frame_into(&mut self, batch: &mut Vec<f32>) {
         if self.frame.len() != self.channels {
             self.frame.clear();
@@ -1209,6 +1404,24 @@ impl DspState {
                 }
             }
         }
+        // 空间音效：开启时在实时 DSP 处理链里真的跑双耳虚拟化（2ch 立体声 / 8ch 7.1）。
+        if let Some(spatial) = self.spatial.as_mut() {
+            let channels = self.channels.max(1);
+            if channels >= 8 {
+                let mut ch8 = [0.0f64; 8];
+                ch8.copy_from_slice(&self.frame[..8]);
+                let (left, right) = spatial.process_71(&ch8);
+                self.frame[0] = left;
+                self.frame[1] = right;
+            } else if channels >= 2 {
+                let (left, right) = spatial.process_stereo(self.frame[0], self.frame[1]);
+                self.frame[0] = left;
+                self.frame[1] = right;
+            } else {
+                let (left, right) = spatial.process_stereo(self.frame[0], self.frame[0]);
+                self.frame[0] = 0.5 * (left + right);
+            }
+        }
         let in_channels = self.channels.max(1);
         self.mapped.clear();
         for channel in 0..self.out_channels {
@@ -1224,19 +1437,158 @@ impl DspState {
     }
 }
 
+// ── 无锁 SPSC 环形缓冲（采集回调只写、播放回调只读）──────────────────
+//
+// 之前是 `Arc<Mutex<VecDeque<f32>>>`：采集回调与播放回调各自一秒几十上百次
+// 抢同一把锁，撞上就是一次 xrun（听感上的爆音）。这里是极简的定长 2 的幂次
+// 无锁 SPSC 环：构造时一次分配（`RING_CAPACITY` 个 f32），热路径零堆分配；
+// 读写游标是 `AtomicUsize`，用 Acquire/Release 配对保证 slot 可见性。
+//
+// 单生产者（采集回调）只推进 `head`；单消费者（播放回调）正常只推进 `tail`；
+// 溢出时生产者会通过 CAS 丢弃最旧的整帧样本（这也是唯一让生产者碰 `tail` 的地方，
+// 消费者用 CAS 循环兼容这种偶发抢占）。
+struct RingBuffer {
+    slots: Box<[UnsafeCell<f32>]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+// 安全性：SPSC + Acquire/Release 游标协议保证生产者与消费者不会同时访问同一个 slot。
+unsafe impl Sync for RingBuffer {}
+unsafe impl Send for RingBuffer {}
+
+impl RingBuffer {
+    fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(2).next_power_of_two();
+        let slots = (0..capacity)
+            .map(|_| UnsafeCell::new(0.0f32))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            mask: capacity - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn len(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        head.wrapping_sub(tail).min(self.capacity())
+    }
+
+    /// 生产者写入单个样本；已满返回 false（绝不覆盖消费者还没读的数据）。
+    #[cfg(test)]
+    fn push(&self, value: f32) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= self.capacity() {
+            return false;
+        }
+        // 生产者独占 [head, head+1) 这个 slot：消费者只有 tail < head 才有权读。
+        unsafe {
+            *self.slots[head & self.mask].get() = value;
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// 生产者写入一批样本（按空闲空间截断），返回实际写入个数。零分配、零锁。
+    fn push_slice(&self, data: &[f32]) -> usize {
+        let capacity = self.capacity();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let free = capacity.saturating_sub(head.wrapping_sub(tail).min(capacity));
+        let n = data.len().min(free);
+        for (i, value) in data[..n].iter().enumerate() {
+            unsafe {
+                *self.slots[head.wrapping_add(i) & self.mask].get() = *value;
+            }
+        }
+        if n > 0 {
+            self.head
+                .store(head.wrapping_add(n), Ordering::Release);
+        }
+        n
+    }
+
+    /// 生产者丢弃最旧的 `n` 个样本（溢出时用；调用方保证是整帧的倍数）。
+    fn drop_oldest(&self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.load(Ordering::Acquire);
+        let mut dropped = 0;
+        while dropped < n {
+            if head.wrapping_sub(tail) == 0 {
+                break;
+            }
+            match self.tail.compare_exchange_weak(
+                tail,
+                tail.wrapping_add(1),
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    tail = tail.wrapping_add(1);
+                    dropped += 1;
+                }
+                Err(actual) => tail = actual,
+            }
+        }
+        dropped
+    }
+
+    /// 消费者取出队首样本。
+    fn pop(&self) -> Option<f32> {
+        loop {
+            let tail = self.tail.load(Ordering::Relaxed);
+            let head = self.head.load(Ordering::Acquire);
+            if tail == head {
+                return None;
+            }
+            // 先读值再 CAS 提交；若期间生产者溢出把这一格丢了（CAS 失败），重试。
+            let value = unsafe { *self.slots[tail & self.mask].get() };
+            if self
+                .tail
+                .compare_exchange(tail, tail.wrapping_add(1), Ordering::Release, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(value);
+            }
+        }
+    }
+
+    /// 窥视队首第 `offset` 个样本（不消费；重采样插值要用）。
+    fn peek(&self, offset: usize) -> Option<f32> {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) <= offset {
+            return None;
+        }
+        Some(unsafe { *self.slots[tail.wrapping_add(offset) & self.mask].get() })
+    }
+}
+
+/// 采集侧交错 f32 样本队列（输出回调按自己的速率取）。无锁 SPSC。
+type Fifo = Arc<RingBuffer>;
+
 /// 向环形缓冲推入一批**完整帧**；溢出时按整帧丢弃最旧的数据。
 ///
 /// 关键纪律：丢弃单位永远是 `channels` 个样本（一帧），绝不单个弹出。单个弹出会让
 /// 后续所有样本的左右声道整体错位 —— 听起来像左右互换 + 持续撕裂。
-fn push_frames_frame_aligned(
-    fifo: &mut VecDeque<f32>,
-    batch: &[f32],
-    max_samples: usize,
-    channels: usize,
-) {
-    if channels == 0 || batch.is_empty() {
+fn push_frames_frame_aligned(fifo: &RingBuffer, batch: &[f32], max_samples: usize, channels: usize) {
+    if channels == 0 || batch.is_empty() || channels > fifo.capacity() {
         return;
     }
+    let max_samples = max_samples.min(fifo.capacity());
     let max_samples = (max_samples / channels).max(1) * channels;
     let complete = batch.len() / channels * channels;
     let batch = &batch[..complete];
@@ -1249,24 +1601,25 @@ fn push_frames_frame_aligned(
         let drop_samples = (overflow.div_ceil(channels) * channels).min(fifo.len());
         let drop_samples = drop_samples / channels * channels;
         if drop_samples > 0 {
-            fifo.drain(..drop_samples);
+            fifo.drop_oldest(drop_samples);
         }
     }
-    if fifo.len() + batch.len() <= max_samples {
-        fifo.extend(batch.iter().copied());
+    // 一批就比整个容量还大：只保留这批里最新的 room 个样本，仍按整帧截取。
+    let room = max_samples.saturating_sub(fifo.len()) / channels * channels;
+    if room == 0 {
         return;
     }
-    // 一批就比整个容量还大：只保留这批里最新的 max_samples 个样本，仍按整帧截取。
-    let keep = max_samples.saturating_sub(fifo.len()) / channels * channels;
-    if keep == 0 {
-        return;
+    if batch.len() <= room {
+        fifo.push_slice(batch);
+    } else {
+        fifo.push_slice(&batch[batch.len() - room..]);
     }
-    fifo.extend(batch[batch.len() - keep..].iter().copied());
 }
 
 struct InputHandler {
     dsp: DspState,
     telemetry: Arc<Telemetry>,
+    realtime: RealtimeBoost,
 }
 
 impl InputHandler {
@@ -1275,10 +1628,12 @@ impl InputHandler {
         T: Copy,
         f32: FromSample<T>,
     {
+        // 首帧在真正的采集回调线程上注册一次 MMCSS Pro Audio。
+        self.realtime.ensure();
         self.telemetry
             .input_callbacks
             .fetch_add(1, Ordering::Relaxed);
-        // 每个回调只碰一次版本号 / 只锁一次环形缓冲：48kHz 下不再是 4.8 万次加锁。
+        // 每个回调只碰一次版本号 / 只写一次无锁环形缓冲：0 锁竞争。
         self.dsp.retune();
         // 复用批次缓冲：热路径不分配（见 `DspState::batch`）。
         let mut batch = std::mem::take(&mut self.dsp.batch);
@@ -1295,20 +1650,15 @@ impl InputHandler {
             self.dsp.batch = batch;
             return;
         }
-        if let Ok(mut fifo) = self.dsp.fifo.lock() {
-            push_frames_frame_aligned(
-                &mut fifo,
-                &batch,
-                self.dsp.max_samples,
-                self.dsp.out_channels,
-            );
-        }
+        push_frames_frame_aligned(
+            &self.dsp.fifo,
+            &batch,
+            self.dsp.max_samples,
+            self.dsp.out_channels,
+        );
         self.dsp.batch = batch;
     }
 }
-
-/// 采集侧交错 f32 样本队列（输出回调按自己的速率取）。
-type Fifo = Arc<Mutex<VecDeque<f32>>>;
 
 /// 极轻量的 PI 时钟漂移控制器。
 ///
@@ -1332,6 +1682,66 @@ impl PiController {
     }
 }
 
+/// 自适应抖动水线（仅低延迟档生效）：14ms 起步，欠载 +2ms（封顶 22ms），
+/// 连续 10 秒 0 欠载再 -1ms 缓慢回调到 14ms。
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveJitter {
+    enabled: bool,
+    target_ms: u32,
+    floor_ms: u32,
+    ceil_ms: u32,
+    rate: u32,
+    last_underruns: u64,
+    stable: Duration,
+}
+
+impl AdaptiveJitter {
+    fn new(profile: &str, rate: u32, underruns: u64) -> Self {
+        let low = normalize_buffer_profile(profile) == PROFILE_LOW_LATENCY;
+        Self {
+            enabled: low,
+            target_ms: if low { LOW_LATENCY_TARGET_MS } else { STANDARD_TARGET_MS },
+            floor_ms: if low { LOW_LATENCY_TARGET_MS } else { STANDARD_TARGET_MS },
+            ceil_ms: if low { LOW_LATENCY_MAX_TARGET_MS } else { STANDARD_TARGET_MS },
+            rate: rate.max(1),
+            last_underruns: underruns,
+            stable: Duration::ZERO,
+        }
+    }
+
+    fn target_frames(&self) -> usize {
+        frames_for_ms(self.rate, self.target_ms)
+    }
+
+    /// 观察一次输出回调：欠载立刻抬高水线，稳定足够久才慢慢降回去。返回水线是否变化。
+    fn observe(&mut self, underruns_total: u64, elapsed: Duration) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let delta = underruns_total.saturating_sub(self.last_underruns);
+        self.last_underruns = underruns_total;
+        if delta > 0 {
+            let before = self.target_ms;
+            self.target_ms = (self.target_ms
+                + JITTER_STEP_UP_MS * delta.min(8) as u32)
+                .min(self.ceil_ms);
+            self.stable = Duration::ZERO;
+            return self.target_ms != before;
+        }
+        if self.target_ms > self.floor_ms {
+            self.stable += elapsed;
+            if self.stable >= JITTER_STABLE_WINDOW {
+                self.target_ms = (self.target_ms - JITTER_STEP_DOWN_MS).max(self.floor_ms);
+                self.stable = Duration::ZERO;
+                return true;
+            }
+        } else {
+            self.stable = Duration::ZERO;
+        }
+        false
+    }
+}
+
 struct OutputHandler {
     fifo: Fifo,
     out_channels: usize,
@@ -1341,6 +1751,8 @@ struct OutputHandler {
     step: f64,
     in_rate: u32,
     target_frames: usize,
+    /// 采集与播放采样率相等：直接跳过重采样路径，逐帧直通。
+    passthrough: bool,
     /// 预缓冲中：输出静音，直到环形缓冲达到 target。
     priming: bool,
     /// 当前淡入 / 淡出增益（0..1）。
@@ -1348,6 +1760,9 @@ struct OutputHandler {
     /// 正在欠载：fade_gain 向 0 走，但不把 `prev` 硬置零。
     starving: bool,
     pi: PiController,
+    jitter: AdaptiveJitter,
+    last_tick: Instant,
+    realtime: RealtimeBoost,
     telemetry: Arc<Telemetry>,
 }
 
@@ -1358,57 +1773,127 @@ impl OutputHandler {
         in_rate: u32,
         out_rate: u32,
         target_frames: usize,
+        profile: &str,
         telemetry: Arc<Telemetry>,
     ) -> Self {
+        let rate_known = in_rate > 0 && out_rate > 0;
+        let base_step = if rate_known {
+            in_rate as f64 / out_rate as f64
+        } else {
+            1.0
+        };
+        let initial_underruns = telemetry.underrun_count.load(Ordering::Relaxed);
         Self {
             fifo,
             out_channels: out_channels.max(1),
             prev: vec![0.0; out_channels.max(1)],
             // 1.0 = 第一帧先把源流的第一帧搬进 `prev`。
             frac: 1.0,
-            base_step: if out_rate == 0 || in_rate == 0 {
-                1.0
-            } else {
-                in_rate as f64 / out_rate as f64
-            },
-            step: if out_rate == 0 || in_rate == 0 {
-                1.0
-            } else {
-                in_rate as f64 / out_rate as f64
-            },
+            base_step,
+            step: base_step,
             in_rate: in_rate.max(1),
             target_frames: target_frames.max(1),
+            passthrough: rate_known && in_rate == out_rate,
             priming: true,
             fade_gain: 0.0,
             starving: false,
             pi: PiController::default(),
+            jitter: AdaptiveJitter::new(profile, in_rate, initial_underruns),
+            last_tick: Instant::now(),
+            realtime: RealtimeBoost::new(),
             telemetry,
         }
     }
 
-    /// 线性重采样（输入 / 输出采样率不同时）；同速率下 step = 1，就是逐帧拷贝。
-    fn fill<T>(&mut self, data: &mut [T])
-    where
-        T: SizedSample + FromSample<f32>,
-    {
-        let channels = self.out_channels;
-        let Ok(mut fifo) = self.fifo.lock() else {
-            for slot in data.iter_mut() {
-                *slot = T::from_sample(0.0f32);
-            }
-            return;
-        };
-
-        // 每个输出回调只更新一次 PI / 遥测，而不是逐样本。
-        let fill_frames = fifo.len() / channels;
-        let nudge = self.pi.nudge(fill_frames, self.target_frames);
-        self.step = self.base_step * (1.0 + nudge.clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE));
+    /// 每个输出回调开头跑一次：首帧 MMCSS + 自适应水线更新。
+    fn begin_callback(&mut self) {
+        self.realtime.ensure();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        let underruns = self.telemetry.underrun_count.load(Ordering::Relaxed);
+        if self.jitter.observe(underruns, elapsed) {
+            self.target_frames = self.jitter.target_frames().max(1);
+        }
+        let fill_frames = self.fifo.len() / self.out_channels;
         let latency_x10 = (fill_frames as u64)
             .saturating_mul(10_000)
             .saturating_div(self.in_rate.max(1) as u64);
         self.telemetry
             .latency_ms_x10
             .store(latency_x10, Ordering::Relaxed);
+    }
+
+    /// 淡入 / 淡出推进（重采样与直通两条路共用同一套逻辑）。
+    fn step_fade(&mut self) {
+        let target_gain = if self.starving { 0.0 } else { 1.0 };
+        if self.fade_gain < target_gain {
+            self.fade_gain = (self.fade_gain + FADE_STEP).min(target_gain);
+        } else if self.fade_gain > target_gain {
+            self.fade_gain = (self.fade_gain - FADE_STEP).max(target_gain);
+        }
+        if self.starving && self.fade_gain <= 0.0 {
+            // 已经淡到静音：进入预缓冲，等 ring 重新攒够 target 再淡入。
+            self.priming = true;
+        }
+    }
+
+    /// 同采样率直通：跳过插值 / PI 重采样，逐帧从环形缓冲拷出。
+    fn fill_passthrough<T>(&mut self, data: &mut [T])
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let channels = self.out_channels;
+        let fifo = Arc::clone(&self.fifo);
+        for frame in data.chunks_mut(channels) {
+            if self.priming {
+                if fifo.len() / channels < self.target_frames {
+                    for slot in frame.iter_mut() {
+                        *slot = T::from_sample(0.0f32);
+                    }
+                    continue;
+                }
+                self.priming = false;
+            }
+            if fifo.len() >= channels {
+                for slot in self.prev.iter_mut() {
+                    *slot = fifo.pop().unwrap_or(0.0);
+                }
+                self.starving = false;
+            } else if !self.starving {
+                // 欠载：绝不把 prev 硬置零（那是一个 square-wave 台阶）。
+                // 只把增益在 128 帧里平滑拉到 0，攒够 target 后再淡入。
+                self.starving = true;
+                self.telemetry
+                    .underrun_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.step_fade();
+            for (index, slot) in frame.iter_mut().enumerate() {
+                let channel = index % channels;
+                let value = self.prev[channel] * self.fade_gain;
+                *slot = T::from_sample(value.clamp(-1.0, 1.0));
+            }
+        }
+    }
+
+    /// 线性重采样（输入 / 输出采样率不同时）；同速率直接走 `fill_passthrough`。
+    fn fill<T>(&mut self, data: &mut [T])
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        self.begin_callback();
+        if self.passthrough {
+            self.fill_passthrough(data);
+            return;
+        }
+        let channels = self.out_channels;
+        let fifo = Arc::clone(&self.fifo);
+
+        // 每个输出回调只更新一次 PI，而不是逐样本。
+        let fill_frames = fifo.len() / channels;
+        let nudge = self.pi.nudge(fill_frames, self.target_frames);
+        self.step = self.base_step * (1.0 + nudge.clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE));
 
         for frame in data.chunks_mut(channels) {
             if self.priming {
@@ -1425,7 +1910,7 @@ impl OutputHandler {
                 self.frac -= 1.0;
                 if fifo.len() >= channels {
                     for slot in self.prev.iter_mut() {
-                        *slot = fifo.pop_front().unwrap_or(0.0);
+                        *slot = fifo.pop().unwrap_or(0.0);
                     }
                     self.starving = false;
                 } else {
@@ -1442,20 +1927,11 @@ impl OutputHandler {
                 }
             }
 
-            let target_gain = if self.starving { 0.0 } else { 1.0 };
-            if self.fade_gain < target_gain {
-                self.fade_gain = (self.fade_gain + FADE_STEP).min(target_gain);
-            } else if self.fade_gain > target_gain {
-                self.fade_gain = (self.fade_gain - FADE_STEP).max(target_gain);
-            }
-            if self.starving && self.fade_gain <= 0.0 {
-                // 已经淡到静音：进入预缓冲，等 ring 重新攒够 target 再淡入。
-                self.priming = true;
-            }
+            self.step_fade();
 
             for (index, slot) in frame.iter_mut().enumerate() {
                 let channel = index % channels;
-                let next = fifo.get(channel).copied().unwrap_or(self.prev[channel]);
+                let next = fifo.peek(channel).unwrap_or(self.prev[channel]);
                 let value = self.prev[channel] + (next - self.prev[channel]) * self.frac as f32;
                 *slot = T::from_sample((value * self.fade_gain).clamp(-1.0, 1.0));
             }
@@ -1660,7 +2136,7 @@ fn start_bridge(
     let target_frames = target_frames_for(&spec.buffer_profile, in_rate);
     let max_frames = max_frames_for(&spec.buffer_profile, in_rate);
 
-    let fifo: Fifo = Arc::new(Mutex::new(VecDeque::new()));
+    let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
     let shared = tuning::shared_handle(&spec.root);
     let handler = InputHandler {
         dsp: DspState::new(
@@ -1673,6 +2149,7 @@ fn start_bridge(
             max_frames,
         ),
         telemetry: telemetry.clone(),
+        realtime: RealtimeBoost::new(),
     };
     let output_handler = OutputHandler::new(
         fifo,
@@ -1680,6 +2157,7 @@ fn start_bridge(
         in_rate,
         out_rate,
         target_frames,
+        &spec.buffer_profile,
         telemetry.clone(),
     );
 
@@ -3218,22 +3696,38 @@ mod tests {
 
     #[test]
     fn frame_aligned_overflow_drops_whole_frames_only() {
+        fn ring_from(samples: &[f32]) -> RingBuffer {
+            let ring = RingBuffer::with_capacity(16);
+            ring.push_slice(samples);
+            ring
+        }
+        fn drain(ring: &RingBuffer) -> Vec<f32> {
+            std::iter::from_fn(|| ring.pop()).collect()
+        }
+        let ring = ring_from(&[1.0, 2.0, 3.0, 4.0]);
         // 2 个立体声帧已入队；上限 3 帧，再推 2 帧 ⇒ 只能丢最旧的 1 整帧。
-        let mut fifo = VecDeque::from(vec![1.0, 2.0, 3.0, 4.0]);
-        push_frames_frame_aligned(&mut fifo, &[5.0, 6.0, 7.0, 8.0], 6, 2);
-        assert_eq!(fifo, VecDeque::from(vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]));
+        push_frames_frame_aligned(&ring, &[5.0, 6.0, 7.0, 8.0], 6, 2);
+        assert_eq!(drain(&ring), vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
 
         // 不足一帧的尾巴直接截掉：绝不单个样本入队，否则 L/R 会永久错位。
-        let mut fifo = VecDeque::new();
-        push_frames_frame_aligned(&mut fifo, &[9.0, 10.0, 11.0], 6, 2);
-        assert_eq!(fifo, VecDeque::from(vec![9.0, 10.0]));
+        let ring = RingBuffer::with_capacity(16);
+        push_frames_frame_aligned(&ring, &[9.0, 10.0, 11.0], 6, 2);
+        assert_eq!(drain(&ring), vec![9.0, 10.0]);
     }
 
     #[test]
     fn output_handler_primes_then_fades_smoothly_on_underrun() {
         let telemetry = Arc::new(Telemetry::default());
-        let fifo: Fifo = Arc::new(Mutex::new(VecDeque::new()));
-        let mut handler = OutputHandler::new(fifo.clone(), 1, 48_000, 48_000, 4, telemetry.clone());
+        let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+        let mut handler = OutputHandler::new(
+            fifo.clone(),
+            1,
+            48_000,
+            48_000,
+            4,
+            PROFILE_STANDARD,
+            telemetry.clone(),
+        );
         let mut out = [0.0f32; 1];
         let mut last_output = 0.0f32;
         let mut max_step = 0.0f32;
@@ -3244,10 +3738,7 @@ mod tests {
         assert_eq!(out[0], 0.0);
 
         // 攒够 target 后退出预缓冲；增益从 0 开始逐步走，不是一步跳到 1。
-        {
-            let mut queue = fifo.lock().unwrap();
-            queue.extend(std::iter::repeat(1.0).take(8));
-        }
+        fifo.push_slice(&[1.0; 8]);
         handler.fill(&mut out);
         max_step = max_step.max((out[0] - last_output).abs());
         last_output = out[0];
@@ -3278,10 +3769,7 @@ mod tests {
         assert!(handler.priming, "淡到静音后重新进入预缓冲");
 
         // 重新攒够 target：淡入同样从 0 起步，不是瞬间满音量。
-        {
-            let mut queue = fifo.lock().unwrap();
-            queue.extend(std::iter::repeat(1.0).take(8));
-        }
+        fifo.push_slice(&[1.0; 8]);
         handler.fill(&mut out);
         max_step = max_step.max((out[0] - last_output).abs());
         assert!(!handler.priming);
@@ -3309,12 +3797,18 @@ mod tests {
 
         // 真正交给 ASRC 的步长也只允许偏离基准 ±0.5%。
         let telemetry = Arc::new(Telemetry::default());
-        let fifo: Fifo = Arc::new(Mutex::new(VecDeque::new()));
-        let mut handler = OutputHandler::new(fifo.clone(), 1, 48_000, 48_000, 4, telemetry);
-        {
-            let mut queue = fifo.lock().unwrap();
-            queue.extend(std::iter::repeat(1.0).take(100_000));
-        }
+        // 46.875k → 48k：走重采样路（同速率现在是直通，不再经过 PI 步长）。
+        let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+        let mut handler = OutputHandler::new(
+            fifo.clone(),
+            1,
+            46_875,
+            48_000,
+            4,
+            PROFILE_STANDARD,
+            telemetry,
+        );
+        fifo.push_slice(&[1.0; 4096]);
         let mut out = [0.0f32; 1];
         handler.fill(&mut out);
         let drift = (handler.step / handler.base_step) - 1.0;
@@ -3351,6 +3845,171 @@ mod tests {
         let status = set_mode(&root, false, None, None).unwrap();
         assert_eq!(status.buffer_profile, PROFILE_LOW_LATENCY);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── 无锁 SPSC 环 / 自适应水线 / 同采样率直通 / 空间音效接入 ─────────
+
+    #[test]
+    fn lockfree_ring_buffer_is_fifo_and_wraps_around() {
+        let ring = RingBuffer::with_capacity(8);
+        assert_eq!(ring.capacity(), 8);
+        assert_eq!(ring.len(), 0);
+        assert!(ring.pop().is_none());
+
+        // 写满：第 9 个样本被拒（绝不覆盖未读数据）。
+        for i in 0..8 {
+            assert!(ring.push(i as f32), "第 {i} 个样本应能写入");
+        }
+        assert!(!ring.push(99.0), "满环必须拒绝写入");
+        assert_eq!(ring.len(), 8);
+        assert_eq!(ring.peek(0), Some(0.0));
+        assert_eq!(ring.peek(7), Some(7.0));
+        assert_eq!(ring.peek(8), None);
+
+        // 读 5 个后写 5 个：跨过尾部回绕，顺序必须仍是 FIFO。
+        for i in 0..5 {
+            assert_eq!(ring.pop(), Some(i as f32));
+        }
+        assert_eq!(ring.push_slice(&[10.0, 11.0, 12.0, 13.0, 14.0]), 5);
+        let left: Vec<f32> = std::iter::from_fn(|| ring.pop()).collect();
+        assert_eq!(left, vec![5.0, 6.0, 7.0, 10.0, 11.0, 12.0, 13.0, 14.0]);
+        assert_eq!(ring.len(), 0);
+
+        // 生产者溢出丢弃：只丢最旧的。
+        ring.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(ring.drop_oldest(2), 2);
+        assert_eq!(ring.pop(), Some(3.0));
+        // push_slice 按空闲空间截断。
+        ring.push_slice(&[6.0, 7.0, 8.0, 9.0]);
+        assert_eq!(ring.len(), 6);
+        let tail: Vec<f32> = std::iter::from_fn(|| ring.pop()).collect();
+        assert_eq!(tail, vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    }
+
+    #[test]
+    fn adaptive_jitter_rises_on_underrun_and_decays_after_ten_stable_seconds() {
+        let mut jitter = AdaptiveJitter::new(PROFILE_LOW_LATENCY, 48_000, 0);
+        assert_eq!(jitter.target_ms, 14, "低延迟档默认从 14ms 起步");
+        assert_eq!(jitter.target_frames(), frames_for_ms(48_000, 14));
+
+        // 连续欠载：每次 +2ms，封顶 22ms（已达封顶后水线不再变化）。
+        for expected in [16u32, 18, 20, 22, 22] {
+            let changed = jitter.observe(jitter.last_underruns + 1, Duration::from_millis(10));
+            assert_eq!(jitter.target_ms, expected);
+            if expected < 22 {
+                assert!(changed);
+            }
+        }
+        // 一次溢出 3 个欠载事件也只按 3 × 2ms 抬（仍受 22ms 封顶）。
+        let mut jitter = AdaptiveJitter::new(PROFILE_LOW_LATENCY, 48_000, 5);
+        jitter.observe(8, Duration::from_millis(10));
+        assert_eq!(jitter.target_ms, 20);
+
+        // 稳定不足 10 秒不降；满 10 秒 0 欠载才 -1ms 回调。
+        let mut jitter = AdaptiveJitter::new(PROFILE_LOW_LATENCY, 48_000, 0);
+        jitter.observe(1, Duration::from_millis(10));
+        jitter.observe(1, Duration::from_secs(9));
+        assert_eq!(jitter.target_ms, 16, "未满 10 秒不许回调");
+        jitter.observe(1, Duration::from_secs(1));
+        assert_eq!(jitter.target_ms, 15);
+        jitter.observe(1, Duration::from_secs(10));
+        assert_eq!(jitter.target_ms, 14);
+        // 已回到 14ms 地板：再稳定也不再降。
+        jitter.observe(1, Duration::from_secs(30));
+        assert_eq!(jitter.target_ms, 14);
+
+        // 标准档不参与自适应（固定 25ms）。
+        let mut standard = AdaptiveJitter::new(PROFILE_STANDARD, 48_000, 0);
+        assert!(!standard.observe(10, Duration::from_secs(60)));
+        assert_eq!(standard.target_ms, 25);
+        assert_eq!(target_frames_for(PROFILE_STANDARD, 48_000), frames_for_ms(48_000, 25));
+    }
+
+    #[test]
+    fn same_rate_output_skips_the_resampling_path() {
+        let telemetry = Arc::new(Telemetry::default());
+        let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+        let same = OutputHandler::new(
+            fifo.clone(),
+            2,
+            48_000,
+            48_000,
+            2,
+            PROFILE_LOW_LATENCY,
+            telemetry.clone(),
+        );
+        assert!(same.passthrough, "同采样率应直接跳过重采样");
+        let resampled = OutputHandler::new(
+            fifo.clone(),
+            2,
+            44_100,
+            48_000,
+            2,
+            PROFILE_LOW_LATENCY,
+            telemetry,
+        );
+        assert!(!resampled.passthrough, "不同采样率仍要走重采样");
+
+        // 直通路的顺序与增益：攒够 target 后逐帧原样出来（增益淡入到 1 之后）。
+        let telemetry = Arc::new(Telemetry::default());
+        let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+        let mut handler = OutputHandler::new(
+            fifo.clone(),
+            1,
+            48_000,
+            48_000,
+            1,
+            PROFILE_STANDARD,
+            telemetry,
+        );
+        fifo.push_slice(&[0.25; 300]);
+        let mut out = vec![0.0f32; 300];
+        handler.fill(&mut out);
+        assert_eq!(handler.step, 1.0, "直通路不参与 PI 步长微调");
+        assert_eq!(out[299], 0.25, "淡入走完后应逐样本原样输出");
+    }
+
+    #[test]
+    fn spatial_json_switch_rebuilds_the_binaural_virtualizer() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-spatial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config/tuning")).expect("temp dir");
+
+        // 没有 spatial.json：不启用。
+        assert!(load_spatial_config(&root).is_none());
+
+        std::fs::write(
+            root.join("config/tuning/spatial.json"),
+            r#"{ "enabled": true, "mode": "stereo_virtual", "presetId": "cinema_71", "wetDry": 0.7 }"#,
+        )
+        .expect("write spatial.json");
+        let cfg = load_spatial_config(&root).expect("应读到 spatial.json");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.preset_id, "cinema_71");
+        assert!((cfg.wet_dry - 0.7).abs() < 1e-12);
+
+        // DspState 轮询到开启 ⇒ 真的建出双耳虚拟器；关掉后下一次刷新即清空。
+        let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+        let shared = tuning::shared_handle(&root);
+        let mut state = DspState::new(root.clone(), shared, 2, 48_000, 2, fifo, 16);
+        state.refresh_spatial(true);
+        assert!(state.spatial.is_some(), "空间音效开启时必须真的建出虚拟器");
+
+        std::fs::write(
+            root.join("config/tuning/spatial.json"),
+            r#"{ "enabled": false }"#,
+        )
+        .expect("rewrite spatial.json");
+        state.refresh_spatial(true);
+        assert!(state.spatial.is_none(), "关闭后必须立刻停用空间音效");
+
+        // 坏 JSON / 未知预设不能 panic，退回不启用。
+        std::fs::write(root.join("config/tuning/spatial.json"), "{ not json").unwrap();
+        assert!(load_spatial_config(&root).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

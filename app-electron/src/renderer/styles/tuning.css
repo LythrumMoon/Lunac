@@ -39,14 +39,23 @@
 
 /* A1-A4 functional-area sub-tab bar --------------------------------- */
 
+.lunac-tuning__topbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--lunac-tuning-line);
+  background: linear-gradient(180deg, rgba(var(--lunac-tuning-silver-rgb), 0.06), rgba(var(--lunac-tuning-ink-rgb), 0.3));
+}
+
 .lunac-tuning__subtabs {
   display: flex;
   flex: 0 0 auto;
   align-items: center;
   gap: 2px;
-  padding: 6px 16px 0;
-  border-bottom: 1px solid var(--lunac-tuning-line);
-  background: linear-gradient(180deg, rgba(var(--lunac-tuning-ink-rgb), 0.5), rgba(var(--lunac-tuning-ink-rgb), 0.14));
+  padding: 6px 0 0;
 }
 
 .lunac-tuning__subtab {
@@ -103,14 +112,35 @@
   padding: 14px 16px 18px;
 }
 
+/* 麦克风与声效页：双栏 Bento 容器同时承载声纹与音效板。 */
+.lunac-tuning__bento {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  align-items: start;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.lunac-tuning__bento-cell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--lunac-tuning-line);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(var(--lunac-tuning-graphite-rgb), 0.62), rgba(var(--lunac-tuning-ink-rgb), 0.5));
+  box-shadow: inset 0 1px 0 rgba(var(--lunac-tuning-silver-rgb), 0.05);
+}
+
 .lunac-tuning__mode-bar {
   display: flex;
-  flex: 0 0 auto;
+  flex: 1 1 auto;
+  min-width: 0;
   align-items: center;
+  justify-content: flex-end;
   gap: 12px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--lunac-tuning-line);
-  background: linear-gradient(180deg, rgba(var(--lunac-tuning-silver-rgb), 0.06), rgba(var(--lunac-tuning-ink-rgb), 0.3));
+  padding: 8px 0;
 }
 
 .lunac-tuning__mode-label {
@@ -1037,11 +1067,43 @@
   margin: 0;
 }
 
+/* 推子顶部紧凑拖拽把手：拖动调整频段顺序（不用 grab 手势）。 */
+.lunac-tuning__band-handle {
+  display: inline-flex;
+  width: 100%;
+  height: 12px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: rgba(var(--lunac-tuning-silver-rgb), 0.3);
+  cursor: ew-resize;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.lunac-tuning__band-handle:hover {
+  background: rgba(var(--lunac-tuning-steel-rgb), 0.14);
+  color: var(--lunac-tuning-slate-light);
+}
+
+.lunac-tuning__band-handle svg {
+  width: 16px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+
+.lunac-tuning__band[data-dragging="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.6);
+  opacity: 0.55;
+}
+
 .lunac-tuning__fader {
   position: relative;
   display: flex;
   width: 100%;
-  height: 168px;
+  height: 132px;
   align-items: center;
   justify-content: center;
 }
@@ -1058,7 +1120,7 @@
 
 .lunac-tuning__fader-input {
   width: 30px;
-  height: 158px;
+  height: 124px;
   margin: 0;
   padding: 0;
   appearance: none;
@@ -1108,16 +1170,6 @@
   border: 1px solid rgba(238, 243, 249, 0.85);
   border-radius: 4px;
   background: var(--lunac-tuning-slate-light);
-}
-
-.lunac-tuning__fader-value {
-  position: absolute;
-  right: 2px;
-  bottom: -2px;
-  color: var(--lunac-tuning-slate-light);
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  font-size: 8px;
-  pointer-events: none;
 }
 
 .lunac-tuning__band-values {
@@ -1251,6 +1303,117 @@
   font-family: inherit;
   font-size: 8px;
   font-style: normal;
+}
+
+/* Embedded live frequency response curve ---------------------------- */
+
+.lunac-tuning__inline-curve {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 10px 0;
+  padding: 6px 8px 8px;
+  border: 1px solid rgba(var(--lunac-tuning-silver-rgb), 0.12);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(var(--lunac-tuning-graphite-rgb), 0.5), rgba(var(--lunac-tuning-ink-rgb), 0.42));
+}
+
+.lunac-tuning__inline-curve-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-tuning__inline-curve-title {
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.lunac-tuning__inline-curve-range {
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid rgba(var(--lunac-tuning-silver-rgb), 0.12);
+  border-radius: 7px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.45);
+}
+
+.lunac-tuning__inline-curve-option {
+  min-width: 46px;
+  padding: 3px 6px;
+  font-size: 9px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.lunac-tuning__inline-curve-canvas {
+  position: relative;
+  width: 100%;
+  height: 108px;
+}
+
+.lunac-tuning__inline-curve-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.lunac-tuning__inline-curve-bg {
+  fill: rgba(var(--lunac-tuning-ink-rgb), 0.62);
+}
+
+.lunac-tuning__inline-curve-grid {
+  stroke: rgba(var(--lunac-tuning-silver-rgb), 0.1);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.lunac-tuning__inline-curve-grid--zero {
+  stroke: rgba(var(--lunac-tuning-steel-rgb), 0.5);
+}
+
+.lunac-tuning__inline-curve-path {
+  fill: none;
+  stroke: var(--lunac-tuning-silver);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 4px var(--lunac-tuning-glow));
+}
+
+.lunac-tuning__inline-curve-dot {
+  fill: rgba(var(--lunac-tuning-ink-rgb), 0.9);
+  stroke: var(--lunac-tuning-silver-dim);
+  stroke-width: 1.2;
+  cursor: ns-resize;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 140ms ease;
+}
+
+.lunac-tuning__inline-curve-dot[data-on="false"] {
+  opacity: 0.32;
+}
+
+.lunac-tuning__inline-curve-dot[data-active="true"] {
+  fill: var(--lunac-tuning-silver);
+  stroke: var(--lunac-tuning-text-bright);
+}
+
+.lunac-tuning__inline-curve-tip-bg {
+  fill: rgba(var(--lunac-tuning-shadow-rgb), 0.88);
+  stroke: rgba(var(--lunac-tuning-silver-rgb), 0.3);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.lunac-tuning__inline-curve-tip-text {
+  fill: var(--lunac-tuning-text-bright);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
 }
 
 /* Utility column ---------------------------------------------------- */
@@ -2200,4 +2363,141 @@
   .lunac-tuning__knob-dial {
     transition: none;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Utility column hooks: stepper / EAPO pair / spatial / preset /       */
+/* reset, plus the spatial overlay panel and the inline curve tooltip.  */
+/* Tokens only: every color reads a `--lunac-*` variable.               */
+/* ------------------------------------------------------------------ */
+
+.lunac-tuning__utility-stepper,
+.lunac-tuning__utility-spatial {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px;
+}
+
+.lunac-tuning__stepper-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.lunac-tuning__utility-pair {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px;
+}
+
+.lunac-tuning__utility-pair .lunac-tuning__glass-button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.lunac-tuning__spatial-toggle {
+  width: 100%;
+  justify-content: center;
+}
+
+.lunac-tuning__spatial-toggle[data-active="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.5);
+  color: var(--lunac-tuning-silver);
+}
+
+.lunac-tuning__spatial-panel {
+  display: flex;
+  width: min(720px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  flex-direction: column;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: var(--lunac-audio-glass-deep);
+  box-shadow: 0 24px 60px rgba(var(--lunac-black-rgb), 0.6);
+  backdrop-filter: blur(18px) saturate(125%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+}
+
+.lunac-tuning__spatial-body {
+  min-height: 0;
+  padding: 0 14px 14px;
+  overflow-y: auto;
+}
+
+.lunac-tuning__master-preamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-tuning__master-preamp em {
+  color: var(--lunac-text-muted);
+  font-size: 8.5px;
+  font-style: normal;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.lunac-tuning__master-preamp[data-on="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  color: var(--lunac-text);
+}
+
+.lunac-tuning__preset-overwrite-row {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px 0;
+}
+
+.lunac-tuning__preset-overwrite {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-tuning__reset-button[data-armed="true"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.6);
+  color: var(--lunac-danger);
+}
+
+.lunac-tuning__reset-hint {
+  color: var(--lunac-danger);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.lunac-tuning__effect-head {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lunac-tuning__inline-curve-tip {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 7px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-tuning-silver-rgb), 0.3);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-tuning-shadow-rgb), 0.88);
+  color: var(--lunac-tuning-text-bright);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -118%);
 }

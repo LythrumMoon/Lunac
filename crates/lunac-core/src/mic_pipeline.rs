@@ -13,24 +13,28 @@
 // VB-Cable，否则游戏语音会串进系统音乐。`detect_channel_conflict` 是唯一的
 // 判定入口，`set_mic_config` 在启用时遇到冲突直接拒绝写盘。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use rodio::cpal;
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rodio::cpal::{FromSample, Sample, SizedSample};
 use rodio::Source;
 
 use tuning_engine::spatial::{
     SpatialConfig, SpatialMode, SpatialVirtualizer, HrirPresetInfo,
 };
 use tuning_engine::voice_dsp::{
-    cosine_similarity, extract_embedding, DenoiseLevel, VoiceFxPreset, VoiceprintMode,
-    VOICEPRINT_MIN_SNR_DB, VOICEPRINT_MIN_SPEECH_SECS,
+    cosine_similarity, extract_embedding, DenoiseLevel, MicDspChain, MicDspConfig, VoiceFxPreset,
+    VoiceFxProcessor, VoiceprintGate, VoiceprintMode, VOICEPRINT_MIN_SNR_DB,
+    VOICEPRINT_MIN_SPEECH_SECS,
 };
 
 use crate::global_audio;
@@ -283,6 +287,7 @@ struct DeviceSnapshot {
     physical_mics: Vec<Value>,
     virtual_outputs: Vec<Value>,
     virtual_output_count: usize,
+    excluded_virtual_outputs: Vec<String>,
     error: Option<String>,
 }
 
@@ -292,6 +297,31 @@ fn looks_virtual(name: &str) -> bool {
         || lower.contains("vb-audio")
         || lower.contains("vb audio")
         || lower.contains("virtual")
+}
+
+/// 没有独立虚拟麦时给前端的提示文案（与 `virtualOutputAvailable: false` 配套）。
+pub const VIRTUAL_OUTPUT_UNAVAILABLE_HINT: &str = "未检测到独立虚拟麦，当前仅本地监听可用";
+
+/// 已被全局输出占用的 `CABLE In 16ch`：麦克风链绝不能再用它，否则必然串音。
+pub fn is_global_reserved_virtual_output(name: &str) -> bool {
+    global_audio::is_vbcable_output(name) && global_audio::is_vbcable_16ch(name)
+}
+
+/// 纯函数：把候选输出设备名分成「麦克风可用的虚拟麦」与「被全局输出占用而剔除的」。
+pub fn filter_virtual_mic_outputs(names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut available = Vec::new();
+    let mut excluded = Vec::new();
+    for name in names {
+        if !looks_virtual(name) {
+            continue;
+        }
+        if is_global_reserved_virtual_output(name) {
+            excluded.push(name.clone());
+        } else {
+            available.push(name.clone());
+        }
+    }
+    (available, excluded)
 }
 
 fn device_identity(device: &cpal::Device) -> (String, String) {
@@ -319,6 +349,7 @@ fn probe_devices() -> DeviceSnapshot {
         .map(|id| id.to_string());
     let mut physical_mics = Vec::new();
     let mut virtual_outputs = Vec::new();
+    let mut excluded_virtual_outputs = Vec::new();
     let mut error = None;
 
     match host.input_devices() {
@@ -349,6 +380,10 @@ fn probe_devices() -> DeviceSnapshot {
                 if name.trim().is_empty() || !looks_virtual(&name) {
                     continue;
                 }
+                if is_global_reserved_virtual_output(&name) {
+                    excluded_virtual_outputs.push(name);
+                    continue;
+                }
                 virtual_outputs.push(json!({
                     "id": id,
                     "name": name,
@@ -368,6 +403,7 @@ fn probe_devices() -> DeviceSnapshot {
         physical_mics,
         virtual_outputs,
         virtual_output_count,
+        excluded_virtual_outputs,
         error,
     }
 }
@@ -433,6 +469,7 @@ pub fn detect_channel_conflict(
 }
 
 fn mic_status_value(root: &Path) -> Value {
+    sync_mic_engine(root);
     let config = load_mic(root);
     let snapshot = probe_devices();
     let global = global_audio::status(root);
@@ -445,7 +482,17 @@ fn mic_status_value(root: &Path) -> Value {
         snapshot.virtual_output_count,
     );
     let conflict = reason.is_some();
-    json!({
+    let virtual_available = !snapshot.virtual_outputs.is_empty();
+    let virtual_hint = if virtual_available {
+        Value::Null
+    } else {
+        json!(VIRTUAL_OUTPUT_UNAVAILABLE_HINT)
+    };
+    let telemetry = telemetry_snapshot();
+    let similarity = lock_runtime().live_similarity;
+    let running = telemetry.running && !conflict;
+    let latency_ms = if running { telemetry.latency_ms } else { 0.0 };
+    let mut value = json!({
         "ok": true,
         "enabled": config.enabled,
         "inputDevice": config.input_device,
@@ -469,18 +516,32 @@ fn mic_status_value(root: &Path) -> Value {
         "channel_conflict": conflict,
         "conflictReason": reason,
         "conflict_reason": reason,
-        "running": config.enabled && !conflict,
-        "levelDb": -60.0,
-        "inputLevelDb": -60.0,
-        "input_level_db": -60.0,
-        "latencyMs": if config.enabled { 15.0 } else { 0.0 },
-        "latency_ms": if config.enabled { 15.0 } else { 0.0 },
-        "underrunCount": 0,
-        "underrun_count": 0,
-        "xrunCount": 0,
         "globalMode": global.mode,
-        "error": snapshot.error,
-    })
+    });
+    // json! 单次嵌套键太多会触发默认宏递归上限：其余字段逐项落到对象上。
+    value["virtualOutputAvailable"] = json!(virtual_available);
+    value["virtual_output_available"] = json!(virtual_available);
+    value["virtualOutputHint"] = virtual_hint.clone();
+    value["virtual_output_hint"] = virtual_hint;
+    value["excludedVirtualOutputs"] = json!(snapshot.excluded_virtual_outputs);
+    value["excluded_virtual_outputs"] = json!(snapshot.excluded_virtual_outputs);
+    value["virtualOutputCount"] = json!(snapshot.virtual_output_count);
+    value["running"] = json!(running);
+    value["levelDb"] = json!(telemetry.input_level_db);
+    value["inputLevelDb"] = json!(telemetry.input_level_db);
+    value["input_level_db"] = json!(telemetry.input_level_db);
+    value["outputLevelDb"] = json!(telemetry.output_level_db);
+    value["output_level_db"] = json!(telemetry.output_level_db);
+    value["voiceprintSimilarity"] = json!(similarity);
+    value["voiceprint_similarity"] = json!(similarity);
+    value["latencyMs"] = json!(latency_ms);
+    value["latency_ms"] = json!(latency_ms);
+    value["underrunCount"] = json!(telemetry.underruns);
+    value["underrun_count"] = json!(telemetry.underruns);
+    value["xrunCount"] = json!(telemetry.xruns);
+    value["xrun_count"] = json!(telemetry.xruns);
+    value["error"] = json!(snapshot.error.or(telemetry.error));
+    value
 }
 
 pub fn mic_status(root: &Path) -> Value {
@@ -524,7 +585,12 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
         config.input_device = raw;
     }
     if let Some(raw) = get_str(body, &["virtualOutputDevice", "virtual_output_device"]) {
-        config.virtual_output_device = raw;
+        // `CABLE In 16ch` 被全局输出占用：保存时自动剔除，绝不留下会静默撞车的选择。
+        config.virtual_output_device = if is_global_reserved_virtual_output(&raw) {
+            String::new()
+        } else {
+            raw
+        };
     }
     if let Some(raw) = get_str(body, &["denoiseLevel", "denoise_level"]) {
         let Some(level) = DenoiseLevel::parse(&raw) else {
@@ -584,6 +650,8 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
     if let Err(error) = write_json(&mic_path(root), &config) {
         return MicConfigOutcome::Invalid(error);
     }
+    bump_config_epoch();
+    sync_mic_engine(root);
     MicConfigOutcome::Applied(mic_status_value(root))
 }
 
@@ -625,6 +693,7 @@ struct RuntimeState {
     stop_flag: Option<Arc<AtomicBool>>,
     mix_pcm: Vec<f32>,
     mix_pos: usize,
+    mix_gain_db: f32,
 }
 
 fn runtime() -> &'static Mutex<RuntimeState> {
@@ -793,6 +862,7 @@ pub fn play_soundboard_clip(root: &Path, body: &Value) -> Result<Value, String> 
         state.playing_clip = Some(clip.id.clone());
         state.mix_pcm.clear();
         state.mix_pos = 0;
+        state.mix_gain_db = clip.gain_db;
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1038,6 +1108,8 @@ pub fn start_enroll(root: &Path, body: &Value) -> Result<Value, String> {
         state.enroll_sample_rate = sample_rate;
         state.enroll_simulated = simulated;
     }
+    bump_config_epoch();
+    sync_mic_engine(root);
     let mut value = voiceprint_status_value(root);
     value["ok"] = json!(true);
     value["active"] = json!(true);
@@ -1155,6 +1227,8 @@ pub fn finish_enroll(root: &Path, body: &Value) -> Result<Value, String> {
         state.live_similarity = 1.0;
         state.gate_open = true;
     }
+    bump_config_epoch();
+    sync_mic_engine(root);
     let status = voiceprint_status_value(root);
     Ok(json!({
         "ok": true,
@@ -1182,6 +1256,7 @@ pub fn delete_voiceprint(root: &Path) -> Value {
         state.live_similarity = 0.0;
         state.gate_open = false;
     }
+    bump_config_epoch();
     voiceprint_status_value(root)
 }
 
@@ -1205,6 +1280,7 @@ pub fn set_voiceprint_config(root: &Path, body: &Value) -> Result<Value, String>
         store.config.monitor_isolation = monitor;
     }
     write_json(&voiceprint_path(root), &store)?;
+    bump_config_epoch();
     Ok(voiceprint_status_value(root))
 }
 
@@ -1330,11 +1406,924 @@ pub fn set_voice_fx_config(root: &Path, body: &Value) -> Result<Value, String> {
         config.monitor_local = monitor;
     }
     write_json(&voice_fx_path(root), &config)?;
+    bump_config_epoch();
+    sync_mic_engine(root);
     Ok(json!({
         "ok": true,
         "config": voice_fx_value(&config),
         "presets": voice_fx_preset_descriptions(),
     }))
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// 实时麦道：cpal 采集 -> 降噪/门控 -> 声纹 -> 变声 -> 音效板 -> 虚拟麦/监听
+// ═════════════════════════════════════════════════════════════════════
+
+/// 静音底（dBFS）。所有电平读数都夹在 [-60, +6]。
+const SILENCE_DB: f32 = -60.0;
+/// 处理线程空闲轮询间隔（毫秒）。
+const MIC_ENGINE_POLL_MS: u64 = 3;
+
+/// 配置版本号：`set_*` / 声纹录入状态变化时自增，实时线程据此热加载参数。
+static CONFIG_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn bump_config_epoch() {
+    CONFIG_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+struct MicTelemetry {
+    running: AtomicBool,
+    input_level_db: AtomicU32,
+    output_level_db: AtomicU32,
+    latency_ms: AtomicU32,
+    underruns: AtomicU64,
+    xruns: AtomicU64,
+    generation: AtomicU64,
+    error: Mutex<Option<String>>,
+}
+
+fn telemetry() -> &'static MicTelemetry {
+    static TELEMETRY: OnceLock<MicTelemetry> = OnceLock::new();
+    TELEMETRY.get_or_init(|| MicTelemetry {
+        running: AtomicBool::new(false),
+        input_level_db: AtomicU32::new(SILENCE_DB.to_bits()),
+        output_level_db: AtomicU32::new(SILENCE_DB.to_bits()),
+        latency_ms: AtomicU32::new(0.0_f32.to_bits()),
+        underruns: AtomicU64::new(0),
+        xruns: AtomicU64::new(0),
+        generation: AtomicU64::new(0),
+        error: Mutex::new(None),
+    })
+}
+
+fn store_db(slot: &AtomicU32, value: f32) {
+    slot.store(value.clamp(SILENCE_DB, 6.0).to_bits(), Ordering::Relaxed);
+}
+
+fn load_db(slot: &AtomicU32) -> f32 {
+    f32::from_bits(slot.load(Ordering::Relaxed))
+}
+
+fn publish_mic_levels(input_db: f32, output_db: f32, latency_ms: f32) {
+    let telemetry = telemetry();
+    store_db(&telemetry.input_level_db, input_db);
+    store_db(&telemetry.output_level_db, output_db);
+    telemetry
+        .latency_ms
+        .store(latency_ms.max(0.0).to_bits(), Ordering::Relaxed);
+}
+
+struct TelemetrySnapshot {
+    running: bool,
+    input_level_db: f32,
+    output_level_db: f32,
+    latency_ms: f32,
+    underruns: u64,
+    xruns: u64,
+    error: Option<String>,
+}
+
+fn telemetry_snapshot() -> TelemetrySnapshot {
+    let telemetry = telemetry();
+    TelemetrySnapshot {
+        running: telemetry.running.load(Ordering::SeqCst),
+        input_level_db: load_db(&telemetry.input_level_db),
+        output_level_db: load_db(&telemetry.output_level_db),
+        latency_ms: f32::from_bits(telemetry.latency_ms.load(Ordering::Relaxed)),
+        underruns: telemetry.underruns.load(Ordering::Relaxed),
+        xruns: telemetry.xruns.load(Ordering::Relaxed),
+        error: telemetry
+            .error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone()),
+    }
+}
+
+fn reset_telemetry_idle() {
+    let telemetry = telemetry();
+    telemetry.running.store(false, Ordering::SeqCst);
+    store_db(&telemetry.input_level_db, SILENCE_DB);
+    store_db(&telemetry.output_level_db, SILENCE_DB);
+    telemetry.latency_ms.store(0.0_f32.to_bits(), Ordering::Relaxed);
+}
+
+fn set_engine_error(message: Option<String>) {
+    if let Ok(mut slot) = telemetry().error.lock() {
+        *slot = message;
+    }
+}
+
+/// 轻量有界单声道队列：采集回调写入、处理线程消费；输出侧则是处理线程写入、
+/// 设备回调消费。回调里只 `try_lock`，绝不阻塞音频线程。
+struct SampleQueue {
+    inner: Mutex<VecDeque<f32>>,
+    capacity: usize,
+}
+
+impl SampleQueue {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            inner: Mutex::new(VecDeque::with_capacity(capacity.min(1 << 15))),
+            capacity,
+        }
+    }
+
+    fn push(&self, samples: &[f32]) {
+        let Ok(mut queue) = self.inner.try_lock() else {
+            return;
+        };
+        for &sample in samples {
+            if !sample.is_finite() {
+                continue;
+            }
+            if queue.len() >= self.capacity {
+                queue.pop_front();
+            }
+            queue.push_back(sample);
+        }
+    }
+
+    fn drain_up_to(&self, max: usize, out: &mut Vec<f32>) {
+        if let Ok(mut queue) = self.inner.lock() {
+            let take = max.min(queue.len());
+            out.extend(queue.drain(..take));
+        }
+    }
+
+    /// 输出回调取一帧：返回 `(样本, 是否欠载)`。
+    fn next_frame(&self) -> (f32, bool) {
+        match self.inner.try_lock() {
+            Ok(mut queue) => match queue.pop_front() {
+                Some(value) => (value, false),
+                None => (0.0, true),
+            },
+            Err(_) => (0.0, false),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.inner.try_lock().map(|queue| queue.len()).unwrap_or(0)
+    }
+}
+
+/// 单声道线性重采样器（输入速率 -> 输出速率）。
+struct LinearResampler {
+    step: f32,
+    pos: f32,
+    prev: f32,
+    primed: bool,
+}
+
+impl LinearResampler {
+    fn new(in_rate: u32, out_rate: u32) -> Self {
+        let step = if out_rate == 0 {
+            1.0
+        } else {
+            in_rate as f32 / out_rate as f32
+        };
+        Self {
+            step: step.clamp(0.05, 20.0),
+            pos: 0.0,
+            prev: 0.0,
+            primed: false,
+        }
+    }
+
+    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        for &sample in input {
+            if !self.primed {
+                self.prev = sample;
+                self.primed = true;
+                continue;
+            }
+            while self.pos < 1.0 {
+                out.push(self.prev + (sample - self.prev) * self.pos);
+                self.pos += self.step;
+            }
+            self.pos -= 1.0;
+            self.prev = sample;
+        }
+    }
+}
+
+struct OutputTarget {
+    queue: Arc<SampleQueue>,
+    resampler: Option<LinearResampler>,
+}
+
+fn measure_level_db(samples: &[f32]) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut count = 0_usize;
+    for sample in samples {
+        if sample.is_finite() {
+            sum += sample * sample;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return SILENCE_DB;
+    }
+    let rms = (sum / count as f32).sqrt();
+    let db = 20.0 * rms.max(1e-6).log10();
+    db.clamp(SILENCE_DB, 6.0)
+}
+
+fn smooth_level(prev: f32, next: f32) -> f32 {
+    let next = next.clamp(SILENCE_DB, 6.0);
+    if next >= prev {
+        next
+    } else {
+        (prev * 0.7 + next * 0.3).clamp(SILENCE_DB, 6.0)
+    }
+}
+
+fn decay_level(prev: f32) -> f32 {
+    (prev - 3.0).max(SILENCE_DB)
+}
+
+fn estimate_latency_ms(in_queue: &SampleQueue, targets: &[OutputTarget], in_rate: u32) -> f32 {
+    let queued = in_queue.len()
+        + targets
+            .iter()
+            .map(|target| target.queue.len())
+            .max()
+            .unwrap_or(0);
+    let ms = queued as f32 * 1000.0 / in_rate.max(1) as f32 + MIC_ENGINE_POLL_MS as f32;
+    ms.clamp(1.0, 500.0)
+}
+
+/// 处理链在「降噪/噪声门/增益」之后要插入的一步。
+enum PcmStageHook<'a> {
+    None,
+    Enroll {
+        root: &'a Path,
+        sample_rate: u32,
+    },
+    Gate {
+        gate: &'a mut VoiceprintGate,
+        similarity: f32,
+    },
+}
+
+/// 单块 PCM 处理：输入电平 → 降噪/噪声门/增益 → （录入或声纹门控）→ 变声 →
+/// 音效板混入 → 输出电平。返回 `(输入 dBFS, 输出 dBFS)`。
+fn process_mic_pcm(
+    root: &Path,
+    pcm: &mut [f32],
+    dsp: &mut MicDspChain,
+    fx: &mut VoiceFxProcessor,
+    soundboard_gain_db: f32,
+    hook: PcmStageHook<'_>,
+) -> (f32, f32) {
+    let in_db = measure_level_db(pcm);
+    for sample in pcm.iter_mut() {
+        *sample = dsp.process_sample(*sample);
+    }
+    match hook {
+        PcmStageHook::None => {}
+        PcmStageHook::Enroll { root, sample_rate } => {
+            feed_enroll_capture(root, pcm, sample_rate);
+        }
+        PcmStageHook::Gate { gate, similarity } => {
+            for sample in pcm.iter_mut() {
+                *sample = gate.process_sample(*sample, similarity);
+            }
+        }
+    }
+    fx.process(pcm);
+    mix_soundboard_into(root, pcm, soundboard_gain_db);
+    for sample in pcm.iter_mut() {
+        if !sample.is_finite() {
+            *sample = 0.0;
+        }
+    }
+    let out_db = measure_level_db(pcm);
+    (in_db, out_db)
+}
+
+/// 实时线程把降噪后的 PCM 喂给声纹录入会话；采样率不一致且还没攒样本时自动对齐。
+fn feed_enroll_capture(root: &Path, samples: &[f32], sample_rate: u32) {
+    if samples.is_empty() {
+        return;
+    }
+    {
+        let mut state = lock_runtime();
+        if state.enroll_root.as_deref() != Some(root) || state.enroll_simulated {
+            return;
+        }
+        if state.enroll_samples.is_empty() && state.enroll_sample_rate != sample_rate {
+            state.enroll_sample_rate = sample_rate;
+        }
+    }
+    let _ = append_enroll_capture(root, samples, sample_rate);
+}
+
+fn apply_voice_fx(fx: &mut VoiceFxProcessor, config: &VoiceFxConfig) {
+    fx.apply_preset(config.preset);
+    if !config.enabled {
+        fx.set_enabled(false);
+        return;
+    }
+    fx.set_enabled(true);
+    if config.pitch_semitones != 0.0 {
+        fx.set_pitch(config.pitch_semitones);
+    }
+    if config.formant_shift != 0.0 {
+        fx.set_formant(config.formant_shift);
+    }
+    if config.mix > 0.0 {
+        fx.set_mix(config.mix);
+    }
+}
+
+fn mic_input_stream_for<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    queue: Arc<SampleQueue>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + Send + 'static,
+    f32: FromSample<T>,
+{
+    let stream_config = config.config();
+    let channels = config.channels().max(1) as usize;
+    device
+        .build_input_stream::<T, _, _>(
+            &stream_config,
+            move |data: &[T], _| {
+                let mut mono: Vec<f32> = Vec::with_capacity(data.len() / channels + 1);
+                for frame in data.chunks(channels) {
+                    let mut sum = 0.0_f32;
+                    for sample in frame {
+                        sum += f32::from_sample(*sample);
+                    }
+                    mono.push(sum / frame.len().max(1) as f32);
+                }
+                queue.push(&mono);
+            },
+            move |stream_error| {
+                telemetry().xruns.fetch_add(1, Ordering::Relaxed);
+                set_engine_error(Some(format!("麦克风采集流出错：{stream_error}")));
+            },
+            None,
+        )
+        .map_err(|error| format!("打开麦克风采集流失败：{error}"))
+}
+
+fn build_mic_input_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    queue: Arc<SampleQueue>,
+) -> Result<cpal::Stream, String> {
+    match config.sample_format() {
+        cpal::SampleFormat::F32 => mic_input_stream_for::<f32>(device, config, queue),
+        cpal::SampleFormat::F64 => mic_input_stream_for::<f64>(device, config, queue),
+        cpal::SampleFormat::I16 => mic_input_stream_for::<i16>(device, config, queue),
+        cpal::SampleFormat::I32 => mic_input_stream_for::<i32>(device, config, queue),
+        cpal::SampleFormat::I8 => mic_input_stream_for::<i8>(device, config, queue),
+        cpal::SampleFormat::U16 => mic_input_stream_for::<u16>(device, config, queue),
+        cpal::SampleFormat::U32 => mic_input_stream_for::<u32>(device, config, queue),
+        cpal::SampleFormat::U8 => mic_input_stream_for::<u8>(device, config, queue),
+        other => Err(format!("不支持的采集样本格式：{other:?}")),
+    }
+}
+
+fn mic_output_stream_for<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    queue: Arc<SampleQueue>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + FromSample<f32> + Send + 'static,
+{
+    let stream_config = config.config();
+    let channels = config.channels().max(1) as usize;
+    device
+        .build_output_stream::<T, _, _>(
+            &stream_config,
+            move |data: &mut [T], _| {
+                let mut underruns = 0_u64;
+                for frame in data.chunks_mut(channels) {
+                    let (value, underrun) = queue.next_frame();
+                    if underrun {
+                        underruns += 1;
+                    }
+                    let value = value.clamp(-1.0, 1.0);
+                    for slot in frame.iter_mut() {
+                        *slot = T::from_sample(value);
+                    }
+                }
+                if underruns > 0 {
+                    telemetry().underruns.fetch_add(underruns, Ordering::Relaxed);
+                }
+            },
+            move |stream_error| {
+                telemetry().xruns.fetch_add(1, Ordering::Relaxed);
+                set_engine_error(Some(format!("麦克风输出流出错：{stream_error}")));
+            },
+            None,
+        )
+        .map_err(|error| format!("打开输出流失败：{error}"))
+}
+
+fn build_mic_output_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    queue: Arc<SampleQueue>,
+) -> Result<cpal::Stream, String> {
+    match config.sample_format() {
+        cpal::SampleFormat::F32 => mic_output_stream_for::<f32>(device, config, queue),
+        cpal::SampleFormat::F64 => mic_output_stream_for::<f64>(device, config, queue),
+        cpal::SampleFormat::I16 => mic_output_stream_for::<i16>(device, config, queue),
+        cpal::SampleFormat::I32 => mic_output_stream_for::<i32>(device, config, queue),
+        cpal::SampleFormat::I8 => mic_output_stream_for::<i8>(device, config, queue),
+        cpal::SampleFormat::U16 => mic_output_stream_for::<u16>(device, config, queue),
+        cpal::SampleFormat::U32 => mic_output_stream_for::<u32>(device, config, queue),
+        cpal::SampleFormat::U8 => mic_output_stream_for::<u8>(device, config, queue),
+        other => Err(format!("不支持的输出样本格式：{other:?}")),
+    }
+}
+
+fn resolve_mic_input_device(
+    host: &cpal::Host,
+    wanted: &str,
+) -> Result<(cpal::Device, String), String> {
+    let wanted = wanted.trim();
+    let devices = host
+        .input_devices()
+        .map_err(|error| format!("枚举麦克风失败：{error}"))?;
+    let mut fallback: Option<(cpal::Device, String)> = None;
+    for device in devices {
+        let (id, name) = device_identity(&device);
+        if name.trim().is_empty() || global_audio::is_vbcable_input(&name) {
+            continue;
+        }
+        if wanted.is_empty() {
+            if fallback.is_none() {
+                fallback = Some((device, name));
+            }
+            continue;
+        }
+        if id == wanted || name == wanted {
+            return Ok((device, name));
+        }
+    }
+    if wanted.is_empty() {
+        if let Some(device) = host.default_input_device() {
+            let (_, name) = device_identity(&device);
+            if !name.trim().is_empty() && !global_audio::is_vbcable_input(&name) {
+                return Ok((device, name));
+            }
+        }
+        if let Some(pair) = fallback {
+            return Ok(pair);
+        }
+        return Err("没有可用的物理麦克风".to_string());
+    }
+    Err(format!("找不到麦克风：{wanted}"))
+}
+
+fn resolve_virtual_mic_output(
+    host: &cpal::Host,
+    wanted: &str,
+) -> Result<Option<(cpal::Device, String)>, String> {
+    let wanted = wanted.trim();
+    let devices = host
+        .output_devices()
+        .map_err(|error| format!("枚举输出设备失败：{error}"))?;
+    let mut auto: Option<(cpal::Device, String)> = None;
+    for device in devices {
+        let (id, name) = device_identity(&device);
+        if name.trim().is_empty()
+            || !looks_virtual(&name)
+            || is_global_reserved_virtual_output(&name)
+        {
+            continue;
+        }
+        if wanted.is_empty() {
+            if auto.is_none() {
+                auto = Some((device, name));
+            }
+            continue;
+        }
+        if id == wanted || name == wanted {
+            return Ok(Some((device, name)));
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(auto);
+    }
+    Ok(None)
+}
+
+fn virtual_mic_output_names(host: &cpal::Host) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(devices) = host.output_devices() {
+        for device in devices {
+            let (_, name) = device_identity(&device);
+            if name.trim().is_empty() || !looks_virtual(&name) {
+                continue;
+            }
+            if is_global_reserved_virtual_output(&name) {
+                continue;
+            }
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn resolve_monitor_output(host: &cpal::Host) -> Option<(cpal::Device, String)> {
+    if let Some(device) = host.default_output_device() {
+        let (_, name) = device_identity(&device);
+        if !name.trim().is_empty() && !looks_virtual(&name) {
+            return Some((device, name));
+        }
+    }
+    let devices = host.output_devices().ok()?;
+    for device in devices {
+        let (_, name) = device_identity(&device);
+        if name.trim().is_empty() || looks_virtual(&name) {
+            continue;
+        }
+        return Some((device, name));
+    }
+    None
+}
+
+fn pick_output_config(
+    device: &cpal::Device,
+    in_rate: u32,
+) -> Option<cpal::SupportedStreamConfig> {
+    let default = device.default_output_config().ok();
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map(|ranges| ranges.collect())
+        .unwrap_or_default();
+    for range in &ranges {
+        if range.sample_format() == cpal::SampleFormat::F32
+            && range.min_sample_rate() <= in_rate
+            && in_rate <= range.max_sample_rate()
+        {
+            return Some(range.clone().with_sample_rate(in_rate));
+        }
+    }
+    default.or_else(|| {
+        ranges
+            .into_iter()
+            .next()
+            .map(|range| range.with_sample_rate(range.min_sample_rate()))
+    })
+}
+
+fn attach_output_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    in_rate: u32,
+    streams: &mut Vec<cpal::Stream>,
+    targets: &mut Vec<OutputTarget>,
+) -> Result<(), String> {
+    let out_rate = config.sample_rate().max(8_000);
+    let queue = Arc::new(SampleQueue::new(out_rate as usize));
+    let stream = build_mic_output_stream(device, config, queue.clone())?;
+    stream
+        .play()
+        .map_err(|error| format!("启动输出流失败：{error}"))?;
+    streams.push(stream);
+    targets.push(OutputTarget {
+        queue,
+        resampler: if out_rate == in_rate {
+            None
+        } else {
+            Some(LinearResampler::new(in_rate, out_rate))
+        },
+    });
+    Ok(())
+}
+
+fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
+    let host = cpal::default_host();
+    let mic_config = load_mic(root);
+
+    let (input_device, _input_name) = match resolve_mic_input_device(&host, &mic_config.input_device)
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            set_engine_error(Some(error));
+            return;
+        }
+    };
+    let input_config = match input_device.default_input_config() {
+        Ok(config) => config,
+        Err(error) => {
+            set_engine_error(Some(format!("读取麦克风采集格式失败：{error}")));
+            return;
+        }
+    };
+    let in_rate = input_config.sample_rate().max(8_000);
+    let in_queue = Arc::new(SampleQueue::new(in_rate as usize));
+    let input_stream = match build_mic_input_stream(&input_device, &input_config, in_queue.clone()) {
+        Ok(stream) => stream,
+        Err(error) => {
+            set_engine_error(Some(error));
+            return;
+        }
+    };
+    if let Err(error) = input_stream.play() {
+        set_engine_error(Some(format!("启动麦克风采集流失败：{error}")));
+        return;
+    }
+
+    let mut output_streams: Vec<cpal::Stream> = Vec::new();
+    let mut targets: Vec<OutputTarget> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // 虚拟麦输出：`CABLE In 16ch` 已被全局输出占用，枚举与解析两处都会剔除；
+    // 与全局输出发生通道冲突时也跳过（只留本地监听 / 声纹录入），绝不静默撞车。
+    let global = global_audio::status(root);
+    let global_active = global.mode == "global" && global.vbcable_installed;
+    let cable_count = virtual_mic_output_names(&host).len();
+    match resolve_virtual_mic_output(&host, &mic_config.virtual_output_device) {
+        Ok(Some((device, name))) => {
+            if let Some(reason) = detect_channel_conflict(
+                global_active,
+                &name,
+                global.cable_input_name.as_deref(),
+                global.cable_output_name.as_deref(),
+                cable_count,
+            ) {
+                errors.push(reason);
+            } else if let Some(config) = pick_output_config(&device, in_rate) {
+                if let Err(error) =
+                    attach_output_stream(&device, &config, in_rate, &mut output_streams, &mut targets)
+                {
+                    errors.push(error);
+                }
+            } else {
+                errors.push(format!("虚拟麦设备 {name} 没有可用输出格式"));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => errors.push(error),
+    }
+
+    // 本地监听：物理扬声器（变声试听 / 无虚拟麦时的唯一出声路径）。
+    if load_voice_fx(root).monitor_local {
+        if let Some((device, _name)) = resolve_monitor_output(&host) {
+            match pick_output_config(&device, in_rate) {
+                Some(config) => {
+                    if let Err(error) = attach_output_stream(
+                        &device,
+                        &config,
+                        in_rate,
+                        &mut output_streams,
+                        &mut targets,
+                    ) {
+                        errors.push(error);
+                    }
+                }
+                None => errors.push("本地监听设备没有可用输出格式".to_string()),
+            }
+        } else {
+            errors.push("没有可用的本地监听输出设备".to_string());
+        }
+    }
+
+    set_engine_error(if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("；"))
+    });
+    telemetry().running.store(true, Ordering::SeqCst);
+
+    let mut dsp = MicDspChain::new(
+        MicDspConfig {
+            denoise_level: mic_config.denoise_level,
+            noise_gate_db: mic_config.noise_gate_db,
+            gain_db: mic_config.gain_db,
+        },
+        in_rate as f32,
+    );
+    let mut fx = VoiceFxProcessor::new(in_rate as f32);
+    apply_voice_fx(&mut fx, &load_voice_fx(root));
+    let mut voiceprint = load_voiceprint(root);
+    let mut gate = VoiceprintGate::new(
+        voiceprint.config.mode,
+        voiceprint.config.threshold,
+        in_rate as f32,
+    );
+
+    let mut chunk: Vec<f32> = Vec::with_capacity(2048);
+    let mut resampled: Vec<f32> = Vec::with_capacity(2048);
+    let mut sim_window: Vec<f32> = Vec::new();
+    let sim_window_len = (in_rate as usize / 2).max(1024);
+    let mut similarity = 0.0_f32;
+    let mut in_level = SILENCE_DB;
+    let mut out_level = SILENCE_DB;
+    let mut epoch = u64::MAX;
+
+    while !stop.load(Ordering::SeqCst) {
+        let current_epoch = CONFIG_EPOCH.load(Ordering::SeqCst);
+        if current_epoch != epoch {
+            epoch = current_epoch;
+            let mic = load_mic(root);
+            dsp.set_config(MicDspConfig {
+                denoise_level: mic.denoise_level,
+                noise_gate_db: mic.noise_gate_db,
+                gain_db: mic.gain_db,
+            });
+            apply_voice_fx(&mut fx, &load_voice_fx(root));
+            voiceprint = load_voiceprint(root);
+            gate.set_mode(voiceprint.config.mode);
+            gate.set_threshold(voiceprint.config.threshold);
+        }
+
+        chunk.clear();
+        in_queue.drain_up_to(1024, &mut chunk);
+        if chunk.is_empty() {
+            in_level = decay_level(in_level);
+            out_level = decay_level(out_level);
+            publish_mic_levels(
+                in_level,
+                out_level,
+                estimate_latency_ms(&in_queue, &targets, in_rate),
+            );
+            std::thread::sleep(Duration::from_millis(MIC_ENGINE_POLL_MS));
+            continue;
+        }
+        let drained = chunk.len();
+
+        let enrolling = {
+            let state = lock_runtime();
+            state.enroll_root.as_deref() == Some(root) && !state.enroll_simulated
+        };
+        let mut gate_similarity: Option<f32> = None;
+        let voiceprint_active =
+            voiceprint.enrolled && voiceprint.config.enabled && !voiceprint.embedding.is_empty();
+        if !enrolling && voiceprint_active {
+            sim_window.extend_from_slice(&chunk);
+            if sim_window.len() >= sim_window_len {
+                let result = extract_embedding(&sim_window, in_rate);
+                similarity = if result.embedding.is_empty() {
+                    0.0
+                } else {
+                    cosine_similarity(&voiceprint.embedding, &result.embedding).clamp(-1.0, 1.0)
+                };
+                set_voiceprint_live(similarity, similarity >= voiceprint.config.threshold);
+                sim_window.clear();
+            }
+            if voiceprint.config.monitor_isolation {
+                gate_similarity = Some(similarity);
+            }
+        }
+
+        let hook = if enrolling {
+            PcmStageHook::Enroll {
+                root,
+                sample_rate: in_rate,
+            }
+        } else if let Some(value) = gate_similarity {
+            PcmStageHook::Gate {
+                gate: &mut gate,
+                similarity: value,
+            }
+        } else {
+            PcmStageHook::None
+        };
+        let mix_gain = lock_runtime().mix_gain_db;
+        let (in_db, out_db) = process_mic_pcm(root, &mut chunk, &mut dsp, &mut fx, mix_gain, hook);
+        in_level = smooth_level(in_level, in_db);
+        out_level = smooth_level(out_level, out_db);
+        publish_mic_levels(
+            in_level,
+            out_level,
+            estimate_latency_ms(&in_queue, &targets, in_rate),
+        );
+
+        for target in targets.iter_mut() {
+            resampled.clear();
+            match target.resampler.as_mut() {
+                Some(resampler) => resampler.process(&chunk, &mut resampled),
+                None => resampled.extend_from_slice(&chunk),
+            }
+            target.queue.push(&resampled);
+        }
+        if drained < 128 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    drop(input_stream);
+    drop(output_streams);
+}
+
+fn mic_engine_main(root: PathBuf, stop: Arc<AtomicBool>, alive: Arc<AtomicBool>) {
+    alive.store(true, Ordering::SeqCst);
+    let generation = telemetry().generation.fetch_add(1, Ordering::SeqCst) + 1;
+    run_mic_engine(&root, &stop);
+    alive.store(false, Ordering::SeqCst);
+    let telemetry = telemetry();
+    if telemetry.generation.load(Ordering::SeqCst) == generation {
+        reset_telemetry_idle();
+    }
+}
+
+struct EngineHandle {
+    root: PathBuf,
+    signature: String,
+    stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    started_at: Instant,
+}
+
+fn engine_slot() -> &'static Mutex<Option<EngineHandle>> {
+    static SLOT: OnceLock<Mutex<Option<EngineHandle>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn lock_engine_slot() -> std::sync::MutexGuard<'static, Option<EngineHandle>> {
+    engine_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn engine_signature(root: &Path) -> String {
+    let mic = load_mic(root);
+    let fx = load_voice_fx(root);
+    format!(
+        "{}|{}|{}",
+        mic.input_device, mic.virtual_output_device, fx.monitor_local
+    )
+}
+
+fn mic_engine_desired(root: &Path) -> bool {
+    if load_mic(root).enabled {
+        return true;
+    }
+    if load_voice_fx(root).monitor_local {
+        return true;
+    }
+    let state = lock_runtime();
+    state.enroll_root.as_deref() == Some(root) && !state.enroll_simulated
+}
+
+/// 单调度入口：按当前配置决定实时麦道线程的启动 / 重启 / 关闭。
+///
+/// 关闭态不保留任何线程与 cpal 流（0% CPU）。调用方不得持有 `runtime` 锁。
+fn sync_mic_engine(root: &Path) {
+    let want = mic_engine_desired(root);
+    let signature = engine_signature(root);
+    let mut detached: Option<std::thread::JoinHandle<()>> = None;
+    {
+        let mut slot = lock_engine_slot();
+        let satisfied = slot.as_ref().is_some_and(|handle| {
+            handle.root == root
+                && handle.signature == signature
+                && !handle.stop.load(Ordering::SeqCst)
+                && (handle.alive.load(Ordering::SeqCst)
+                    || handle.started_at.elapsed() < Duration::from_secs(2))
+        });
+        if want && !satisfied {
+            if let Some(mut old) = slot.take() {
+                old.stop.store(true, Ordering::SeqCst);
+                detached = old.join.take();
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let alive = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop.clone();
+            let worker_alive = alive.clone();
+            let worker_root = root.to_path_buf();
+            let spawned = std::thread::Builder::new()
+                .name("lunac-mic-pipeline".to_string())
+                .spawn(move || mic_engine_main(worker_root, worker_stop, worker_alive));
+            match spawned {
+                Ok(join) => {
+                    *slot = Some(EngineHandle {
+                        root: root.to_path_buf(),
+                        signature,
+                        stop,
+                        alive,
+                        join: Some(join),
+                        started_at: Instant::now(),
+                    });
+                }
+                Err(error) => {
+                    set_engine_error(Some(format!("启动麦道实时线程失败：{error}")));
+                    reset_telemetry_idle();
+                }
+            }
+        } else if !want && slot.is_some() {
+            if let Some(mut old) = slot.take() {
+                old.stop.store(true, Ordering::SeqCst);
+                detached = old.join.take();
+            }
+            reset_telemetry_idle();
+        }
+    }
+    // 旧线程看到 stop 后会在一个轮询周期内退出并释放 cpal 流；这里不阻塞调用方。
+    drop(detached);
 }
 
 #[cfg(test)]
@@ -1515,6 +2504,115 @@ mod tests {
         assert!((out[2] - 0.25).abs() < 1e-6);
         assert!(out[3] == 0.0);
         assert!(lock_runtime().mix_pcm.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn virtual_mic_outputs_exclude_global_cable_in_16ch() {
+        let names: Vec<String> = vec![
+            "CABLE In 16ch (VB-Audio Virtual Cable)".to_string(),
+            "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)".to_string(),
+            "Speakers (Realtek Audio)".to_string(),
+        ];
+        let (available, excluded) = filter_virtual_mic_outputs(&names);
+        assert!(available
+            .iter()
+            .all(|name| !name.contains("16ch") && !name.contains("In 16ch")));
+        assert_eq!(excluded.len(), 1);
+        assert!(excluded[0].contains("CABLE In 16ch"));
+        assert!(available
+            .iter()
+            .any(|name| name == "CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(available
+            .iter()
+            .any(|name| name.starts_with("VoiceMeeter Input")));
+        assert!(available.iter().all(|name| !name.contains("Speakers")));
+        assert!(is_global_reserved_virtual_output(
+            "CABLE In 16ch (VB-Audio Virtual Cable)"
+        ));
+        assert!(!is_global_reserved_virtual_output(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+
+        // 只有一条被全局输出占用的 16ch 虚拟麦时：没有可用虚拟麦，只能本地监听。
+        let only_reserved = vec!["CABLE In 16ch (VB-Audio Virtual Cable)".to_string()];
+        let (none_left, dropped) = filter_virtual_mic_outputs(&only_reserved);
+        assert!(none_left.is_empty());
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(
+            VIRTUAL_OUTPUT_UNAVAILABLE_HINT,
+            "未检测到独立虚拟麦，当前仅本地监听可用"
+        );
+    }
+
+    #[test]
+    fn mic_config_drops_global_reserved_cable_in_16ch() {
+        let root = temp_root("reserved-cable");
+        let outcome = set_mic_config(
+            &root,
+            &json!({
+                "enabled": false,
+                "inputDevice": "麦克风 (USB Audio)",
+                "virtualOutputDevice": "CABLE In 16ch (VB-Audio Virtual Cable)",
+            }),
+        );
+        match outcome {
+            MicConfigOutcome::Applied(value) => {
+                assert_eq!(value["virtualOutputDevice"].as_str(), Some(""));
+                assert!(value.get("virtualOutputAvailable").is_some());
+                assert!(value["excludedVirtualOutputs"].is_array());
+            }
+            MicConfigOutcome::ChannelConflict(_) => panic!("关闭态不应报通道冲突"),
+            MicConfigOutcome::Invalid(error) => panic!("保存失败：{error}"),
+        }
+        let saved = load_mic(&root);
+        assert!(saved.virtual_output_device.is_empty());
+        assert_eq!(saved.input_device, "麦克风 (USB Audio)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mic_pcm_pipeline_updates_realtime_levels() {
+        let root = temp_root("pcm-levels");
+        let sample_rate = 48_000_u32;
+        let mut dsp = MicDspChain::new(
+            MicDspConfig {
+                denoise_level: DenoiseLevel::Off,
+                noise_gate_db: -60.0,
+                gain_db: 0.0,
+            },
+            sample_rate as f32,
+        );
+        let mut fx = VoiceFxProcessor::new(sample_rate as f32);
+        let mut pcm: Vec<f32> = (0..4_800)
+            .map(|index| {
+                (index as f32 * 440.0 * std::f32::consts::TAU / sample_rate as f32).sin() * 0.5
+            })
+            .collect();
+        let (in_db, out_db) =
+            process_mic_pcm(&root, &mut pcm, &mut dsp, &mut fx, 0.0, PcmStageHook::None);
+        assert!(in_db > -20.0 && in_db < 0.0, "input level {in_db}");
+        assert!(out_db > -30.0, "output level {out_db}");
+        assert!(pcm.iter().all(|sample| sample.is_finite()));
+
+        publish_mic_levels(in_db, out_db, 12.5);
+        let snapshot = telemetry_snapshot();
+        assert!(snapshot.input_level_db > -20.0);
+        assert!(snapshot.output_level_db > -30.0);
+        assert!((snapshot.latency_ms - 12.5).abs() < 0.01);
+
+        // 静音块必须让电平回到静音底（读数随真实 PCM 跳动，而不是常量）。
+        let mut silence = vec![0.0_f32; 4_800];
+        let (quiet_in, quiet_out) =
+            process_mic_pcm(&root, &mut silence, &mut dsp, &mut fx, 0.0, PcmStageHook::None);
+        assert!(quiet_in <= -59.0, "quiet input {quiet_in}");
+        assert!(quiet_out <= -59.0, "quiet output {quiet_out}");
+
+        reset_telemetry_idle();
+        let idle = telemetry_snapshot();
+        assert!(!idle.running);
+        assert!((idle.latency_ms).abs() < 0.01);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
