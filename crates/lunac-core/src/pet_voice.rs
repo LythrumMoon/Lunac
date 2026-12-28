@@ -1,9 +1,12 @@
-//! 桌宠语音（v1 `app/src-tauri/src/tts_zipvoice.rs` 的**配置层**，CMD-052A 之后只剩一个引擎）。
+//! 桌宠语音（v1 `app/src-tauri/src/tts_zipvoice.rs` 的**配置层**）。
 //!
-//! **一个引擎：GPT-SoVITS（gsv.cpp）** —— 合成走本机 HTTP 服务（`server_url` 的 `/tts`），
-//! 运行包与模型是外部资产，解压在 `plugins/pet/gsv`（或配置里的 `modelDir`）。
-//! 旧的 ZipVoice / sherpa-onnx 通路已整条删除：引擎字段仍保留，但只认 `gpt_sovits`，
-//! 历史配置里的 `zipvoice` 在 [`PetVoiceConfig::normalize`] 里就地归一。
+//! 三个引擎：
+//!   · **GPT-SoVITS（gsv.cpp）** —— 合成走本机 HTTP 服务（`server_url` 的 `/tts`），
+//!     运行包与模型是外部资产，解压在 `extensions/market/pet/gsv`（或配置里的 `modelDir`）；
+//!   · **ZipVoice-Distill (INT8)**（Slice Z1）—— sherpa-onnx 纯 CPU 零样本克隆
+//!     （~130 MB、0 显存）：无头 CLI 按需合成，**不需要常驻服务**，资产在
+//!     `extensions/market/pet/zipvoice`（或配置里的 `modelDir`）；
+//!   · **Edge / 系统语音** —— 免下载兜底。
 //!
 //! **配置必须能读写**：v1 的 `config/pet-voice.json` 字段（`enabled` / `referenceAudio` /
 //! `referenceText` / `numSteps` / `numThreads` / `speed` / `volume`）逐字保留。
@@ -20,11 +23,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// 语音引擎：2026-11-21 起只有 GPT-SoVITS（V5 / gsv.cpp HTTP 服务）。
-///
-/// CMD-052A：旧的 ZipVoice 通路（sherpa-onnx 运行库 + 五个模型文件）整条下线，
-/// 老配置里的 `"zipvoice"` 在 [`PetVoiceConfig::normalize`] 里就地归一成这个值。
+/// 语音引擎：GPT-SoVITS（V5 / gsv.cpp HTTP 服务）。
 pub const ENGINE_GSV: &str = "gpt_sovits";
+/// Slice Z1：ZipVoice-Distill (INT8) —— sherpa-onnx 纯 CPU 零样本克隆
+/// （~130 MB，0 显存，无头 CLI 按需合成，无需常驻服务）。
+pub const ENGINE_ZIPVOICE: &str = "zipvoice";
+/// ZipVoice 默认流匹配步数（蒸馏版 4 步就够；用户显式改过 `numSteps` 才用配置值）。
+const ZIPVOICE_STEPS_DEFAULT: i32 = 4;
 /// gsv.cpp 默认本地端口（`gsv_server --port 9880`）。
 pub const GSV_PORT_DEFAULT: u16 = 9880;
 const GSV_SAMPLE_STEPS_DEFAULT: i32 = 4;
@@ -148,8 +153,9 @@ impl Default for PetVoiceConfig {
 
 impl PetVoiceConfig {
     fn normalize(mut self) -> Self {
-        // 保留 `edge-tts` 免下载轻语音引擎，其余（含历史 `zipvoice`）归一为 `gpt_sovits`。
+        // ZipVoice-Distill / Edge 免下载语音各有别名；其余（含旧面板的 `gpt-sovits`）归一为 `gpt_sovits`。
         self.engine = match self.engine.trim().to_ascii_lowercase().as_str() {
+            "zipvoice" | "zipvoice-distill" | "zipvoice_distill" => ENGINE_ZIPVOICE.to_string(),
             "edge-tts" | "edge_tts" | "edge" => "edge-tts".to_string(),
             _ => ENGINE_GSV.to_string(),
         };
@@ -270,6 +276,132 @@ pub fn model_dir(root: &Path, config: &PetVoiceConfig) -> PathBuf {
         return legacy_plugins;
     }
     primary
+}
+
+/// ZipVoice-Distill (INT8) 语音包目录：`extensions/market/pet/zipvoice`。
+///
+/// 配置里的 `modelDir` 是**共用字段**：如果它指向的是 gsv 目录（最后一节是 `gsv`），
+/// 说明用户配的是 GPT-SoVITS 的目录，ZipVoice 仍然走自己的默认目录；
+/// 只有显式指向别的目录（例如单独放的 ZipVoice 语音包）才使用配置值。
+pub fn zipvoice_dir(root: &Path, config: &PetVoiceConfig) -> PathBuf {
+    let configured = config.model_dir.trim();
+    let points_at_gsv = Path::new(configured)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("gsv"));
+    if !configured.is_empty() && !points_at_gsv {
+        return PathBuf::from(configured);
+    }
+    root.join("extensions")
+        .join("market")
+        .join("pet")
+        .join("zipvoice")
+}
+
+/// 取路径最后一节的小写形式（模型文件名比对统一大小写）。
+fn file_name_lower(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// ZipVoice（sherpa-onnx）运行包 / 模型资产探测结果。
+///
+/// 与 gsv 不同：ZipVoice 是**无头 CLI 按需合成**，没有常驻服务、也没有 `.gguf`。
+#[derive(Clone, Debug, Default)]
+pub struct ZipVoiceAssets {
+    /// `sherpa-onnx-offline-tts.exe`（或同名的无后缀可执行文件）。
+    pub exe: Option<PathBuf>,
+    /// 文本编码器：`*encoder*int8*.onnx` 优先，其次 `*encoder*.onnx`。
+    pub encoder: Option<PathBuf>,
+    /// 流匹配解码器：`*decoder*int8*.onnx` 优先，其次 `*decoder*.onnx`。
+    pub decoder: Option<PathBuf>,
+    /// 声码器：`*vocos*.onnx` 或 `*vocoder*.onnx`。
+    pub vocoder: Option<PathBuf>,
+    /// `tokens.txt`。
+    pub tokens: Option<PathBuf>,
+    /// `lexicon.txt`（可选）。
+    pub lexicon: Option<PathBuf>,
+    /// `espeak-ng-data` 目录（可选）。
+    pub data_dir: Option<PathBuf>,
+}
+
+impl ZipVoiceAssets {
+    /// 五个必需资产（exe + encoder + decoder + vocoder + tokens）全部就位才算齐。
+    pub fn is_ready(&self) -> bool {
+        self.exe.is_some()
+            && self.encoder.is_some()
+            && self.decoder.is_some()
+            && self.vocoder.is_some()
+            && self.tokens.is_some()
+    }
+}
+
+/// 探测 ZipVoice 语音包资产（递归最多 4 层）。
+///
+/// sherpa-onnx 的 releases 解压后自带一层 `sherpa-onnx-zipvoice-distill-…/` 目录，
+/// 所以必须往下找，不能只看根目录。
+pub fn detect_zipvoice_assets(dir: &Path) -> ZipVoiceAssets {
+    let mut assets = ZipVoiceAssets::default();
+    // 每个槽位的当前优先级：0 = 最优（int8 量化权重 / 精确文件名），数值越小越好。
+    // 顺序：exe / encoder / decoder / vocoder / tokens。
+    let mut ranks = [u8::MAX; 5];
+    scan_zipvoice(dir, 4, &mut assets, &mut ranks);
+    assets
+}
+
+fn scan_zipvoice(dir: &Path, depth: u8, assets: &mut ZipVoiceAssets, ranks: &mut [u8; 5]) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = file_name_lower(&path);
+        if path.is_dir() {
+            if name == "espeak-ng-data" && assets.data_dir.is_none() {
+                assets.data_dir = Some(path.clone());
+            }
+            scan_zipvoice(&path, depth - 1, assets, ranks);
+            continue;
+        }
+        if name == "sherpa-onnx-offline-tts.exe" || name == "sherpa-onnx-offline-tts" {
+            offer_asset(&mut assets.exe, &mut ranks[0], path, 0);
+            continue;
+        }
+        if name == "tokens.txt" {
+            offer_asset(&mut assets.tokens, &mut ranks[4], path, 0);
+            continue;
+        }
+        if name == "lexicon.txt" {
+            if assets.lexicon.is_none() {
+                assets.lexicon = Some(path);
+            }
+            continue;
+        }
+        if !name.ends_with(".onnx") {
+            continue;
+        }
+        if name.contains("encoder") {
+            let rank = if name.contains("int8") { 0 } else { 1 };
+            offer_asset(&mut assets.encoder, &mut ranks[1], path, rank);
+        } else if name.contains("decoder") {
+            let rank = if name.contains("int8") { 0 } else { 1 };
+            offer_asset(&mut assets.decoder, &mut ranks[2], path, rank);
+        } else if name.contains("vocos") || name.contains("vocoder") {
+            offer_asset(&mut assets.vocoder, &mut ranks[3], path, 0);
+        }
+    }
+}
+
+/// 只有候选比已命中的更优（rank 更小）时才替换槽位。
+fn offer_asset(slot: &mut Option<PathBuf>, best_rank: &mut u8, path: PathBuf, rank: u8) {
+    if rank < *best_rank {
+        *best_rank = rank;
+        *slot = Some(path);
+    }
 }
 
 /// 递归数 `.gguf` 模型文件（最多 4 层，避免扫整个磁盘）。
@@ -465,6 +597,94 @@ pub fn find_archive(dir: &Path) -> Option<VoiceArchive> {
     best
 }
 
+/// 扫描 `dir` 下的本地 ZipVoice 语音包：`.zip` 要带 EOCD 尾标记，`.tar.bz2`
+/// （sherpa-onnx releases 的原始格式）要带 `BZh` 魔数；两者都要求体积 > 100 MB（残片不算）。
+pub fn find_zipvoice_archive(dir: &Path) -> Option<VoiceArchive> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<VoiceArchive> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let lower = file_name_lower(&path);
+        let is_zip = lower.ends_with(".zip");
+        let is_tar_bz2 = lower.ends_with(".tar.bz2")
+            || lower.ends_with(".tbz2")
+            || lower.ends_with(".tbz");
+        if !is_zip && !is_tar_bz2 {
+            continue;
+        }
+        let Ok(meta) = path.metadata() else {
+            continue;
+        };
+        let bytes = meta.len();
+        if bytes <= ARCHIVE_MIN_BYTES {
+            continue;
+        }
+        let complete = if is_zip {
+            has_eocd(&path, bytes)
+        } else {
+            has_bz2_magic(&path)
+        };
+        if !complete {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let candidate = VoiceArchive { path, name, bytes };
+        let larger = best.as_ref().is_none_or(|cur| candidate.bytes > cur.bytes);
+        if larger {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// bzip2 文件头魔数 `BZh`（`BZh9` = 900k block size）。
+fn has_bz2_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 3];
+    file.read_exact(&mut head).is_ok() && &head == b"BZh"
+}
+
+/// `.tar.bz2` / `.tbz2` / `.tbz`：ZipVoice 语音包的格式。
+fn is_tar_bz2(path: &Path) -> bool {
+    let lower = file_name_lower(path);
+    lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz")
+}
+
+/// 用系统 `tar.exe`（Windows 10 1803+ 自带 bsdtar，支持 bzip2）解压 `.tar.bz2`。
+fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<(), String> {
+    let mut command = Command::new("tar");
+    command
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("启动 tar 解压失败：{e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("tar 解压失败（退出码 {status}）"))
+    }
+}
+
 /// 后台解压任务（同一时间只跑一个）。
 #[derive(Clone, Default)]
 struct ExtractJob {
@@ -529,6 +749,11 @@ pub fn start_extract(archive: &Path, dest: &Path) -> Result<(), String> {
     std::thread::spawn(move || {
         let worker_dest = dest.clone();
         let worker = std::thread::spawn(move || -> Result<(), String> {
+            // ZipVoice 语音包是 `.tar.bz2`（sherpa-onnx releases 原始格式），
+            // zip 解压器吃不了：交给系统 `tar.exe`。
+            if is_tar_bz2(&archive) {
+                return extract_tar_bz2(&archive, &worker_dest);
+            }
             let file = std::fs::File::open(&archive)
                 .map_err(|e| format!("打开压缩包失败：{e}"))?;
             crate::plugin_market::extract_zip(
@@ -806,13 +1031,176 @@ pub fn stop_service_json() -> String {
     serde_json::json!({ "ok": true }).to_string()
 }
 
+/// Edge / 系统语音的状态：免下载、免服务，永远「就绪」。
+fn edge_status_json(root: &Path, config: &PetVoiceConfig) -> String {
+    let asset_dir = model_dir(root, config);
+    serde_json::json!({
+        "enabled": config.enabled,
+        "engine": config.engine,
+        "serverUrl": config.server_url,
+        "sampleSteps": config.sample_steps,
+        "textLang": config.text_lang,
+        "modelDir": asset_dir.display().to_string(),
+        "modelFiles": 0,
+        "device": config.device,
+        "autoStart": config.auto_start,
+        "githubUrl": config.github_url,
+        "hfUrl": config.hf_url,
+        "referenceAudio": config.reference_audio,
+        "referenceText": config.reference_text,
+        "numSteps": config.num_steps,
+        "numThreads": config.num_threads,
+        "speed": round2(config.speed),
+        "volume": round2(config.volume),
+        "assetsReady": true,
+        "serverReady": true,
+        "assetDir": asset_dir.display().to_string(),
+        "archiveReady": false,
+        "archivePath": "",
+        "archiveName": "",
+        "archiveBytes": 0,
+        "extractRunning": false,
+        "extractName": "",
+        "extractTotalBytes": 0,
+        "extractBytes": 0,
+        "extractError": "",
+        "missingAssets": Vec::<String>::new(),
+        "speedMin": SPEED_MIN,
+        "speedMax": SPEED_MAX,
+        "volumeMin": VOLUME_MIN,
+        "volumeMax": VOLUME_MAX,
+        "reason": "ready",
+        "reasonText": "Edge / 系统语音免下载，开箱即用。",
+        "canSpeak": config.enabled,
+        "path": config_path(root).display().to_string(),
+    })
+    .to_string()
+}
+
+/// ZipVoice-Distill (INT8) 的状态：资产 = exe + encoder + decoder + vocoder + tokens。
+///
+/// 无头 CLI 按需合成，**没有常驻服务** ⇒ `serverReady` 直接跟 `assetsReady` 走。
+fn zipvoice_status_json(root: &Path, config: &PetVoiceConfig) -> String {
+    let zv_dir = zipvoice_dir(root, config);
+    let assets = detect_zipvoice_assets(&zv_dir);
+    let assets_ready = assets.is_ready();
+    let server_ready = assets_ready;
+    let reference_file_ready =
+        !config.reference_audio.is_empty() && Path::new(&config.reference_audio).is_file();
+    let archive = if assets_ready {
+        None
+    } else {
+        find_zipvoice_archive(&zv_dir)
+    };
+    let (extracting, extract_name, extract_total, extract_done, extract_error) = extract_snapshot();
+    let (reason, reason_text) = if !assets_ready {
+        (
+            "model_missing",
+            format!(
+                "ZipVoice 语音包还没就绪：{}。点「一键下载」获取约 130 MB 的 ZipVoice-Distill INT8 语音包（0 显存 · 纯 CPU）。",
+                zv_dir.display()
+            ),
+        )
+    } else if config.reference_audio.is_empty() {
+        (
+            "no_reference",
+            "语音包已就绪，还没导入参考音色（3~10 秒录音 + 对应的那句话）。".to_string(),
+        )
+    } else if !reference_file_ready {
+        (
+            "reference_missing",
+            format!("参考音频文件不存在：{}", config.reference_audio),
+        )
+    } else if config.reference_text.is_empty() {
+        (
+            "no_reference_text",
+            "请填写参考录音里说的那句话（prompt_text，ZipVoice 零样本克隆必需）。".to_string(),
+        )
+    } else {
+        (
+            "ready",
+            "ZipVoice-Distill 已就绪，纯 CPU 合成，可以试听。".to_string(),
+        )
+    };
+    let can_speak = config.enabled
+        && assets_ready
+        && reference_file_ready
+        && !config.reference_text.is_empty();
+    let mut missing: Vec<String> = Vec::new();
+    if !assets_ready {
+        if assets.exe.is_none() {
+            missing.push("sherpa-onnx-offline-tts 可执行文件".to_string());
+        }
+        if assets.encoder.is_none() {
+            missing.push("encoder 模型（*encoder*.onnx）".to_string());
+        }
+        if assets.decoder.is_none() {
+            missing.push("decoder 模型（*decoder*.onnx）".to_string());
+        }
+        if assets.vocoder.is_none() {
+            missing.push("vocoder 模型（*vocos*.onnx）".to_string());
+        }
+        if assets.tokens.is_none() {
+            missing.push("tokens.txt".to_string());
+        }
+    }
+    serde_json::json!({
+        "enabled": config.enabled,
+        "engine": config.engine,
+        "serverUrl": config.server_url,
+        "sampleSteps": config.sample_steps,
+        "textLang": config.text_lang,
+        "modelDir": zv_dir.display().to_string(),
+        "modelFiles": 0,
+        "device": config.device,
+        "autoStart": config.auto_start,
+        "githubUrl": config.github_url,
+        "hfUrl": config.hf_url,
+        "referenceAudio": config.reference_audio,
+        "referenceText": config.reference_text,
+        "numSteps": config.num_steps,
+        "numThreads": config.num_threads,
+        "speed": round2(config.speed),
+        "volume": round2(config.volume),
+        "assetsReady": assets_ready,
+        "serverReady": server_ready,
+        "assetDir": zv_dir.display().to_string(),
+        "archiveReady": archive.is_some(),
+        "archivePath": archive
+            .as_ref()
+            .map(|a| a.path.display().to_string())
+            .unwrap_or_default(),
+        "archiveName": archive.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        "archiveBytes": archive.as_ref().map(|a| a.bytes).unwrap_or(0),
+        "extractRunning": extracting,
+        "extractName": extract_name,
+        "extractTotalBytes": extract_total,
+        "extractBytes": extract_done,
+        "extractError": extract_error.unwrap_or_default(),
+        "missingAssets": missing,
+        "speedMin": SPEED_MIN,
+        "speedMax": SPEED_MAX,
+        "volumeMin": VOLUME_MIN,
+        "volumeMax": VOLUME_MAX,
+        "reason": reason,
+        "reasonText": reason_text,
+        "canSpeak": can_speak,
+        "path": config_path(root).display().to_string(),
+    })
+    .to_string()
+}
+
 /// 给面板的状态：配置 + 运行包/模型体检 + **一句人话的原因**。
 ///
-/// CMD-052A：ZipVoice 那条腿（sherpa-onnx 运行库 + 五个模型文件）整条删除，
-/// 状态里只剩 GPT-SoVITS —— 不再有「资产齐备但合成未移植」这种半吊子状态。
+/// 三个引擎各走一条腿：ZipVoice（无头 CLI）/ Edge（免下载）/ GPT-SoVITS（HTTP 服务）。
 pub fn status_json(root: &Path) -> String {
     let config = load(root);
-    // `PetVoiceConfig::normalize` 保证 `engine` 恒为 GPT-SoVITS，这里不再分支。
+    if config.engine == ENGINE_ZIPVOICE {
+        return zipvoice_status_json(root, &config);
+    }
+    if config.engine == "edge-tts" {
+        return edge_status_json(root, &config);
+    }
     let gsv_dir = model_dir(root, &config);
     let model_files = count_gguf(&gsv_dir, 4);
     let model_ready = find_launcher(&gsv_dir, 4).is_some() && model_files > 0;
@@ -1127,6 +1515,44 @@ pub fn speak_json(root: &Path, text: &str) -> String {
         });
         return serde_json::json!({ "ok": true, "queued": true, "engine": "edge-tts" }).to_string();
     }
+    if config.engine == ENGINE_ZIPVOICE {
+        if config.reference_audio.is_empty() || !Path::new(&config.reference_audio).is_file() {
+            return serde_json::json!({ "ok": false, "error": "参考音频未导入或文件不存在" })
+                .to_string();
+        }
+        if config.reference_text.is_empty() {
+            return serde_json::json!({ "ok": false, "error": "请填写参考音频对应的文本" })
+                .to_string();
+        }
+        let zv_dir = zipvoice_dir(root, &config);
+        let assets = detect_zipvoice_assets(&zv_dir);
+        if !assets.is_ready() {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "ZipVoice 语音包未就绪：{}（点「一键下载」获取约 130 MB 语音包）",
+                    zv_dir.display()
+                ),
+            })
+            .to_string();
+        }
+        let root = root.to_path_buf();
+        let text = text.to_string();
+        std::thread::spawn(move || {
+            match synthesize_and_play_zipvoice(&root, &assets, &config, &text) {
+                Ok(path) => {
+                    crate::log::info(format!("[pet-tts] ZipVoice 已播放：{}", path.display()));
+                    crate::pet::tts_done(true, "");
+                }
+                Err(reason) => {
+                    crate::log::warn(format!("[pet-tts] ZipVoice 合成/播放失败：{reason}"));
+                    crate::pet::tts_done(false, &reason);
+                }
+            }
+        });
+        return serde_json::json!({ "ok": true, "queued": true, "engine": ENGINE_ZIPVOICE })
+            .to_string();
+    }
     if config.reference_audio.is_empty() || !Path::new(&config.reference_audio).is_file() {
         return serde_json::json!({ "ok": false, "error": "参考音频未导入或文件不存在" })
             .to_string();
@@ -1169,6 +1595,98 @@ fn synthesize_and_play(
     std::fs::write(&path, bytes).map_err(|e| format!("写朗读音频失败：{e}"))?;
     // 播放结束后**删掉临时 wav**（P2）：旧实现只写不删，`temp/pet-tts` 一天能攒
     // 几百 MB（每次朗读一条）。播放失败也要删 —— 那条文件再也不会被用到。
+    let played = play_wav_with_mouth(&path, config.volume);
+    let _ = std::fs::remove_file(&path);
+    played?;
+    Ok(path)
+}
+
+/// ZipVoice-Distill (INT8) 的无头 CLI 合成 + 播放：
+/// `sherpa-onnx-offline-tts`（`CREATE_NO_WINDOW`）直接产出一个临时 wav，播完即删。
+fn synthesize_and_play_zipvoice(
+    root: &Path,
+    assets: &ZipVoiceAssets,
+    config: &PetVoiceConfig,
+    text: &str,
+) -> Result<PathBuf, String> {
+    let exe = assets
+        .exe
+        .as_ref()
+        .ok_or_else(|| "缺少 sherpa-onnx-offline-tts 可执行文件".to_string())?;
+    let encoder = assets
+        .encoder
+        .as_ref()
+        .ok_or_else(|| "缺少 ZipVoice encoder 模型".to_string())?;
+    let decoder = assets
+        .decoder
+        .as_ref()
+        .ok_or_else(|| "缺少 ZipVoice decoder 模型".to_string())?;
+    let vocoder = assets
+        .vocoder
+        .as_ref()
+        .ok_or_else(|| "缺少 ZipVoice vocoder 模型".to_string())?;
+    let tokens = assets
+        .tokens
+        .as_ref()
+        .ok_or_else(|| "缺少 tokens.txt".to_string())?;
+    let dir = crate::paths::media_cache_dir(root).join("pet-tts");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建朗读临时目录失败：{e}"))?;
+    let path = dir.join(format!("pet-{}.wav", crate::cron::now_ms()));
+    // 蒸馏版 4 步就够：配置里没改过（还是默认 8 步）时优先 4 步，改过就按配置夹到 1..=16。
+    let steps = if config.num_steps == STEPS_DEFAULT {
+        ZIPVOICE_STEPS_DEFAULT
+    } else {
+        config.num_steps.clamp(1, 16)
+    };
+    let mut command = Command::new(exe);
+    command
+        .arg("--zipvoice-tokens")
+        .arg(tokens)
+        .arg("--zipvoice-encoder")
+        .arg(encoder)
+        .arg("--zipvoice-decoder")
+        .arg(decoder)
+        .arg("--zipvoice-vocoder")
+        .arg(vocoder);
+    if let Some(data_dir) = assets.data_dir.as_ref() {
+        command.arg("--zipvoice-data-dir").arg(data_dir);
+    }
+    if let Some(lexicon) = assets.lexicon.as_ref() {
+        command.arg("--zipvoice-lexicon").arg(lexicon);
+    }
+    command
+        .arg("--zipvoice-prompt-audio")
+        .arg(&config.reference_audio)
+        .arg("--zipvoice-prompt-text")
+        .arg(&config.reference_text)
+        .arg("--num-steps")
+        .arg(steps.to_string())
+        .arg("--num-threads")
+        .arg(config.num_threads.to_string())
+        .arg("--speed")
+        .arg(format!("{:.2}", config.speed))
+        .arg("--output-filename")
+        .arg(&path)
+        .arg(text)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("启动 ZipVoice 合成失败：{e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("ZipVoice 合成失败（退出码 {status}）"));
+    }
+    if !path.is_file() {
+        return Err("ZipVoice 没有产出音频文件".to_string());
+    }
+    // 与 gsv 同口径：播完（成功或失败）都删临时 wav，不留一地几百 MB 的残片。
     let played = play_wav_with_mouth(&path, config.volume);
     let _ = std::fs::remove_file(&path);
     played?;
@@ -1680,41 +2198,72 @@ mod tests {
         handle.join().unwrap();
     }
 
-    /// CMD-052A：`zipvoice` 这个引擎名整体下线。老配置读进来必须**就地归一**成
-    /// GPT-SoVITS；状态里不再出现 `assets_missing` / `synthesis_not_ported`
-    /// 这类「ZipVoice 资产齐不齐」的判词，只剩 模型 → 服务 → 参考音色 三段。
+    /// Slice Z1：ZipVoice-Distill (INT8) 引擎往返 + 资产体检。
+    ///
+    /// 无头 CLI 按需合成 ⇒ `serverReady` 跟 `assetsReady` 走，没有常驻服务那一步。
     #[test]
-    fn legacy_zipvoice_config_normalizes_to_gpt_sovits() {
-        let root = temp_root("legacy-engine");
+    fn zipvoice_engine_round_trips_and_detects_assets() {
+        let root = temp_root("zipvoice-engine");
+        // ① 引擎名往返：写入 `zipvoice` 后状态与落盘值都还是 `zipvoice`。
         let reply: serde_json::Value =
             serde_json::from_str(&set_json(&root, r#"{"engine":"zipvoice"}"#)).unwrap();
         assert_eq!(reply["ok"], true, "{}", reply["error"]);
-        assert_eq!(reply["status"]["engine"], ENGINE_GSV);
-        assert_eq!(load(&root).engine, ENGINE_GSV, "落盘值也归一");
+        assert_eq!(reply["status"]["engine"], ENGINE_ZIPVOICE);
+        assert_eq!(load(&root).engine, ENGINE_ZIPVOICE, "落盘值不被归一到 gsv");
+        // 旧面板的 `gpt-sovits` 与 `gpt_sovits` 仍然归一到 GPT-SoVITS。
+        assert_eq!(parse(r#"{"engine":"gpt-sovits"}"#).engine, ENGINE_GSV);
 
-        // ① 没有运行包 / 模型 ⇒ model_missing（ZipVoice 那五个资产不再参与判定）
+        // ② 没有任何资产 ⇒ model_missing，不能说话。
         let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
         assert_eq!(status["reason"], "model_missing");
-        assert_eq!(status["canSpeak"], false);
         assert_eq!(status["assetsReady"], false);
+        assert_eq!(status["canSpeak"], false);
+
+        // ③ 补齐五个资产 + 参考音频/文本 ⇒ 全绿（serverReady 直接跟 assetsReady 走）。
+        let zv = zipvoice_dir(&root, &load(&root));
+        std::fs::create_dir_all(&zv).unwrap();
+        for name in [
+            "sherpa-onnx-offline-tts.exe",
+            "text_encoder_int8.onnx",
+            "fm_decoder_int8.onnx",
+            "vocos_24khz.onnx",
+            "tokens.txt",
+        ] {
+            std::fs::write(zv.join(name), b"stub").unwrap();
+        }
+        let assets = detect_zipvoice_assets(&zv);
+        assert!(assets.is_ready(), "五个资产应全部识别：{assets:?}");
         assert!(
-            status["missingAssets"]
-                .as_array()
-                .is_some_and(|items| items.len() == 1),
-            "只报 gsv 这一条：{}",
-            status["missingAssets"]
+            assets.encoder.as_ref().is_some_and(|p| p.ends_with("text_encoder_int8.onnx")),
+            "encoder 优先 int8：{:?}",
+            assets.encoder
+        );
+        assert!(
+            assets.decoder.as_ref().is_some_and(|p| p.ends_with("fm_decoder_int8.onnx")),
+            "decoder 优先 int8：{:?}",
+            assets.decoder
         );
 
-        // ② 补上 gsv 运行包 + 模型：资产判词翻成 true，接着卡在服务未连通。
-        let model = model_dir(&root, &load(&root));
-        std::fs::create_dir_all(model.join("models")).unwrap();
-        std::fs::write(model.join("Start.bat"), "@echo off\n").unwrap();
-        std::fs::write(model.join("models").join("a.gguf"), b"gguf").unwrap();
-        let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
-        assert_eq!(status["modelFiles"], 1);
+        let ref_wav = root.join("ref.wav");
+        std::fs::write(&ref_wav, b"RIFF").unwrap();
+        let patch = serde_json::json!({
+            "engine": "zipvoice",
+            "referenceAudio": ref_wav.display().to_string(),
+            "referenceText": "你好呀",
+        })
+        .to_string();
+        let reply: serde_json::Value = serde_json::from_str(&set_json(&root, &patch)).unwrap();
+        assert_eq!(reply["ok"], true, "{}", reply["error"]);
+        let status = &reply["status"];
+        assert_eq!(status["engine"], ENGINE_ZIPVOICE);
         assert_eq!(status["assetsReady"], true);
-        assert_eq!(status["reason"], "gsv_server_unreachable");
-        assert_eq!(status["serverReady"], false);
-        assert_eq!(status["canSpeak"], false);
+        assert_eq!(status["serverReady"], true);
+        assert_eq!(status["reason"], "ready");
+        assert_eq!(status["canSpeak"], true);
+        assert_eq!(
+            status["modelDir"],
+            zv.display().to_string(),
+            "资产目录应指向 zipvoice_dir"
+        );
     }
 }

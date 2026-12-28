@@ -2276,6 +2276,10 @@ function petHandleMessage(payload) {
   }
   if (m.type === 'say' || m.type === 'say-delta' || m.type === 'say-done'
       || m.type === 'say-error' || m.type === 'say-media') { bubbleOn(m); return; }
+  // Slice Z2：朗读开始 / 结束也要喂给 `#galBox`（语速同步 + 朗读期间不自动隐藏）。
+  // `tts-done` 不提前 `return`，后面的合嘴逻辑仍要照常跑。
+  if (m.type === 'tts-start') { bubbleOn(m); return; }
+  if (m.type === 'tts-done') { bubbleOn(m); }
   if (m.type === 'context-menu' || m.type === 'alt-rclick') {
     // 菜单本体在宿主（原生 Win32）：这条消息只是让页面知道「菜单开了」。
     // 宿主点完菜单项会把具体动作（`reload-model` / `reset-shape` …）单发回来。
@@ -5982,7 +5986,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   // V5 切片 3：输入栏整块嵌进 `#galBox` 最底端（divider 已在它上方），皮肤自然包住输入栏。
   var galChatBar = $('chatbar');
   if (galChatBar && galFootEl) { galFootEl.appendChild(galChatBar); }
-  var galState = { timer: 0, round: { user: '', answer: '' }, pinned: true, expanded: false, chatOpen: false, persona: '' };
+  var galState = { timer: 0, round: { user: '', answer: '' }, pinned: true, expanded: false, chatOpen: false, persona: '', typing: null, ttsSpeaking: false };
 
   function galPersonaId() {
     var fromCfg = cfg && (cfg.personaId || cfg.activePetPersonaId);
@@ -6043,6 +6047,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   }
   function galCancelType() {
     if (galState.timer) { clearTimeout(galState.timer); galState.timer = 0; }
+    galState.typing = null;
   }
   /// 盒子的类名统一从这里出（thinking / err / 展开态 / 输入栏展开态）。
   function galClass(cls) {
@@ -6072,8 +6077,37 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     galState.round.user = '';
     galState.round.answer = '';
   }
-  /// 整段发言：跟气泡同一节奏逐字吐到回答框里。
-  function galType(text, onDone) {
+  /// Slice Z2：标点微停顿系数（句末 1.8x，句中 1.4x），给 Galgame 一点呼吸感。
+  function galTypePause(ch) {
+    if (!ch) return 1;
+    if ('。．.？！?!…'.indexOf(ch) >= 0) return 1.8;
+    if ('，,、；;：:—'.indexOf(ch) >= 0) return 1.4;
+    return 1;
+  }
+  /// Slice Z2：单字间隔。优先贴合语音时长，其次按控制台「打字速度」（字/秒）。
+  function galTypeDelay(fullText, opts) {
+    var len = String(fullText == null ? '' : fullText).length;
+    var durationMs = opts && Number(opts.durationMs);
+    if (isFinite(durationMs) && durationMs > 0 && len > 0) {
+      return Math.max(24, Math.min(180, Math.round(durationMs / len)));
+    }
+    var charsPerSec = Number(cfg && cfg.speechRate);
+    // 老滑杆（v1）是 1..4 档、默认 2 档：按 `4 × rate` 折算成字/秒（默认 2 档 = 8 字/秒）。
+    if (isFinite(charsPerSec) && charsPerSec > 0 && charsPerSec <= 4) charsPerSec = charsPerSec * 4;
+    if (!isFinite(charsPerSec) || charsPerSec <= 0) {
+      var voiceSpeed = Number(cfg && cfg.voiceSpeed);
+      if (cfg && cfg.voiceEnabled && isFinite(voiceSpeed) && voiceSpeed > 0) {
+        charsPerSec = Math.round(165 / voiceSpeed);
+      } else {
+        charsPerSec = 8;
+      }
+    }
+    if (!isFinite(charsPerSec) || charsPerSec <= 0) charsPerSec = 8;
+    charsPerSec = Math.max(1, Math.min(16, charsPerSec));
+    return Math.max(24, Math.min(220, Math.round(1000 / charsPerSec)));
+  }
+  /// 整段发言：逐字吐到回答框里；`opts.durationMs` 能让节奏严格贴合语音时长。
+  function galType(text, opts, onDone) {
     galCancelType();
     var full = String(text == null ? '' : text);
     if (!full) {
@@ -6081,21 +6115,56 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       if (typeof onDone === 'function') onDone();
       return;
     }
-    var at = 0;
+    var delayMs = galTypeDelay(full, opts);
     galPaint('', '');
+    galState.typing = {
+      full: full, at: 0, delayMs: delayMs, startedAt: Date.now(),
+      onDone: typeof onDone === 'function' ? onDone : null
+    };
     (function tick() {
-      if (at >= full.length) {
+      var t = galState.typing;
+      if (!t) { galState.timer = 0; return; }
+      if (t.at >= t.full.length) {
         galState.timer = 0;
+        galState.typing = null;
         galScrollEnd();
-        if (typeof onDone === 'function') onDone();
+        if (t.onDone) t.onDone();
         return;
       }
-      at += 1;
-      galTextEl.textContent = full.slice(0, at);
+      var ch = t.full.charAt(t.at);
+      t.at += 1;
+      galTextEl.textContent = t.full.slice(0, t.at);
       galScrollEnd();
-      galState.timer = setTimeout(tick, typeDelay());
+      if (t.at >= t.full.length) {
+        galState.timer = 0;
+        galState.typing = null;
+        if (t.onDone) t.onDone();
+        return;
+      }
+      galState.timer = setTimeout(tick, Math.max(24, Math.round(t.delayMs * galTypePause(ch))));
     })();
   }
+  /// Slice Z2：语音音频时长在打字途中才到达时，动态重算剩余字符的单字间隔。
+  window.__lunacPetSyncVoiceDuration = function (durationMs) {
+    var d = Number(durationMs);
+    var t = galState.typing;
+    if (!t || !galState.timer) return;
+    if (!isFinite(d) || d <= 0) return;
+    var remain = t.full.length - t.at;
+    if (remain <= 0) return;
+    var elapsed = Math.max(0, Date.now() - t.startedAt);
+    var left = Math.max(0, d - elapsed);
+    t.delayMs = Math.max(24, Math.min(180, Math.round((left || d) / remain)));
+  };
+  /// 经典 Galgame 点击快进：正在打字时点正文，立刻整句显示并触发 `onDone`。
+  galTextEl.addEventListener('click', function () {
+    var t = galState.typing;
+    if (!t) return;
+    galCancelType();
+    galTextEl.textContent = t.full;
+    galScrollEnd();
+    if (t.onDone) t.onDone();
+  });
   /// 一轮发言收尾：把 `{ personaId, user, answer }` 追加进该人格的会话文件。
   function galAppendSession() {
     var answer = String(galState.round.answer || '').trim();
@@ -6117,20 +6186,38 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   // 都从这一条链路走：强制拉起 `#galBox`（旧顶部 `#bubble` 已经 `display:none`）、
   // 立刻写正文、轻微点头 + 眨眼微动作，10 秒后自动淡出。
   // 鼠标停在 `#galBox` 上时暂停倒计时，移出后重新开始。
-  var GAL_FADE_MS = 10000;
+  var GAL_FADE_MS = 8000;
   var galFadeTimer = 0;
   var galHovering = false;
   function galClearFade() {
     if (galFadeTimer) { clearTimeout(galFadeTimer); galFadeTimer = 0; }
   }
-  function galScheduleFade() {
+  /// 输入栏展开且用户正在写（有焦点或已有内容）时，绝不能自己藏起来。
+  function galInputBusy() {
+    if (!galState.chatOpen) return false;
+    var input = $('chatIn');
+    if (!input) return false;
+    if (String(input.value || '').trim()) return true;
+    return document.activeElement === input;
+  }
+  /// Slice Z2：悬停 / 朗读中 / 正在打字 / 正在输入，任一成立就暂停自动隐藏。
+  function galCanAutoHide() {
+    if (galHovering) return false;
+    if (galState.ttsSpeaking) return false;
+    if (galState.timer) return false;
+    if (galInputBusy()) return false;
+    return true;
+  }
+  function galScheduleFade(customMs) {
     galClearFade();
-    if (galHovering) return;
+    if (!galCanAutoHide()) return;
+    var ms = Number(customMs);
+    if (!isFinite(ms) || ms <= 0) ms = GAL_FADE_MS;
     galFadeTimer = setTimeout(function () {
       galFadeTimer = 0;
-      if (galHovering) return;
+      if (!galCanAutoHide()) return;
       galClose();
-    }, GAL_FADE_MS);
+    }, ms);
   }
   galBox.addEventListener('mouseenter', function () {
     galHovering = true;
@@ -6140,6 +6227,15 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     galHovering = false;
     if (galBox.classList.contains('on')) galScheduleFade();
   });
+  // 输入框聚焦 = 正在打字，暂停隐藏；失焦且内容为空就恢复倒计时。
+  var galChatInput = $('chatIn');
+  if (galChatInput) {
+    galChatInput.addEventListener('focus', function () { galClearFade(); });
+    galChatInput.addEventListener('blur', function () {
+      if (String(galChatInput.value || '').trim()) return;
+      if (galBox.classList.contains('on')) galScheduleFade();
+    });
+  }
   /// 轻微点头 + 眨眼微动作：借已有的「活体视线轻瞥」增量通道（写完自动回正，
   /// 不与引擎自己的呼吸 / 眨眼 / 动作打架）；没有 Live2D 引擎时静默跳过。
   function galNod() {
@@ -6147,17 +6243,18 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     try { window.__lunacPetGlance(0.5, 0.36); } catch (e) {}
   }
   /// 主动开口说话的唯一入口：返回 `false` 表示这次没有可显示的正文。
-  function galSay(text) {
+  /// Slice Z2：走打字机逐字吐字，吐完才开始计 8 秒自动隐藏。
+  function galSay(text, opts) {
     var line = bubbleSplitMedia(String(text == null ? '' : text)).text;
     if (!line) return false;
     // 整段发言不会再有 `say-done` 收尾：上一轮先落盘，本轮立刻写进回答框。
     galAppendSession();
     galCancelType();
+    galClearFade();
     galOpen();
-    galPaint(line, '');
     galState.round.answer = line;
     galNod();
-    galScheduleFade();
+    galType(line, opts, function () { galScheduleFade(); });
     return true;
   }
 
@@ -6179,7 +6276,21 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (m && typeof m === 'object' && String(m.type || '') === 'say') {
       var said = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
       // Slice P1：整句发言统一从 `galSay` 走（主动事件 / 测试主动搭话同一条链路）。
-      if (!galSay(said)) { galOpen(); galCancelType(); galPaint('', ''); }
+      if (!galSay(said, { durationMs: m.durationMs })) { galOpen(); galCancelType(); galPaint('', ''); }
+      return;
+    }
+    if (m && typeof m === 'object' && String(m.type || '') === 'tts-start') {
+      // Slice Z2：朗读开始 —— 正在打字的话贴合语音时长，并在朗读期间冻住自动隐藏。
+      galState.ttsSpeaking = true;
+      galClearFade();
+      if (m.durationMs != null && typeof window.__lunacPetSyncVoiceDuration === 'function') {
+        window.__lunacPetSyncVoiceDuration(m.durationMs);
+      }
+      return;
+    }
+    if (m && typeof m === 'object' && String(m.type || '') === 'tts-done') {
+      galState.ttsSpeaking = false;
+      if (galBox.classList.contains('on') && !galState.timer) galScheduleFade();
       return;
     }
     galBaseBubbleOn(m);
@@ -6189,6 +6300,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       var delta = String(m.text == null ? '' : m.text);
       if (!delta) { return; }
       galCancelType();
+      // 流式输出期间不自动隐藏。
+      galClearFade();
       // 「思考中…」只是占位符，不是正文。
       if (galBox.classList.contains('thinking')) {
         galState.round.answer = '';
@@ -6204,15 +6317,17 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       galCancelType();
       galPaint(galState.round.answer, '');
       galAppendSession();
+      galScheduleFade();
       return;
     }
     if (type === 'say-media') {
       var mediaText = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
       galCancelType();
+      galClearFade();
       galOpen();
-      galPaint(mediaText, '');
       galState.round.answer = mediaText;
       galAppendSession();
+      galType(mediaText, { durationMs: m.durationMs }, function () { galScheduleFade(); });
       return;
     }
     if (type === 'say-error') {
@@ -6220,6 +6335,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       galOpen();
       galPaint(String(m.text == null ? '出错了' : m.text), 'err');
       galState.round.answer = '';
+      galScheduleFade(6000);
       return;
     }
   };
@@ -6258,7 +6374,10 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   closeChatBar = function () {
     galState.chatOpen = false;
     galBox.classList.remove('chat-open');
-    return galBaseCloseChatBar.apply(this, arguments);
+    var ret = galBaseCloseChatBar.apply(this, arguments);
+    // 输入栏收起来后如果盒子还开着，重新开始自动隐藏倒计时。
+    if (galBox.classList.contains('on')) galScheduleFade();
+    return ret;
   };
   galCloseBtn.addEventListener('click', function () { galClose(); });
   window.__lunacPetSetGalName = function (name) {

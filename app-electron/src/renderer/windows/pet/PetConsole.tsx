@@ -244,6 +244,8 @@ interface PetStateResponse {
 
 /** `pet_voice::status_json` — GPT-SoVITS 运行包 / 服务体检。 */
 export interface VoiceStatus {
+  /** 后端 `pet_voice` 引擎名：`gpt_sovits` / `zipvoice` / `edge-tts`。 */
+  engine?: string;
   assetsReady?: boolean;
   serverReady?: boolean;
   canSpeak?: boolean;
@@ -465,9 +467,28 @@ const HOTKEY_ACTIONS: ReadonlyArray<{ id: string; label: string }> = [
 ];
 
 const VOICE_ENGINES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "zipvoice", label: "ZipVoice-Distill INT8（轻量 CPU · ~130MB）" },
   { id: "gpt-sovits", label: "GPT-SoVITS（本地克隆）" },
   { id: "edge-tts", label: "Edge / 系统语音（免下载）" },
 ];
+
+/**
+ * 面板引擎 id ↔ 后端 `pet_voice` 引擎名：`gpt_sovits` ↔ `gpt-sovits`；
+ * `zipvoice`（含 `zipvoice-distill` 别名）与 `edge-tts` 原样透传，不再被吞成 gsv。
+ */
+function voiceEngineId(raw: unknown): string {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value === "zipvoice" || value === "zipvoice-distill" || value === "zipvoice_distill") {
+    return "zipvoice";
+  }
+  if (value === "edge-tts" || value === "edge_tts" || value === "edge") {
+    return "edge-tts";
+  }
+  if (value === "gpt_sovits" || value === "gpt-sovits") {
+    return "gpt-sovits";
+  }
+  return value;
+}
 
 const VOICE_LANGUAGES: ReadonlyArray<{ id: string; label: string }> = [
   { id: "all_zh", label: "中文 (all_zh)" },
@@ -1069,6 +1090,15 @@ export function PetConsole({
   const [voiceDeviceOpen, setVoiceDeviceOpen] = useState(false);
   const [voiceMirror, setVoiceMirror] = useState<"hf" | "hf-mirror">("hf");
   const [voiceImporting, setVoiceImporting] = useState(false);
+  // 后端状态里的引擎名回灌到下拉（`gpt_sovits` → `gpt-sovits`，`zipvoice` 原样）：
+  // 少了这一步，盘上存的 `zipvoice` 会被面板当成默认的 gpt-sovits 再存回去。
+  useEffect(() => {
+    const engine = voiceEngineId(voiceState.engine);
+    if (!engine) {
+      return;
+    }
+    setVoiceExtra((current) => (current.engine === engine ? current : { ...current, engine }));
+  }, [voiceState.engine]);
   const modelPath = (localConfig.model ?? "").trim();
   const hasModel = modelPath.length > 0;
   const [proactiveDnd, setProactiveDnd] = useState(true);
@@ -1223,7 +1253,7 @@ export function PetConsole({
     setVoiceDownloading(true);
     void petPost<{ ok?: boolean; id?: string; saveDir?: string; error?: string }>(
       "/api/pet/voice/download",
-      { mirror: voiceMirror },
+      { mirror: voiceMirror, engine: voiceExtra.engine },
     )
       .then((payload) => {
         if (payload.ok === false) {
@@ -1917,7 +1947,12 @@ export function PetConsole({
    * Show the real directory and source links instead of re-downloading Live2D.
    */
   const copyVoiceModelDir = () => {
-    const dir = voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv";
+    const dir =
+      voiceState.modelDir ||
+      voiceState.assetDir ||
+      (voiceEngineId(voiceExtra.engine) === "zipvoice"
+        ? "extensions/market/pet/zipvoice"
+        : "extensions/market/pet/gsv");
     void navigator.clipboard?.writeText(dir).then(
       () => flash("已复制模型目录路径"),
       () => flash(dir),
@@ -2464,6 +2499,14 @@ export function PetConsole({
     live.progress.kind !== "deps";
   const voiceRunning = voiceState.serverReady === true;
   const voiceReady = voiceRunning && voiceState.canSpeak === true;
+  /** 当前选中的引擎 id（`zipvoice` 走无头 CLI：没有常驻服务，也没有「启动/停止」）。 */
+  const voiceEngine = voiceEngineId(voiceExtra.engine);
+  const voiceZipvoice = voiceEngine === "zipvoice";
+  /** ZipVoice 的资产目录（后端没回状态时的兜底路径）。 */
+  const voiceAssetDir =
+    voiceState.modelDir ||
+    voiceState.assetDir ||
+    (voiceZipvoice ? "extensions/market/pet/zipvoice" : "extensions/market/pet/gsv");
   // 本地已有完整 `.zip` 但还没解压：卡片改说「一键解压安装」。
   const voiceArchivePath = (voiceState.archivePath ?? "").trim();
   const voiceArchiveReady =
@@ -3095,16 +3138,18 @@ export function PetConsole({
               <section className="lunac-dependency-card lunac-pet-voice-dl" aria-label="语音模型下载">
                 <div className="lunac-dependency-card__meta">
                   <div className="lunac-dependency-card__title">
-                    GPT-SoVITS 语音运行包（约 3.16 GB）
+                    {voiceZipvoice
+                      ? "ZipVoice-Distill INT8 语音包（约 130 MB · 0 显存）"
+                      : "GPT-SoVITS 语音运行包（约 3.16 GB）"}
                   </div>
                   <div className="lunac-dependency-card__desc">
                     {voiceExtracting
-                      ? `正在后台流式解压到 gsv 目录（已解压 ${formatVoiceBytes(voiceState.extractBytes)}）…`
+                      ? `正在后台流式解压到 ${voiceZipvoice ? "zipvoice" : "gsv"} 目录（已解压 ${formatVoiceBytes(voiceState.extractBytes)}）…`
                       : voiceError
                         ? voiceError
                         : voiceArchiveReady
                           ? `已检测到本地完整压缩包（${formatVoiceBytes(voiceState.archiveBytes)}）：${voiceState.archiveName || voiceArchivePath}，点「一键解压安装」即可完成安装`
-                          : `8 线程并发下载 + 自动继承系统代理；解压目录：${voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}`}
+                          : `8 线程并发下载 + 自动继承系统代理；解压目录：${voiceAssetDir}`}
                   </div>
                   <div className="lunac-pet-toolbar lunac-pet-voice-dl__actions">
                     <div className="lunac-pet-pills" role="group" aria-label="下载源">
@@ -3114,7 +3159,7 @@ export function PetConsole({
                         data-active={voiceMirror === "hf" ? "true" : "false"}
                         onClick={() => setVoiceMirror("hf")}
                       >
-                        HuggingFace 直连
+                        {voiceZipvoice ? "GitHub 直连" : "HuggingFace 直连"}
                       </button>
                       <button
                         type="button"
@@ -3122,7 +3167,7 @@ export function PetConsole({
                         data-active={voiceMirror === "hf-mirror" ? "true" : "false"}
                         onClick={() => setVoiceMirror("hf-mirror")}
                       >
-                        HF 镜像源
+                        {voiceZipvoice ? "加速镜像" : "HF 镜像源"}
                       </button>
                     </div>
                     <button
@@ -3147,7 +3192,11 @@ export function PetConsole({
                       disabled={voiceExtracting}
                       onClick={() => openPicker("voice-zip")}
                     >
-                      {voiceExtracting ? "正在导入…" : "导入本地 .zip"}
+                      {voiceExtracting
+                        ? "正在导入…"
+                        : voiceZipvoice
+                          ? "导入本地包"
+                          : "导入本地 .zip"}
                     </button>
                     <button type="button" className="lunac-pet-btn" onClick={copyVoiceModelDir}>
                       复制目录
@@ -3185,13 +3234,19 @@ export function PetConsole({
                 >
                   {voiceExtra.engine === "edge-tts"
                     ? "免下载就绪"
-                    : voiceReady
-                      ? "已就绪"
-                      : voiceRunning
-                        ? "已启动"
-                        : "未启动"}
+                    : voiceZipvoice
+                      ? voiceState.assetsReady === true
+                        ? voiceState.canSpeak === true
+                          ? "已就绪"
+                          : "待选音色"
+                        : "未安装"
+                      : voiceReady
+                        ? "已就绪"
+                        : voiceRunning
+                          ? "已启动"
+                          : "未启动"}
                 </span>
-                {voiceExtra.engine !== "edge-tts" ? (
+                {voiceExtra.engine !== "edge-tts" && !voiceZipvoice ? (
                   <button
                     type="button"
                     className="lunac-pet-btn"
@@ -3209,7 +3264,7 @@ export function PetConsole({
                 >
                   试听
                 </button>
-                {voiceExtra.engine !== "edge-tts" ? (
+                {voiceExtra.engine !== "edge-tts" && !voiceZipvoice ? (
                   <ToggleSwitch
                     on={voiceExtra.autostart}
                     label="自动拉起"
@@ -3522,7 +3577,9 @@ export function PetConsole({
           picker === "voice"
             ? "选择参考音频"
             : picker === "voice-zip"
-              ? "选择本地 GPT-SoVITS 压缩包 (.zip)"
+              ? voiceZipvoice
+                ? "选择本地 ZipVoice 语音包 (.zip / .tar.bz2)"
+                : "选择本地 GPT-SoVITS 压缩包 (.zip)"
               : picker === "image"
                 ? "选择图片形象"
                 : "选择 Live2D 模型"

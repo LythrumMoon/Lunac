@@ -956,7 +956,7 @@ fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
 }
 
 /// `POST /api/pet/voice/service` — start / stop / preview for the GPT-SoVITS
-/// speech service.
+/// speech service. ZipVoice / Edge 没有常驻服务，试听直接合成。
 ///
 /// 控制台把语音页的字段一并送上来（`endpoint` / `refAudio` / `refText` / …）：
 /// 先落到 `config/pet/voice.json`（`pet_voice` 的唯一配置源），再用它拉起 / 试听。
@@ -975,16 +975,28 @@ fn voice_service(root: &Path, body: &[u8]) -> Response {
     let status = parse(pet_voice::status_json(root));
     match action.as_str() {
         "start" | "preview" => {
-            let started = parse(pet_voice::start_service_json(root));
+            // ZipVoice-Distill 是按需无头 CLI、Edge 走系统语音：两者都没有常驻服务，
+            // 试听不该被「先拉起 gsv_server」这一步挡死。
+            let engine = status
+                .get("engine")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let headless = engine == pet_voice::ENGINE_ZIPVOICE || engine == "edge-tts";
+            let started = if headless {
+                json!({ "ok": true, "already": true })
+            } else {
+                parse(pet_voice::start_service_json(root))
+            };
             let ok = started.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let already = started.get("already").and_then(Value::as_bool).unwrap_or(false);
             let queued = started.get("queued").and_then(Value::as_bool).unwrap_or(false);
             let message = if !ok {
                 "语音服务启动失败，请检查 GPT-SoVITS 运行包与端口配置"
-            } else if already {
-                "语音服务已在运行"
             } else if action == "preview" {
                 "正在试听语音"
+            } else if already {
+                "语音服务已在运行"
             } else {
                 "正在启动语音服务"
             };
@@ -1102,8 +1114,14 @@ fn voice_post(root: &Path, body: &[u8]) -> Response {
     }))
 }
 
-/// `POST /api/pet/voice/download` — 8 线程并发下载 GPT-SoVITS (GSV.CPP) 一体包，
-/// 直接进入统一下载中心（支持 HuggingFace 直连 / hf-mirror 镜像 + 系统代理）。
+/// ZipVoice-Distill (INT8) 语音包（sherpa-onnx releases，约 130 MB，纯 CPU · 0 显存）。
+const ZIPVOICE_ARCHIVE_NAME: &str = "sherpa-onnx-zipvoice-distill-zh-en-emilia.tar.bz2";
+const ZIPVOICE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-zh-en-emilia.tar.bz2";
+const ZIPVOICE_URL_MIRROR: &str = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-zh-en-emilia.tar.bz2";
+
+/// `POST /api/pet/voice/download` — 8 线程并发下载语音运行包，直接进入统一下载中心
+/// （支持镜像源 + 系统代理）。`engine` 决定下哪一个：ZipVoice-Distill (INT8) 或
+/// GPT-SoVITS (GSV.CPP) 一体包；`url` 覆盖一切（自定义地址）。
 fn voice_download(root: &Path, body: &[u8]) -> Response {
     let payload = match request_object(body) {
         Ok(map) => Value::Object(map),
@@ -1119,21 +1137,51 @@ fn voice_download(root: &Path, body: &[u8]) -> Response {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let url = if let Some(u) = custom_url {
-        u.to_string()
-    } else if mirror == "hf-mirror" {
-        "https://hf-mirror.com/KakaruHayate/GSV.CPP/resolve/main/windows/GSV.CPP-win64-0.1.0.zip"
-            .to_string()
+    let cfg = pet_voice::load(root);
+    let engine = payload
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| cfg.engine.to_ascii_lowercase());
+    let is_zipvoice = matches!(
+        engine.as_str(),
+        pet_voice::ENGINE_ZIPVOICE | "zipvoice-distill" | "zipvoice_distill"
+    );
+    let (url, filename, target_dir) = if is_zipvoice {
+        let url = if let Some(u) = custom_url {
+            u.to_string()
+        } else if mirror == "hf-mirror" {
+            ZIPVOICE_URL_MIRROR.to_string()
+        } else {
+            ZIPVOICE_URL.to_string()
+        };
+        (
+            url,
+            ZIPVOICE_ARCHIVE_NAME.to_string(),
+            pet_voice::zipvoice_dir(root, &cfg),
+        )
     } else {
-        "https://huggingface.co/KakaruHayate/GSV.CPP/resolve/main/windows/GSV.CPP-win64-0.1.0.zip"
-            .to_string()
+        let url = if let Some(u) = custom_url {
+            u.to_string()
+        } else if mirror == "hf-mirror" {
+            "https://hf-mirror.com/KakaruHayate/GSV.CPP/resolve/main/windows/GSV.CPP-win64-0.1.0.zip"
+                .to_string()
+        } else {
+            "https://huggingface.co/KakaruHayate/GSV.CPP/resolve/main/windows/GSV.CPP-win64-0.1.0.zip"
+                .to_string()
+        };
+        (
+            url,
+            "GSV.CPP-win64-0.1.0.zip".to_string(),
+            root.join("extensions").join("market").join("pet").join("gsv"),
+        )
     };
-    let gsv_dir = root.join("extensions").join("market").join("pet").join("gsv");
-    let dir_str = gsv_dir.to_string_lossy().to_string();
+    let dir_str = target_dir.to_string_lossy().to_string();
     match lunac_core::download_hub::start_download(
         root,
         &url,
-        Some("GSV.CPP-win64-0.1.0.zip"),
+        Some(&filename),
         Some(&dir_str),
         "pet",
     ) {
@@ -1159,9 +1207,10 @@ fn voice_download_resume() -> Response {
     Response::ok(json!({ "ok": true, "resumed": count }))
 }
 
-/// `POST /api/pet/voice/import-zip` — 后台流式解压本地 GPT-SoVITS 大包到 gsv 目录。
+/// `POST /api/pet/voice/import-zip` — 后台流式解压本地语音包到当前引擎的资产目录
+/// （gsv 或 zipvoice）。
 ///
-/// 入参可用 `zipPath` 或 `archivePath` 指定包；两者都没有时自动选用 gsv 目录下
+/// 入参可用 `zipPath` 或 `archivePath` 指定包；两者都没有时自动选用目标目录下
 /// 扫描到的完整包（与 `/api/pet/status` 的 `archivePath` 同一套判定）。
 fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
     let payload = match request_object(body) {
@@ -1173,27 +1222,44 @@ fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
         .find_map(|key| payload.get(*key).and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let gsv_dir = root.join("extensions").join("market").join("pet").join("gsv");
+    let cfg = pet_voice::load(root);
+    // ZipVoice 的资产在 `extensions/market/pet/zipvoice`，gsv 在 `.../gsv`：
+    // 解压目标与「自动选包」都得跟着当前引擎走。
+    let is_zipvoice = cfg.engine == pet_voice::ENGINE_ZIPVOICE;
+    let target_dir = if is_zipvoice {
+        pet_voice::zipvoice_dir(root, &cfg)
+    } else {
+        root.join("extensions").join("market").join("pet").join("gsv")
+    };
     let zip_path = match requested {
         Some(path) => PathBuf::from(path),
-        None => match pet_voice::find_archive(&gsv_dir) {
-            Some(archive) => archive.path,
-            None => {
-                return Response::ok(json!({ "ok": false, "error": "请先选择本地压缩包（.zip）" }))
+        None => {
+            let found = if is_zipvoice {
+                pet_voice::find_zipvoice_archive(&target_dir)
+            } else {
+                pet_voice::find_archive(&target_dir)
+            };
+            match found {
+                Some(archive) => archive.path,
+                None => {
+                    return Response::ok(
+                        json!({ "ok": false, "error": "请先选择本地压缩包（.zip）" }),
+                    )
+                }
             }
-        },
+        }
     };
     if !zip_path.is_file() {
         return Response::ok(json!({ "ok": false, "error": "所选压缩包文件不存在" }));
     }
-    if let Err(err) = std::fs::create_dir_all(&gsv_dir) {
+    if let Err(err) = std::fs::create_dir_all(&target_dir) {
         return Response::ok(json!({ "ok": false, "error": format!("创建目标目录失败：{err}") }));
     }
-    match pet_voice::start_extract(&zip_path, &gsv_dir) {
+    match pet_voice::start_extract(&zip_path, &target_dir) {
         Ok(()) => Response::ok(json!({
             "ok": true,
             "started": true,
-            "saveDir": gsv_dir.to_string_lossy(),
+            "saveDir": target_dir.to_string_lossy(),
             "archivePath": zip_path.to_string_lossy(),
             "status": voice_status(root),
         })),
