@@ -25,7 +25,6 @@ import {
   daemonGetJson,
   daemonPostJson,
   loadDaemonPickerEntries,
-  pauseDaemonMusic,
 } from "../../api/daemonBridge";
 import vinylCenterUrl from "../../assets/music-vinyl-center.webp";
 import { useTuningApi } from "../../api/tuningClient";
@@ -949,6 +948,11 @@ export function MusicWindow({
   const [backgroundOpacity, setBackgroundOpacity] = useState<number>(
     () => themeStore.backgroundOpacity,
   );
+  /**
+   * 每次音乐窗从隐藏 / 最小化恢复可见就自增一次，驱动下面那条「对齐 daemon
+   * 真实播放状态」的 effect 重新探一次 `/api/music/player-status`。
+   */
+  const [playbackSyncTick, setPlaybackSyncTick] = useState(0);
 
   const rippleId = useRef(0);
   const rippleTimers = useRef(new Map<number, number>());
@@ -1217,31 +1221,29 @@ export function MusicWindow({
     };
     // 挂载与每次恢复可见各探一次；之后的轮询由播放状态自己驱动。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [windowActive, onPlaybackChange]);
+  }, [windowActive, onPlaybackChange, playbackSyncTick]);
 
   /**
-   * 音乐插件被真正隐藏/关闭（关闭按钮 / toggle / OS close）时让 daemon 停播。
+   * 音乐窗口隐藏 / 最小化 / 关闭后**保持后台继续播放**。
    *
-   * 主进程的 `onHidden` 钩子已经在关窗时打过一枪 `POST /api/music/pause`；这里
-   * 再补一条渲染层保险（订阅主进程的 `window:visibility` 推送），并顺手把本地
-   * UI 状态落到「已暂停」，避免下次打开看到假的「正在播放」。
+   * 关闭与最小化只是把窗口藏起来，daemon 里的 rodio 播放器必须不被打断：
+   * 整应用退出时由主进程 `before-quit` 统一停播，这里绝不再发
+   * `POST /api/music/pause`，否则关窗或最小化都会立刻掐断后台播放与自动切歌。
+   * 窗口恢复可见时主动对齐一次 daemon 状态——用户可能在控制中心把歌暂停了，
+   * 重新打开音乐窗不能还显示「正在播放」。
    *
    * 注意：**只认主进程的显隐推送**，绝不监听 `document.hidden` /
-   * `visibilitychange` —— 最小化（`win.minimize()`）也会把文档标成 hidden，
-   * 那样会把正在播放的音乐一起掐掉；最小化必须继续播放。
+   * `visibilitychange` —— 最小化（`win.minimize()`）也会把文档标成 hidden。
    */
   useEffect(() => {
     if (onPlaybackChange) {
       return;
     }
     const unsubscribe = window.lunac?.onWindowVisibility?.((payload) => {
-      if (payload?.kind !== "music" || payload.visible !== false) {
+      if (payload?.kind !== "music" || payload.visible !== true) {
         return;
       }
-      void pauseDaemonMusic();
-      setPlaybackState((current) =>
-        current.playing ? { ...current, playing: false } : current,
-      );
+      setPlaybackSyncTick((tick) => tick + 1);
     });
     return () => unsubscribe?.();
   }, [onPlaybackChange]);

@@ -204,6 +204,118 @@ fn user_prompt_from_request(value: &Value) -> Option<String> {
     None
 }
 
+/// 读一段 JSON 文件；缺失 / 损坏一律当空对象。
+fn read_json_file(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// 桌宠槽位当前激活的人格 ID，按可信度依次取：
+/// 1. 请求体显式带上的 `personaId` / `persona_id`（前端 `galPersonaId()`）；
+/// 2. `state/pet/pet-state.json` 的 `persona.activePetPersonaId`；
+/// 3. `config/ai/personas.json` 的 `activePetId`。
+fn pet_active_persona_id(root: &Path, value: &Value) -> String {
+    if let Some(id) = value
+        .get("personaId")
+        .or_else(|| value.get("persona_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_string();
+    }
+    let state = read_json_file(&lunac_core::paths::pet_state_path(root));
+    if let Some(id) = state
+        .get("persona")
+        .and_then(|persona| persona.get("activePetPersonaId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_string();
+    }
+    let store: Value = serde_json::from_str(&lunac_core::chat_settings::personas_json(root))
+        .unwrap_or(Value::Null);
+    store
+        .get("activePetId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Slice S3：把桌宠当前人格的设定拼成一段轻量指令前缀。
+///
+/// 只给 `slot == "pet"` 用 —— 主聊天槽位的 system prompt / 人格库一个字节都不动，
+/// 这样在桌宠控制台切换人格（如切到「绯华（狐仙母亲）」）后，下一句立刻按新人格口吻回复。
+/// 返回 `None` 表示该人格的 `prompt` 为空（无设定可注入），调用方按原样发送。
+fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
+    let raw = lunac_core::chat_settings::personas_json(root);
+    let store: Value = serde_json::from_str(&raw).ok()?;
+    let items = store.get("personas").and_then(Value::as_array)?;
+    let text_of = |item: &Value, key: &str| -> String {
+        item.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let is_pet = |item: &Value| -> bool {
+        let scope = text_of(item, "scope");
+        scope == "pet" || scope == "both"
+    };
+    let desired = pet_active_persona_id(root, value);
+    let stored = store
+        .get("activePetId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 请求里带来的 id 可能已过期（人格被删 / 改名）⇒ 退回人格库记着的激活 id，
+    // 再退到最后一条桌宠作用域人格，避免「切了人格但注入的还是旧设定」。
+    let persona = [desired.as_str(), stored.as_str()]
+        .into_iter()
+        .filter(|id| !id.is_empty())
+        .find_map(|id| {
+            items
+                .iter()
+                .find(|item| is_pet(item) && text_of(item, "id") == id)
+        })
+        .or_else(|| items.iter().find(|item| is_pet(item)))?;
+    let prompt = text_of(persona, "prompt");
+    if prompt.is_empty() {
+        return None;
+    }
+    let name = {
+        let name = text_of(persona, "name");
+        if name.is_empty() {
+            text_of(persona, "id")
+        } else {
+            name
+        }
+    };
+    let address = text_of(persona, "address");
+    let reply_length = text_of(persona, "replyLength");
+    let role = text_of(persona, "role");
+    let mut lines = vec!["[桌宠对话人格设定 —— 仅本次桌宠回复生效]".to_string()];
+    if !name.is_empty() {
+        lines.push(format!("人格名称：{name}"));
+    }
+    if !address.is_empty() {
+        lines.push(format!("称呼用户：{address}"));
+    }
+    if !reply_length.is_empty() {
+        lines.push(format!("回复篇幅：{reply_length}"));
+    }
+    if !role.is_empty() {
+        lines.push(role);
+    }
+    lines.push(prompt);
+    Some(lines.join("\n"))
+}
+
 /// Build the `{"type":"user"}` line for a plain prompt request, applying the
 /// desktop pet's thinking-effort cap when the request is a pet chat turn.
 ///
@@ -213,6 +325,15 @@ fn user_prompt_from_request(value: &Value) -> Option<String> {
 /// (`thinking_override_from`) — so the **main chat's model config is untouched**:
 /// the override is purely per-turn and scoped to this slot.
 fn pet_scoped_user_line(root: &Path, slot: &str, value: &Value, prompt: String) -> String {
+    // Slice S3：桌宠槽位先注入当前人格设定前缀，主聊天槽位保持原样。
+    let prompt = if slot == agent::SLOT_PET {
+        match pet_persona_prefix(root, value) {
+            Some(prefix) => format!("{prefix}\n\n{prompt}"),
+            None => prompt,
+        }
+    } else {
+        prompt
+    };
     let mut line = json!({
         "type": "user",
         "message": { "role": "user", "content": prompt },

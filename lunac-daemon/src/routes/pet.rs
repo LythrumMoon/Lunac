@@ -1076,7 +1076,14 @@ fn voice_service(root: &Path, body: &[u8]) -> Response {
                 "status": status,
             });
             if ok && action == "preview" {
-                let spoke = parse(pet_voice::speak_json(root, "你好，我是你的桌宠。"));
+                // Slice S4a：试听走 `speak_preview_json`（绕过 `enabled` 总开关），
+                // 并把真实失败原因透给用户 —— 旧实现固定回「正在试听语音」，
+                // 把「参考音频未导入 / 语音包未就绪 / 服务未连通」全盖掉了。
+                let spoke = parse(pet_voice::speak_preview_json(root, "你好，我是你的桌宠。"));
+                if spoke.get("ok") == Some(&Value::Bool(false)) {
+                    response["ok"] = json!(false);
+                    response["message"] = spoke["error"].clone();
+                }
                 response["speak"] = spoke;
             }
             Response::ok(response)

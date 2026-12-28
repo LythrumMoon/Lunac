@@ -2139,6 +2139,23 @@ function sendChatLine() {
 var petChatSocket = null;
 var petChatSeq = 0;
 var petChatStreamed = false;
+var petChatTimeout = null;
+
+/// Slice S3：一轮对话的首字超时统一在这里掐灭 —— 只在仍属于当前这一轮时动手，
+/// 换轮 / 手动停止后旧定时器即使漏跑也不会污染新一轮的气泡。
+function petChatClearTimeout() {
+  if (petChatTimeout) { clearTimeout(petChatTimeout); petChatTimeout = null; }
+}
+/// Slice S3：当前激活的桌宠人格 ID（`galPersonaId` 在 `initLunacPetV3` 的闭包里，
+/// 这里通过导出到 `window` 的钩子取；取不到就不送，交给后端按 `personas.json` 兜底）。
+function petChatPersonaId() {
+  try {
+    if (typeof window.__lunacPetGalPersonaId === 'function') {
+      return String(window.__lunacPetGalPersonaId() || '');
+    }
+  } catch (e) {}
+  return '';
+}
 
 function petChatToken() {
   var qs = window.__LUNAC_TOKEN_QS__ || '';
@@ -2161,11 +2178,13 @@ function petChatSay(text) {
   if (value) bubbleOn({ type: 'say-delta', text: value });
 }
 function petChatDone() {
+  petChatClearTimeout();
   setChatBusy(false);
   bubbleOn({ type: 'say-done' });
   petChatDrop();
 }
 function petChatFail(text) {
+  petChatClearTimeout();
   setChatBusy(false);
   bubbleOn({ type: 'say-error', text: text || '对话服务暂时不可用' });
   petChatDrop();
@@ -2173,6 +2192,10 @@ function petChatFail(text) {
 function petChatFrame(frame) {
   if (!frame || typeof frame !== 'object') return;
   var type = String(frame.type || '');
+  // Slice S3：收到本轮任意一帧就说明服务端还在回话，首字超时立刻撤掉。
+  if (type === 'stream_event' || type === 'assistant' || type === 'result' || type === 'error') {
+    petChatClearTimeout();
+  }
   if (type === 'stream_event') {
     var inner = frame.event || {};
     if (inner.type === 'content_block_delta') {
@@ -2211,6 +2234,12 @@ function petChatStart(text) {
   petChatStreamed = false;
   setChatBusy(true);
   bubbleShow('思考中…', 'thinking');
+  // Slice S3：45 秒还没等到任何回音就判超时，杜绝「思考中…」无限空转。
+  petChatClearTimeout();
+  petChatTimeout = setTimeout(function () {
+    if (seq !== petChatSeq) return;
+    petChatFail('思考超时，请稍后重试');
+  }, 45000);
   var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   var ws;
   try {
@@ -2229,12 +2258,22 @@ function petChatStart(text) {
     var effort = (cfg && cfg.petThinkingEffort) || '';
     var body = { prompt: prompt };
     if (effort) body.thinkingEffort = String(effort);
+    // Slice S3：带上当前激活的人格 ID，后端据此注入对应人格设定。
+    var personaId = petChatPersonaId();
+    if (personaId) body.personaId = personaId;
     fetch(petChatUrl('/api/agent/pet/resume'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     }).then(function (res) {
       if (!res.ok) throw new Error('agent');
+      return res.json().catch(function () { return {}; });
+    }).then(function (data) {
+      if (seq !== petChatSeq) return;
+      // HTTP 200 也可能是 `{ ok:false, error }`：不能吞掉，否则一直挂在「思考中…」。
+      if (data && data.ok === false) {
+        petChatFail(data.error || '对话服务暂时不可用');
+      }
     }).catch(function () {
       if (seq === petChatSeq) petChatFail('没能连上对话服务，请稍后再试');
     });
@@ -2242,10 +2281,18 @@ function petChatStart(text) {
   ws.onopen = sendPrompt;
   ws.onerror = function () { if (seq === petChatSeq) petChatFail('没能连上对话服务，请稍后再试'); };
   ws.onclose = function () {
-    if (seq === petChatSeq && petChatSocket === ws) {
-      petChatSocket = null;
-      setChatBusy(false);
+    // Slice S3：断线不再静默收摊 —— 没吐过正文就报错，吐过正文就正常收尾，
+    // 绝不留着「思考中…」挂在页面上。
+    if (seq !== petChatSeq || petChatSocket !== ws) return;
+    petChatSocket = null;
+    var box = $('galBox');
+    var thinking = !!(box && box.classList && box.classList.contains('thinking'));
+    if (!petChatStreamed) {
+      if (thinking) petChatFail('连接已断开，请重试');
+      else setChatBusy(false);
+      return;
     }
+    petChatDone();
   };
   ws.onmessage = function (ev) {
     if (seq !== petChatSeq) return;
@@ -2258,6 +2305,7 @@ function petChatStart(text) {
 }
 function petChatStop() {
   petChatSeq += 1;
+  petChatClearTimeout();
   petChatDrop();
   setChatBusy(false);
   bubbleOn({ type: 'say-done' });
@@ -6074,6 +6122,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     var fromCfg = cfg && (cfg.personaId || cfg.activePetPersonaId);
     return String(fromCfg || galState.persona || 'gentle');
   }
+  // Slice S3：把人格 ID 取法导出到 `window`，供顶层 `petChatStart` 随请求带上。
+  window.__lunacPetGalPersonaId = galPersonaId;
   /// 带 `Authorization: Bearer` 的请求头（daemon 的回环接口一律要令牌）。
   function galAuthHeaders() {
     var headers = { 'Content-Type': 'application/json' };

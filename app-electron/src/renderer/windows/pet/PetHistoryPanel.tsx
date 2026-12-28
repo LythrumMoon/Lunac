@@ -72,6 +72,16 @@ function lastTurnAt(turns: RawTurn[]): number {
   return latest;
 }
 
+/** 列表里的最近时间：紧凑固定格式 `MM-DD HH:mm`，没有记录时给一条短横。 */
+function formatStamp(ms: number): string {
+  if (!(ms > 0)) {
+    return "—";
+  }
+  const date = new Date(ms);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 /** 读一个人格的会话：先走 daemon 的查询参数路由，再兼容 RESTful 路径形态。 */
 async function petSessionsGet(personaId: string): Promise<RawTurn[]> {
   const routes = [
@@ -268,104 +278,120 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
       });
   };
 
+  const peerName = activeSession?.title ?? "桌宠";
+
   return (
-    <div className="lunac-pet-card" data-testid="pet-history-card">
-      <div className="lunac-pet-card__head">
-        <h3 className="lunac-pet-card__title">桌宠对话历史</h3>
-      </div>
-      <div className="lunac-pet-toolbar">
-        <input
-          className="lunac-pet-input lunac-pet-input--search"
-          placeholder="搜索人格名称…"
-          aria-label="搜索桌宠人格"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-        <button
-          type="button"
-          className="lunac-pet-btn"
-          data-testid="pet-history-refresh"
-          onClick={() => setNonce((value) => value + 1)}
-        >
-          {loading ? "加载中…" : "刷新"}
-        </button>
-        <button
-          type="button"
-          className="lunac-pet-btn"
-          data-testid="pet-history-copy"
-          disabled={messages.length === 0}
-          onClick={copyTranscript}
-        >
-          复制内容
-        </button>
-        <button
-          type="button"
-          className="lunac-pet-btn lunac-pet-btn--danger"
-          data-testid="pet-history-clear"
-          disabled={!activeId}
-          onClick={clearActive}
-        >
-          {confirmClear ? "确认清空" : "清空当前人格历史"}
-        </button>
-      </div>
-      {error ? (
-        <div className="lunac-pet-note" role="alert">
-          读取桌宠会话失败：{error}
+    <div className="lunac-pet-history" data-testid="pet-history-card">
+      <aside className="lunac-pet-history__side">
+        <div className="lunac-pet-history__side-head">
+          <input
+            className="lunac-pet-input lunac-pet-history__search"
+            placeholder="搜索人格"
+            aria-label="搜索桌宠人格"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
         </div>
-      ) : null}
-      <div className="lunac-pet-rows" data-testid="pet-history-list">
-        {visibleSessions.length === 0 ? (
-          <div className="lunac-pet-empty">
-            {loading ? "正在读取桌宠会话…" : "没有匹配的桌宠人格"}
-          </div>
-        ) : (
-          visibleSessions.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className="lunac-pet-row"
-              data-active={item.id === activeId ? "true" : "false"}
-              aria-pressed={item.id === activeId}
-              onClick={() => {
-                setActiveId(item.id);
-                setConfirmClear(false);
-              }}
-            >
-              <span className="lunac-pet-row__name">
-                {item.title}
-                {item.active ? "（当前）" : ""}
-              </span>
-              <span className="lunac-pet-note">
-                {item.messageCount} 条
-                {item.updatedAt > 0 ? ` · ${new Date(item.updatedAt).toLocaleString()}` : ""}
-              </span>
-            </button>
-          ))
-        )}
-      </div>
-      <div className="lunac-pet-rows" data-testid="pet-history-messages">
-        {!activeSession ? (
-          <div className="lunac-pet-empty">选择上方一个桌宠人格查看对话记录</div>
-        ) : messagesLoading ? (
-          <div className="lunac-pet-empty">正在读取消息记录…</div>
-        ) : messages.length === 0 ? (
-          <div className="lunac-pet-empty">这个人格还没有对话记录</div>
-        ) : (
-          messages.map((message, index) => (
-            <div
-              key={`${activeSession.id}-${index}`}
-              className="lunac-pet-row"
-              data-role={message.role}
-            >
-              <span className="lunac-pet-field__label">{message.role === "user" ? "我" : "桌宠"}</span>
-              <span className="lunac-pet-note">{message.text}</span>
+        <div className="lunac-pet-history__list" data-testid="pet-history-list">
+          {visibleSessions.length === 0 ? (
+            <div className="lunac-pet-empty">
+              {loading ? "正在读取桌宠会话…" : "没有匹配的桌宠人格"}
             </div>
-          ))
-        )}
-      </div>
-      <div className="lunac-pet-note">
-        每个桌宠人格各自一份独立会话，与 AI 主聊天记录互不相通。
-      </div>
+          ) : (
+            visibleSessions.map((item) => {
+              const selected = item.id === activeId;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="lunac-pet-history__item"
+                  data-active={selected ? "true" : "false"}
+                  aria-pressed={selected}
+                  onClick={() => {
+                    setActiveId(item.id);
+                    setConfirmClear(false);
+                  }}
+                >
+                  <span className="lunac-pet-history__item-top">
+                    <span
+                      className="lunac-pet-history__dot"
+                      data-on={item.active ? "true" : "false"}
+                      aria-hidden="true"
+                    />
+                    <span className="lunac-pet-history__name" title={item.title}>
+                      {item.title}
+                    </span>
+                    <span className="lunac-pet-history__count">{item.messageCount}</span>
+                  </span>
+                  <span className="lunac-pet-history__time">{formatStamp(item.updatedAt)}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </aside>
+      <section className="lunac-pet-history__main">
+        <header className="lunac-pet-history__bar">
+          <h3 className="lunac-pet-history__title" title={activeSession?.title}>
+            {activeSession ? activeSession.title : "桌宠对话"}
+          </h3>
+          <div className="lunac-pet-history__actions">
+            <button
+              type="button"
+              className="lunac-pet-btn"
+              data-testid="pet-history-refresh"
+              onClick={() => setNonce((value) => value + 1)}
+            >
+              {loading ? "加载中…" : "刷新"}
+            </button>
+            <button
+              type="button"
+              className="lunac-pet-btn"
+              data-testid="pet-history-copy"
+              disabled={messages.length === 0}
+              onClick={copyTranscript}
+            >
+              复制
+            </button>
+            <button
+              type="button"
+              className="lunac-pet-btn lunac-pet-btn--danger"
+              data-testid="pet-history-clear"
+              disabled={!activeId}
+              onClick={clearActive}
+            >
+              {confirmClear ? "确认清空" : "清空"}
+            </button>
+          </div>
+        </header>
+        {error ? (
+          <div className="lunac-pet-note lunac-pet-history__error" role="alert">
+            读取桌宠会话失败：{error}
+          </div>
+        ) : null}
+        <div className="lunac-pet-history__stream" data-testid="pet-history-messages">
+          {!activeSession ? (
+            <div className="lunac-pet-history__empty">选择左侧一个桌宠人格</div>
+          ) : messagesLoading ? (
+            <div className="lunac-pet-history__empty">正在读取消息记录…</div>
+          ) : messages.length === 0 ? (
+            <div className="lunac-pet-history__empty">还没有对话记录</div>
+          ) : (
+            messages.map((message, index) => (
+              <div
+                key={`${activeSession.id}-${index}`}
+                className="lunac-pet-history__msg"
+                data-role={message.role}
+              >
+                <span className="lunac-pet-history__who">
+                  {message.role === "user" ? "我" : peerName}
+                </span>
+                <div className="lunac-pet-history__bubble">{message.text}</div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
     </div>
   );
 }

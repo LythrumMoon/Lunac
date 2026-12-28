@@ -1864,7 +1864,11 @@ export function PetConsole({
       flash(texts[action]);
       return;
     }
-    petPost<{ status?: VoiceStatus; message?: string }>("/api/pet/voice/service", {
+    petPost<{
+      status?: VoiceStatus;
+      message?: string;
+      speak?: { ok?: boolean; error?: string };
+    }>("/api/pet/voice/service", {
       action,
       ...voiceExtra,
     })
@@ -1874,6 +1878,13 @@ export function PetConsole({
         }
         if (payload?.status) {
           setVoiceState(payload.status);
+        }
+        // 试听是真跑一遍合成：后端 `speak.ok === false` 必须原样报错，
+        // 不能再显示「正在试听语音」把失败盖过去。
+        const speak = payload?.speak;
+        if (action === "preview" && speak && speak.ok === false) {
+          flash(speak.error || payload.message || "试听失败", true);
+          return;
         }
         const texts = { start: "已启动语音服务", stop: "已停止语音服务", preview: "正在试听" };
         flash(payload?.message || texts[action]);
@@ -3280,26 +3291,49 @@ export function PetConsole({
                 <ToggleSwitch
                   on={voiceDraft.enabled}
                   label="朗读回复"
-                  onChange={(next) => setVoiceDraft({ ...voiceDraft, enabled: next })}
+                  onChange={(next) => {
+                    setVoiceDraft((prev) => ({ ...prev, enabled: next }));
+                    if (!daemon) {
+                      return;
+                    }
+                    // 立刻落盘 `pet-voice.json`：否则磁盘上停在 `enabled: false`
+                    // 会让随后点「试听」被后端静默拒绝。
+                    void petPost<{ ok?: boolean; status?: VoiceStatus }>(
+                      "/api/pet/voice",
+                      { enabled: next },
+                    )
+                      .then((payload) => {
+                        if (mounted.current && payload?.status) {
+                          setVoiceState(payload.status);
+                        }
+                      })
+                      .catch(() => undefined);
+                  }}
                 />
                 <span
                   className="lunac-pet-status"
-                  data-ready={voiceExtra.engine === "edge-tts" || voiceReady ? "true" : "false"}
+                  data-ready={
+                    voiceDraft.enabled && (voiceExtra.engine === "edge-tts" || voiceReady)
+                      ? "true"
+                      : "false"
+                  }
                   title={voiceState.reasonText ?? ""}
                 >
-                  {voiceExtra.engine === "edge-tts"
-                    ? "免下载就绪"
-                    : voiceZipvoice
-                      ? voiceState.assetsReady === true
-                        ? voiceState.canSpeak === true
+                  {!voiceDraft.enabled
+                    ? "已关闭"
+                    : voiceExtra.engine === "edge-tts"
+                      ? "免下载就绪"
+                      : voiceZipvoice
+                        ? voiceState.assetsReady === true
+                          ? voiceState.canSpeak === true
+                            ? "已就绪"
+                            : "待选音色"
+                          : "未安装"
+                        : voiceReady
                           ? "已就绪"
-                          : "待选音色"
-                        : "未安装"
-                      : voiceReady
-                        ? "已就绪"
-                        : voiceRunning
-                          ? "已启动"
-                          : "未启动"}
+                          : voiceRunning
+                            ? "已启动"
+                            : "未启动"}
                 </span>
                 {voiceExtra.engine !== "edge-tts" && !voiceZipvoice ? (
                   <button

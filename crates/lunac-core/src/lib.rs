@@ -203,6 +203,7 @@ pub mod mic_pipeline;
 mod tuning_probe;
 pub mod usage;
 mod vscode_bridge;
+pub(crate) mod zipvoice_capi;
 
 /// ABI 版本：Dart 侧启动时校验，避免 DLL 与 Dart 代码错配时静默读错内存。
 const ABI_VERSION: u32 = 2;

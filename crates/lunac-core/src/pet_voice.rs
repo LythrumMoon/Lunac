@@ -327,6 +327,8 @@ pub struct ZipVoiceAssets {
     pub pinyin: Option<PathBuf>,
     /// `espeak-ng-data` 目录（可选）。
     pub data_dir: Option<PathBuf>,
+    /// `sherpa-onnx-c-api.dll`（Slice S4a）：在就优先走进程内 C API 合成。
+    pub c_api_dll: Option<PathBuf>,
 }
 
 impl ZipVoiceAssets {
@@ -350,7 +352,88 @@ pub fn detect_zipvoice_assets(dir: &Path) -> ZipVoiceAssets {
     // 顺序：exe / encoder / decoder / vocoder / tokens。
     let mut ranks = [u8::MAX; 5];
     scan_zipvoice(dir, 4, &mut assets, &mut ranks);
+    bind_lexicon_dir(&mut assets);
     assets
+}
+
+/// 发现 `lexicon.txt` 后，把 encoder / decoder / vocoder / tokens / espeak-ng-data
+/// 绑到 **lexicon.txt 同目录** 的那一份（有就用它）。
+///
+/// 语音包目录里常年躺着两套资产：新的 INT8 含 lexicon 目录 + 旧的 634 MB 无 lexicon
+/// 目录。混着取（lexicon 来自新目录、模型来自旧目录）会让词表与模型对不上，合成出来
+/// 是乱码 / 直接失败，所以 lexicon 一旦命中就必须成套绑定。
+fn bind_lexicon_dir(assets: &mut ZipVoiceAssets) {
+    let Some(dir) = assets
+        .lexicon
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    // encoder / decoder 认 int8 优先；vocoder 认精确文件名 `vocos_24khz.onnx` 优先。
+    let mut encoder: Option<(u8, PathBuf)> = None;
+    let mut decoder: Option<(u8, PathBuf)> = None;
+    let mut vocoder: Option<(u8, PathBuf)> = None;
+    let mut tokens: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = file_name_lower(&path);
+        if path.is_dir() {
+            if name == "espeak-ng-data" {
+                data_dir = Some(path);
+            }
+            continue;
+        }
+        if name == "tokens.txt" {
+            tokens = Some(path);
+            continue;
+        }
+        if !name.ends_with(".onnx") {
+            continue;
+        }
+        if name.contains("encoder") {
+            let rank = if name.contains("int8") { 0 } else { 1 };
+            offer_ranked(&mut encoder, rank, path);
+        } else if name.contains("decoder") {
+            let rank = if name.contains("int8") { 0 } else { 1 };
+            offer_ranked(&mut decoder, rank, path);
+        } else if name == "vocos_24khz.onnx" {
+            offer_ranked(&mut vocoder, 0, path);
+        } else if name.contains("vocos") || name.contains("vocoder") {
+            offer_ranked(&mut vocoder, 1, path);
+        }
+    }
+    if let Some((_, path)) = encoder {
+        assets.encoder = Some(path);
+    }
+    if let Some((_, path)) = decoder {
+        assets.decoder = Some(path);
+    }
+    if let Some((_, path)) = vocoder {
+        assets.vocoder = Some(path);
+    }
+    if let Some(path) = tokens {
+        assets.tokens = Some(path);
+    }
+    if let Some(path) = data_dir {
+        assets.data_dir = Some(path);
+    }
+}
+
+/// 带权重的候选替换：rank 更小（更优）才覆盖。
+fn offer_ranked(slot: &mut Option<(u8, PathBuf)>, rank: u8, path: PathBuf) {
+    let better = match slot {
+        Some((best, _)) => rank < *best,
+        None => true,
+    };
+    if better {
+        *slot = Some((rank, path));
+    }
 }
 
 fn scan_zipvoice(dir: &Path, depth: u8, assets: &mut ZipVoiceAssets, ranks: &mut [u8; 5]) {
@@ -376,6 +459,12 @@ fn scan_zipvoice(dir: &Path, depth: u8, assets: &mut ZipVoiceAssets, ranks: &mut
         }
         if name == "tokens.txt" {
             offer_asset(&mut assets.tokens, &mut ranks[4], path, 0);
+            continue;
+        }
+        if name == "sherpa-onnx-c-api.dll" {
+            if assets.c_api_dll.is_none() {
+                assets.c_api_dll = Some(path);
+            }
             continue;
         }
         if name == "lexicon.txt" {
@@ -1510,9 +1599,21 @@ pub fn pick_audio_json() -> String {
 /// **立即返回**：合成 + 播放整段丢到后台线程（单条可能要几百毫秒到几秒）。
 /// 参数不完整 / 服务未连通时返回可读错误，供「试听」按钮当场提示。
 pub fn speak_json(root: &Path, text: &str) -> String {
+    speak_impl(root, text, false)
+}
+
+/// 试听专用（Slice S4a）：**绕过 `config.enabled` 总开关**。
+///
+/// 面板里的「试听」必须在「语音朗读」还关着的时候也能出声 —— 否则用户没法先听效果
+/// 再决定要不要打开总开关，而那正是试听按钮的唯一用途。
+pub fn speak_preview_json(root: &Path, text: &str) -> String {
+    speak_impl(root, text, true)
+}
+
+fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
     let config = load(root);
     let text = text.trim();
-    if !config.enabled {
+    if !config.enabled && !force_enabled {
         return serde_json::json!({ "ok": false, "error": "语音朗读已关闭" }).to_string();
     }
     if text.is_empty() {
@@ -1626,14 +1727,31 @@ fn synthesize_and_play(
     Ok(path)
 }
 
-/// ZipVoice-Distill (INT8) 的无头 CLI 合成 + 播放：
-/// `sherpa-onnx-offline-tts`（`CREATE_NO_WINDOW`）直接产出一个临时 wav，播完即删。
+/// ZipVoice-Distill (INT8) 合成 + 播放。
+///
+/// 双通道（Slice S4a）：有 `sherpa-onnx-c-api.dll` 时优先走**进程内 C API**
+/// （免起 CLI 进程、参数由 Rust 侧强类型传，不再依赖可执行文件的参数名）；
+/// DLL 缺失或 C API 失败才回退到无头 CLI `sherpa-onnx-offline-tts`（`CREATE_NO_WINDOW`）。
 fn synthesize_and_play_zipvoice(
     root: &Path,
     assets: &ZipVoiceAssets,
     config: &PetVoiceConfig,
     text: &str,
 ) -> Result<PathBuf, String> {
+    // 蒸馏版 4 步就够：配置里没改过（还是默认 8 步）时优先 4 步，改过就按配置夹到 1..=16。
+    let steps = if config.num_steps == STEPS_DEFAULT {
+        ZIPVOICE_STEPS_DEFAULT
+    } else {
+        config.num_steps.clamp(1, 16)
+    };
+    if assets.c_api_dll.is_some() {
+        match synthesize_zipvoice_via_capi(root, assets, config, text, steps) {
+            Ok(path) => return Ok(path),
+            Err(reason) => crate::log::warn(format!(
+                "[pet-tts] ZipVoice C API 合成失败，回退无头 CLI：{reason}"
+            )),
+        }
+    }
     let exe = assets
         .exe
         .as_ref()
@@ -1661,12 +1779,6 @@ fn synthesize_and_play_zipvoice(
     let dir = crate::paths::media_cache_dir(root).join("pet-tts");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建朗读临时目录失败：{e}"))?;
     let path = dir.join(format!("pet-{}.wav", crate::cron::now_ms()));
-    // 蒸馏版 4 步就够：配置里没改过（还是默认 8 步）时优先 4 步，改过就按配置夹到 1..=16。
-    let steps = if config.num_steps == STEPS_DEFAULT {
-        ZIPVOICE_STEPS_DEFAULT
-    } else {
-        config.num_steps.clamp(1, 16)
-    };
     let mut command = Command::new(&exe);
     // 工作目录 = 运行库目录：`onnxruntime.dll` / `sherpa-onnx-c-api.dll` 在 exe 旁边，
     // 不切过去的话 Windows 直接报 0xC0000135（找不到 DLL）。
@@ -1725,6 +1837,103 @@ fn synthesize_and_play_zipvoice(
     let _ = std::fs::remove_file(&path);
     played?;
     Ok(path)
+}
+
+/// 进程内 C API 合成 + 播放（Slice S4a）。
+///
+/// 参考音频在 Rust 侧解成单声道 `f32` 再喂给 `zipvoice_capi`（sherpa-onnx 的 C API 只
+/// 吃采样数组，不认 wav 路径）；产出的 WAV 落到临时目录、播完即删，与 CLI 分支同口径。
+fn synthesize_zipvoice_via_capi(
+    root: &Path,
+    assets: &ZipVoiceAssets,
+    config: &PetVoiceConfig,
+    text: &str,
+    steps: i32,
+) -> Result<PathBuf, String> {
+    let dll = assets
+        .c_api_dll
+        .as_ref()
+        .ok_or_else(|| "缺少 sherpa-onnx-c-api.dll".to_string())?;
+    let encoder = assets
+        .encoder
+        .as_ref()
+        .ok_or_else(|| "缺少 ZipVoice encoder 模型".to_string())?;
+    let decoder = assets
+        .decoder
+        .as_ref()
+        .ok_or_else(|| "缺少 ZipVoice decoder 模型".to_string())?;
+    let vocoder = assets
+        .vocoder
+        .as_ref()
+        .ok_or_else(|| "缺少 ZipVoice vocoder 模型".to_string())?;
+    let tokens = assets
+        .tokens
+        .as_ref()
+        .ok_or_else(|| "缺少 tokens.txt".to_string())?;
+    let ref_bytes = std::fs::read(&config.reference_audio)
+        .map_err(|e| format!("读取参考音频失败（{}）：{e}", config.reference_audio))?;
+    let (ref_samples, ref_sr) = decode_reference_pcm(&ref_bytes)?;
+    let wav = crate::zipvoice_capi::synthesize_wav(
+        dll,
+        encoder,
+        decoder,
+        vocoder,
+        tokens,
+        assets.data_dir.as_deref(),
+        assets.lexicon.as_deref(),
+        &ref_samples,
+        ref_sr,
+        &config.reference_text,
+        text,
+        config.speed,
+        steps,
+        config.num_threads,
+    )?;
+    let dir = crate::paths::media_cache_dir(root).join("pet-tts");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建朗读临时目录失败：{e}"))?;
+    let path = dir.join(format!("pet-{}.wav", crate::cron::now_ms()));
+    std::fs::write(&path, wav).map_err(|e| format!("写朗读音频失败：{e}"))?;
+    let played = play_wav_with_mouth(&path, config.volume);
+    let _ = std::fs::remove_file(&path);
+    played?;
+    Ok(path)
+}
+
+/// 把参考音频（WAV，8bit / 16bit PCM）解成**单声道 `f32`**（-1.0..1.0）+ 采样率。
+///
+/// 多声道按均值混成单声道：ZipVoice 的参考音频只需要音色，双声道取左声道会丢一半信息。
+fn decode_reference_pcm(wav: &[u8]) -> Result<(Vec<f32>, i32), String> {
+    let Some(pcm) = PcmInfo::parse(wav) else {
+        return Err("参考音频不是可解析的 WAV".to_string());
+    };
+    if pcm.channels == 0 || pcm.sample_rate == 0 {
+        return Err("参考音频缺少声道 / 采样率信息".to_string());
+    }
+    if pcm.bits != 16 && pcm.bits != 8 {
+        return Err(format!("参考音频位深不受支持：{} bit", pcm.bits));
+    }
+    let channels = pcm.channels as usize;
+    let bytes_per_sample = (pcm.bits / 8) as usize;
+    let frame_bytes = bytes_per_sample * channels;
+    let frames = pcm.data.len() / frame_bytes;
+    if frames == 0 {
+        return Err("参考音频里没有采样数据".to_string());
+    }
+    let mut out = Vec::with_capacity(frames);
+    for frame in pcm.data.chunks_exact(frame_bytes) {
+        let mut sum = 0.0f32;
+        for ch in 0..channels {
+            let at = ch * bytes_per_sample;
+            let sample = if pcm.bits == 16 {
+                i16::from_le_bytes([frame[at], frame[at + 1]]) as f32 / 32768.0
+            } else {
+                (frame[at] as f32 - 128.0) / 128.0
+            };
+            sum += sample;
+        }
+        out.push(sum / channels as f32);
+    }
+    Ok((out, pcm.sample_rate as i32))
 }
 
 /// 启动时清一遍朗读临时目录里**上一次会话留下的** `pet-*.wav`。
