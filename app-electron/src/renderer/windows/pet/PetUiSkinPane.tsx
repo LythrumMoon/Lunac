@@ -74,6 +74,11 @@ export interface PetUiSkin {
   input: PetUiSkinSlot;
 }
 
+/** 九宫格边框厚度范围（px）：收紧到 4..32，杜绝 142 这种异常巨幅厚度。 */
+const SLICE_MIN = 4;
+const SLICE_MAX = 32;
+const SLICE_DEFAULT = 16;
+
 /** 与 daemon `default_ui_skin()` 同口径（不含本页签不编辑的 textColor / nameColor）。 */
 export const DEFAULT_PET_UI_SKIN: PetUiSkin = {
   enabled: false,
@@ -92,11 +97,6 @@ export const DEFAULT_PET_UI_SKIN: PetUiSkin = {
   box: { image: "", rect: [0, 0, 1, 1] },
   input: { image: "", rect: [0, 0, 1, 1] },
 };
-
-/** 九宫格边框厚度范围（px）：收紧到 4..32，杜绝 142 这种异常巨幅厚度。 */
-const SLICE_MIN = 4;
-const SLICE_MAX = 32;
-const SLICE_DEFAULT = 16;
 
 /** 选区最小边长（占原图 4%）：手柄怎么拖都不会缩成一条缝。 */
 const MIN_SELECT = 0.04;
