@@ -1,0 +1,24 @@
+{
+  "runtimeSmoke": {
+    "command": "node scripts/smoke-runtime.mjs",
+    "cwd": "app-electron",
+    "matchPaths": [
+      "app-electron/",
+      "crates/",
+      "lunac-daemon/",
+      "scripts/hot-deploy.ps1"
+    ],
+    "timeoutMs": 60000
+  },
+  "lunacStaticAudit": true,
+  "preWriteContract": {
+    "enabled": true,
+    "layers": {
+      "main": ["app-electron/src/main/"],
+      "preload": ["app-electron/src/preload/"],
+      "renderer": ["app-electron/src/renderer/"],
+      "daemon": ["lunac-daemon/"],
+      "core": ["crates/"]
+    }
+  }
+}

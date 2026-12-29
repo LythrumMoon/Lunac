@@ -13,7 +13,8 @@
 // 本文件**只有纯函数**（除 `audit_cross_layer_closure` 读盘外）：判定不依赖模型、
 // 不依赖网络，可单测；代价是几百微秒的字符串扫描，对每回合的 token 账零影响。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -606,10 +607,20 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
         .filter(|(rel, _)| !is_scratch_or_temp_path(rel))
         .collect();
 
+    // G2（Slice G2）：下面 (a) TSX↔CSS 漏环 / (b) UI 违禁词 / (c) IPC 对账 /
+    // (d) ui-gate 提醒 / (f) 孤儿路由 / (h) 单一 owner IPC 都是 **Lunac 私有的静态规则**
+    // （写死了 `app-electron/` 的目录结构、`docs/forbidden.md` 的违禁词）。
+    // 只有工作区自己在 `.lunac/gates.json` 里声明 `lunacStaticAudit: true` 才跑；
+    // 没有这份配置的项目一条都不跑 —— 绝不拿 Lunac 的仓库结构去误报别人的代码。
+    let lunac_static = lunac_static_audit_enabled(cwd);
+
     // (a) TSX ↔ CSS 漏环：TSX 里新加的 `lunac-*` 类名在样式表里找不到定义。
     let mut css_cache: Option<String> = None;
     let mut ui_touched = false;
     for (rel, text) in &files {
+        if !lunac_static {
+            continue;
+        }
         if !(rel.ends_with(".tsx") || rel.ends_with(".jsx")) {
             continue;
         }
@@ -644,6 +655,9 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
     // (b) Forbidden 模式自查：只扫渲染层的 `.ts` / `.tsx` / `.css`（注释不算）。
     let patterns = forbidden_patterns();
     for (rel, text) in &files {
+        if !lunac_static {
+            continue;
+        }
         if !under_prefix(rel, RENDERER_PREFIX) {
             continue;
         }
@@ -680,6 +694,9 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
     let re_invoke = RE_INVOKE
         .get_or_init(|| regex::Regex::new(r#"ipcRenderer\.invoke\(\s*["']([^"']+)["']"#).unwrap());
     for (rel, text) in &files {
+        if !lunac_static {
+            continue;
+        }
         if !(under_prefix(rel, "app-electron/src/preload/")
             || under_prefix(rel, RENDERER_PREFIX))
         {
@@ -745,7 +762,7 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
             ui_touched = true;
         }
     }
-    if ui_touched {
+    if ui_touched && lunac_static {
         warnings.push(ClosureWarning {
             category: "ui-gate-reminder",
             file: "app-electron/package.json".to_string(),
@@ -782,7 +799,7 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
     // (f) G1-1 route-consumer-closure（阻塞）：改了路由文件里声明的 `/api/...`，
     //     前端 / 主进程 / host.html 里必须至少有一处真实消费者，否则就是孤儿路由。
     //     只在 `app-electron/src` 存在时跑（独立 crate 的单测环境没有前端树，不误报）。
-    if cwd.join(APP_SRC_PREFIX).is_dir() {
+    if lunac_static && cwd.join(APP_SRC_PREFIX).is_dir() {
         let mut orphans: Vec<(String, String)> = Vec::new();
         for (rel, text) in &files {
             let is_route_file = under_prefix(rel, ROUTE_PREFIX) && rel.ends_with(".rs")
@@ -866,6 +883,9 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
     // (h) G1-3 single-owner-ipc（非阻塞，渐进收紧）：同一个 `.tsx` 组件里 ≥2 个独立
     //     `useEffect` 抢同一个宿主窗口副作用 IPC，就是在跨层状态上打地鼠。
     for (rel, text) in &files {
+        if !lunac_static {
+            continue;
+        }
         if !(under_prefix(rel, RENDERER_PREFIX) && rel.ends_with(".tsx")) || rel.contains("/tests/")
         {
             continue;
@@ -1044,22 +1064,149 @@ pub fn has_blocking_warning(warnings: &[ClosureWarning]) -> bool {
         .any(|w| BLOCKING_CATEGORIES.contains(&w.category))
 }
 
-// ── ④ G2-1：L1 运行态冒烟门禁（Runtime Smoke Gate）──────────────
+// ── ④ G2：工作区声明式门禁配置（`.lunac/gates.json`）─────────────────
+//
+// Slice G2：这一节以前把 **Lunac 自己的门禁** 写死在 Rust 里 ——
+// `app-electron/scripts/smoke-runtime.mjs`、`crates/` / `lunac-daemon/` 这些路径、
+// `docs/forbidden.md` 的 UI 违禁词、`app-electron` 的 IPC 对账。这套 agent 一旦装到
+// **别的项目**，就等于拿着 Lunac 的仓库结构去审别人的代码（0 污染彻底失守）。
+//
+// 现在全部改成「工作区自己声明」：项目根放一份 `.lunac/gates.json`。
+// **没有这份配置 ⇒ 一条 Lunac 私有门禁都不跑**（见 `load_workspace_gates`）。
 
-/// 运行态冒烟脚本（相对仓库根）。
-const RUNTIME_SMOKE_SCRIPT: &str = "app-electron/scripts/smoke-runtime.mjs";
+/// 工作区门禁配置的相对路径（相对仓库根）。
+pub const WORKSPACE_GATES_REL: &str = ".lunac/gates.json";
 
-/// 改动路径是否落在「真实运行态」范围：Electron 壳 / Rust crate / daemon /
-/// 热部署脚本。纯文档、core-agent 自身、脚本之外的改动都不触发（避免噪音）。
-pub fn should_run_runtime_smoke(modified_files: &[PathBuf]) -> bool {
-    modified_files.iter().any(|p| {
-        let raw = p.to_string_lossy().replace('\\', "/");
-        let s = raw.trim_start_matches("./");
-        s.starts_with("app-electron/")
-            || s.starts_with("crates/")
-            || s.starts_with("lunac-daemon/")
-            || s == "scripts/hot-deploy.ps1"
-    })
+/// 运行态冒烟命令的默认超时（毫秒）。
+const DEFAULT_RUNTIME_SMOKE_TIMEOUT_MS: u64 = 60_000;
+
+/// `runtimeSmoke`：改到 `matchPaths` 里的路径就实跑 `command`（在工作目录 `cwd` 下）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSmokeGate {
+    /// 要执行的命令，交给系统 shell（Windows `cmd /C`，其他平台 `sh -c`）。
+    #[serde(default)]
+    pub command: String,
+    /// 命令的工作目录（相对仓库根；留空 = 仓库根）。
+    #[serde(default)]
+    pub cwd: String,
+    /// 触发路径（相对仓库根的前缀或精确路径）；**空数组 = 任意修改都触发**。
+    #[serde(default)]
+    pub match_paths: Vec<String>,
+    /// 超时（毫秒）；未配置走 `DEFAULT_RUNTIME_SMOKE_TIMEOUT_MS`。
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// `preWriteContract`：写前 4 行契约门禁的工作区配置。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreWriteContractConfig {
+    /// 总开关（缺省 true：写了这一节就是想开）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 架构层名 → 该层的路径前缀列表。
+    #[serde(default)]
+    pub layers: BTreeMap<String, Vec<String>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 工作区门禁声明（`.lunac/gates.json` 的整个文档）。
+///
+/// 字段全部可选：没写的段落 = 那条门禁在这个工作区里不存在。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGatesConfig {
+    /// 运行态冒烟门禁；不配 = 不跑。
+    #[serde(default)]
+    pub runtime_smoke: Option<RuntimeSmokeGate>,
+    /// 是否开启 **Lunac 私有** 静态审计（UI 违禁词 / IPC 对账 / 孤儿路由 /
+    /// TSX↔CSS 漏环 / 单一 owner IPC）。缺省 false ⇒ 其他项目零误报。
+    #[serde(default)]
+    pub lunac_static_audit: bool,
+    /// 写前 4 行契约门禁；不配 = 沿用内置判据。
+    #[serde(default)]
+    pub pre_write_contract: Option<PreWriteContractConfig>,
+}
+
+/// 读取工作区声明式门禁配置 `<cwd>/.lunac/gates.json`。
+///
+/// 文件不存在 / 读不出来 / 不是合法 JSON ⇒ `None`（调用方据此**整体跳过** Lunac
+/// 私有门禁，绝不拿 Lunac 的仓库结构去套别的项目）。
+pub fn load_workspace_gates(cwd: &Path) -> Option<WorkspaceGatesConfig> {
+    let raw = std::fs::read_to_string(cwd.join(WORKSPACE_GATES_REL)).ok()?;
+    // PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写 BOM：先剥掉再解析。
+    serde_json::from_str::<WorkspaceGatesConfig>(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+/// 该工作区是否显式开启了 Lunac 私有静态审计（`lunacStaticAudit: true`）。
+fn lunac_static_audit_enabled(cwd: &Path) -> bool {
+    load_workspace_gates(cwd)
+        .map(|g| g.lunac_static_audit)
+        .unwrap_or(false)
+}
+
+/// 一条修改路径是否命中工作区声明的某条 `matchPaths` 规则。
+///
+/// · 路径先归一到「相对 cwd + 正斜杠」（绝对路径会先剥掉 cwd 前缀）；
+/// · 规则以 `/` 结尾（`crates/`）按目录前缀匹配，否则按「精确命中 或 目录前缀」匹配
+///   （`scripts/hot-deploy.ps1` 精确命中，`lunac-daemon` 也认 `lunac-daemon/x.rs`）。
+fn path_matches_gate(path: &Path, cwd: &Path, pattern: &str) -> bool {
+    let rel_path = path.strip_prefix(cwd).unwrap_or(path);
+    let rel = normalize_path(rel_path);
+    let pat = pattern
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    if pat.is_empty() {
+        return false;
+    }
+    if pattern.ends_with('/') || pattern.ends_with('\\') {
+        return rel.starts_with(&format!("{pat}/"));
+    }
+    rel == pat || rel.starts_with(&format!("{pat}/"))
+}
+
+/// 改动路径是否命中工作区声明的 `runtimeSmoke.matchPaths`。
+///
+/// 没有 `.lunac/gates.json` / 没配 `runtimeSmoke` ⇒ `false`（这条门禁在工作区里不存在）；
+/// `matchPaths` 空数组 ⇒ 「任意修改都触发」（仍要求本回合真的改过文件）。
+pub fn should_run_runtime_smoke(modified_files: &[PathBuf], cwd: &Path) -> bool {
+    let Some(gate) = load_workspace_gates(cwd).and_then(|g| g.runtime_smoke) else {
+        return false;
+    };
+    if gate.match_paths.is_empty() {
+        return !modified_files.is_empty();
+    }
+    modified_files
+        .iter()
+        .any(|p| gate.match_paths.iter().any(|pat| path_matches_gate(p, cwd, pat)))
+}
+
+/// 用系统 shell 执行一条声明式命令：Windows `cmd /C`、其他平台 `sh -c`。
+fn shell_command(command: &str) -> std::process::Command {
+    if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    }
+}
+
+/// 把子进程管道读到 EOF（读失败返回已读部分，绝不 panic）。
+fn drain_pipe<R: Read>(mut pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(p) = pipe.as_mut() {
+        let _ = p.read_to_end(&mut buf);
+    }
+    buf
 }
 
 /// 把子进程输出压成「最后几行」失败摘要（给模型看的，不要整段日志）。
@@ -1077,14 +1224,14 @@ fn tail_summary(stdout: &[u8], stderr: &[u8], max_lines: usize) -> String {
     lines[start..].join(" | ")
 }
 
-/// G2-1：本回合改到真实运行态目录时，强制自动执行 `npm run check:runtime-smoke`
-/// 的同一条脚本（`node scripts/smoke-runtime.mjs`）。
+/// G2：本回合改到工作区声明的 `runtimeSmoke.matchPaths` 时，实跑 `runtimeSmoke.command`。
 ///
 /// 返回 `None` = 不需要跑 / 跳过 / 通过；返回 `Some` = 失败，调用方把它并进
 /// `audit` 列表，由 `runtime-smoke-failed` 阻塞级分类统一打回模型。
 ///
-/// 前三条短路（环境变量关闭 / 改动不在范围 / 脚本不存在）保证这条门禁在
-/// 仓库结构不同或单测环境里不会误伤。
+/// 三条短路保证「工作区没声明就绝不跑」：
+///   ① `LUNAC_RUNTIME_SMOKE=0` 闸；② 没有 `.lunac/gates.json` 或没配 `runtimeSmoke`；
+///   ③ 改动没命中 `matchPaths`。
 pub fn run_runtime_smoke_gate(modified_files: &[PathBuf], cwd: &Path) -> Option<ClosureWarning> {
     if let Ok(v) = std::env::var("LUNAC_RUNTIME_SMOKE") {
         let v = v.trim().to_ascii_lowercase();
@@ -1092,47 +1239,113 @@ pub fn run_runtime_smoke_gate(modified_files: &[PathBuf], cwd: &Path) -> Option<
             return None;
         }
     }
-    if !should_run_runtime_smoke(modified_files) {
+    let gate = load_workspace_gates(cwd)?.runtime_smoke?;
+    let command = gate.command.trim().to_string();
+    if command.is_empty() {
         return None;
     }
-    if !cwd.join(RUNTIME_SMOKE_SCRIPT).is_file() {
+    if !should_run_runtime_smoke(modified_files, cwd) {
         return None;
     }
-    let mut cmd = std::process::Command::new("node");
-    cmd.current_dir(cwd.join("app-electron"));
-    cmd.arg("scripts/smoke-runtime.mjs");
-    // 仅单测用来注入自定义参数；生产环境该变量不存在。
-    if let Ok(extra) = std::env::var("LUNAC_RUNTIME_SMOKE_ARGS") {
-        for part in extra.split_whitespace() {
-            if !part.is_empty() {
-                cmd.arg(part);
-            }
-        }
-    }
-    let out = match cmd.output() {
-        Ok(o) => o,
+    let dir_rel = gate
+        .cwd
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    let run_dir = if dir_rel.is_empty() {
+        cwd.to_path_buf()
+    } else {
+        cwd.join(&dir_rel)
+    };
+    let label = if dir_rel.is_empty() {
+        command.clone()
+    } else {
+        format!("{dir_rel}/{command}")
+    };
+    let timeout = std::time::Duration::from_millis(
+        gate.timeout_ms
+            .unwrap_or(DEFAULT_RUNTIME_SMOKE_TIMEOUT_MS)
+            .max(1),
+    );
+    let mut cmd = shell_command(&command);
+    cmd.current_dir(&run_dir);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             return Some(ClosureWarning {
                 category: "runtime-smoke-failed",
-                file: RUNTIME_SMOKE_SCRIPT.to_string(),
-                message: format!("无法启动 `node scripts/smoke-runtime.mjs`：{e}"),
+                file: label,
+                message: format!("无法启动 `{command}`（cwd={}）：{e}", run_dir.display()),
             })
         }
     };
-    if out.status.success() {
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || drain_pipe(out_pipe));
+    let err_reader = std::thread::spawn(move || drain_pipe(err_pipe));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break None;
+            }
+        }
+    };
+    // 超时后不再等读线程（孙进程可能还攥着管道写端，join 会把整条收口挂住）。
+    let (stdout, stderr) = if timed_out {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            out_reader.join().unwrap_or_default(),
+            err_reader.join().unwrap_or_default(),
+        )
+    };
+    if timed_out {
+        return Some(ClosureWarning {
+            category: "runtime-smoke-failed",
+            file: label,
+            message: format!(
+                "`{command}` 超时未结束（超过 {} ms），已强制终止",
+                timeout.as_millis()
+            ),
+        });
+    }
+    let Some(status) = status else {
+        return Some(ClosureWarning {
+            category: "runtime-smoke-failed",
+            file: label,
+            message: format!("`{command}` 没能拿到退出状态"),
+        });
+    };
+    if status.success() {
         return None;
     }
-    let code = out
-        .status
+    let code = status
         .code()
         .map(|c| c.to_string())
         .unwrap_or_else(|| "?".to_string());
-    let summary = tail_summary(&out.stdout, &out.stderr, 6);
+    let summary = tail_summary(&stdout, &stderr, 6);
     Some(ClosureWarning {
         category: "runtime-smoke-failed",
-        file: RUNTIME_SMOKE_SCRIPT.to_string(),
+        file: label,
         message: if summary.is_empty() {
-            format!("运行态冒烟失败（exit {code}），输出为空")
+            format!("运行态冒烟失败（exit {code}）：`{command}` 输出为空")
         } else {
             format!("运行态冒烟失败（exit {code}）：{summary}")
         },
@@ -1193,6 +1406,14 @@ fn arch_layer(path: &str) -> Option<&'static str> {
     None
 }
 
+/// 提示词是否含「复杂任务词」（重构 / 根治 / 闪退 / 闪烁 / 体验 / refactor …）。
+fn prompt_has_complex_task(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    COMPLEX_TASK_MARKERS
+        .iter()
+        .any(|m| prompt.contains(m) || lower.contains(&m.to_lowercase()))
+}
+
 /// G3-2：这一问是否需要「写前 4 行契约」。
 ///
 /// 两条充分判据（任一成立即真）：
@@ -1202,17 +1423,52 @@ fn arch_layer(path: &str) -> Option<&'static str> {
 ///
 /// 单文件 / 同层改动 ⇒ `false`，绝不误拦。
 pub fn requires_pre_write_contract(prompt: &str, target_paths: &[PathBuf]) -> bool {
-    let lower = prompt.to_lowercase();
-    if COMPLEX_TASK_MARKERS
-        .iter()
-        .any(|m| prompt.contains(m) || lower.contains(&m.to_lowercase()))
-    {
+    if prompt_has_complex_task(prompt) {
         return true;
     }
     let mut layers: BTreeSet<&'static str> = BTreeSet::new();
     for p in target_paths {
         if let Some(layer) = arch_layer(&normalize_path(p)) {
             layers.insert(layer);
+        }
+    }
+    layers.len() >= 2
+}
+
+/// G2：按工作区 `.lunac/gates.json` 的 `preWriteContract` 裁定是否需要写前契约。
+///
+/// `lib.rs` 的调用点拿不到 `cwd`（签名保持 `&prompt, &targets` 不动），所以那边继续走
+/// [`requires_pre_write_contract`]；本函数给「能拿到 cwd」的调用方与单测用：
+///   · `preWriteContract.enabled == false` ⇒ 整条门禁关闸（连复杂任务词也不拦）；
+///   · 配了 `layers` ⇒ **只**用配置里的路径前缀判跨层（不再套 Lunac 写死的层表）；
+///   · 没有这份配置 / 没配 `layers` ⇒ 退回内置判据。
+pub fn requires_pre_write_contract_in(prompt: &str, target_paths: &[PathBuf], cwd: &Path) -> bool {
+    let Some(cfg) = load_workspace_gates(cwd).and_then(|g| g.pre_write_contract) else {
+        return requires_pre_write_contract(prompt, target_paths);
+    };
+    if !cfg.enabled {
+        return false;
+    }
+    if cfg.layers.is_empty() {
+        return requires_pre_write_contract(prompt, target_paths);
+    }
+    if prompt_has_complex_task(prompt) {
+        return true;
+    }
+    let mut layers: BTreeSet<String> = BTreeSet::new();
+    for p in target_paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            cwd.join(p)
+        };
+        let rel = normalize_path(abs.strip_prefix(cwd).unwrap_or(&abs));
+        if let Some((name, _)) = cfg.layers.iter().find(|(_, prefixes)| {
+            prefixes
+                .iter()
+                .any(|pre| rel.starts_with(pre.replace('\\', "/").trim_start_matches("./")))
+        }) {
+            layers.insert(name.clone());
         }
     }
     layers.len() >= 2
@@ -1272,6 +1528,29 @@ mod tests {
         }
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    /// 建一个**带 Lunac 门禁声明**（`.lunac/gates.json`）的临时工作区。
+    ///
+    /// Slice G2：Lunac 私有静态审计（UI 违禁词 / IPC 对账 / 孤儿路由 / TSX↔CSS 漏环 /
+    /// 单一 owner IPC）只在工作区自己声明 `lunacStaticAudit: true` 时才跑，
+    /// 所以测这些规则的用例必须先落盘这份声明。
+    fn tmp_dir_with_lunac_gates(name: &str) -> PathBuf {
+        let dir = tmp_dir(name);
+        write(&dir, ".lunac/gates.json", "{\"lunacStaticAudit\": true}");
+        dir
+    }
+
+    /// 门禁声明夹具：把一段 `runtimeSmoke` 写成 `.lunac/gates.json`。
+    fn smoke_gates_json(command: &str, cwd: &str, match_paths: &[&str]) -> String {
+        let paths = match_paths
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\"runtimeSmoke\": {{\"command\": \"{command}\", \"cwd\": \"{cwd}\", \"matchPaths\": [{paths}], \"timeoutMs\": 60000}}}}"
+        )
     }
 
     // ── Batch 2：收尾审计门禁（根目录游离临时脚本/日志）──
@@ -1383,7 +1662,7 @@ mod tests {
 
     #[test]
     fn tsx_class_without_css_definition_is_reported() {
-        let dir = tmp_dir("tsx_css_missing");
+        let dir = tmp_dir_with_lunac_gates("tsx_css_missing");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1406,7 +1685,7 @@ mod tests {
 
     #[test]
     fn tsx_class_with_css_definition_is_not_reported() {
-        let dir = tmp_dir("tsx_css_present");
+        let dir = tmp_dir_with_lunac_gates("tsx_css_present");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1426,7 +1705,7 @@ mod tests {
 
     #[test]
     fn class_referenced_only_in_data_attr_or_comment_is_skipped() {
-        let dir = tmp_dir("tsx_css_data_attr");
+        let dir = tmp_dir_with_lunac_gates("tsx_css_data_attr");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1446,7 +1725,7 @@ mod tests {
 
     #[test]
     fn header_names_and_long_identifiers_are_not_class_names() {
-        let dir = tmp_dir("tsx_css_identifier");
+        let dir = tmp_dir_with_lunac_gates("tsx_css_identifier");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1479,7 +1758,7 @@ mod tests {
 
     #[test]
     fn class_only_used_by_test_selector_assertions_is_skipped() {
-        let dir = tmp_dir("tsx_css_test_selector");
+        let dir = tmp_dir_with_lunac_gates("tsx_css_test_selector");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1524,7 +1803,7 @@ mod tests {
 
     #[test]
     fn forbidden_patterns_in_renderer_are_reported() {
-        let dir = tmp_dir("forbidden");
+        let dir = tmp_dir_with_lunac_gates("forbidden");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1556,7 +1835,7 @@ mod tests {
 
     #[test]
     fn scrollbar_rule_inside_tokens_css_is_allowed() {
-        let dir = tmp_dir("tokens_ok");
+        let dir = tmp_dir_with_lunac_gates("tokens_ok");
         let css = write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1571,7 +1850,7 @@ mod tests {
 
     #[test]
     fn ipc_mismatch_is_reported_when_main_has_no_handler() {
-        let dir = tmp_dir("ipc_missing");
+        let dir = tmp_dir_with_lunac_gates("ipc_missing");
         write(
             &dir,
             "app-electron/src/main/index.ts",
@@ -1590,7 +1869,7 @@ mod tests {
 
     #[test]
     fn ipc_channel_with_matching_handler_is_clean() {
-        let dir = tmp_dir("ipc_ok");
+        let dir = tmp_dir_with_lunac_gates("ipc_ok");
         write(
             &dir,
             "app-electron/src/main/index.ts",
@@ -1610,7 +1889,7 @@ mod tests {
 
     #[test]
     fn ui_tsx_change_yields_ui_gate_reminder() {
-        let dir = tmp_dir("ui_gate");
+        let dir = tmp_dir_with_lunac_gates("ui_gate");
         write(
             &dir,
             "app-electron/src/renderer/styles/tokens.css",
@@ -1665,7 +1944,7 @@ mod tests {
 
     #[test]
     fn g1_1_orphan_api_route_is_blocking() {
-        let dir = tmp_dir("g1_1_orphan");
+        let dir = tmp_dir_with_lunac_gates("g1_1_orphan");
         // 前端树存在 → 门禁才会启用。
         write(
             &dir,
@@ -1690,7 +1969,7 @@ mod tests {
 
     #[test]
     fn g1_1_wired_api_route_passes() {
-        let dir = tmp_dir("g1_1_wired");
+        let dir = tmp_dir_with_lunac_gates("g1_1_wired");
         write(
             &dir,
             "app-electron/src/renderer/api/client.ts",
@@ -1710,7 +1989,7 @@ mod tests {
 
     #[test]
     fn g1_1_host_html_placeholder_alias_counts_as_consumer() {
-        let dir = tmp_dir("g1_1_host_alias");
+        let dir = tmp_dir_with_lunac_gates("g1_1_host_alias");
         // 前端树存在 → 门禁启用；桌宠宿主页在 host.html 里用占位源，daemon 响应时重写成 /api/pet/。
         write(&dir, "app-electron/src/renderer/main.ts", "export const x = 1;\n");
         write(
@@ -1806,7 +2085,7 @@ mod tests {
     // ── G1-3 single-owner-ipc ──
     #[test]
     fn g1_3_two_use_effects_stealing_resize_launcher_both_warns() {
-        let dir = tmp_dir("g1_3_dup");
+        let dir = tmp_dir_with_lunac_gates("g1_3_dup");
         let tsx = write(
             &dir,
             "app-electron/src/renderer/windows/launcher/Panel.tsx",
@@ -1826,7 +2105,7 @@ mod tests {
 
     #[test]
     fn g1_3_single_use_effect_owner_passes() {
-        let dir = tmp_dir("g1_3_one");
+        let dir = tmp_dir_with_lunac_gates("g1_3_one");
         let tsx = write(
             &dir,
             "app-electron/src/renderer/windows/launcher/Panel.tsx",
@@ -1864,6 +2143,22 @@ mod tests {
 
     #[test]
     fn runtime_smoke_triggers_only_for_runtime_paths() {
+        let dir = tmp_dir("smoke_trigger");
+        // Slice G2：触发路径不再写死在 Rust 里，完全来自工作区声明。
+        write(
+            &dir,
+            ".lunac/gates.json",
+            &smoke_gates_json(
+                "node scripts/smoke-runtime.mjs",
+                "app-electron",
+                &[
+                    "app-electron/",
+                    "crates/",
+                    "lunac-daemon/",
+                    "scripts/hot-deploy.ps1",
+                ],
+            ),
+        );
         for p in [
             "app-electron/src/main/index.ts",
             "crates/lunac-core/src/pet/host.html",
@@ -1871,20 +2166,34 @@ mod tests {
             "scripts/hot-deploy.ps1",
         ] {
             assert!(
-                should_run_runtime_smoke(&[PathBuf::from(p)]),
-                "应触发运行态冒烟: {p}"
+                should_run_runtime_smoke(&[PathBuf::from(p)], &dir),
+                "命中工作区声明的 matchPaths 应触发运行态冒烟: {p}"
             );
         }
-        assert!(!should_run_runtime_smoke(&[PathBuf::from("docs/README.md")]));
+        // 绝对路径（写类工具给的可能就是绝对路径）也要能命中。
+        assert!(
+            should_run_runtime_smoke(
+                &[dir.join("crates").join("lunac-core").join("src").join("lib.rs")],
+                &dir
+            ),
+            "绝对路径同样要按相对 cwd 归一后命中"
+        );
+        assert!(!should_run_runtime_smoke(&[PathBuf::from("docs/README.md")], &dir));
         assert!(!should_run_runtime_smoke(&[
             PathBuf::from("docs/README.md"),
             PathBuf::from("core-agent/src/lib.rs"),
-        ]));
+        ], &dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn runtime_smoke_gate_blocks_on_failing_script() {
         let dir = tmp_dir("smoke_fail");
+        write(
+            &dir,
+            ".lunac/gates.json",
+            &smoke_gates_json("node scripts/smoke-runtime.mjs", "app-electron", &["crates/"]),
+        );
         write(
             &dir,
             "app-electron/scripts/smoke-runtime.mjs",
@@ -1903,12 +2212,76 @@ mod tests {
         let dir = tmp_dir("smoke_ok");
         write(
             &dir,
+            ".lunac/gates.json",
+            &smoke_gates_json("node scripts/smoke-runtime.mjs", "app-electron", &["app-electron/"]),
+        );
+        write(
+            &dir,
             "app-electron/scripts/smoke-runtime.mjs",
             "console.log('[PASS] demo check');\nprocess.exit(0);\n",
         );
         assert!(run_runtime_smoke_gate(&[PathBuf::from("app-electron/src/main/index.ts")], &dir)
             .is_none());
-        // 不在运行态范围 ⇒ 即便脚本存在也不跑。
+        // 不在声明的 matchPaths 范围 ⇒ 即便命令存在也不跑。
+        assert!(run_runtime_smoke_gate(&[PathBuf::from("docs/README.md")], &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Slice G2（0 污染）：没有 `.lunac/gates.json` 的外部项目，改任意文件都不跑
+    /// Lunac 的冒烟门禁 —— 就算这个项目恰好也有同名脚本也不跑。
+    #[test]
+    fn no_workspace_gates_file_skips_lunac_smoke_gate() {
+        let dir = tmp_dir("smoke_no_gates");
+        write(
+            &dir,
+            "app-electron/scripts/smoke-runtime.mjs",
+            "console.error('boom: should not run');\nprocess.exit(9);\n",
+        );
+        assert!(load_workspace_gates(&dir).is_none(), "没有配置文件必须返回 None");
+        for p in [
+            "app-electron/src/main/index.ts",
+            "crates/lunac-core/src/lib.rs",
+            "lunac-daemon/src/main.rs",
+            "scripts/hot-deploy.ps1",
+            "anything/at/all.ts",
+        ] {
+            assert!(
+                run_runtime_smoke_gate(&[PathBuf::from(p)], &dir).is_none(),
+                "没有 .lunac/gates.json 时不得跑 Lunac 冒烟门禁: {p}"
+            );
+            assert!(
+                !should_run_runtime_smoke(&[PathBuf::from(p)], &dir),
+                "没有 .lunac/gates.json 时不该判为命中: {p}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Slice G2：外部项目用 `.lunac/gates.json` 声明自己的命令 —— 跑通放行、失败拦截。
+    #[test]
+    fn custom_workspace_gates_runs_declarative_command() {
+        let dir = tmp_dir("smoke_custom");
+        // ① 自定义命令成功 ⇒ None（放行）。
+        write(&dir, ".lunac/gates.json", &smoke_gates_json("echo ok", "", &["src/"]));
+        assert!(
+            run_runtime_smoke_gate(&[PathBuf::from("src/main.rs")], &dir).is_none(),
+            "自定义命令 `echo ok` 成功时不得拦"
+        );
+        // ② 自定义命令失败 ⇒ 阻塞级 runtime-smoke-failed。
+        write(&dir, ".lunac/gates.json", &smoke_gates_json("exit 1", "", &["src/"]));
+        let w = run_runtime_smoke_gate(&[PathBuf::from("src/main.rs")], &dir)
+            .expect("自定义命令 `exit 1` 失败必须返回阻塞级警告");
+        assert_eq!(w.category, "runtime-smoke-failed");
+        assert!(BLOCKING_CATEGORIES.contains(&w.category));
+        // ③ matchPaths 空数组 ⇒ 任意修改都触发（但本回合没改过文件就不跑）。
+        write(&dir, ".lunac/gates.json", &smoke_gates_json("exit 1", "", &[]));
+        assert!(
+            run_runtime_smoke_gate(&[PathBuf::from("docs/README.md")], &dir).is_some(),
+            "matchPaths 为空数组时任意修改都要触发"
+        );
+        assert!(run_runtime_smoke_gate(&[], &dir).is_none(), "本回合没改过文件就不跑");
+        // ④ 没声明的路径 ⇒ 不跑。
+        write(&dir, ".lunac/gates.json", &smoke_gates_json("exit 1", "", &["src/"]));
         assert!(run_runtime_smoke_gate(&[PathBuf::from("docs/README.md")], &dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1947,6 +2320,52 @@ mod tests {
             PathBuf::from("lunac-daemon/src/routes/pet.rs"),
         ];
         assert!(requires_pre_write_contract("改一下", &daemon), "crates + daemon 是跨层");
+    }
+
+    /// Slice G2：写前契约按工作区 `preWriteContract` 配置裁定（自定义层表 / 关闸）。
+    #[test]
+    fn pre_write_contract_follows_workspace_config() {
+        let dir = tmp_dir("pre_write_cfg");
+        let cross = vec![
+            PathBuf::from("backend/api/handler.rs"),
+            PathBuf::from("web/src/App.tsx"),
+        ];
+        // 配了自定义分层 ⇒ 只按配置的路径前缀判跨层（Lunac 内置层表不再适用）。
+        write(
+            &dir,
+            ".lunac/gates.json",
+            "{\"preWriteContract\":{\"enabled\":true,\"layers\":{\"api\":[\"backend/\"],\"ui\":[\"web/\"]}}}",
+        );
+        assert!(
+            requires_pre_write_contract_in("改一下", &cross, &dir),
+            "配置声明了 api + ui 两层，跨层必须要求契约"
+        );
+        assert!(
+            !requires_pre_write_contract_in(
+                "改一下",
+                &[PathBuf::from("backend/api/handler.rs")],
+                &dir
+            ),
+            "同一层不得误拦"
+        );
+        // enabled = false ⇒ 整条门禁关闸（连复杂任务词也不拦）。
+        write(
+            &dir,
+            ".lunac/gates.json",
+            "{\"preWriteContract\":{\"enabled\":false}}",
+        );
+        assert!(
+            !requires_pre_write_contract_in("把这个模块重构一下", &cross, &dir),
+            "enabled=false 必须关闸"
+        );
+        // 没有这份配置 ⇒ 退回内置判据（lib.rs 调用点的行为不变）。
+        let gate_free = tmp_dir("pre_write_no_gates");
+        assert!(
+            requires_pre_write_contract_in("把这个模块重构一下", &cross, &gate_free),
+            "没有 gates.json 时退回内置判据"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&gate_free);
     }
 
     #[test]

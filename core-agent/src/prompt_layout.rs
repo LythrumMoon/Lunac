@@ -48,19 +48,21 @@ pub const SPILL_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Spill directory relative to the data root.
 pub const SPILL_DIR: &str = "cache/tool-outputs";
 
-/// 「工程铁律」摘要（G3-1：把 `docs/COMMANDER-PLAYBOOK.md` 的核心不变量压成一段
-/// **静态、逐字节可复现**的文本，注入 core-agent 的固定系统提示词）。
+/// 「工程纪律」摘要：一段 **静态、逐字节可复现** 的通用工程纪律文本，注入
+/// core-agent 的固定系统提示词。
+///
+/// **本常量必须与具体仓库无关**：`core-agent` 是通用引擎，任何项目私有的红线
+/// （进程名、路径、某个框架的 API 名）都只能写进**那个仓库自己的 `AGENTS.md`**
+/// —— 那里由项目记忆加载机制按工作目录生效。单测里有反向断言守着这条边界。
 ///
 /// 这里只允许出现**编译期常量**：不许有时间戳、绝对路径、环境变量、会话信息 ——
 /// 任何随运行变化的内容都会让 `ImmutablePrefix` 的 sha256 每轮漂移，把端点侧的
 /// prompt cache 整个打掉。文本长度还受 `ToolProfile::CleanCore` 的 < 600 tokens 约束。
 pub const ENGINEERING_LAWS: &str = "\n\
-# Engineering laws (COMMANDER-PLAYBOOK)\n\
-1. 四端闭环: producer -> route -> consumer -> UI/persistence.\n\
-2. 单调度源: one scheduling entry per IPC (resizeLauncher/setBounds); no competing useEffect.\n\
-3. DWM 安全红线: no Menu.popup(), no setBounds() on transparent WebGL, no showInactive() in console-message/IPC callbacks.\n\
-4. PowerShell 5.1 编码红线: BOM-free UTF-8 JSON; no // comments in .ps1.\n\
-5. 绝不强杀 running Lunac.exe / lunac-daemon.exe.\n";
+# Engineering discipline\n\
+1. End-to-end closure: verify producer -> handler -> consumer -> persistence/UI.\n\
+2. Single source of truth: avoid competing state writers or duplicate timers.\n\
+3. Surgical edits: keep changes scoped to the task and verify with project tests.\n";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -585,8 +587,9 @@ mod tests {
         assert_ne!(base.sha256(), changed_skill.sha256());
     }
 
-    /// G3-1：固定前缀必须带上 `COMMANDER-PLAYBOOK` 的 5 条核心铁律，且两次构建
-    /// 逐字节完全一致（`ImmutablePrefix` 的 sha256 不漂移 ⇒ 端点侧 prompt cache 不炸）。
+    /// 固定前缀必须带上通用工程纪律（端到端闭环 / 单一真源 / 外科手术式改动），
+    /// 且两次构建逐字节完全一致（`ImmutablePrefix` 的 sha256 不漂移 ⇒ 端点侧
+    /// prompt cache 不炸）。同时反向断言：**不许**再混进任何宿主仓库的私有规则。
     #[test]
     fn engineering_laws_are_injected_and_the_prefix_stays_byte_stable() {
         let forbidden = ["202", "C:\\", "D:\\", "workspace"];
@@ -603,32 +606,35 @@ mod tests {
         assert_eq!(a.sha256(), b.sha256(), "同一前缀两次构建的 sha256 必须一致");
 
         for needle in [
-            "四端闭环",
-            "producer -> route -> consumer",
-            "单调度源",
-            "resizeLauncher",
-            "setBounds",
-            "DWM 安全红线",
-            "Menu.popup()",
-            "showInactive()",
-            "BOM-free UTF-8",
-            "//",
-            "Lunac.exe",
-            "lunac-daemon.exe",
+            "Engineering discipline",
+            "End-to-end closure",
+            "producer -> handler -> consumer",
+            "Single source of truth",
+            "Surgical edits",
         ] {
             assert!(
                 a.system_prompt.contains(needle),
-                "固定前缀必须包含铁律关键词 `{needle}`"
+                "固定前缀必须包含通用工程纪律关键词 `{needle}`"
             );
         }
         assert_eq!(
-            a.system_prompt.matches("Engineering laws").count(),
+            a.system_prompt.matches("Engineering discipline").count(),
             1,
-            "铁律段只能出现一次"
+            "工程纪律段只能出现一次"
         );
+        // 反向断言：通用引擎的固定前缀里**永远**不许出现任何宿主仓库的私有规则。
+        for leaked in ["Lunac.exe", "COMMANDER-PLAYBOOK", "resizeLauncher"] {
+            assert!(
+                !ENGINEERING_LAWS.contains(leaked),
+                "通用工程纪律不得包含仓库私有规则 `{leaked}` —— 请移到该仓库的 AGENTS.md"
+            );
+        }
         // 静态常量里不许混进时间戳 / 绝对路径，否则每轮都会打掉前缀缓存。
         for banned in forbidden {
-            assert!(!ENGINEERING_LAWS.contains(banned), "铁律段不得含动态内容 `{banned}`");
+            assert!(
+                !ENGINEERING_LAWS.contains(banned),
+                "工程纪律段不得含动态内容 `{banned}`"
+            );
         }
     }
 
