@@ -267,6 +267,13 @@ pub fn session_clear(root: &Path, body: &[u8]) -> Response {
     let id = safe_id(payload.get("personaId").and_then(Value::as_str).unwrap_or("gentle"));
     let path = session_path(root, &id);
     let _ = fs::remove_file(&path);
+    // 清空对话后必须把 `pet` 槽的常驻进程也换掉：进程内存里的旧轮次上下文不会自己消失，
+    // 不重置就会出现「界面上历史清了、桌宠还记着上一轮」。与 `routes/pet.rs` 切换人格时
+    // 重置 `pet` 槽的口径完全一致（`running_slot` 先判，没进程时 `stop_slot` 是空操作）。
+    // 长期记忆 `state/pet-memory/<id>.md` **绝不在这里动**。
+    if lunac_core::agent::running_slot(lunac_core::agent::SLOT_PET) {
+        lunac_core::agent::stop_slot(lunac_core::agent::SLOT_PET);
+    }
     Response::ok(json!({ "ok": true, "personaId": id }))
 }
 

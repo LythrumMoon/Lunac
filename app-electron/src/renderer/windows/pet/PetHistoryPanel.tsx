@@ -32,6 +32,8 @@ export interface PetHistoryMessage {
   text: string;
   /** 切片 S3：这一条是桌宠主动陪伴说出来的（没有对应的「我」消息）。 */
   proactive?: boolean;
+  /** 切片 W4：这一条是结构化触碰事件（`[PET_EVENT]`）引出来的回应。 */
+  touch?: boolean;
 }
 
 /** 落盘的一轮对话：`state/pet-sessions/<id>.json` 里的 `turns[]`。 */
@@ -55,6 +57,8 @@ function normalizeTurns(value: unknown): RawTurn[] {
 const PROACTIVE_INTERNAL_PREFIXES: ReadonlyArray<string> = [
   "你正在实时陪伴用户，下面是你此刻能感知到的屏幕上下文",
   "你正在实时陪伴用户",
+  // 切片 W4：结构化触碰事件的内部提示词，绝不把原始 JSON 当成「我」的消息展示。
+  "[PET_EVENT]",
 ];
 
 function isProactiveTurn(user: string): boolean {
@@ -62,6 +66,11 @@ function isProactiveTurn(user: string): boolean {
     return true;
   }
   return PROACTIVE_INTERNAL_PREFIXES.some((prefix) => user.startsWith(prefix));
+}
+
+/** 切片 W4：触碰事件那一轮的 `user` 以 `[PET_EVENT]` 开头，展示成「触摸互动」微徽标。 */
+function isTouchTurn(user: string): boolean {
+  return user.startsWith("[PET_EVENT]");
 }
 
 /** 一轮对话展开成 `我` + `桌宠` 两条消息（空白的直接丢掉）。 */
@@ -72,6 +81,7 @@ function turnsToMessages(turns: RawTurn[]): PetHistoryMessage[] {
     const answer = typeof turn.answer === "string" ? turn.answer.trim() : "";
     // 切片 S3：主动陪伴不渲染「我」的空气泡，只留桌宠回复 + 「主动陪伴」微徽标。
     const proactive = isProactiveTurn(user);
+    const touch = isTouchTurn(user);
     if (!proactive && user) {
       out.push({ role: "user", text: user });
     }
@@ -79,6 +89,9 @@ function turnsToMessages(turns: RawTurn[]): PetHistoryMessage[] {
       const message: PetHistoryMessage = { role: "assistant", text: answer };
       if (proactive) {
         message.proactive = true;
+      }
+      if (touch) {
+        message.touch = true;
       }
       out.push(message);
     }
@@ -174,9 +187,13 @@ export async function clearPetHistorySession(personaId: string): Promise<void> {
 export interface PetHistoryPanelProps {
   /** 轻提示（复制成功 / 失败），接在控制台现有的 `flash` 上。 */
   onNotice?: (text: string, isError?: boolean) => void;
+  /** 外部指定当前人格 id（「人格与对话」中枢里由左侧人格栏驱动）。 */
+  personaId?: string;
+  /** 嵌入中枢时为 true：隐藏左侧重复的人格会话栏，只留右侧对话记录。 */
+  embedded?: boolean;
 }
 
-export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
+export function PetHistoryPanel({ onNotice, personaId, embedded = false }: PetHistoryPanelProps) {
   const [sessions, setSessions] = useState<PetHistorySession[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -187,6 +204,16 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
   const [confirmClear, setConfirmClear] = useState(false);
   /** 递增即重新拉一次会话列表（刷新 / 清空之后）。 */
   const [nonce, setNonce] = useState(0);
+
+  // 外部人格切换：同步选中人格并重拉该人格的消息列表。
+  useEffect(() => {
+    if (!personaId) {
+      return;
+    }
+    setActiveId(personaId);
+    setConfirmClear(false);
+    setNonce((value) => value + 1);
+  }, [personaId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -305,7 +332,12 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
   const peerName = activeSession?.title ?? "桌宠";
 
   return (
-    <div className="lunac-pet-history" data-testid="pet-history-card">
+    <div
+      className="lunac-pet-history"
+      data-testid="pet-history-card"
+      data-embedded={embedded ? "true" : "false"}
+    >
+      {embedded ? null : (
       <aside className="lunac-pet-history__side">
         <div className="lunac-pet-history__side-head">
           <input
@@ -354,6 +386,7 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
           )}
         </div>
       </aside>
+      )}
       <section className="lunac-pet-history__main">
         <header className="lunac-pet-history__bar">
           <h3 className="lunac-pet-history__title" title={activeSession?.title}>
@@ -395,7 +428,9 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
         ) : null}
         <div className="lunac-pet-history__stream" data-testid="pet-history-messages">
           {!activeSession ? (
-            <div className="lunac-pet-history__empty">选择左侧一个桌宠人格</div>
+            <div className="lunac-pet-history__empty">
+              {embedded ? "当前人格还没有对话记录" : "选择左侧一个桌宠人格"}
+            </div>
           ) : messagesLoading ? (
             <div className="lunac-pet-history__empty">正在读取消息记录…</div>
           ) : messages.length === 0 ? (
@@ -424,7 +459,7 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
                         color: "var(--lunac-pet-muted)",
                       }}
                     >
-                      主动陪伴
+                      {message.touch ? "触摸互动" : "主动陪伴"}
                     </span>
                   ) : null}
                 </span>

@@ -1344,6 +1344,26 @@ pub const SIDE_DISALLOWED: &[&str] = &[
     "PetControl",
 ];
 
+/// 桌宠槽（`pet`）**必须裁掉**的工具：纯编码 / 终端 / 桌面操控 —— 桌宠人格对话用不上，
+/// 留着只是多几条能改文件、能执行命令的攻击面。
+///
+/// 保留的桌宠核心能力（**不在**这份名单里，也刻意不含 `PowerShell`）：
+/// `PetControl`、`StickerSearch`、`AskUserQuestion`、`SendUserFile`、`PetGrowth`、
+/// `PetPersonaSuggest`、`Remember`、`MemorySearch`、`SessionSearch`、`WebSearch`。
+pub const PET_DISALLOWED: &[&str] = &[
+    "Read",
+    "Write",
+    "Edit",
+    "ApplyPatch",
+    "PowerShell",
+    "Glob",
+    "Grep",
+    "TodoWrite",
+    "RunScript",
+    "DesktopUI",
+    "ToolGateway",
+];
+
 /// 记忆注入 A/B 开关的宿主侧读取：只在环境里有非空值时透传给 agent。
 ///
 /// 用独立函数而不是内联 `std::env::var`，是为了让「空值 = 不传」这条规则可单测
@@ -1846,7 +1866,8 @@ fn mcp_server_args() -> Vec<String> {
 /// `main`：完整能力（文件写入由双盒沙箱与审批卡约束，**不再**由遗留的
 /// `profile` 档位在 spawn 时一刀切）。
 /// `pet`：桌宠专用进程 —— 同样给完整能力（它要能读建模目录、写成长笔记），
-/// 因为它已经和 `main` 分进程了，不会互相抢事件。
+/// 因为它已经和 `main` 分进程了，不会互相抢事件；但**再叠一份 `PET_DISALLOWED`**
+/// 最小工具白名单，裁掉纯编码 / 终端 / 桌面操控工具（见 `PET_DISALLOWED`）。
 /// `side`：**严格只读** —— `--permission-mode plan` + 一份写/执行/出网/子代理全裁的
 /// `--disallowedTools`，且**没有** `--mcp-server`（桥工具会读记忆、写成长笔记）、
 /// **没有** `--permission-prompt-tool`（无人给它回审批，卡住就是死等）。
@@ -1914,9 +1935,25 @@ fn args_for_policy_mode(
     args.push("acceptEdits".into());
     args.push("--add-dir".into());
     args.push(workdir.to_string());
-    if !blacklist.is_empty() {
+    // 桌宠槽的最小工具白名单：在用户黑名单之外**再叠**一份 `PET_DISALLOWED`
+    // （去重合并，不重复传同名工具）。只有 `pet` 走这条分支 ——
+    // `main` 的完整能力与 `side` 的全裁名单都不受影响。
+    let mut disallowed: Vec<String> = if slot == SLOT_PET {
+        PET_DISALLOWED
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for name in blacklist {
+        if !disallowed.contains(name) {
+            disallowed.push(name.clone());
+        }
+    }
+    if !disallowed.is_empty() {
         args.push("--disallowedTools".into());
-        args.extend(blacklist.iter().cloned());
+        args.extend(disallowed);
     }
     args.extend(mcp_args.iter().cloned());
     args.push(".".into());
@@ -3866,6 +3903,56 @@ mod tests {
             assert!(!disallowed.iter().any(|d| d == tool), "{tool} 应保持可用");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 桌宠槽最小工具白名单：纯编码 / 终端 / 桌面操控工具必须被裁掉，
+    /// 桌宠核心能力（含宿主桥工具）一个都不能误伤。
+    #[test]
+    fn pet_slot_trims_coding_and_terminal_tools() {
+        let mcp_args = vec![
+            "--mcp-server".to_string(),
+            "stdio:C:/x/lunac.exe".to_string(),
+        ];
+        // 用户黑名单里故意混一个与 `PET_DISALLOWED` 重名的工具 + 一个核心工具：
+        // 前者验去重，后者验「叠加而不是替换」。
+        let blacklist = vec!["Read".to_string(), "WebSearch".to_string()];
+        let pet_args = args_for_policy(SLOT_PET, &blacklist, "W", &mcp_args);
+        let cut = pet_args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .expect("pet slot must disallow tools");
+        // `--disallowedTools` 是 variadic：名单到下一个 `--` flag 为止。
+        let disallowed: Vec<&str> = pet_args[cut + 1..]
+            .iter()
+            .take_while(|a| !a.starts_with("--"))
+            .map(String::as_str)
+            .collect();
+        for tool in PET_DISALLOWED {
+            assert!(disallowed.contains(tool), "{tool} 必须被裁掉");
+        }
+        assert!(disallowed.contains(&"PowerShell"), "桌宠槽不给终端");
+        assert_eq!(
+            disallowed.iter().filter(|name| **name == "Read").count(),
+            1,
+            "重名工具只能传一遍（与用户黑名单去重合并）"
+        );
+        assert!(disallowed.contains(&"WebSearch"), "用户黑名单仍生效");
+        for tool in [
+            "PetControl",
+            "StickerSearch",
+            "AskUserQuestion",
+            "SendUserFile",
+            "PetGrowth",
+            "PetPersonaSuggest",
+        ] {
+            assert!(
+                !disallowed.contains(&tool),
+                "{tool} 是桌宠核心能力，不能被裁"
+            );
+        }
+        // 主槽不受桌宠白名单影响（没用户黑名单就不传 `--disallowedTools`）。
+        assert!(!args_for_policy(SLOT_MAIN, &[], "W", &mcp_args)
+            .contains(&"--disallowedTools".to_string()));
     }
 
     /// CMD-046R ①：`drop_env` 只清待注入列表，清不掉**继承**环境。

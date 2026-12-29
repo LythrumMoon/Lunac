@@ -26,6 +26,39 @@ import {
   allSlashWorkflows,
   runEcosystemWorkflowAction,
 } from "./slashWorkflows";
+import {
+  CommandChipIcon,
+  SLASH_COMMANDS,
+  SlashChipRow,
+  findSlashCommandTokens,
+  findSlashPalette,
+  matchSlashCommands,
+  slashChipBehindCaret,
+  slashCommandEdit,
+  type SlashCommand,
+} from "./slashCommandChips";
+
+// 斜杠指令的光标判定、令牌识别与胶囊芯片渲染都在独立子模块
+// `./slashCommandChips` 里；本模块只留状态与回调接线。既有调用方（含单测）
+// 仍然可以从这里拿到同一批工具。
+export {
+  CommandChipIcon,
+  SLASH_COMMANDS,
+  SlashChipRow,
+  findSlashCommandTokens,
+  findSlashPalette,
+  knownSlashCommandNames,
+  matchSlashCommands,
+  slashChipBehindCaret,
+  slashCommandEdit,
+  splitSlashCommands,
+  type SlashChipTarget,
+  type SlashCommand,
+  type SlashCommandEdit,
+  type SlashCommandSegment,
+  type SlashCommandToken,
+  type SlashPaletteState,
+} from "./slashCommandChips";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -113,11 +146,6 @@ export interface ModelOption {
   name: string;
   /** Batch 5 / Model-1：该模型自己的思考力度（空 = 回退到全局默认值）。 */
   thinkingEffort?: string;
-}
-
-export interface SlashCommand {
-  name: string;
-  description: string;
 }
 
 export interface TokenUsage {
@@ -776,20 +804,6 @@ export const RUN_MODES: ReadonlyArray<{ id: RunMode; label: string }> = [
   { id: "allowlist", label: "白名单" },
   { id: "manual", label: "逐次询问" },
   { id: "auto", label: "完全自动" },
-];
-
-export const SLASH_COMMANDS: readonly SlashCommand[] = [
-  { name: "/new", description: "新建对话" },
-  { name: "/sessions", description: "切换历史会话" },
-  { name: "/clear", description: "清空输入" },
-  { name: "/compact", description: "压缩上下文" },
-  { name: "/help", description: "查看命令帮助" },
-  { name: "/mode", description: "切换审批方式 手动 / 白名单 / 自动" },
-  { name: "/think", description: "切换思考力度 关 / 低 / 中 / 高" },
-  { name: "/undo", description: "撤销上一轮" },
-  { name: "/arena", description: "打开双模型同题对照（Arena Split Mode）" },
-  { name: "/memory", description: "查看、修正或遗忘当前长期记忆" },
-  { name: "/kb", description: "打开本地知识空间（离线挂载资料）" },
 ];
 
 const IMAGE_EXTENSIONS = new Set([
@@ -1662,40 +1676,6 @@ export function modelRowSubtitle(id: string): string {
   return provider ? `${provider.slice(0, 1).toUpperCase()}${provider.slice(1)}` : "自定义模型";
 }
 
-export interface SlashPaletteState {
-  /** Lowercase query after the slash token, may be empty. */
-  query: string;
-  /** Character index of the triggering slash. */
-  start: number;
-  /** Text after the token; empty while the palette is still collecting. */
-  prefix: string;
-}
-
-/**
- * Locate the slash token that should drive the palette. The leading `/` keeps
- * working as before, and a trailing token anywhere in the input (`hello /`) now
- * opens the palette too. The token must reach the end of the input.
- */
-export function findSlashPalette(value: string): SlashPaletteState | null {
-  const trailing = /(^|\s)\/([^\s/]*)$/.exec(value);
-  if (!trailing) {
-    return null;
-  }
-  const start = trailing.index + trailing[1].length;
-  return { query: trailing[2].toLowerCase(), start, prefix: value.slice(0, start) };
-}
-
-export function matchSlashCommands(
-  value: string,
-  commands: readonly SlashCommand[] = SLASH_COMMANDS,
-): SlashCommand[] {
-  const palette = findSlashPalette(value);
-  if (!palette) {
-    return [];
-  }
-  return commands.filter((command) => command.name.startsWith(`/${palette.query}`));
-}
-
 const CloseGlyph = (
   <svg
     width="10"
@@ -2129,14 +2109,28 @@ export function ChatInputCard({
   const usageSlotRef = useRef<HTMLDivElement | null>(null);
   const usageCapsuleRef = useRef<HTMLButtonElement | null>(null);
   const [addContextOpen, setAddContextOpen] = useState(false);
+  /**
+   * 正文当前光标（在 `value` 里的偏移）。斜杠面板与「第 0 位 Backspace 删芯片」
+   * 都按真实光标判定，而不是永远假设光标在行尾。
+   */
+  const [caretIndex, setCaretIndex] = useState<number | null>(null);
   const slashMatches = useMemo(() => {
     const workflows = allSlashWorkflows().map((wf) => ({
       name: wf.command,
       description: wf.description,
     }));
-    return matchSlashCommands(value, [...SLASH_COMMANDS, ...workflows]);
-  }, [value]);
-  const palette = useMemo(() => findSlashPalette(value), [value]);
+    return matchSlashCommands(
+      value,
+      [...SLASH_COMMANDS, ...workflows],
+      caretIndex ?? undefined,
+    );
+  }, [value, caretIndex]);
+  const palette = useMemo(
+    () => findSlashPalette(value, caretIndex ?? undefined),
+    [value, caretIndex],
+  );
+  /** 正文里已识别的 `/指令` 令牌：直接升级成同款图标胶囊芯片。 */
+  const valueCommands = useMemo(() => findSlashCommandTokens(value), [value]);
   /**
    * 2.5-A：正文区是 contentEditable 富文本，文字与代码蓝 `@` 芯片同行混排。
    * `[[ref]]…[[/ref]]` 令牌只活在 `value` 里，界面上永远看不到裸标记。
@@ -2178,6 +2172,8 @@ export function ChatInputCard({
     typedValue.current = value;
     setRendered(value);
     setEditorEpoch((epoch) => epoch + 1);
+    // 正文被外部改写后旧光标作废，面板暂时按行尾判定，等下一次选区回报。
+    setCaretIndex(null);
   }, [value]);
 
   useEffect(() => {
@@ -2197,7 +2193,9 @@ export function ChatInputCard({
       if (!editor || !editor.contains(window.getSelection()?.anchorNode ?? null)) {
         return;
       }
-      rememberComposerCaret(caretOffsetInEditor(editor));
+      const offset = caretOffsetInEditor(editor);
+      rememberComposerCaret(offset);
+      setCaretIndex((prev) => (prev === offset ? prev : offset));
     };
     document.addEventListener("selectionchange", onSelectionChange);
     return () => {
@@ -2237,7 +2235,6 @@ export function ChatInputCard({
     };
   }, [usagePopoverOpen]);
 
-  const slashStart = palette?.start ?? 0;
   const persona = personas.find((item) => item.id === activePersonaId);
   const model = models.find((item) => item.id === activeModelId);
   const runModeLabel = RUN_MODES.find((item) => item.id === runMode)?.label ?? "白名单";
@@ -2309,7 +2306,9 @@ export function ChatInputCard({
     if (!editor) {
       return;
     }
-    rememberComposerCaret(caretOffsetInEditor(editor));
+    const offset = caretOffsetInEditor(editor);
+    rememberComposerCaret(offset);
+    setCaretIndex((prev) => (prev === offset ? prev : offset));
     const next = serializeInlineEditor(editor);
     if (next === value) {
       return;
@@ -2321,7 +2320,31 @@ export function ChatInputCard({
   const rememberCaret = () => {
     const editor = editorRef.current;
     if (editor) {
-      rememberComposerCaret(caretOffsetInEditor(editor));
+      const offset = caretOffsetInEditor(editor);
+      rememberComposerCaret(offset);
+      setCaretIndex((prev) => (prev === offset ? prev : offset));
+    }
+  };
+
+  /**
+   * 确认一条斜杠指令：替换区间与副作用种类由 `slashCommandEdit` 判定，这里只
+   * 负责把新正文回写并派发面板 / 生态动作。
+   */
+  const commitSlashCommand = (command: SlashCommand) => {
+    const edit = slashCommandEdit(value, palette, command);
+    onChange(edit.next);
+    if (edit.kind === "panel") {
+      if (edit.panel === "arena") {
+        onOpenArena?.();
+      } else if (edit.panel === "memory") {
+        onOpenMemory?.();
+      } else {
+        onOpenKnowledge?.();
+      }
+      return;
+    }
+    if (edit.kind === "ecosystem") {
+      void runEcosystemWorkflowAction(edit.ecosystem);
     }
   };
 
@@ -2484,7 +2507,7 @@ export function ChatInputCard({
         )}
       </div>
 
-      {quotes.length > 0 || commands.length > 0 ? (
+      {quotes.length > 0 || commands.length > 0 || valueCommands.length > 0 ? (
         <div className="lunac-input-card__chips" data-testid="composer-chips" aria-label="已附加内容">
           {quotes.map((quote) => (
             <span
@@ -2547,21 +2570,7 @@ export function ChatInputCard({
               className="lunac-composer-chip lunac-composer-chip--command"
               data-testid="composer-command-chip"
             >
-              <svg
-                className="lunac-composer-chip__icon"
-                width="11"
-                height="11"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M5 7l5 5l-5 5" />
-                <path d="M13 17h6" />
-              </svg>
+              <CommandChipIcon name={chip.command} />
               <span className="lunac-composer-chip__text">{chip.command}</span>
               {onRemoveCommand ? (
                 <button
@@ -2575,6 +2584,16 @@ export function ChatInputCard({
               ) : null}
             </span>
           ))}
+          {/*
+            SlashChip：选中斜杠指令后，正文里的 `/指令` 令牌在芯片栏里升级成一枚
+            原子胶囊（纯线性 12×12 图标 + 指令名 + × 删除键），与引用芯片同排。
+          */}
+          <SlashChipRow
+            tokens={valueCommands}
+            onRemove={(token) =>
+              onChange(`${value.slice(0, token.start)}${value.slice(token.endWithSpace)}`)
+            }
+          />
         </div>
       ) : null}
 
@@ -2585,41 +2604,16 @@ export function ChatInputCard({
           aria-label="斜杠命令"
         >
           {slashMatches.map((command) => {
+            // 面板里每一项都带同款 12×12 纯线性图标，和选中后的胶囊一一对应。
             return (
               <button
                 key={command.name}
                 type="button"
                 role="option"
                 aria-selected="false"
-                onClick={() => {
-                  if (command.name === "/arena") {
-                    onChange(value.slice(0, slashStart));
-                    onOpenArena?.();
-                    return;
-                  }
-                  if (command.name === "/memory") {
-                    onChange(value.slice(0, slashStart));
-                    onOpenMemory?.();
-                    return;
-                  }
-                  if (command.name === "/kb") {
-                    onChange(value.slice(0, slashStart));
-                    onOpenKnowledge?.();
-                    return;
-                  }
-                  const wf = allSlashWorkflows().find((item) => item.command === command.name);
-                  if (wf?.ecosystem) {
-                    onChange(value.slice(0, slashStart));
-                    void runEcosystemWorkflowAction(wf.ecosystem);
-                    return;
-                  }
-                  if (wf) {
-                    onChange(`${value.slice(0, slashStart)}${wf.template}`);
-                    return;
-                  }
-                  onChange(`${value.slice(0, slashStart)}${command.name} `);
-                }}
+                onClick={() => commitSlashCommand(command)}
               >
+                <CommandChipIcon name={command.name} />
                 <span className="lunac-input-card__slash-name">{command.name}</span>
                 <span className="lunac-input-card__slash-desc">{command.description}</span>
               </button>
@@ -2661,7 +2655,9 @@ export function ChatInputCard({
         onBlur={() => {
           editorFocused.current = false;
         }}
+        onClick={rememberCaret}
         onMouseUp={rememberCaret}
+        onSelect={rememberCaret}
         onKeyUp={rememberCaret}
         onPaste={(event) => {
           const files = filesFromClipboard(event.clipboardData);
@@ -2694,6 +2690,21 @@ export function ChatInputCard({
               onChange(`${current.slice(0, span.start)}${current.slice(span.end)}`);
               return;
             }
+            // 光标位于正文第 0 位：一次 Backspace 整块删掉最后一枚斜杠指令芯片。
+            const caretOffset = editor ? caretOffsetInEditor(editor) : null;
+            const chipTarget = editor
+              ? slashChipBehindCaret(value, commands, caretOffset, Boolean(onRemoveCommand))
+              : null;
+            if (chipTarget) {
+              event.preventDefault();
+              if (chipTarget.kind === "prop") {
+                onRemoveCommand?.(chipTarget.id);
+              } else {
+                pendingCaret.current = 0;
+                onChange(`${value.slice(0, chipTarget.start)}${value.slice(chipTarget.end)}`);
+              }
+              return;
+            }
           }
           if (event.key === "Enter") {
             // 输入法候选上屏中的回车是「确认候选」，不是发送。
@@ -2706,6 +2717,11 @@ export function ChatInputCard({
               if (editor && insertPlainTextAtCaret(editor, "\n")) {
                 syncFromEditor();
               }
+              return;
+            }
+            // 斜杠面板开着时，回车 = 确认第一条匹配指令，而不是把半截令牌发出去。
+            if (palette && slashMatches.length > 0) {
+              commitSlashCommand(slashMatches[0]);
               return;
             }
             send();

@@ -47,10 +47,19 @@ export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "motion", label: "动作" },
   { id: "proactive", label: "主动" },
   { id: "voice", label: "语音" },
-  { id: "persona", label: "人格" },
-  { id: "history", label: "对话" },
+  { id: "persona", label: "人格与对话" },
   { id: "touch", label: "触碰" },
   { id: "ui", label: "外观" },
+];
+
+/** 切片 W5：「人格与对话」中枢内部的 4 个子页签。 */
+export type PetHubTab = "profile" | "history" | "memory" | "evolve";
+
+export const PET_HUB_SUBTABS: ReadonlyArray<{ id: PetHubTab; label: string }> = [
+  { id: "profile", label: "设定与提示词" },
+  { id: "history", label: "对话记录" },
+  { id: "memory", label: "长期记忆" },
+  { id: "evolve", label: "自举演进" },
 ];
 
 export type PetThinkingEffort = "off" | "low" | "medium";
@@ -1049,7 +1058,11 @@ export function PetConsole({
   onPickImage,
 }: PetConsoleProps) {
   const windowActive = useWindowActive();
-  const [tab, setTab] = useState<PetTab>(initialTab);
+  // 切片 W5：旧调用方的 `initialTab === "history"` 落进「人格与对话」中枢的对话记录子页签。
+  const [tab, setTab] = useState<PetTab>(initialTab === "history" ? "persona" : initialTab);
+  const [hubTab, setHubTab] = useState<PetHubTab>(
+    initialTab === "history" ? "history" : "profile",
+  );
   const controlled =
     externalConfig !== undefined ||
     externalProactive !== undefined ||
@@ -1077,6 +1090,10 @@ export function PetConsole({
   const [resume, setResume] = useState(externalResume ?? true);
   const [personaId, setPersonaId] = useState(externalPersonaId ?? "");
   const [daemonPersonas, setDaemonPersonas] = useState<PetPersonaOption[]>([]);
+  /** 切片 W5：「人格与对话」中枢里的长期记忆编辑态（按人格独立保存）。 */
+  const [petMemory, setPetMemory] = useState("");
+  const [petMemoryLoading, setPetMemoryLoading] = useState(false);
+  const [petMemorySaving, setPetMemorySaving] = useState(false);
   /** Pet V4：桌宠人格独立弹窗（`null` = 关闭；`{ persona: null }` = 新增）。 */
   const [personaEditor, setPersonaEditor] = useState<{
     persona: PetPersonaOption | null;
@@ -1207,6 +1224,38 @@ export function PetConsole({
       setPersonaId(externalPersonaId);
     }
   }, [externalPersonaId]);
+  /**
+   * 切片 W5：切到「长期记忆」子页签或切换人格时，拉该人格的长期记忆内容
+   * （`GET /api/pet/memory?personaId=<id>`）；离开该子页签清空本地草稿。
+   */
+  useEffect(() => {
+    if (tab !== "persona" || hubTab !== "memory" || !personaId) {
+      setPetMemory("");
+      return undefined;
+    }
+    let cancelled = false;
+    setPetMemoryLoading(true);
+    petGet<{ content?: string }>(`/api/pet/memory?personaId=${encodeURIComponent(personaId)}`)
+      .then((payload) => {
+        if (!cancelled) {
+          setPetMemory(typeof payload?.content === "string" ? payload.content : "");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPetMemory("");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPetMemoryLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, hubTab, personaId]);
   useEffect(() => {
     // The `= []` default creates a fresh array every render; only a host that
     // actually passes hotkeys may replace the local (daemon-owned) rows.
@@ -2265,6 +2314,68 @@ export function PetConsole({
     );
   };
 
+  /** 切片 W5：保存当前人格的长期记忆（`POST /api/pet/memory`）。 */
+  const savePetMemory = () => {
+    if (!personaId || petMemorySaving) {
+      return;
+    }
+    setPetMemorySaving(true);
+    petPost<{ ok?: boolean; error?: string }>("/api/pet/memory", {
+      personaId,
+      content: petMemory,
+    })
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
+        }
+        if (payload?.ok === false) {
+          flash(payload.error || "保存长期记忆失败", true);
+          return;
+        }
+        flash("已保存桌宠长期记忆");
+      })
+      .catch((error: unknown) => {
+        if (mounted.current) {
+          flash(error instanceof Error ? error.message : "保存长期记忆失败", true);
+        }
+      })
+      .finally(() => {
+        if (mounted.current) {
+          setPetMemorySaving(false);
+        }
+      });
+  };
+
+  /** 切片 W5：清空当前人格的长期记忆（写入空串，不影响对话记录）。 */
+  const clearPetMemory = () => {
+    if (!personaId || petMemorySaving) {
+      return;
+    }
+    setPetMemorySaving(true);
+    petPost<{ ok?: boolean; error?: string }>("/api/pet/memory", { personaId, content: "" })
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
+        }
+        if (payload?.ok === false) {
+          flash(payload.error || "清空长期记忆失败", true);
+          return;
+        }
+        setPetMemory("");
+        flash("已清空桌宠长期记忆");
+      })
+      .catch((error: unknown) => {
+        if (mounted.current) {
+          flash(error instanceof Error ? error.message : "清空长期记忆失败", true);
+        }
+      })
+      .finally(() => {
+        if (mounted.current) {
+          setPetMemorySaving(false);
+        }
+      });
+  };
+
   const commitPersona = (id: string) => {
     setPersonaId(id);
     onPersonaChange?.(id);
@@ -2296,6 +2407,8 @@ export function PetConsole({
   };
 
   const mergedPersonas = daemonPersonas.length > 0 ? daemonPersonas : personas;
+  /** 切片 W5：中枢里当前选中的桌宠人格（`personaId` 为空时可能为 null）。 */
+  const activePersona = mergedPersonas.find((item) => item.id === personaId) ?? null;
 
   /**
    * Pet V4：桌宠人格独立存储（`config/pet/personas.json`），
@@ -3835,8 +3948,8 @@ export function PetConsole({
           </>
         ) : null}
         {tab === "persona" ? (
-          <Card title="桌宠人格">
-            <div className="lunac-pet-footer-bar">
+          <div className="lunac-pet-hub" data-testid="pet-persona-hub">
+            <aside className="lunac-pet-hub__rail" aria-label="桌宠人格列表">
               <button
                 type="button"
                 className="lunac-pet-btn lunac-pet-btn--primary"
@@ -3845,77 +3958,168 @@ export function PetConsole({
               >
                 + 新增预设
               </button>
-            </div>
-            <div className="lunac-pet-persona-grid">
-              {mergedPersonas.map((persona) => (
-                <div key={persona.id} className="lunac-pet-persona-cell">
-                  <button
-                    type="button"
-                    className="lunac-pet-persona-card"
-                    data-active={personaId === persona.id ? "true" : "false"}
-                    aria-label={`切换到桌宠人格 ${persona.name}`}
-                    onClick={() => commitPersona(persona.id)}
-                  >
-                    <span className="lunac-pet-persona-card__head">
-                      <span className="lunac-pet-persona-card__title">{persona.name}</span>
-                      <span className="lunac-pet-persona-card__dot" aria-hidden="true" />
-                    </span>
-                    <span className="lunac-pet-persona-card__desc">
-                      {persona.description?.trim() || "暂无简介"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="lunac-pet-persona-card__edit"
-                    aria-label={`编辑桌宠人格 ${persona.name}`}
-                    title="编辑桌宠人格"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setPersonaEditor({ persona });
-                    }}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M4 20l4.5-1l9-9l-3.5-3.5l-9 9z" />
-                      <path d="M14 6.5l3.5 3.5" />
-                    </svg>
-                  </button>
-                </div>
-              ))}
-            </div>
-            <div className="lunac-pet-field lunac-pet-field--spaced">
-              <span className="lunac-pet-field__label">桌宠思考力度</span>
+              <div className="lunac-pet-hub__rail-list">
+                {mergedPersonas.map((persona) => (
+                  <div key={persona.id} className="lunac-pet-hub__rail-item">
+                    <button
+                      type="button"
+                      className="lunac-pet-hub__rail-btn"
+                      data-active={personaId === persona.id ? "true" : "false"}
+                      aria-label={`切换到桌宠人格 ${persona.name}`}
+                      aria-pressed={personaId === persona.id}
+                      onClick={() => commitPersona(persona.id)}
+                    >
+                      <span className="lunac-pet-hub__rail-name" title={persona.name}>
+                        {persona.name}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="lunac-pet-hub__rail-edit"
+                      aria-label={`编辑桌宠人格 ${persona.name}`}
+                      title="编辑桌宠人格"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setPersonaEditor({ persona });
+                      }}
+                    >
+                      <PencilIcon />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </aside>
+            <section className="lunac-pet-hub__main">
               <div
-                className="lunac-pet-pills"
-                role="group"
-                aria-label="桌宠思考力度"
-                data-effort={petEffort}
+                className="lunac-pet-hub__subtabs"
+                role="tablist"
+                aria-label="人格与对话子页签"
               >
-                {PET_THINKING_EFFORTS.map((item) => (
+                {PET_HUB_SUBTABS.map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    className="lunac-pet-pill"
-                    data-active={petEffort === item.id ? "true" : "false"}
-                    aria-pressed={petEffort === item.id}
-                    onClick={() => commitPetEffort(item.id)}
+                    role="tab"
+                    className="lunac-pet-hub__subtab"
+                    data-active={hubTab === item.id ? "true" : "false"}
+                    aria-selected={hubTab === item.id}
+                    onClick={() => setHubTab(item.id)}
                   >
                     {item.label}
                   </button>
                 ))}
               </div>
-            </div>
-            <div className="lunac-pet-note">
-              点卡片切换桌宠当前人格；右上角笔形按钮打开该人格的详细设置（称呼、回复篇幅、思考力度、提示词与专属记忆）。
-            </div>
-            {/* 切片 S3：提示词自举建议抽成独立子模块，控制台只留这一行挂载。 */}
-            <PetPersonaSuggestions
-              personaId={personaId}
-              onNotice={flash}
-              onAdopted={reloadPetPersonas}
-            />
-          </Card>
+              {hubTab === "profile" ? (
+                <div className="lunac-pet-hub__pane" data-testid="pet-hub-profile">
+                  <div className="lunac-pet-hub__persona-head">
+                    <h3 className="lunac-pet-hub__persona-name">
+                      {activePersona?.name ?? "跟随当前 AI 人格"}
+                    </h3>
+                    <button
+                      type="button"
+                      className="lunac-pet-btn lunac-pet-btn--primary"
+                      aria-label="编辑当前人格"
+                      disabled={!activePersona}
+                      onClick={() => {
+                        if (activePersona) {
+                          setPersonaEditor({ persona: activePersona });
+                        }
+                      }}
+                    >
+                      编辑当前人格
+                    </button>
+                  </div>
+                  <div className="lunac-pet-note">
+                    {activePersona?.description?.trim() || "暂无简介"}
+                  </div>
+                  <div className="lunac-pet-field">
+                    <span className="lunac-pet-field__label">提示词摘要</span>
+                    <div className="lunac-pet-hub__prompt">
+                      {activePersona?.prompt?.trim() || "尚未填写人格提示词"}
+                    </div>
+                  </div>
+                  <div className="lunac-pet-field lunac-pet-field--spaced">
+                    <span className="lunac-pet-field__label">桌宠思考力度</span>
+                    <div
+                      className="lunac-pet-pills"
+                      role="group"
+                      aria-label="桌宠思考力度"
+                      data-effort={petEffort}
+                    >
+                      {PET_THINKING_EFFORTS.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="lunac-pet-pill"
+                          data-active={petEffort === item.id ? "true" : "false"}
+                          aria-pressed={petEffort === item.id}
+                          onClick={() => commitPetEffort(item.id)}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+              {hubTab === "history" ? (
+                <div
+                  className="lunac-pet-hub__pane lunac-pet-hub__pane--fill"
+                  data-testid="pet-hub-history"
+                >
+                  <PetHistoryPanel personaId={personaId} embedded onNotice={flash} />
+                </div>
+              ) : null}
+              {hubTab === "memory" ? (
+                <div className="lunac-pet-hub__pane" data-testid="pet-hub-memory">
+                  <div className="lunac-pet-note">
+                    长期记忆按桌宠人格独立保存；清空对话记录不会影响此处的长期记忆。
+                  </div>
+                  <textarea
+                    className="lunac-pet-persona-modal__textarea"
+                    aria-label="桌宠长期记忆"
+                    rows={10}
+                    value={petMemory}
+                    disabled={petMemoryLoading || !personaId}
+                    placeholder={petMemoryLoading ? "正在读取长期记忆…" : "写下要长期记住的事…"}
+                    onChange={(event) => setPetMemory(event.target.value)}
+                  />
+                  <div className="lunac-pet-toolbar">
+                    <button
+                      type="button"
+                      className="lunac-pet-btn lunac-pet-btn--primary"
+                      disabled={!personaId || petMemoryLoading || petMemorySaving}
+                      onClick={savePetMemory}
+                    >
+                      {petMemorySaving ? "保存中…" : "保存记忆"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lunac-pet-btn lunac-pet-btn--danger"
+                      disabled={!personaId || petMemoryLoading || petMemorySaving}
+                      onClick={clearPetMemory}
+                    >
+                      清空记忆
+                    </button>
+                    {petMemoryLoading ? (
+                      <span className="lunac-pet-note">加载中…</span>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+              {hubTab === "evolve" ? (
+                <div className="lunac-pet-hub__pane" data-testid="pet-hub-evolve">
+                  <PetPersonaSuggestions
+                    personaId={personaId}
+                    personaName={activePersona?.name}
+                    onNotice={flash}
+                    onAdopted={reloadPetPersonas}
+                  />
+                </div>
+              ) : null}
+            </section>
+          </div>
         ) : null}
-        {tab === "history" ? <PetHistoryPanel onNotice={flash} /> : null}
         {tab === "touch" ? <PetTouchZonePane onNotice={flash} /> : null}
         {tab === "ui" ? <PetUiSkinPane onNotice={flash} /> : null}
       </div>

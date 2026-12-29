@@ -165,8 +165,8 @@ const NODE_W = 236;
 const NODE_H = 44;
 const ROW_GAP = 12;
 const CAT_GAP = 26;
-const ZOOM_MIN = 0.6;
-const ZOOM_MAX = 1.8;
+const ZOOM_MIN = 0.4;
+const ZOOM_MAX = 2.0;
 const ZOOM_STEP = 0.15;
 
 /** 建议归类：类型 / 目标路径里带明显特征就归到对应类，其余落到工具与对话类。 */
@@ -665,16 +665,27 @@ export function MindGraphPane({
     }
   };
 
-  // 滚轮快捷缩放：向上放大、向下缩小，步长与按钮一致。
+  // 滚轮缩放：以鼠标光标为锚点，光标指向的画布逻辑点保持不动。
   const onWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     event.preventDefault();
+    event.stopPropagation();
     const direction = event.deltaY < 0 ? 1 : -1;
-    setZoom((value) =>
-      Math.min(
-        ZOOM_MAX,
-        Math.max(ZOOM_MIN, Math.round((value + direction * ZOOM_STEP) * 100) / 100),
-      ),
+    const rect = event.currentTarget.getBoundingClientRect();
+    const mx = event.clientX - rect.left;
+    const my = event.clientY - rect.top;
+    const nextZoom = Math.min(
+      ZOOM_MAX,
+      Math.max(ZOOM_MIN, Math.round((zoom + direction * ZOOM_STEP) * 100) / 100),
     );
+    if (nextZoom === zoom) {
+      return;
+    }
+    const scale = nextZoom / zoom;
+    setZoom(nextZoom);
+    setPan((current) => ({
+      x: mx - (mx - current.x) * scale,
+      y: my - (my - current.y) * scale,
+    }));
   };
 
   const center = () => {

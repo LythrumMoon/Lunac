@@ -35,6 +35,10 @@ import {
   type AttachmentCategory,
   type CoreModeEffective,
 } from "./ChatInputCard";
+import { renderUserCommandText } from "./slashCommandChips";
+
+// 气泡里的 `/指令` 胶囊与输入卡芯片栏共用同一套实现（见 ./slashCommandChips）。
+export { UserCommandChip, renderUserCommandText } from "./slashCommandChips";
 import { isFatalChatError, type ClassifiedChatError } from "./errorClassification";
 import { type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
@@ -2357,12 +2361,12 @@ export function UserMessageText({ text }: { text: string }) {
   }, [text, explicitOverflow]);
 
   const segments = splitInlineReferences(text);
-  const hasRefs = segments.some((segment) => segment.kind === "ref");
-  const body = hasRefs ? (
+  const body = (
     <>
       {segments.map((segment, index) =>
         segment.kind === "text" ? (
-          <span key={`t${index}`}>{segment.text}</span>
+          // 正文里的 `/指令` 令牌升级成图标胶囊，其余文字照常排布。
+          <span key={`t${index}`}>{renderUserCommandText(segment.text)}</span>
         ) : (
           <span
             key={`r${index}`}
@@ -2385,8 +2389,6 @@ export function UserMessageText({ text }: { text: string }) {
         ),
       )}
     </>
-  ) : (
-    <>{text}</>
   );
 
   return (

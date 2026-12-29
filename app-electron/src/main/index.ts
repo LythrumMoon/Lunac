@@ -2305,9 +2305,11 @@ async function drainPetProactiveEvents(): Promise<void> {
     let delivered = false;
     try {
       // 任务 1：内部看屏提示词绝不作为「我」的用户消息写进历史（internal: true）。
+      // 切片 W3：主动反应在模型思考期间完全静默（silentThinking: true）——
+      // 既不弹「思考中…」文字占位，也不在侧边浮泡里弹旋转 SVG。
       delivered = await controller.agentChatIfIdle(
         buildProactiveCompanionPrompt(context),
-        { internal: true },
+        { internal: true, silentThinking: true },
       );
     } catch {
       delivered = false;

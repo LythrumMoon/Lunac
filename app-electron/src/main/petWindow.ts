@@ -1176,15 +1176,29 @@ export class PetWindowController {
     }
   }
 
+  /**
+   * 切片 W3：把 `{ internal, silentThinking }` 透传给页面桥；两个标记都为 false
+   * 时不传多余参数（老页面 / 最小窗口桩照旧只收一个 prompt）。
+   */
+  private agentChatOptsArg(opts?: { internal?: boolean; silentThinking?: boolean }): string {
+    const flags: Record<string, boolean> = {};
+    if (opts?.internal === true) flags.internal = true;
+    if (opts?.silentThinking === true) flags.silentThinking = true;
+    return Object.keys(flags).length ? "," + JSON.stringify(flags) : "";
+  }
+
   /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */
-  agentChat(text: string, opts?: { internal?: boolean }): boolean {
+  agentChat(
+    text: string,
+    opts?: { internal?: boolean; silentThinking?: boolean },
+  ): boolean {
     const window = this.window;
     const trimmed = text.trim();
     if (!trimmed || !window || window.isDestroyed()) {
       return false;
     }
     const payload = JSON.stringify(trimmed).replace(/</g, "\\u003c");
-    const optsArg = opts?.internal === true ? ",{internal:true}" : "";
+    const optsArg = this.agentChatOptsArg(opts);
     return this.runScript(
       window,
       `(function(){try{if(typeof window.__lunacPetAgentChat!=="function"){return false;}` +
@@ -1198,7 +1212,7 @@ export class PetWindowController {
    */
   async agentChatIfIdle(
     text: string,
-    opts?: { internal?: boolean },
+    opts?: { internal?: boolean; silentThinking?: boolean },
   ): Promise<boolean> {
     const window = this.window;
     const trimmed = text.trim();
@@ -1209,7 +1223,7 @@ export class PetWindowController {
       return this.agentChat(trimmed, opts);
     }
     const payload = JSON.stringify(trimmed).replace(/</g, "\\u003c");
-    const optsArg = opts?.internal === true ? ",{internal:true}" : "";
+    const optsArg = this.agentChatOptsArg(opts);
     const code =
       `(function(){try{if(typeof window.__lunacPetProactiveChat==="function"){` +
       `return window.__lunacPetProactiveChat(${payload}${optsArg})===true;}` +
