@@ -123,8 +123,10 @@ if ($pushDaemon) {
     Write-Host "[hot-deploy] 警告：检测到源码/嵌入资源比现存 lunac-daemon.exe 更新 ($relSource @ $srcStamp)，正在增量重编..." -ForegroundColor Yellow
     $env:PATH = "D:\cc\toolchains\mingw64\bin;$env:PATH"
     $env:CARGO_TARGET_DIR = Join-Path $repoRoot "lunac-daemon\target"
-    Push-Location (Join-Path $repoRoot "lunac-daemon")
-    cargo build --release -j 1
+    # 阶段 0：单仓统一 Cargo Workspace 后一律用根部 manifest + `-p` 成员名构建。
+    $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
+    Push-Location $repoRoot
+    cargo build --manifest-path $workspaceManifest -p lunac-daemon --release -j 1
     $buildCode = $LASTEXITCODE
     Pop-Location
     if ($buildCode -ne 0) {
@@ -173,13 +175,14 @@ if ($pushDaemon) {
   }
 
   if ($needAudioBuild) {
-    $audioManifest = Join-Path $repoRoot "crates\lunac-audio\Cargo.toml"
+    $audioManifest = Join-Path $repoRoot "Cargo.toml"
     if (-not (Test-Path -LiteralPath $audioManifest -PathType Leaf)) {
       Write-Host "[hot-deploy] 缺少音频引擎清单：$audioManifest，跳过音频引擎重编" -ForegroundColor Yellow
     } else {
       $env:PATH = "D:\cc\toolchains\mingw64\bin;$env:PATH"
       $env:CARGO_TARGET_DIR = Join-Path $repoRoot "lunac-daemon\target"
-      cargo build --manifest-path $audioManifest --release -j 1
+      # 阶段 0：单仓统一 Cargo Workspace 后一律用根部 manifest + `-p` 成员名构建。
+      cargo build --manifest-path $audioManifest -p lunac-audio --release -j 1
       $audioBuildCode = $LASTEXITCODE
       if ($audioBuildCode -ne 0) {
         Write-Host "[hot-deploy] 音频引擎增量重编失败 (exit=$audioBuildCode)，本次跳过音频引擎推送（后端照常）" -ForegroundColor Yellow

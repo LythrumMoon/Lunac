@@ -231,9 +231,4 @@ rodio = "0.22.2"
 # 版本必须和 `tract-onnx` 0.21 自己依赖的 prost 线一致（纯 Rust，无 C++）。
 prost = "0.11"
 
-# Release 构建（2026-11-26，CMD-025 P0-13）：runners 的 Release / Profile 都走
-# `cargo build --release`（见 rust/build.ps1），所以这里必须显式给出 release 口径。
-# `strip = "none"` 与 core-agent 同一条 Defence hygiene 结论（core-agent\Cargo.toml:62-67）：
-# 带符号的产物不会被 Defender 当成可疑的无符号可执行文件隔离。
-[profile.release]
-strip = "none"
+# Release profile（`strip = "none"` 等）已统一收拢至根 `Cargo.toml`。

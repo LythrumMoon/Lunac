@@ -20,3 +20,11 @@
    禁止 `Set-Content -Encoding UTF8`；`.ps1` 里禁止 `//` 注释。
 5. **绝不强杀运行中的 `Lunac.exe` / `lunac-daemon.exe`**：禁止强杀运行态的 `D:\Lunac\Lunac.exe`
    与 `lunac-daemon.exe`（见 `docs/forbidden.md`）。
+6. **核心引擎普适性铁律**：`core-agent` / `indexer` / `lunac-core` 零项目特例硬编码 —— 不得出现
+   本仓专属的进程名、路径、语言或框架常量判断；所有仓库特定规则一律通过 `.gitignore` /
+   `AGENTS.md` / `.lunac/gates.json` 外部注入，换一个仓库即可直接复用。
+7. **多语言与未知文件优雅降级**：AST / 符号大纲工具遇到不支持的语言、内嵌脚本（`.vue` /
+   `.svelte` / `.ipynb` / 模板内 JS 等）或超长文件时，必须平滑降级至轻量通用大纲，
+   严禁报错、panic 或卡死主流程。
+8. **高内聚拆分与双轨巨石评测**：新增模块单文件 ≤ 1,000 行（超限先拆再写）；任何 Agent 核心
+   引擎改动必须通过「本仓 + 外部异构项目」双轨巨石实战评测（T1–T5），单仓自测不算通过。

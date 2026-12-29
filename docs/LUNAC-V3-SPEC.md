@@ -151,6 +151,16 @@ Always pipe `"" |` to close stdin with EOF in non-TTY PowerShell, and pass `--st
 5. **交互创意先做实机原型再取舍**：视觉与手感难以靠文字脑补，复杂前端创意先最小原型跑起来看真实效果再裁剪。
 6. **文档即单一事实源**：踩过的坑、硬红线与待办统一归档进 `docs/`，防止跨会话遗忘和重复踩坑。
 
+### 普适性铁律（阶段 0 追加）
+- **核心引擎普适性**：`core-agent` / `indexer` / `lunac-core` 零项目特例硬编码；所有仓库特定规则通过 `.gitignore` / `AGENTS.md` / `.lunac/gates.json` 外部注入。
+- **多语言与未知文件优雅降级**：AST / 符号大纲工具遇到不支持的语言、内嵌脚本或超长文件时，平滑降级至轻量通用大纲，严禁报错卡死。
+- **高内聚拆分与双轨巨石评测**：新增模块单文件 ≤ 1,000 行；任何 Agent 核心引擎改动必须通过「本仓 + 外部异构项目」双轨巨石实战评测（T1–T5）。
+
+### 单仓统一 Workspace 架构基线
+- 根部 `Cargo.toml` 为唯一 workspace 根，9 个成员（`lunac-daemon` / `core-agent` / `indexer` / `tuning-engine` / `crates/lunac-core` / `crates/lunac-pet` / `crates/lunac-audio` / `crates/r4-zones` / `crates/turn-journal`）共用一份根 `Cargo.lock`；`installer-v3` 以 `exclude` 单独留在外面。
+- 所有 `[profile.*]`（`opt-level = "z"` / `lto = "thin"` / `codegen-units = 1` / `strip = "none"` 与 tree-sitter、tuning-engine 的 `opt-level = 3` 加速包）只在根部声明，成员包内不再重复，避免 `profiles for the non root package will be ignored` 告警。
+- 成员构建一律走根 manifest：`cargo build --manifest-path <repoRoot>\Cargo.toml -p <member> --release`（`scripts/hot-deploy.ps1` 的增量重编已对齐，`CARGO_TARGET_DIR` 仍复用 `lunac-daemon\target`）。
+
 ### 五步闭环工作流
 `1. 澄清目标与硬边界` → `2. 切分最小可验证批次` → `3. 派发实现 + 静态/单测` → `4. 真实运行态冒烟与实机体验` → `5. 经验与待办回写 docs/`
 

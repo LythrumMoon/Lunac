@@ -23,10 +23,4 @@ path = "src/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[profile.release]
-# **与 core-agent 不同**：那边是 `opt-level = "z"`（体积优先，产物要随安装包走）。
-# 这里跑的是逐样本的 DSP 内环，性能就是功能 ⇒ 用 O3 + LTO。
-opt-level = 3
-lto = true
-codegen-units = 1
-strip = true
+# Release profile 已统一收拢至根 `Cargo.toml`（DSP 内环的 O3 口径见根 manifest）。

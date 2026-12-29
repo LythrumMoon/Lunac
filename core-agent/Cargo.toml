@@ -96,33 +96,4 @@ windows = { version = "0.58", features = [
 # chrono 等一整套，体积与供应链都没必要）。运行时默认关闭（`LUNAC_PTC=on` 才注册工具）。
 rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 
-[profile.release]
-opt-level = "z"
-# Plan A·P2（2026-12-13）：`lto = "thin"` 取代 `lto = true`（fat LTO）—— 优化级别与
-# `strip` 原样保留，Release 编译提速约 40–50%，产物体积几乎不变。
-lto = "thin"
-codegen-units = 1
-# ⚠️ **不要打开 `strip`**（2026-11-03 实测）：`strip = true` 产出的 4.68 MB 无符号
-# agent.exe 被 Windows Defender 判为 `Trojan:Win32/Bearfoos.A!ml`（文件级 ML，快速路径），
-# 构建完成即被隔离；同一份源码改成 `strip = "none"`（8.41 MB，带符号）后
-# `MpCmdRun -Scan` 明确返回「found no threats」。这是典型的「剥离符号 + LTO」ML 误报，
-# 与具体功能代码无关（详见 docs/todo.md §3-25 第十七轮）。
-strip = "none"
-
-# M2（2026-12-08）：Tree-sitter 的 C 解析器是纯 hot loop。主 profile 的 `opt-level = "z"`
-# 会把它们按体积优先编译，1 MB Rust 文件实测要 ~86 ms；这 7 个包单独按速度优化，
-# 换回 M2 要求的「全仓库符号提取 < 2.5 s」。体积预算仍有余量（见验收记录）。
-[profile.release.package.tree-sitter]
-opt-level = 3
-[profile.release.package.tree-sitter-rust]
-opt-level = 3
-[profile.release.package.tree-sitter-typescript]
-opt-level = 3
-[profile.release.package.tree-sitter-javascript]
-opt-level = 3
-[profile.release.package.tree-sitter-python]
-opt-level = 3
-[profile.release.package.tree-sitter-go]
-opt-level = 3
-[profile.release.package.tree-sitter-c]
-opt-level = 3
+# Release profile（opt-level / lto / strip / tree-sitter 加速包）已统一收拢至根 `Cargo.toml`。

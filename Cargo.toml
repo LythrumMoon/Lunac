@@ -1,0 +1,55 @@
+# 单仓统一 Cargo Workspace（阶段 0 / 2026-12-14）：9 个 Rust 成员共用一份 `Cargo.lock`
+# 与一套 Release profile，消除「各成员各自锁版本 / 子包 profile 被忽略」的漂移。
+# 唯一例外是 `installer-v3`（独立 Windows 安装器工程，自带锁文件，刻意留在外面）。
+[workspace]
+resolver = "2"
+members = [
+  "lunac-daemon",
+  "core-agent",
+  "indexer",
+  "tuning-engine",
+  "crates/lunac-core",
+  "crates/lunac-pet",
+  "crates/lunac-audio",
+  "crates/r4-zones",
+  "crates/turn-journal",
+]
+exclude = ["installer-v3"]
+
+# 以下 profile 段自 `lunac-daemon/Cargo.toml` 原样迁移（2026-12-14）：
+# Cargo 只认根 manifest 的 profile，成员包内的同名段会被忽略并告警。
+
+# Wave 0 / A-R1-1（2026-12-13）：与 `core-agent/Cargo.toml` 保持一致的 Release 瘦身档位。
+[profile.release]
+opt-level = "z"
+# Plan A·P2（2026-12-13）：`lto = "thin"` 取代 `lto = true`（fat LTO）—— 优化级别与
+# `strip` 原样保留，Release 编译提速约 40–50%，产物体积几乎不变。
+lto = "thin"
+codegen-units = 1
+# ⚠️ **不要打开 `strip`**：`lto` + `strip = true` 产出的无符号二进制会被 Windows Defender
+# 判为 `Trojan:Win32/Bearfoos.A!ml`（文件级 ML 误报，构建完成即被隔离）。详见
+# `core-agent/Cargo.toml` 同名配置段与 docs/todo.md §3-25。
+strip = "none"
+
+# M2（2026-12-08）：Tree-sitter 的 C 解析器是纯 hot loop。主 profile 的 `opt-level = "z"`
+# 会把它们按体积优先编译，拖慢全仓库符号提取；这 7 个包单独按速度优化，保住 M2 的
+# 「全仓库符号提取 < 2.5 s」。
+[profile.release.package.tree-sitter]
+opt-level = 3
+[profile.release.package.tree-sitter-rust]
+opt-level = 3
+[profile.release.package.tree-sitter-typescript]
+opt-level = 3
+[profile.release.package.tree-sitter-javascript]
+opt-level = 3
+[profile.release.package.tree-sitter-python]
+opt-level = 3
+[profile.release.package.tree-sitter-go]
+opt-level = 3
+[profile.release.package.tree-sitter-c]
+opt-level = 3
+
+# tuning-engine 的逐样本 DSP 内环「性能就是功能」，原先在成员 manifest 里单独给了
+# `opt-level = 3`（成员内的 profile 现在会被忽略）—— 在这里等价保留同一档位。
+[profile.release.package.tuning-engine]
+opt-level = 3
