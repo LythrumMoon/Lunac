@@ -82,7 +82,8 @@ mod memory;
 pub mod model_probe;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源 + 一次性无损迁移。
 mod migration;
-mod mouse_hook;
+// 全局键鼠钩子：`lunac-daemon` 的桌宠路由要读键鼠活跃度（打字避让），对宿主公开。
+pub mod mouse_hook;
 pub mod music;
 mod music_online;
 mod music_spotify;

@@ -416,6 +416,25 @@ function formatClock(epochSecs: number): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+/**
+ * 补充点 #2：倒计时被挡住时的原因文案；没被挡住返回 `null`（照常显示倒计时）。
+ * 后端 `blockedReason` 的口径见 `lunac-daemon` 的 `proactive_blocked_reason`。
+ */
+function proactiveBlockedLabel(
+  reason: "dnd" | "typing" | "hidden" | null | undefined,
+): string | null {
+  if (reason === "typing") {
+    return "输入避让中";
+  }
+  if (reason === "dnd") {
+    return "专注勿扰中";
+  }
+  if (reason === "hidden") {
+    return "桌宠已隐藏";
+  }
+  return null;
+}
+
 /** Proactive-overlay toggle is a renderer preference, so it lives in localStorage. */
 const PROACTIVE_OVERLAY_STORAGE_KEY = "lunac.pet.proactiveOverlay";
 
@@ -1075,6 +1094,15 @@ export function PetConsole({
     nextTriggerInSecs: number | null;
     lastFiredAt: number | null;
     lastReason: string;
+    /** 切片 1：引擎当前冷却档位（用于兜住倒计时不出现越界跳变）。 */
+    cooldownSecs: number | null;
+    /** 切片 1：引擎当前开关（关着时本地不再自减倒计时）。 */
+    enabled: boolean | null;
+    /**
+     * 补充点 #2：倒计时被什么挡住（`typing` 输入避让 / `dnd` 专注勿扰 /
+     * `hidden` 桌宠已隐藏）。非空时界面显示原因而不是死卡在 `00:00`。
+     */
+    blockedReason?: "dnd" | "typing" | "hidden" | null;
   } | null>(null);
   // Live2D runtime readiness: `null` = still checking, so no card flashes in.
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
@@ -1205,6 +1233,60 @@ export function PetConsole({
     if (mounted.current) {
       flash("操作未能完成，请检查模型或服务状态后重试", true);
     }
+  };
+
+  /**
+   * 切片 1：把 daemon 回包（`proactive/events` 或 `POST /api/pet/proactive` 的 `live`）
+   * 归一成面板状态 —— 倒计时永远收敛在 `0..=cooldownSecs`，不会出现比当前档位还大
+   * 的异常跳变；档位与开关也顺带跟后端对齐。
+   */
+  const applyProactiveLive = (raw: unknown) => {
+    if (!raw || typeof raw !== "object" || !mounted.current) {
+      return;
+    }
+    const source = raw as Record<string, unknown>;
+    const cooldown =
+      typeof source.cooldownSecs === "number" && Number.isFinite(source.cooldownSecs)
+        ? Math.max(0, Math.round(source.cooldownSecs))
+        : null;
+    const nextRaw =
+      typeof source.nextTriggerInSecs === "number" && Number.isFinite(source.nextTriggerInSecs)
+        ? Math.max(0, Math.round(source.nextTriggerInSecs))
+        : null;
+    const next =
+      nextRaw === null
+        ? null
+        : cooldown === null
+          ? nextRaw
+          : Math.min(nextRaw, cooldown);
+    const blockedRaw = source.blockedReason;
+    const blockedReason =
+      blockedRaw === "typing" || blockedRaw === "dnd" || blockedRaw === "hidden"
+        ? blockedRaw
+        : null;
+    setProactiveLive({
+      nextTriggerInSecs: next,
+      lastFiredAt: typeof source.lastFiredAt === "number" ? source.lastFiredAt : null,
+      lastReason: typeof source.lastReason === "string" ? source.lastReason : "",
+      cooldownSecs: cooldown,
+      enabled: typeof source.enabled === "boolean" ? source.enabled : null,
+      blockedReason,
+    });
+    if (cooldown !== null) {
+      setProactiveCooldownSecs((current) => (current === cooldown ? current : cooldown));
+    }
+  };
+
+  /** 切片 1：向 daemon 校一次时（每 10s 一次），把面板倒计时拉回权威值。 */
+  const syncProactiveLive = () => {
+    if (!daemon) {
+      return;
+    }
+    petGet<Record<string, unknown>>("/api/pet/proactive/events")
+      .then((payload) => {
+        applyProactiveLive(payload);
+      })
+      .catch(() => undefined);
   };
 
   /**
@@ -1505,6 +1587,14 @@ export function PetConsole({
               setProactiveScenes((prev) => ({ ...prev, ...loadedScenes }));
             }
           }
+          // 切片 1：覆层圈选开关落在 `proactive.overlayHighlight` 里，挂载时回填；
+          // localStorage 仍同步写一份，兼容老版本的偏好。
+          const loadedOverlay = (payload.proactive as { overlayHighlight?: unknown })
+            .overlayHighlight;
+          if (typeof loadedOverlay === "boolean") {
+            setProactiveOverlay(loadedOverlay);
+            writeProactiveOverlay(loadedOverlay);
+          }
         }
         // Batch A：冷却秒数可能挂在顶层（`config.proactiveCooldownSecs`），
         // 也可能写在 `proactive.cooldownSecs` 里，两处都认。
@@ -1766,19 +1856,45 @@ export function PetConsole({
       flash(enabled ? "已开启主动搭话" : "已关闭主动搭话");
       return;
     }
-    petPost("/api/pet/proactive", next)
-      .then(() => {
+    // 切片 1：用回包的 `live` 立刻对齐倒计时，不等下一轮轮询。
+    petPost<{ live?: unknown }>("/api/pet/proactive", next)
+      .then((payload) => {
         if (mounted.current) {
+          applyProactiveLive(payload?.live);
           flash(enabled ? "已开启主动搭话" : "已关闭主动搭话");
         }
       })
       .catch((error: Error) => reportFailure("保存主动反应", error));
   };
 
+  /**
+   * 切片 1：切频次 —— 先落 canonical 配置（v1 语义），同时把 `cooldownSecs` 写进
+   * `proactive` 段（daemon 重启时的启动回灌才拿得到这一档），并用回包的 `live`
+   * 立刻对齐倒计时。
+   */
+  const commitProactiveCooldown = (secs: number, label: string) => {
+    setProactiveCooldownSecs(secs);
+    saveConfig({ proactiveCooldownSecs: secs }, label);
+    if (!daemon) {
+      return;
+    }
+    petPost<{ live?: unknown }>("/api/pet/proactive", { cooldownSecs: secs })
+      .then((payload) => {
+        if (mounted.current) {
+          applyProactiveLive(payload?.live);
+        }
+      })
+      .catch((error: Error) => reportFailure("切换主动搭话频次", error));
+  };
+
   const commitProactiveOverlay = (next: boolean) => {
     setProactiveOverlay(next);
     writeProactiveOverlay(next);
     flash(next ? "已开启覆层圈选提示" : "已关闭覆层圈选提示");
+    if (daemon) {
+      // 切片 1：覆层圈选是主动反应的一部分 —— 同步进 `proactive.overlayHighlight` 落盘。
+      void petPost("/api/pet/proactive", { overlayHighlight: next }).catch(() => undefined);
+    }
   };
 
   /**
@@ -1794,8 +1910,39 @@ export function PetConsole({
   };
 
   /**
+   * 切片 1：「测试主动反应」里的覆层圈选演示 —— 一圈 2.2s 自动隐去的柔和框选，
+   * 两次触发之间什么都不留，空闲 GPU 仍是 0%。被隐私黑名单拦下时如实报出来。
+   */
+  const demoProactiveOverlay = (bridge: PetBridge | undefined) => {
+    const show = bridge?.showCollabHighlight;
+    if (typeof show !== "function") {
+      flash("当前窗口不支持覆层圈选", true);
+      return;
+    }
+    void show
+      .call(bridge, {
+        rect: PROACTIVE_OVERLAY_DEMO_RECT,
+        label: "桌宠正在看你",
+        durationMs: PROACTIVE_OVERLAY_DEMO_MS,
+      })
+      .then((shown) => {
+        if (!mounted.current) {
+          return;
+        }
+        const ok = shown === true;
+        // A refused request is a privacy blacklist hit, never a silent no-op.
+        flash(
+          ok ? "已触发一次主动反应（气泡 + 覆层圈选）" : "已拦下：该窗口受隐私保护",
+          !ok,
+        );
+      })
+      .catch((error: Error) => reportFailure("触发覆层圈选", error));
+  };
+
+  /**
    * Batch 21: 端到端测一遍主动搭话 —— 后端产出一条 `test` 事件（绕开冷却），
    * 控制台拿到事件正文就直接 `dispatchPetMessage({ type: "say" })` 投到气泡。
+   * 切片 1：开了覆层圈选就顺带演示一圈，整条链路一颗按钮测完。
    */
   const testProactive = () => {
     if (proactiveTestBusy) {
@@ -1818,7 +1965,13 @@ export function PetConsole({
         if (dispatched) {
           dispatched.catch(() => undefined);
         }
-        flash("已触发一次主动搭话");
+        // 切片 1：一次点击测完整条链路 —— 开了覆层圈选就同步演示圈选（不再另开一颗按钮）。
+        if (proactiveOverlay) {
+          demoProactiveOverlay(bridge);
+        } else {
+          flash("已触发一次主动搭话");
+        }
+        syncProactiveLive();
       })
       .catch((error: Error) => reportFailure("测试主动搭话", error))
       .finally(() => {
@@ -1826,47 +1979,6 @@ export function PetConsole({
           setProactiveTestBusy(false);
         }
       });
-  };
-
-  /**
-   * Demo run of the passive collaboration overlay: one 2.2s highlight that
-   * hides itself. Nothing stays alive between runs, so idle GPU stays at 0%.
-   */
-  const testOverlayHighlight = () => {
-    if (!proactiveOverlay) {
-      flash("覆层圈选提示已关闭", true);
-      return;
-    }
-    const bridge = petBridge();
-    const show = bridge?.showCollabHighlight;
-    if (typeof show !== "function") {
-      flash("当前窗口不支持覆层圈选", true);
-      return;
-    }
-    // 覆层圈选要配一句旁白：后端留一条 overlay 主动事件，显示窗立刻开口说话。
-    const line = "已为你圈出重点区域，需要我继续分析吗？";
-    void petPost("/api/pet/proactive/test", { kind: "overlay", text: line }).catch(
-      () => undefined,
-    );
-    const spoken = bridge?.dispatchPetMessage?.({ type: "say", text: line });
-    if (spoken) {
-      spoken.catch(() => undefined);
-    }
-    void show
-      .call(bridge, {
-        rect: PROACTIVE_OVERLAY_DEMO_RECT,
-        label: "桌宠正在看你",
-        durationMs: PROACTIVE_OVERLAY_DEMO_MS,
-      })
-      .then((shown) => {
-        if (!mounted.current) {
-          return;
-        }
-        const ok = shown === true;
-        // A refused request is a privacy blacklist hit, never a silent no-op.
-        flash(ok ? "已触发覆层圈选（按 Esc 急停）" : "已拦下：该窗口受隐私保护", !ok);
-      })
-      .catch((error: Error) => reportFailure("触发覆层圈选", error));
   };
 
   useEffect(() => {
@@ -1949,38 +2061,27 @@ export function PetConsole({
     };
   }, []);
 
-  // Pet V5：真倒计时。「主动」页签打开且 daemon 在线时每秒读一次权威状态
-  // （剩余秒数由后端按 `last_fired_at / started_at` 与冷却真实算出）。
+  // 切片 1：真倒计时。「主动」页签打开且 daemon 在线时，本地每秒自减一格
+  // （不依赖网络），每 10s 向 `/api/pet/proactive/events` 校一次时 —— 既不会卡住，
+  // 也不会出现大于当前档位的异常跳变。停用（`enabled === false`）时不再自减。
   useEffect(() => {
     if (!daemon || tab !== "proactive") {
       return;
     }
-    let cancelled = false;
-    const load = () => {
-      petGet<{
-        nextTriggerInSecs?: number | null;
-        lastFiredAt?: number | null;
-        lastReason?: string;
-      }>("/api/pet/proactive/events")
-        .then((payload) => {
-          if (cancelled || !mounted.current || !payload) {
-            return;
-          }
-          setProactiveLive({
-            nextTriggerInSecs:
-              typeof payload.nextTriggerInSecs === "number" ? payload.nextTriggerInSecs : null,
-            lastFiredAt: typeof payload.lastFiredAt === "number" ? payload.lastFiredAt : null,
-            lastReason: typeof payload.lastReason === "string" ? payload.lastReason : "",
-          });
-        })
-        .catch(() => undefined);
-    };
-    load();
-    const timer = window.setInterval(load, 1000);
+    syncProactiveLive();
+    const ticker = window.setInterval(() => {
+      setProactiveLive((current) =>
+        current && current.enabled !== false && current.nextTriggerInSecs !== null
+          ? { ...current, nextTriggerInSecs: Math.max(0, current.nextTriggerInSecs - 1) }
+          : current,
+      );
+    }, 1000);
+    const resync = window.setInterval(syncProactiveLive, 10000);
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(ticker);
+      window.clearInterval(resync);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [daemon, tab]);
 
   const commitVoice = () => {
@@ -3237,9 +3338,12 @@ export function PetConsole({
                     ? "已静默"
                     : localConfig.visible === false
                       ? "已暂停 · 桌宠未显示"
-                      : proactiveLive && proactiveLive.nextTriggerInSecs !== null
-                        ? `运行中 · 下次搭话 ${formatCountdown(proactiveLive.nextTriggerInSecs)}`
-                        : `运行中 · 冷却 ${proactiveCooldownSecs}s`}
+                      : (proactiveBlockedLabel(proactiveLive?.blockedReason) ??
+                        (proactiveLive && proactiveLive.nextTriggerInSecs !== null
+                          ? proactiveLive.nextTriggerInSecs > 0
+                            ? `运行中 · 下次搭话 ${formatCountdown(proactiveLive.nextTriggerInSecs)}`
+                            : "运行中 · 即将触发"
+                          : `运行中 · 冷却 ${proactiveCooldownSecs}s`))}
                 </span>
               </div>
               <div className="lunac-pet-field">
@@ -3253,8 +3357,7 @@ export function PetConsole({
                       data-active={proactiveCooldownSecs === item.secs ? "true" : "false"}
                       aria-pressed={proactiveCooldownSecs === item.secs}
                       onClick={() => {
-                        setProactiveCooldownSecs(item.secs);
-                        saveConfig({ proactiveCooldownSecs: item.secs }, item.label);
+                        commitProactiveCooldown(item.secs, item.label);
                       }}
                     >
                       {item.label}
@@ -3278,23 +3381,16 @@ export function PetConsole({
               <div className="lunac-pet-row">
                 <ToggleSwitch
                   on={proactiveOverlay}
-                  label="覆层圈选提示"
+                  label="视觉反馈（触发时同步圈选屏幕焦点）"
                   onChange={commitProactiveOverlay}
                 />
-                <button
-                  type="button"
-                  className="lunac-pet-btn"
-                  onClick={testOverlayHighlight}
-                >
-                  测试覆层圈选
-                </button>
                 <button
                   type="button"
                   className="lunac-pet-btn lunac-pet-btn--primary"
                   onClick={testProactive}
                   disabled={proactiveTestBusy}
                 >
-                  测试主动搭话
+                  测试主动反应
                 </button>
               </div>
               {overlayStop || proactiveLast ? (

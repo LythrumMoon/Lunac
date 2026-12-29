@@ -1752,6 +1752,11 @@ window.addEventListener('mouseup', function () {
   window.addEventListener('keyup', function (ev) {
     if (ev.key === 'Alt') setHeld(false);
   });
+  // 切片 2 第一层（动态悬停 · 免焦点）：穿透态下 Electron 开启
+  // `setIgnoreMouseEvents(true, { forward: true })`，窗口没有键盘焦点、收不到
+  // `keydown` / `keyup`，但 `mousemove` 仍会带着 `ev.altKey` 进来 —— 用它实时
+  // 解除 / 恢复穿透。`setHeld` 自带去重，mousemove 高频也不会反复 post。
+  window.addEventListener('mousemove', function (ev) { setHeld(!!ev.altKey); });
   window.addEventListener('blur', function () { setHeld(false); });
 })();
 
@@ -2528,6 +2533,18 @@ function petHandleMessage(payload) {
   // `tts-done` 不提前 `return`，后面的合嘴逻辑仍要照常跑。
   if (m.type === 'tts-start') { bubbleOn(m); return; }
   if (m.type === 'tts-done') { bubbleOn(m); }
+  // 切片 2 第二层（静态兜底）：宿主鼠标钩子命中「桌宠矩形内 Alt + 右键」后按窗口内
+  // 局部坐标派发本条消息；缺坐标时居中打开。`forceOpen` 保证只打开、不误关。
+  if (m.type === 'open-radial') {
+    var rx = Number(m.x);
+    var ry = Number(m.y);
+    if (!isFinite(rx)) rx = window.innerWidth * 0.5;
+    if (!isFinite(ry)) ry = window.innerHeight * 0.5;
+    if (typeof window.__lunacPetOpenRadial === 'function') {
+      window.__lunacPetOpenRadial(rx, ry, true);
+    }
+    return;
+  }
   if (m.type === 'context-menu' || m.type === 'alt-rclick') {
     // 菜单本体在宿主（原生 Win32）：这条消息只是让页面知道「菜单开了」。
     // 宿主点完菜单项会把具体动作（`reload-model` / `reset-shape` …）单发回来。
@@ -6198,12 +6215,16 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     radial.classList.remove('open');
     post({ type: 'radial-state', open: false });
   }
-  window.__lunacPetOpenRadial = function (x, y) {
+  window.__lunacPetOpenRadial = function (x, y, forceOpen) {
     var px = Math.max(92, Math.min(window.innerWidth - 92, x || window.innerWidth * 0.5));
     var py = Math.max(92, Math.min(window.innerHeight - 92, y || window.innerHeight * 0.5));
     radial.style.left = px + 'px';
     radial.style.top = py + 'px';
-    var opening = !radial.classList.contains('open');
+    var wasOpen = radial.classList.contains('open');
+    // 切片 2：`forceOpen === true`（鼠标钩子派发的 `open-radial`）表示「只许打开」：
+    // 菜单已经开着时只更新位置，不再 toggle 成关闭。
+    if (forceOpen === true && wasOpen) return;
+    var opening = !wasOpen;
     radial.classList.toggle('open');
     if (opening) {
       if (radialChatBtn) radialChatBtn.classList.toggle('is-on', galChatShown());

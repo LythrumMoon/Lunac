@@ -6,6 +6,7 @@
 //! `pet-state.json` is kept in sync for older consumers and the existing tests.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Map, Value};
 
@@ -511,6 +512,9 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
     if let Some(proactive) = clean.get("proactive") {
         sync_proactive_flags(proactive);
     }
+    // 切片 1：本次请求已经把用户确认过的开关 / 频次同步进引擎 ⇒ 置为已初始化，
+    // 后面懒回灌不许再用盘上那份旧值盖回来。
+    mark_proactive_hydrated();
 
     // Keep `pet-state.json` in sync for older daemon consumers / tests. Merge
     // the requested patch (rather than serializing `PetConfig`) so numeric
@@ -916,8 +920,16 @@ fn proactive_post(root: &Path, body: &[u8]) -> Response {
     }
     // Slice H1a：免打扰与分场景开关同步进引擎（进程内，不落盘）。
     sync_proactive_flags(&merged);
+    // 切片 1：这一次点击就是最新的用户意图，后面不许再被盘上旧值回灌覆盖。
+    mark_proactive_hydrated();
 
-    Response::ok(json!({ "ok": true, "proactive": merged }))
+    // 切片 1：顺带回包引擎的实时状态 —— 前端切开关 / 换频次后立刻拿到最新
+    // `nextTriggerInSecs` / `cooldownSecs` / `enabled` / `lastFiredAt`，不用等轮询。
+    Response::ok(json!({
+        "ok": true,
+        "proactive": merged,
+        "live": json_value(lunac_core::pet_proactive::status_json()),
+    }))
 }
 
 // ── 主动搭话引擎（Batch 21）───────────────────────────────────────
@@ -927,8 +939,37 @@ fn proactive_post(root: &Path, body: &[u8]) -> Response {
 // `enabled` / `cooldownSecs` 同步进引擎，在那之前引擎用默认值（开 + 300s）。
 
 /// `GET /api/pet/proactive/events` — 最近事件 + 剩余冷却 + pending 标志。
-fn proactive_events() -> Response {
-    Response::ok(json_value(lunac_core::pet_proactive::status_json()))
+fn proactive_events(root: &Path) -> Response {
+    hydrate_proactive_from_disk(root);
+    let mut payload = json_value(lunac_core::pet_proactive::status_json());
+    // 补充点 #2：告诉控制台倒计时被什么挡住了（否则它只能干卡在 00:00）。
+    let dnd_enabled = payload.get("dnd").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(map) = payload.as_object_mut() {
+        map.insert(
+            "blockedReason".to_string(),
+            match proactive_blocked_reason(dnd_enabled) {
+                Some(reason) => json!(reason),
+                None => Value::Null,
+            },
+        );
+    }
+    Response::ok(payload)
+}
+
+/// 补充点 #2：主动搭话当前被谁拦住（`None` = 没被拦，倒计时照常走）。
+///
+///   · `typing`：用户正在高频输入 —— 与 `proactive_drain` 用同一个 1500ms 闸，
+///     保证「倒计时显示输入避让中」和「drain 真的不消费事件」是同一口径；
+///   · `dnd`：勿扰开关开着且系统正处于全屏 / 专注态 —— 判据与引擎里
+///     `pet_proactive` 静默延后的那条完全一致（`dnd && affect.dnd >= 0.9`）。
+fn proactive_blocked_reason(dnd_enabled: bool) -> Option<&'static str> {
+    if lunac_core::pet_perception::is_user_actively_typing(1500) {
+        return Some("typing");
+    }
+    if dnd_enabled && lunac_core::pet_perception::affect_snapshot().dnd >= 0.9 {
+        return Some("dnd");
+    }
+    None
 }
 
 /// `POST /api/pet/proactive/test` — 立刻触发一条 `test` 事件（绕开冷却）。
@@ -955,6 +996,9 @@ fn proactive_test(body: &[u8]) -> Response {
 /// Slice B1：同时带回活体感知的三项旁路数据 —— 0 Token 视线轻瞥目标、键鼠活跃
 /// 判定、情感调制快照。原有 `ok` / `events` 字段一字不动。
 fn proactive_drain(root: &Path) -> Response {
+    // 切片 1：没经过 `main.rs` 的场景（单测 / 热切换）首次读取前也要先把盘上的
+    // 频次 / 开关回灌进引擎，否则重启后冷却会退回默认 300s。
+    hydrate_proactive_from_disk(root);
     // Slice H1a：当前激活人格若在 `config/pet/personas.json` 里配了 `idleLines`，
     // 取事件之前先把它同步进引擎 —— 换人格后待机台词立刻跟着换。
     if let Some(lines) = active_persona_idle_lines(root) {
@@ -991,6 +1035,14 @@ fn proactive_drain(root: &Path) -> Response {
         json_value(lunac_core::pet_proactive::drain_or_idle_json())
     };
     if let Some(map) = payload.as_object_mut() {
+        // 切片 1：覆层圈选开关（`proactive.overlayHighlight`，缺省开）随载荷回给主进程 ——
+        // 主进程据此决定要不要真的画那一圈，关着就一个框也不画。
+        let overlay_enabled = load_state(root)
+            .get("proactive")
+            .and_then(|proactive| proactive.get("overlayHighlight"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        map.insert("overlayEnabled".to_string(), json!(overlay_enabled));
         let glance = match lunac_core::pet_perception::take_pending_glance() {
             Some(command) => command.to_json(),
             None => Value::Null,
@@ -1035,6 +1087,82 @@ fn sync_proactive_flags(value: &Value) {
             .filter_map(|(key, flag)| flag.as_bool().map(|on| (key.clone(), on)))
             .collect();
         lunac_core::pet_proactive::set_scenes(scenes);
+    }
+}
+
+/// 切片 1：进程内引擎是否已经拿到过「权威值」（启动回灌或用户显式下发）。
+///
+/// 只做一次性闸门：懒回灌不许把 `proactive_post` / `POST config` 刚写进去的
+/// 用户意图再盖回盘上那份旧值。
+static PROACTIVE_HYDRATED: AtomicBool = AtomicBool::new(false);
+
+fn mark_proactive_hydrated() {
+    PROACTIVE_HYDRATED.store(true, Ordering::SeqCst);
+}
+
+/// 切片 1：**幂等**回灌 —— 从磁盘把主动反应引擎的开关 / 频次 / 勿扰 / 场景
+/// 触发器同步进进程内引擎。daemon 重启后引擎是默认值（开 + 300s），用户选的
+/// 「频繁 (2 分钟)」若不回灌，倒计时就会显示成 5 分钟那一档。
+///
+/// 只在未初始化时真的读盘；`main.rs` 启动时调它，`proactive_events` /
+/// `proactive_drain` 也会懒调一次兜底（单测 / 热切换不经过 `main.rs`）。
+pub fn hydrate_proactive_from_disk(root: &Path) {
+    if PROACTIVE_HYDRATED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    apply_proactive_from_disk(root);
+}
+
+/// 读盘上的 `pet-state.json` **原始文本**（不叠加默认值）—— 只看盘上真有的字段，
+/// 免得把 `default_state()` 里的 `enabled: false` 当成用户的选择。
+fn read_raw_state(root: &Path) -> Option<Value> {
+    let text = read_state_text(root)?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// 回灌本体：canonical `lunac.pet.v1.json` 的 `proactive` 段优先，旧
+/// `pet-state.json` 的 `proactive` 段补缺，最后用顶层 `proactiveCooldownSecs` /
+/// `proactiveEnabled` 兜底。缺字段一律**不动**引擎当前值。
+fn apply_proactive_from_disk(root: &Path) {
+    let cfg = pet::load_config(root);
+    let canonical = cfg
+        .extra
+        .get("proactive")
+        .filter(|value| value.is_object())
+        .cloned();
+    let legacy = read_raw_state(root)
+        .and_then(|state| state.get("proactive").cloned())
+        .filter(|value| value.is_object());
+    let pick = |key: &str| -> Option<Value> {
+        canonical
+            .as_ref()
+            .and_then(|value| value.get(key))
+            .or_else(|| legacy.as_ref().and_then(|value| value.get(key)))
+            .cloned()
+    };
+    let enabled = pick("enabled")
+        .and_then(|value| value.as_bool())
+        .or_else(|| cfg.extra.get("proactiveEnabled").and_then(Value::as_bool));
+    if let Some(enabled) = enabled {
+        lunac_core::pet_proactive::set_enabled(enabled);
+        if enabled {
+            // 主动反应开着就把低功耗感知线程一起拉起来（隐藏态仍深睡）。
+            lunac_core::pet_perception::ensure_started();
+        }
+    }
+    let secs = pick("cooldownSecs")
+        .and_then(|value| value.as_u64())
+        .or_else(|| cfg.extra.get("proactiveCooldownSecs").and_then(Value::as_u64))
+        .or_else(|| pick("intervalSec").and_then(|value| value.as_u64()));
+    if let Some(secs) = secs {
+        lunac_core::pet_proactive::set_cooldown_secs(secs);
+    }
+    // 勿扰 / 场景触发器：旧 state 段先落，canonical 段后落（后者优先）。
+    for source in [legacy.as_ref(), canonical.as_ref()] {
+        if let Some(source) = source {
+            sync_proactive_flags(source);
+        }
     }
 }
 
@@ -1798,6 +1926,50 @@ fn fs_asset(root: &Path, hex: &str) -> Response {
 
 // ── dispatch ────────────────────────────────────────────────────
 
+// ── 切片 2：穿透态 Alt+右键 全局鼠标钩子（按需启停 + 零冲突矩形命中）──
+
+/// `POST /api/pet/mouse-hook`：按需启停 Rust 侧 `WH_MOUSE_LL` 钩子并同步桌宠物理边界。
+///
+/// - `bounds`：桌宠窗物理像素矩形（`x` / `y` / `w` / `h`）；钩子只在这个矩形内吞
+///   `Alt + 右键`，矩形外原样放行。
+/// - `enabled`：`true` 装钩子、`false` 卸载并把边界清空（平时 0 钩子、0 占用）。
+fn mouse_hook_post(body: &[u8]) -> Response {
+    let patch = if body.is_empty() {
+        Map::new()
+    } else {
+        match request_object(body) {
+            Ok(map) => map,
+            Err(response) => return response,
+        }
+    };
+    if let Some(bounds) = patch.get("bounds").and_then(Value::as_object) {
+        let read = |key: &str| -> i32 {
+            bounds
+                .get(key)
+                .and_then(Value::as_f64)
+                .map(|value| value.round() as i32)
+                .unwrap_or(0)
+        };
+        lunac_core::mouse_hook::set_pet_bounds(read("x"), read("y"), read("w"), read("h"));
+    }
+    if let Some(enabled) = patch.get("enabled").and_then(Value::as_bool) {
+        lunac_core::mouse_hook::watch(enabled);
+        if !enabled {
+            lunac_core::mouse_hook::clear_pet_bounds();
+        }
+    }
+    Response::ok(json!({ "ok": true }))
+}
+
+/// `GET|POST /api/pet/mouse-hook/poll`：取走一次待消费的 `Alt + 右键` 命中（物理坐标）。
+fn mouse_hook_poll() -> Response {
+    let event = match lunac_core::mouse_hook::take_pending_alt_rclick() {
+        Some((x, y)) => json!({ "x": x, "y": y }),
+        None => Value::Null,
+    };
+    Response::ok(json!({ "ok": true, "event": event }))
+}
+
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
     if method == "GET" && rest == "host.html" {
         return host_html(target);
@@ -1817,6 +1989,9 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "config") => config_get(root),
         ("POST", "config") => config_post(root, body),
         ("POST", "scan-folder") => scan_folder(body),
+        // 切片 2：桌宠穿透态 Alt+右键 全局鼠标钩子（启停 / 边界同步 / 命中轮询）。
+        ("POST", "mouse-hook") => mouse_hook_post(body),
+        ("GET", "mouse-hook/poll") | ("POST", "mouse-hook/poll") => mouse_hook_poll(),
 
         ("GET", "params") => params_get(root),
         ("POST", "params") => params_post(root, body),
@@ -1839,7 +2014,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "proactive") => proactive_get(root),
         ("POST", "proactive") => proactive_post(root, body),
         // Batch 21：主动搭话引擎的事件表（进程内，不落盘）。
-        ("GET", "proactive/events") => proactive_events(),
+        ("GET", "proactive/events") => proactive_events(root),
         ("POST", "proactive/test") => proactive_test(body),
         ("POST", "proactive/drain") => proactive_drain(root),
         ("POST", "proactive/visibility") => proactive_visibility(body),
@@ -2044,6 +2219,48 @@ mod tests {
                 drained["affect"][key]
             );
         }
+    }
+
+    /// 切片 1：启动期回灌把盘上持久化的频次 / 开关 / 勿扰 / 场景同步进引擎，
+    /// 且只做一次 —— 已初始化的引擎不许被盘上旧值再盖回去。
+    #[test]
+    fn hydrate_proactive_from_disk_restores_persisted_engine_flags() {
+        let root = temp_root("proactive-hydrate");
+        // 直接落盘 canonical 配置（`proactive_post` 走的就是这份）。
+        let mut cfg = pet::load_config(&root);
+        cfg.extra.insert(
+            "proactive".to_string(),
+            json!({
+                "enabled": true,
+                "cooldownSecs": 120,
+                "dnd": false,
+                "scenes": { "idleRemind": false, "downloadDone": true },
+            }),
+        );
+        pet::save_config(&root, &cfg).unwrap();
+        // 先摆成「daemon 刚起来」的默认态：关着 + 300s。
+        lunac_core::pet_proactive::set_enabled(false);
+        lunac_core::pet_proactive::set_cooldown_secs(300);
+
+        apply_proactive_from_disk(&root);
+
+        let status: Value =
+            serde_json::from_str(&lunac_core::pet_proactive::status_json()).unwrap();
+        assert_eq!(status["cooldownSecs"], 120, "频繁 (2分钟) 档位必须回灌进引擎");
+        assert_eq!(status["enabled"], true, "开关状态必须回灌进引擎");
+        assert_eq!(
+            status["scenes"]["idleRemind"], false,
+            "场景触发器必须回灌进引擎"
+        );
+
+        // 幂等：一旦初始化过（`proactive_post` / `POST config` 都会置位），回灌空操作。
+        lunac_core::pet_proactive::set_cooldown_secs(300);
+        mark_proactive_hydrated();
+        hydrate_proactive_from_disk(&root);
+        let status: Value =
+            serde_json::from_str(&lunac_core::pet_proactive::status_json()).unwrap();
+        assert_eq!(status["cooldownSecs"], 300, "已初始化的引擎不许被回灌覆盖");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Slice B1：可见性路由来回透传 `visible`，隐藏后感知线程进入休眠。

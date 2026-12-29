@@ -294,6 +294,12 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
     screenshotOverlay = new ScreenshotOverlayController({
       root: resolveRoot(),
       notify: broadcastScreenshotSaved,
+      // Slice 3 收口：原生 `BitBlt` 抓屏通道（与 `windowRects` 同源）—— 主进程把
+      // daemon 的握手信息给控制器，运行态才真的走无编码 BMP 快路径。
+      daemonAuth: () =>
+        daemon?.handshake
+          ? { baseUrl: `http://127.0.0.1:${daemon.handshake.port}`, token: daemon.handshake.token }
+          : null,
       // Slice A2/B2：覆层给的是一串逗号分隔的 HWND，主进程按数组口径转交给
       // `fetchScreenshotWindowRects(options)`（`exclude_hwnd=` 的唯一出口）。
       windowRects: (excludeHwnd?: string) =>
@@ -365,6 +371,51 @@ async function fetchScreenshotWindowRects(options?: {
     return rects;
   } catch {
     return [];
+  }
+}
+
+/**
+ * 补充点 #1：Z-order 最前的可见前景窗口（物理像素）。
+ *
+ * `fetchScreenshotWindowRects()` 底层是 daemon 的 `DWMWA_EXTENDED_FRAME_BOUNDS`
+ * 枚举，返回的数组已经按真实 Z-order 从最前排到最后 —— 第一项就是前景窗。
+ * 无 daemon / 没有可见窗口 / 网络失败一律返回 `null`，调用方退回归一化兜底框。
+ */
+async function fetchForegroundWindowRect(): Promise<{
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  title: string;
+} | null> {
+  const rects = await fetchScreenshotWindowRects();
+  const top = rects[0];
+  if (!top || !(top.w > 0) || !(top.h > 0)) {
+    return null;
+  }
+  return top;
+}
+
+/**
+ * 把物理像素点折成主屏口径的 0..1 归一化坐标，只给 0 Token 轻瞥用
+ * （轻瞥不吃 DIP/physical，越界一律夹回 0..1）。
+ */
+function normalizePhysicalPoint(px: number, py: number): { x: number; y: number } | null {
+  try {
+    const primary = screen.getPrimaryDisplay();
+    const bounds = primary?.bounds;
+    if (!bounds || !(bounds.width > 0) || !(bounds.height > 0)) {
+      return null;
+    }
+    const scale = primary.scaleFactor > 0 ? primary.scaleFactor : 1;
+    const x = (px - bounds.x * scale) / (bounds.width * scale);
+    const y = (py - bounds.y * scale) / (bounds.height * scale);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
+    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+  } catch {
+    return null;
   }
 }
 
@@ -1608,10 +1659,53 @@ function normalizeProactiveRoi(raw: unknown): ProactiveRoi | null {
 const PROACTIVE_HIGHLIGHT_MS = 1500;
 
 /**
+ * 切片 1：事件没自带脏区时的兜底圈选框（归一化，主屏居中偏上的小框）——
+ * 用户开了覆层圈选，主动反应触发时总得有个合理位置可圈。
+ */
+const PROACTIVE_FALLBACK_ROI: ProactiveRoi = { x: 0.25, y: 0.22, width: 0.5, height: 0.34 };
+
+/**
+ * 切片 1：前景窗口身份（隐私黑名单的输入）。事件自带 `windowInfo` 优先；
+ * 没有就退回我们自己当前聚焦的窗口标题 —— 认不出来时返回 `undefined`，
+ * 绝不凭猜测去画框。
+ */
+function resolveProactiveWindowInfo(
+  raw: unknown,
+): { processName?: string; title?: string } | undefined {
+  const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const processName =
+    typeof source?.processName === "string" ? source.processName.trim() : "";
+  const title = typeof source?.title === "string" ? source.title.trim() : "";
+  if (processName || title) {
+    return {
+      processName: processName || undefined,
+      title: title || undefined,
+    };
+  }
+  try {
+    const focusedWindow = BrowserWindow.getFocusedWindow();
+    const focusedTitle =
+      focusedWindow && !focusedWindow.isDestroyed() ? focusedWindow.getTitle() : "";
+    if (focusedTitle.trim()) {
+      return { processName: app.getName(), title: focusedTitle.trim() };
+    }
+  } catch {
+    // 取不到窗口身份就按「不知道」处理，绝不影响主动事件本身。
+  }
+  return undefined;
+}
+
+/**
  * Slice B2：把归一化 ROI 落到主屏 DIP 坐标，交给惰性的 `collabOverlay` 画一圈
  * 柔和线性圈选；计时结束控制器自己 `hide()`，空闲 GPU 仍为 0。
+ *
+ * 切片 1：`windowInfo` 透传给控制器走既有的隐私黑名单 —— 命中的窗口一律不画。
  */
-function highlightProactiveRoi(roi: ProactiveRoi, label?: string): void {
+function highlightProactiveRoi(
+  roi: ProactiveRoi,
+  label?: string,
+  windowInfo?: { processName?: string; title?: string },
+): void {
   try {
     const bounds = screen.getPrimaryDisplay().bounds;
     const rect = {
@@ -1628,6 +1722,40 @@ function highlightProactiveRoi(roi: ProactiveRoi, label?: string): void {
       coordSpace: "dip",
       durationMs: PROACTIVE_HIGHLIGHT_MS,
       label,
+      windowInfo,
+    });
+  } catch {
+    // 圈选画不出来绝不影响主动事件本身。
+  }
+}
+
+/**
+ * 补充点 #1：按**物理像素**圈选前景窗口。
+ *
+ * `fetchForegroundWindowRect()` 给的矩形是 `DWMWA_EXTENDED_FRAME_BOUNDS` 口径，
+ * 与屏幕缩放无关，所以必须显式声明 `coordSpace: "physical"`，由控制器按主屏
+ * `scaleFactor` 折算回 DIP 再摆窗。`windowInfo` 照旧走隐私黑名单。
+ */
+function highlightProactiveWindowRect(
+  rect: { x: number; y: number; w: number; h: number },
+  label?: string,
+  windowInfo?: { processName?: string; title?: string },
+): void {
+  try {
+    if (!(rect.w > 0) || !(rect.h > 0)) {
+      return;
+    }
+    getCollabOverlay().showHighlight({
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.w),
+        height: Math.round(rect.h),
+      },
+      coordSpace: "physical",
+      durationMs: PROACTIVE_HIGHLIGHT_MS,
+      label,
+      windowInfo,
     });
   } catch {
     // 圈选画不出来绝不影响主动事件本身。
@@ -1670,16 +1798,26 @@ async function drainPetProactiveEvents(): Promise<void> {
       return;
     }
     const payload = (await response.json()) as {
-      events?: Array<{ kind?: unknown; title?: unknown; message?: unknown; roi?: unknown }>;
+      events?: Array<{
+        kind?: unknown;
+        title?: unknown;
+        message?: unknown;
+        roi?: unknown;
+        windowInfo?: unknown;
+      }>;
       glance?: { x?: unknown; y?: unknown; reason?: unknown } | null;
       typingActive?: unknown;
       overlayEnabled?: unknown;
+      overlayHighlight?: unknown;
     } | null;
     if (!petController?.isOpen) {
       return;
     }
     const typingActive = payload?.typingActive === true;
-    const overlayEnabled = payload?.overlayEnabled !== false;
+    // 切片 1：覆层圈选开关以落盘的 `proactive.overlayHighlight` 为权威（daemon 回
+    // `overlayEnabled`）；老 daemon 没这个字段时按「开启」处理。
+    const overlayEnabled =
+      payload?.overlayEnabled !== false && payload?.overlayHighlight !== false;
     // 0 Token 视线轻瞥：高频输入期间连这一眼都省掉，安静陪着就好。
     const glance = payload?.glance ?? null;
     if (glance && !typingActive) {
@@ -1694,13 +1832,48 @@ async function drainPetProactiveEvents(): Promise<void> {
       return;
     }
     let spoken: string | null = null;
+    // 补充点 #1：前景窗只探一次（一次 drain 里多条事件共用同一份 Z-order 结果）。
+    let foregroundProbed = false;
+    let foregroundRect: { x: number; y: number; w: number; h: number; title: string } | null = null;
+    const probeForeground = async () => {
+      if (!foregroundProbed) {
+        foregroundProbed = true;
+        foregroundRect = await fetchForegroundWindowRect();
+      }
+      return foregroundRect;
+    };
     for (const event of events) {
+      const title = typeof event?.title === "string" ? event.title.trim() : "";
+      const windowInfo = resolveProactiveWindowInfo(event?.windowInfo);
+      // 事件自带脏区（归一化）优先；没有就先用前景窗的物理像素矩形，
+      // 连前景窗都取不到才退回「居中偏上」的归一化兜底框。
       const roi = normalizeProactiveRoi(event?.roi);
       if (roi) {
         petController?.sendGlance(roi.x + roi.width / 2, roi.y + roi.height / 2);
         if (overlayEnabled) {
-          const title = typeof event?.title === "string" ? event.title.trim() : "";
-          highlightProactiveRoi(roi, title || undefined);
+          // 隐私黑名单在控制器里把关：命中的窗口 `showHighlight` 直接拒绝，绝不画框。
+          highlightProactiveRoi(roi, title || undefined, windowInfo);
+        }
+      } else if (overlayEnabled) {
+        const top = await probeForeground();
+        if (top) {
+          const center = normalizePhysicalPoint(top.x + top.w / 2, top.y + top.h / 2);
+          if (center) {
+            petController?.sendGlance(center.x, center.y);
+          }
+          // 前景窗标题补齐进 `windowInfo`，隐私黑名单才认得出这个窗口。
+          const foregroundTitle = top.title.trim();
+          highlightProactiveWindowRect(
+            top,
+            title || undefined,
+            foregroundTitle ? { ...windowInfo, title: windowInfo?.title || foregroundTitle } : windowInfo,
+          );
+        } else {
+          petController?.sendGlance(
+            PROACTIVE_FALLBACK_ROI.x + PROACTIVE_FALLBACK_ROI.width / 2,
+            PROACTIVE_FALLBACK_ROI.y + PROACTIVE_FALLBACK_ROI.height / 2,
+          );
+          highlightProactiveRoi(PROACTIVE_FALLBACK_ROI, title || undefined, windowInfo);
         }
       }
       const message = typeof event?.message === "string" ? event.message.trim() : "";
@@ -1709,7 +1882,9 @@ async function drainPetProactiveEvents(): Promise<void> {
       }
     }
     if (spoken) {
+      // 一条龙：`#galBox` 气泡 + 语音（语音关着时 daemon 直接 skipped，不会出声）。
       petController.dispatch({ type: "say", text: spoken });
+      void postPetRoute("/api/pet/voice/speak", { text: spoken });
     }
   } catch {
     // daemon 重启 / 未就绪：下一轮再试，绝不影响主进程。

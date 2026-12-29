@@ -100,6 +100,11 @@ export interface PetWindowLike {
     reload?(): void;
   };
   reload?(): void;
+  /**
+   * 切片 2：真 Electron 窗口句柄（`adaptPetBrowserWindow` 挂上）。`screen.dipToScreenRect`
+   * 需要真实 `BrowserWindow`；单测桩没有它时回退 `scaleFactor` 乘法换算物理像素。
+   */
+  nativeWindow?: BrowserWindow;
 }
 
 /** Console → live display message (`play-motion` / `play-chain` / `chat-open` / `say`). */
@@ -176,6 +181,7 @@ export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
         window.webContents.reload();
       }
     },
+    nativeWindow: window,
   };
 }
 
@@ -197,6 +203,10 @@ const BUBBLE_RESIZE_MIN_DELTA_STABLE = Math.max(BUBBLE_RESIZE_MIN_DELTA, 12);
 const MAX_RENDER_GONE_RELOADS = 2;
 /** 一次崩溃自愈后撑过这段时间，就把崩溃计数清零（只挡连续崩溃循环）。 */
 const RENDER_GONE_RELOAD_WINDOW_MS = 60_000;
+/** 切片 2：穿透态 Alt+右键 钩子的轮询间隔（本地回环 GET，无事件返回 null）。 */
+const MOUSE_HOOK_POLL_MS = 120;
+/** 切片 2：窗口矩形变化时把多次边界同步合并成一次（节流窗口）。 */
+const MOUSE_HOOK_BOUNDS_THROTTLE_MS = 120;
 
 export function positionPetWindow(
   config: PetWindowConfig,
@@ -327,6 +337,14 @@ export class PetWindowController {
   private radialOpen = false;
   /** Click-through bypass while Alt is held (Alt + right click opens the menu). */
   private altBypass = false;
+  /** 切片 2：穿透态 Alt+右键 钩子的轮询定时器（仅钩子开启期间存在）。 */
+  private mouseHookPollTimer: ReturnType<typeof setInterval> | null = null;
+  /** 切片 2：桌宠边界节流同步定时器（move / resize 合并成一次 POST）。 */
+  private mouseHookBoundsTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 切片 2：钩子当前是否已开启（避免重复 POST / 重复卸载）。 */
+  private mouseHookOn = false;
+  /** 切片 2：轮询在飞标记（上一次请求没回来不叠加新请求）。 */
+  private mouseHookPolling = false;
   /** Batch 11: debounce timer for the post-show canvas rebind. */
   private rebindTimer: ReturnType<typeof setTimeout> | null = null;
   /** Batch A: debounce timer for the bubble-height driven `setBounds`. */
@@ -390,11 +408,15 @@ export class PetWindowController {
       this.shown = false;
       window.hide();
       this.cancelRebind();
+      // 切片 2：窗口隐藏 → 立刻卸载钩子并停轮询（隐藏期间零占用）。
+      this.syncMouseHook(window);
       return;
     }
     const wasShown = this.shown;
     this.shown = true;
     window.show();
+    // 切片 2：穿透态 + 可见时才开启钩子并同步物理边界（按需启停）。
+    this.syncMouseHook(window);
     // Batch 13：只有「已存在的窗口从隐藏态恢复」才补一次防抖重绑定。刚创建的
     // 窗口走 `did-finish-load` + 页面 `ready` 握手推配置，此刻再补一发
     // `rebindAfterShow()` 会打断首次 `applyModel`（双次重挂 → 黑色剪影）。
@@ -512,6 +534,8 @@ export class PetWindowController {
       this.renderGoneResetTimer = null;
     }
     this.clearBubbleResizeTimer();
+    // 切片 2：窗口销毁前卸载钩子（已开启才发 `{ enabled: false }`，平时零请求）。
+    this.stopMouseHook();
     this.shown = false;
     const window = this.window;
     this.window = null;
@@ -543,6 +567,7 @@ export class PetWindowController {
         this.config.model !== previousModel;
       if (geometryChanged) {
         window.setBounds(positionPetWindow(this.config, this.workArea));
+        this.notifyMouseHookBounds(window);
       }
       window.setAlwaysOnTop(this.config.topmost !== false);
       this.applyInteraction(window);
@@ -646,6 +671,7 @@ export class PetWindowController {
     const window = this.window;
     if (window && !window.isDestroyed()) {
       window.setBounds(positionPetWindow(this.config, this.workArea));
+      this.notifyMouseHookBounds(window);
     }
   }
 
@@ -847,6 +873,7 @@ export class PetWindowController {
         width: bounds.width,
         height: bounds.height,
       });
+      this.notifyMouseHookBounds(window);
       return;
     }
     if (type === "resize-move") {
@@ -866,6 +893,7 @@ export class PetWindowController {
       const x = rawDx !== 0 ? Math.round(bounds.x + (bounds.width - width)) : bounds.x;
       const y = rawDy !== 0 ? Math.round(bounds.y + (bounds.height - height)) : bounds.y;
       window.setBounds({ x, y, width, height });
+      this.notifyMouseHookBounds(window);
       return;
     }
     if (type === "bounds-commit") {
@@ -984,6 +1012,7 @@ export class PetWindowController {
     try {
       if (!window.isDestroyed()) {
         window.setBounds(next);
+        this.notifyMouseHookBounds(window);
       }
     } catch (error) {
       console.warn("[pet] bubble setBounds failed:", error);
@@ -1120,6 +1149,314 @@ export class PetWindowController {
     // Alt is held (the Alt + right-click menu privilege in click-through mode).
     const ignore = clickThrough && !this.chatOpen && !this.radialOpen && !this.altBypass;
     window.setIgnoreMouseEvents(ignore, { forward: true });
+    // 切片 2：穿透态 / 可见性的唯一判定都汇到这里，钩子跟着它按需启停。
+    this.syncMouseHook(window);
+  }
+
+  // ── 切片 2：穿透态 Alt+右键 全局鼠标钩子（按需启停、零闲置占用）──
+
+  /** 主进程拿到的 daemon 地址与令牌（来自加载 `host.html` 的 URL 查询串）。 */
+  private petDaemonTarget(): { base: string; token: string } | null {
+    const raw = this.lastLoadUrl ?? this.pendingLoadUrl;
+    if (!raw) {
+      return null;
+    }
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        return null;
+      }
+      return {
+        base: `${url.protocol}//${url.host}`,
+        token: url.searchParams.get("token") ?? "",
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private petRouteHeaders(token: string): Record<string, string> {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  /** `POST /api/pet/mouse-hook`：启停钩子 / 同步物理边界（失败静默，下一轮再同步）。 */
+  private postMouseHook(payload: Record<string, unknown>): void {
+    const target = this.petDaemonTarget();
+    if (!target || typeof fetch !== "function") {
+      return;
+    }
+    try {
+      void fetch(`${target.base}/api/pet/mouse-hook`, {
+        method: "POST",
+        headers: this.petRouteHeaders(target.token),
+        body: JSON.stringify(payload),
+      }).catch(() => undefined);
+    } catch {
+      // daemon 重启中：忽略，下一次启停 / 边界同步会重试。
+    }
+  }
+
+  /**
+   * 高危坑加固（DIP → 物理像素精准换算）：优先 `electron.screen.dipToScreenRect(win, bounds)`
+   * —— 多屏混合 DPI 下只有它能算出真实物理像素；仅在测试桩没有该 API 时回退 `scaleFactor` 乘法。
+   */
+  private petBoundsPhysical(window: PetWindowLike): PetWindowBounds | null {
+    if (typeof window.getBounds !== "function") {
+      return null;
+    }
+    let bounds: PetWindowBounds;
+    try {
+      bounds = window.getBounds();
+    } catch {
+      return null;
+    }
+    const screenApi = petScreenApi();
+    if (typeof screenApi?.dipToScreenRect === "function") {
+      try {
+        const rect = screenApi.dipToScreenRect(window.nativeWindow ?? window, bounds);
+        if (
+          rect &&
+          Number.isFinite(rect.x) &&
+          Number.isFinite(rect.y) &&
+          Number.isFinite(rect.width) &&
+          Number.isFinite(rect.height)
+        ) {
+          return {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          };
+        }
+      } catch {
+        // 换算失败：落到 scaleFactor 兜底。
+      }
+    }
+    const scale = petScaleFactor(screenApi, bounds);
+    return {
+      x: Math.round(bounds.x * scale),
+      y: Math.round(bounds.y * scale),
+      width: Math.round(bounds.width * scale),
+      height: Math.round(bounds.height * scale),
+    };
+  }
+
+  /**
+   * 物理屏幕坐标 → 窗口内局部坐标（CSS / DIP）。
+   *
+   * 优先 `screen.screenToDipPoint`；测试桩没有该 API 时回退除以 `scaleFactor`。
+   * 再减去窗口原点 `bounds.x` / `bounds.y`（同为 DIP）得到页面可直接用的局部坐标。
+   */
+  private petPointToLocal(window: PetWindowLike, x: number, y: number): { x: number; y: number } {
+    const screenApi = petScreenApi();
+    let dipX = x;
+    let dipY = y;
+    let converted = false;
+    if (typeof screenApi?.screenToDipPoint === "function") {
+      try {
+        const point = screenApi.screenToDipPoint({ x, y });
+        if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+          dipX = point.x;
+          dipY = point.y;
+          converted = true;
+        }
+      } catch {
+        // 换算失败：落到 scaleFactor 兜底。
+      }
+    }
+    let bounds: PetWindowBounds | null = null;
+    try {
+      bounds = typeof window.getBounds === "function" ? window.getBounds() : null;
+    } catch {
+      bounds = null;
+    }
+    if (!bounds) {
+      bounds = this.currentBounds() ?? { x: 0, y: 0, width: 0, height: 0 };
+    }
+    if (!converted) {
+      const scale = petScaleFactor(screenApi, bounds);
+      dipX = x / scale;
+      dipY = y / scale;
+    }
+    return { x: Math.round(dipX - bounds.x), y: Math.round(dipY - bounds.y) };
+  }
+
+  /** 此刻是否应该开着钩子：穿透态 + 窗口可见 + 未在销毁。 */
+  private shouldWatchMouseHook(window: PetWindowLike | null): window is PetWindowLike {
+    if (!window || window.isDestroyed()) {
+      return false;
+    }
+    if (this.closing || this.config.clickThrough !== true) {
+      return false;
+    }
+    if (!this.shown) {
+      return false;
+    }
+    try {
+      return window.isVisible();
+    } catch {
+      return false;
+    }
+  }
+
+  /** 按当前穿透态 / 可见性启停钩子与轮询（幂等：已开着时只做空操作）。 */
+  private syncMouseHook(window: PetWindowLike | null = this.window): void {
+    if (!this.shouldWatchMouseHook(window)) {
+      this.stopMouseHook();
+      return;
+    }
+    if (this.mouseHookOn) {
+      return;
+    }
+    this.mouseHookOn = true;
+    this.postMouseHook({ enabled: true });
+    this.syncMouseHookBounds(window, true);
+    this.startMouseHookPoll();
+  }
+
+  private startMouseHookPoll(): void {
+    if (this.mouseHookPollTimer !== null) {
+      return;
+    }
+    this.mouseHookPollTimer = setInterval(() => {
+      void this.pollMouseHook();
+    }, MOUSE_HOOK_POLL_MS);
+  }
+
+  /** 卸载钩子 + 停轮询（仅在真的开过时才发 `{ enabled: false }`，平时零请求）。 */
+  private stopMouseHook(): void {
+    const wasOn = this.mouseHookOn;
+    this.mouseHookOn = false;
+    this.mouseHookPolling = false;
+    if (this.mouseHookPollTimer !== null) {
+      clearInterval(this.mouseHookPollTimer);
+      this.mouseHookPollTimer = null;
+    }
+    this.clearMouseHookBoundsTimer();
+    if (wasOn) {
+      this.postMouseHook({ enabled: false });
+    }
+  }
+
+  private clearMouseHookBoundsTimer(): void {
+    if (this.mouseHookBoundsTimer !== null) {
+      clearTimeout(this.mouseHookBoundsTimer);
+      this.mouseHookBoundsTimer = null;
+    }
+  }
+
+  /** 把桌宠窗物理边界推给鼠标钩子；`immediate` 用于首次开启，其余走 120ms 节流。 */
+  private syncMouseHookBounds(window: PetWindowLike, immediate = false): void {
+    const push = (): void => {
+      if (!this.mouseHookOn || window.isDestroyed()) {
+        return;
+      }
+      const bounds = this.petBoundsPhysical(window);
+      if (!bounds) {
+        return;
+      }
+      this.postMouseHook({
+        enabled: true,
+        bounds: { x: bounds.x, y: bounds.y, w: bounds.width, h: bounds.height },
+      });
+    };
+    if (immediate) {
+      this.clearMouseHookBoundsTimer();
+      push();
+      return;
+    }
+    if (this.mouseHookBoundsTimer !== null) {
+      return;
+    }
+    this.mouseHookBoundsTimer = setTimeout(() => {
+      this.mouseHookBoundsTimer = null;
+      push();
+    }, MOUSE_HOOK_BOUNDS_THROTTLE_MS);
+  }
+
+  /** 窗口矩形变了（move / resize / setBounds）时（节流）同步物理边界；钩子没开时空操作。 */
+  private notifyMouseHookBounds(window: PetWindowLike | null = this.window): void {
+    if (!window || window.isDestroyed() || !this.mouseHookOn) {
+      return;
+    }
+    this.syncMouseHookBounds(window, false);
+  }
+
+  /** `GET /api/pet/mouse-hook/poll`（120ms）：拿到命中坐标就打开环形菜单。 */
+  private async pollMouseHook(): Promise<void> {
+    if (this.mouseHookPolling) {
+      return;
+    }
+    const window = this.window;
+    if (!window || window.isDestroyed() || !this.mouseHookOn) {
+      return;
+    }
+    const target = this.petDaemonTarget();
+    if (!target || typeof fetch !== "function") {
+      return;
+    }
+    this.mouseHookPolling = true;
+    try {
+      const response = await fetch(`${target.base}/api/pet/mouse-hook/poll`, {
+        method: "GET",
+        headers: this.petRouteHeaders(target.token),
+        cache: "no-store",
+      });
+      if (!response || !response.ok) {
+        return;
+      }
+      const payload = (await response.json()) as {
+        ok?: unknown;
+        event?: { x?: unknown; y?: unknown } | null;
+      } | null;
+      const event = payload?.event;
+      if (!event || typeof event !== "object") {
+        return;
+      }
+      const px = Number(event.x);
+      const py = Number(event.y);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) {
+        return;
+      }
+      // 回包到达时钩子可能已被卸载（窗口隐藏 / 关掉穿透 / 已销毁）：此时丢弃本次命中，
+      // 免得在隐藏窗上把 `radialOpen` 置成 true、下次显示时穿透态回不来。
+      if (!this.mouseHookOn || window.isDestroyed() || this.window !== window) {
+        return;
+      }
+      this.openRadialAt(window, px, py);
+    } catch {
+      // daemon 重启中 / 网络抖动：下一轮再试。
+    } finally {
+      this.mouseHookPolling = false;
+    }
+  }
+
+  /** 命中后立刻解除穿透（菜单要能点），并把局部坐标派发 `open-radial` 给 host.html。 */
+  private openRadialAt(window: PetWindowLike, x: number, y: number): void {
+    if (!window || window.isDestroyed()) {
+      return;
+    }
+    this.radialOpen = true;
+    this.applyInteraction(window);
+    const local = this.petPointToLocal(window, x, y);
+    this.dispatchRadial(window, local.x, local.y);
+  }
+
+  /** 向显示窗派发 `{ type: "open-radial", x, y }`（窗口内局部坐标）。 */
+  private dispatchRadial(window: PetWindowLike, x: number, y: number): void {
+    if (typeof window.executeJavaScript !== "function") {
+      return;
+    }
+    const payload = JSON.stringify({ type: "open-radial", x: Math.round(x), y: Math.round(y) });
+    const code =
+      `(function(){try{var send=window.__lunacPetDispatchMessage;` +
+      `if(typeof send!=="function"){return false;}` +
+      `send(${payload});return true;}catch(e){return false;}})()`;
+    this.runScript(window, code);
   }
 }
 
@@ -1131,6 +1468,32 @@ function electronRuntime(): typeof import("electron") | null {
   } catch {
     return null;
   }
+}
+
+/** 切片 2：主进程需要的 `screen` 子集（多屏混合 DPI 换算 / 兜底 scaleFactor）。 */
+interface PetScreenApi {
+  dipToScreenRect?: (window: unknown, rect: PetWindowBounds) => PetWindowBounds;
+  screenToDipPoint?: (point: { x: number; y: number }) => { x: number; y: number };
+  getDisplayMatching?: (rect: PetWindowBounds) => { scaleFactor?: number };
+}
+
+function petScreenApi(): PetScreenApi | null {
+  const electron = electronRuntime() as unknown as { screen?: PetScreenApi } | null;
+  return electron?.screen ?? null;
+}
+
+function petScaleFactor(screenApi: PetScreenApi | null, bounds: PetWindowBounds): number {
+  let scale = 1;
+  try {
+    const display = screenApi?.getDisplayMatching?.(bounds);
+    const raw = Number(display?.scaleFactor);
+    if (Number.isFinite(raw) && raw > 0) {
+      scale = raw;
+    }
+  } catch {
+    // 拿不到屏幕信息：按 1 处理。
+  }
+  return scale;
 }
 
 /**

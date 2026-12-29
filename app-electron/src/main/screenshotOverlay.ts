@@ -88,6 +88,37 @@ export const OVERLAY_FRAME_CHANNEL = "lunac:shot-frame";
  */
 const SNAP_TIMEOUT_MS = 150;
 
+/**
+ * Slice 3：原生 `BitBlt` 抓屏的硬超时（毫秒）。daemon 未就绪 / 端口没开 / 慢一帧
+ * 就直接放弃并回退到 `desktopCapturer`，绝不让热键唤起卡住。
+ */
+const NATIVE_CAPTURE_TIMEOUT_MS = 250;
+
+/** BMP 文件头定长：14 字节 BITMAPFILEHEADER + 40 字节 BITMAPINFOHEADER。 */
+const BMP_HEADER_BYTES = 54;
+
+/** Slice 3：原生抓屏要的物理像素区域（daemon `?x=&y=&w=&h=`）。 */
+export interface NativeCaptureRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * 一帧待显示的整屏画面：
+ *   · `dataUrl` —— `desktopCapturer` 缩略图（PNG / JPEG，base64）；
+ *   · `bmp`     —— Slice 3 原生 `BitBlt` 抓屏的无压缩 BMP 原始字节。
+ * 两者互斥：有 `bmp` 时唤起阶段零 base64、零 PNG/JPEG 编码。
+ */
+interface CapturedFrame {
+  dataUrl: string;
+  bounds: { x: number; y: number; width: number; height: number };
+  scaleFactor: number;
+  bmp?: Uint8Array;
+  mime?: string;
+}
+
 /** 运行期 Electron 依赖：惰性 require，让本模块在纯 vitest 下也能 import。 */
 type ElectronRuntime = typeof import("electron");
 
@@ -130,6 +161,17 @@ export interface ScreenshotOverlayDeps {
    * 拿不到句柄时为 `undefined`，实现方据此安全省略 `exclude_hwnd`。
    */
   windowRects?: (excludeHwnd?: string) => Promise<WindowSnapRect[]>;
+  /**
+   * Slice 3：原生 `BitBlt` 抓屏（daemon `GET /api/tools/screenshot/capture`）。
+   * 与 `windowRects` 同源：主进程注入后唤起阶段直接拿无压缩 BMP 字节，
+   * 跳过 `desktopCapturer` 与整屏 PNG/JPEG 编码。不给 / 失败 / 超时则无缝回退。
+   */
+  captureNative?: (rect: NativeCaptureRect) => Promise<ArrayBuffer | Uint8Array | null>;
+  /**
+   * Slice 3：daemon 认证信息（与 `windowRects` 同源）。只给它就由本模块自己
+   * `fetch` 原生抓屏路由；`captureNative` 优先于它。
+   */
+  daemonAuth?: () => { baseUrl: string; token?: string } | null;
 }
 
 /** 覆层页面回传的裁剪结果。 */
@@ -222,6 +264,33 @@ export function scaleSnapRects(
     });
   }
   return out;
+}
+
+/**
+ * Slice 3：把 Electron 显示器边界（DIP）换算成 daemon 原生抓屏要的物理像素矩形
+ * （`x/y/w/h` 都按 `scaleFactor` 放大并取整）。宽高非正（无显示器 / 测试桩）返回
+ * null，调用方直接回退到 `desktopCapturer`。
+ */
+export function nativeCaptureRect(display: {
+  bounds?: { x: number; y: number; width: number; height: number };
+  scaleFactor?: number;
+}): NativeCaptureRect | null {
+  const factor = display.scaleFactor && display.scaleFactor > 0 ? display.scaleFactor : 1;
+  const bounds = display.bounds;
+  if (!bounds) {
+    return null;
+  }
+  const w = Math.round(bounds.width * factor);
+  const h = Math.round(bounds.height * factor);
+  if (!(w > 0) || !(h > 0)) {
+    return null;
+  }
+  return {
+    x: Math.round(bounds.x * factor),
+    y: Math.round(bounds.y * factor),
+    w,
+    h,
+  };
 }
 
 /** 惰性引用 `screenshotStore`，避免与主进程入口形成静态耦合。 */
@@ -531,11 +600,7 @@ export class ScreenshotOverlayController {
   }
 
   /** 抓当前鼠标所在显示器的整屏帧（物理像素，优先 JPEG 极速编码降低唤起延迟）。 */
-  private async captureScreen(preferFastJpeg = false): Promise<{
-    dataUrl: string;
-    bounds: { x: number; y: number; width: number; height: number };
-    scaleFactor: number;
-  } | null> {
+  private async captureScreen(preferFastJpeg = false): Promise<CapturedFrame | null> {
     const electron = this.deps.electron ?? electronRuntime();
     if (!electron?.desktopCapturer || !electron.screen) {
       return null;
@@ -577,6 +642,122 @@ export class ScreenshotOverlayController {
   }
 
   /**
+   * Slice 3：原生 `BitBlt` 抓屏（daemon）。成功时返回无压缩 BMP 字节的帧，
+   * 唤起阶段零 PNG/JPEG 编码、零 base64；daemon 未就绪 / 超时 / 报错返回 null。
+   */
+  private async captureScreenNative(
+    display: {
+      bounds: { x: number; y: number; width: number; height: number };
+      scaleFactor?: number;
+    } | null,
+  ): Promise<CapturedFrame | null> {
+    if (!display) {
+      return null;
+    }
+    const rect = nativeCaptureRect(display);
+    if (!rect) {
+      return null;
+    }
+    const bytes = await this.fetchNativeCapture(rect);
+    if (!bytes || bytes.byteLength <= BMP_HEADER_BYTES) {
+      return null;
+    }
+    return {
+      dataUrl: "",
+      bmp: bytes,
+      mime: "image/bmp",
+      bounds: { ...display.bounds },
+      scaleFactor: display.scaleFactor || 1,
+    };
+  }
+
+  /**
+   * Slice 3：覆层抓帧——原生 `BitBlt` 优先（20~50ms、无整屏编码），
+   * 失败 / 超时 / 单测没有 daemon 时无缝回退到 `desktopCapturer`。
+   */
+  private async captureOverlayFrame(
+    display: {
+      bounds: { x: number; y: number; width: number; height: number };
+      scaleFactor?: number;
+    } | null,
+  ): Promise<CapturedFrame | null> {
+    const native = await this.captureScreenNative(display);
+    if (native) {
+      return native;
+    }
+    return this.captureScreen(true);
+  }
+
+  /**
+   * Slice 3：取原生 BMP 字节（`GET /api/tools/screenshot/capture?x=&y=&w=&h=`）。
+   *
+   * 给了 `captureNative` 就直接用它；只给了 `daemonAuth`（与 `windowRects` 同源）
+   * 就由本模块自己 `fetch`。两条路都套 250ms 硬超时：daemon 没起来 / 慢了一帧
+   * 就直接返回 null，调用方回退到 `desktopCapturer`，绝不阻塞热键唤起。
+   */
+  private async fetchNativeCapture(rect: NativeCaptureRect): Promise<Uint8Array | null> {
+    const injected = this.deps.captureNative;
+    const auth = injected ? null : this.deps.daemonAuth?.() ?? null;
+    if (!injected && !auth?.baseUrl) {
+      return null;
+    }
+    let timer: NodeJS.Timeout | null = null;
+    let controller: AbortController | null = null;
+    try {
+      let request: Promise<ArrayBuffer | Uint8Array | null>;
+      if (injected) {
+        request = Promise.resolve(injected(rect));
+      } else if (auth?.baseUrl) {
+        const query =
+          `?x=${Math.round(rect.x)}&y=${Math.round(rect.y)}` +
+          `&w=${Math.round(rect.w)}&h=${Math.round(rect.h)}`;
+        const headers: Record<string, string> = {};
+        if (auth.token) {
+          headers.Authorization = `Bearer ${auth.token}`;
+        }
+        controller = new AbortController();
+        const signal = controller.signal;
+        const url = `${auth.baseUrl.replace(/\/+$/, "")}/api/tools/screenshot/capture${query}`;
+        request = fetch(url, { headers, signal }).then(async (response) => {
+          if (!response || response.status !== 200) {
+            return null;
+          }
+          // daemon 的错误信封是 application/json，别把 JSON 当成位图字节。
+          const mime = (response.headers?.get?.("content-type") ?? "").toLowerCase();
+          if (mime.includes("application/json")) {
+            return null;
+          }
+          return await response.arrayBuffer();
+        });
+      } else {
+        return null;
+      }
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), NATIVE_CAPTURE_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const result = await Promise.race([request, timeout]);
+      if (!result) {
+        return null;
+      }
+      const bytes = result instanceof Uint8Array ? result : new Uint8Array(result);
+      return bytes.byteLength > BMP_HEADER_BYTES ? bytes : null;
+    } catch {
+      return null;
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      // 超时后把还在飞的请求掐掉，别占着 loopback 连接。
+      try {
+        controller?.abort();
+      } catch {
+        // 中断失败不影响已经拿到的画面 / 回退路径。
+      }
+    }
+  }
+
+  /**
    * 抓帧并按模式启动：`fullscreen` 直接落盘；其余开标注覆层。
    * 不抛错：任何失败都返回 `{ ok: false, error }`，由渲染层说人话。
    */
@@ -605,14 +786,19 @@ export class ScreenshotOverlayController {
       // Slice 3：抓帧与窗口边界**并行**（边界 150ms 硬超时 + 失败降级为 []），
       // 不让枚举拖慢热键唤起。
       const snapFrame = this.displaySnapshot();
+      const wantsOverlay = target !== "fullscreen";
+      // 补充点 #8：上一次截屏的右下角 2 秒预览浮窗必须在抓屏**之前**关掉，
+      // 否则它会盖在屏幕上被 `BitBlt` / `desktopCapturer` 一起截进新图里。
+      this.closePreview();
       const [frame, windowRects] = await Promise.all([
-        this.captureScreen(target !== "fullscreen"),
+        wantsOverlay ? this.captureOverlayFrame(snapFrame) : this.captureScreen(false),
         snapFrame ? this.collectWindowRects(snapFrame) : Promise.resolve<WindowSnapRect[]>([]),
       ]);
       if (!frame) {
         return { ok: false, error: "没能抓到屏幕画面（远程桌面 / 无显示器环境会这样）" };
       }
       if (target === "fullscreen") {
+        // 全屏直存要写 PNG 落盘并写剪贴板，这条路径仍用 desktopCapturer 的 data URL。
         const saved = await this.persist(frame.dataUrl, 0, 0, saveDir, {
           preview: frame.dataUrl,
           mode: target,
@@ -628,7 +814,13 @@ export class ScreenshotOverlayController {
         if (this.overlay && this.overlayWarm) {
           this.destroyOverlay();
         }
-        this.openOverlay(target, frame, saveDir, windowRects);
+        // Slice 3：一次性路径要把画面嵌进临时 HTML，BMP 原始字节 base64 后是几十 MB
+        // 文本；这条冷路径直接改用 desktopCapturer 的 data URL 帧。
+        const legacy = frame.bmp ? await this.captureScreen(true) : frame;
+        if (!legacy || !legacy.dataUrl) {
+          return { ok: false, error: "没能抓到屏幕画面（远程桌面 / 无显示器环境会这样）" };
+        }
+        this.openOverlay(target, legacy, saveDir, windowRects);
       }
       return { ok: true };
     } catch (error) {
@@ -846,11 +1038,7 @@ export class ScreenshotOverlayController {
    */
   private pushFrameToWarmOverlay(
     mode: ScreenshotMode,
-    frame: {
-      dataUrl: string;
-      bounds: { x: number; y: number; width: number; height: number };
-      scaleFactor?: number;
-    },
+    frame: CapturedFrame,
     windowRects: WindowSnapRect[],
     saveDir?: string,
   ): boolean {
@@ -871,11 +1059,23 @@ export class ScreenshotOverlayController {
     // Slice A2：显示前关掉后台节流，首帧立刻绘制。
     this.setBackgroundThrottling(win, false);
     try {
-      contents.send(OVERLAY_FRAME_CHANNEL, {
+      const payload: Record<string, unknown> = {
         dataUrl: frame.dataUrl,
         mode,
         windowRects,
-      });
+      };
+      // Slice 3：原生 BitBlt 的无压缩 BMP 字节直传（零 base64），覆层页用
+      // Blob + object URL 解码到 <img>，唤醒阶段完全不做 PNG/JPEG 编码。
+      if (frame.bmp && frame.bmp.byteLength > 0) {
+        payload.bmpBuffer = Buffer.from(
+          frame.bmp.buffer as ArrayBuffer,
+          frame.bmp.byteOffset,
+          frame.bmp.byteLength,
+        );
+        payload.mime = frame.mime ?? "image/bmp";
+        payload.dataUrl = "";
+      }
+      contents.send(OVERLAY_FRAME_CHANNEL, payload);
     } catch {
       return false;
     }
@@ -900,11 +1100,7 @@ export class ScreenshotOverlayController {
   /** 在目标显示器上开全屏标注覆层（暗色遮罩 + 框选 + 选区下方工具栏）。 */
   private openOverlay(
     mode: ScreenshotMode,
-    frame: {
-      dataUrl: string;
-      bounds: { x: number; y: number; width: number; height: number };
-      scaleFactor?: number;
-    },
+    frame: CapturedFrame,
     saveDir?: string,
     windowRects: WindowSnapRect[] = [],
   ): void {
@@ -1775,6 +1971,26 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     }
   }
 
+  // Slice 3：把主进程推来的 BMP 字节（Uint8Array / Buffer）解成可显示的图。
+  // 走 Blob + object URL：主进程侧不 base64、渲染侧不解 base64，图片加载完立刻回收。
+  function applyBlobFrame(bytes, mime) {
+    try {
+      if (!bytes || !bytes.buffer) return;
+      var view = new Uint8Array(bytes.buffer, bytes.byteOffset || 0, bytes.byteLength);
+      var blob = new Blob([view], { type: mime || "image/bmp" });
+      var url = URL.createObjectURL(blob);
+      frameImg.onload = function(){
+        frameImg.onload = null;
+        try { URL.revokeObjectURL(url); } catch (e) {}
+      };
+      frameImg.onerror = function(){
+        frameImg.onerror = null;
+        try { URL.revokeObjectURL(url); } catch (e) {}
+      };
+      frameImg.src = url;
+    } catch (e) {}
+  }
+
   // 一轮新截屏：主进程把画面帧推过来（预热壳页面）或页面自带帧（一次性路径）时
   // 都走这里，清空上一轮的选区 / 标注 / 工具浮窗。
   function applyFrame(payload) {
@@ -1791,7 +2007,10 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     rectPill.style.display = "none";
     mask.style.display = "block";
     toastEl.style.display = "none";
-    if (typeof payload.dataUrl === "string" && payload.dataUrl) {
+    if (payload.bmpBuffer) {
+      // Slice 3：原生 BitBlt 的无压缩 BMP 字节（零 base64）直接解码。
+      applyBlobFrame(payload.bmpBuffer, payload.mime);
+    } else if (typeof payload.dataUrl === "string" && payload.dataUrl) {
       frameImg.src = payload.dataUrl;
     }
     tipEl.textContent = TIP_TEXT;

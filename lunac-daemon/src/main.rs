@@ -147,6 +147,9 @@ fn run() -> Result<(), String> {
     let token = auth::new_token();
     let root = routes::data_root();
     routes::prepare(&root);
+    // 切片 1：daemon 重启后进程内主动反应引擎是默认值（开 + 300s），盘上用户选的
+    // 频次 / 开关 / 勿扰 / 场景开关会丢。进 accept 循环前先回灌一次，幂等。
+    routes::pet::hydrate_proactive_from_disk(&root);
     // Strategy 1: queued upstream extensions drain in the background; startup
     // never waits on the network.
     routes::market::kick_pending_installs(&root);
