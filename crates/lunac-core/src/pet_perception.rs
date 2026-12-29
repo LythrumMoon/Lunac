@@ -2,7 +2,8 @@
 //!
 //! 五条硬口径：
 //!   1. 桌宠隐藏 / 主动反应关闭 ⇒ 后台线程只做 `sleep`，0% CPU、0 次抓屏；
-//!   2. 空闲 > 8s / 全屏应用 / 隐私窗口 ⇒ 0 次抓屏，勿扰度拉满；
+//!   2. 隐私窗口 / 空闲 > 8s ⇒ 0 次抓屏（绝不置勿扰度）；全屏应用只在用户开着
+//!      「专注勿扰」开关时才拉满勿扰度并拦下主动搭话（Slice S1a）；
 //!   3. 绝不定时轮询抓屏：只在真实行为转折点（连续活跃转入停顿 ≥ 2.5s，或
 //!      前台窗口切换后稳定 ≥ 1.5s）且每分钟 `BitBlt` 配额（4 次）未用尽时，
 //!      才采一帧 64×36 缩略灰度喂给 `screen_diff::diff_luma_frames`；
@@ -60,7 +61,7 @@ pub struct AffectState {
     pub care: f32,
     /// 好奇度：窗口乱切 / 画面大变时抬头。
     pub curiosity: f32,
-    /// 勿扰度：全屏 / 隐私 / 空闲拉满。
+    /// 勿扰度：只有「用户开着专注勿扰 + 全屏应用」才拉满；其余情形恒 0。
     pub dnd: f32,
 }
 
@@ -248,17 +249,40 @@ impl PerceptionEngine {
             self.last_title = Some(sample.window_title.clone());
         }
 
-        // 全屏 / 隐私 / 空闲：勿扰拉满，不产出任何打扰。
-        if sample.is_fullscreen || sample.is_private || sample.idle_ms >= IDLE_SILENCE_MS {
-            self.dnd = 1.0;
+        // Slice S1a：专注勿扰彻底解耦成纯用户开关，且只认全屏。
+        //   · 开关关掉 ⇒ 勿扰恒 0，全屏也不再拦主动搭话；
+        //   · 非全屏 ⇒ 勿扰立刻归 0（不再慢慢衰减卡住界面）；
+        //   · 只有「开着专注勿扰 + 全屏应用」才把勿扰拉满。
+        let focus_dnd = is_focus_dnd_enabled();
+        self.dnd = if focus_dnd && sample.is_fullscreen {
+            1.0
+        } else {
+            0.0
+        };
+
+        // 隐私窗口：安全底线，静默跳过 —— 但绝不伪装成「专注勿扰中」。
+        if sample.is_private {
             self.active_streak = 0;
             self.finish();
             return PerceptionAction::None;
         }
 
-        // 正在连续输入：拉高勿扰、不打扰，只累计「专注拍数」。
+        // 全屏（且用户开着专注勿扰）：不抓屏、不产出任何打扰。
+        if focus_dnd && sample.is_fullscreen {
+            self.active_streak = 0;
+            self.finish();
+            return PerceptionAction::None;
+        }
+
+        // 彻底空闲：静默不打扰（勿扰度保持 0，界面不显示「专注勿扰中」）。
+        if sample.idle_ms >= IDLE_SILENCE_MS {
+            self.active_streak = 0;
+            self.finish();
+            return PerceptionAction::None;
+        }
+
+        // 正在连续输入：只累计「专注拍数」，绝不累加勿扰度。
         if sample.idle_ms < ACTIVE_IDLE_MS {
-            self.dnd = (self.dnd + 0.22).min(1.0);
             self.active_streak = self.active_streak.saturating_add(1);
             self.finish();
             return PerceptionAction::None;
@@ -272,7 +296,6 @@ impl PerceptionEngine {
             self.care += 0.45;
             self.active_streak = 0;
         }
-        self.dnd = (self.dnd - 0.30).max(0.0);
 
         // 画面大变且带脏区：提升好奇度。
         let diff_roi = sample.dirty_roi;
@@ -352,6 +375,18 @@ impl PerceptionEngine {
 static PET_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// 后台感知线程是否已经起过。
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+/// Slice S1a：用户是否开着「专注勿扰」开关（默认开，与用户配置 `proactive.dnd` 同源）。
+static FOCUS_DND_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// 同步「专注勿扰」开关：`false` 时感知引擎勿扰度恒为 `0.0`，全屏也不再拦截。
+pub fn set_focus_dnd_enabled(on: bool) {
+    FOCUS_DND_ENABLED.store(on, Ordering::SeqCst);
+}
+
+/// 当前「专注勿扰」开关状态（`step` 判定全屏勿扰 / 主动搭话拦截的唯一依据）。
+pub fn is_focus_dnd_enabled() -> bool {
+    FOCUS_DND_ENABLED.load(Ordering::SeqCst)
+}
 
 struct Runtime {
     engine: Mutex<PerceptionEngine>,
@@ -1101,30 +1136,83 @@ mod tests {
         }
     }
 
+    /// 专注勿扰开关是进程级静态量：相关用例串行跑，避免互相污染默认值。
+    fn focus_dnd_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     #[test]
-    fn fullscreen_privacy_and_idle_all_pin_dnd_and_stay_silent() {
+    fn fullscreen_pins_dnd_while_privacy_and_idle_stay_silent_without_pinning() {
+        let _guard = focus_dnd_guard();
+        set_focus_dnd_enabled(true);
         let mut engine = PerceptionEngine::new();
 
         let mut fullscreen = sample(100);
         fullscreen.is_fullscreen = true;
         assert_eq!(engine.step(fullscreen, 100), PerceptionAction::None);
-        assert!(engine.affect().dnd >= 0.999, "全屏必须把勿扰拉满");
+        assert!(
+            engine.affect().dnd >= 0.999,
+            "开着专注勿扰时全屏必须把勿扰拉满"
+        );
+
+        let mut normal = sample(1_000);
+        normal.window_title = "editor".into();
+        assert_eq!(engine.step(normal, 105), PerceptionAction::None);
+        assert_eq!(engine.affect().dnd, 0.0, "非全屏必须立刻把勿扰归零");
 
         let mut privacy = sample(100);
         privacy.is_private = true;
         privacy.window_title = "1Password".into();
         assert_eq!(engine.step(privacy, 110), PerceptionAction::None);
-        assert!((engine.affect().dnd - 1.0).abs() < 1e-6);
+        assert_eq!(
+            engine.affect().dnd,
+            0.0,
+            "隐私窗口只静默跳过，绝不伪装成专注勿扰中"
+        );
 
         let mut idle = sample(IDLE_SILENCE_MS + 1);
         idle.window_title = "editor".into();
         assert_eq!(engine.step(idle, 120), PerceptionAction::None);
-        assert!((engine.affect().dnd - 1.0).abs() < 1e-6);
+        assert_eq!(engine.affect().dnd, 0.0, "彻底空闲也不该把勿扰拉满");
 
         let state = engine.affect();
         assert!((0.0..=1.0).contains(&state.care));
         assert!((0.0..=1.0).contains(&state.curiosity));
         assert!((0.0..=1.0).contains(&state.dnd));
+    }
+
+    #[test]
+    fn focus_dnd_switch_off_never_pins_dnd_for_fullscreen_or_active_input() {
+        let _guard = focus_dnd_guard();
+        set_focus_dnd_enabled(false);
+        let mut engine = PerceptionEngine::new();
+
+        let mut fullscreen = sample(100);
+        fullscreen.is_fullscreen = true;
+        fullscreen.window_title = "game".into();
+        assert_eq!(engine.step(fullscreen, 100), PerceptionAction::None);
+        assert_eq!(
+            engine.affect().dnd,
+            0.0,
+            "关闭专注模式时全屏不得置勿扰"
+        );
+
+        let mut busy = sample(200);
+        busy.window_title = "editor".into();
+        assert_eq!(engine.step(busy, 110), PerceptionAction::None);
+        assert_eq!(
+            engine.affect().dnd,
+            0.0,
+            "日常连续操作绝不把勿扰度累加高"
+        );
+
+        let mut paused = sample(3_000);
+        paused.window_title = "editor".into();
+        engine.step(paused, 120);
+        assert_eq!(engine.affect().dnd, 0.0, "关闭专注模式时勿扰恒为 0");
+
+        set_focus_dnd_enabled(true);
     }
 
     #[test]

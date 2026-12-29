@@ -112,6 +112,8 @@ export interface PetWindowLike {
   webContents?: {
     on(event: "render-process-gone", listener: (event: unknown, details?: { reason?: string }) => void): void;
     reload?(): void;
+    /** 任务 2：把键盘 / IME 焦点真正交给渲染进程（中文输入法才不跳左上角）。 */
+    focus?(): void;
   };
   reload?(): void;
   /**
@@ -194,6 +196,11 @@ export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
       reload: () => {
         if (!window.isDestroyed()) {
           window.webContents.reload();
+        }
+      },
+      focus: () => {
+        if (!window.isDestroyed()) {
+          window.webContents.focus();
         }
       },
     },
@@ -846,9 +853,28 @@ export class PetWindowController {
       this.onHostAction?.({ type: "context-menu" });
       return;
     }
+    // 任务 2：输入框获焦 / 对话栏展开 —— 透明窗拿回真实 Win32 HWND 焦点，
+    // 中文输入法候选框才会稳稳贴在 `#chatIn` 下方而不是飞到 (0, 0)。
+    if (type === "chat-focus" || type === "chat-open") {
+      const window = this.window;
+      if (window && !window.isDestroyed()) {
+        this.chatOpen = true;
+        try {
+          window.setFocusable?.(true);
+          window.setIgnoreMouseEvents(false, { forward: true });
+          window.focus?.();
+          window.webContents?.focus?.();
+        } catch {
+          // 最小窗口桩缺焦点接口时忽略，绝不影响消息转发。
+        }
+      }
+      if (type === "chat-open") {
+        this.onHostAction?.({ type });
+      }
+      return;
+    }
     if (
       type === "open-console" ||
-      type === "chat-open" ||
       type === "skydive-look-screen" ||
       type === "voice-mute-toggle" ||
       type === "hide-pet"
@@ -1151,16 +1177,18 @@ export class PetWindowController {
   }
 
   /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */
-  agentChat(text: string, window: PetWindowLike | null = this.window): boolean {
+  agentChat(text: string, opts?: { internal?: boolean }): boolean {
+    const window = this.window;
     const trimmed = text.trim();
     if (!trimmed || !window || window.isDestroyed()) {
       return false;
     }
     const payload = JSON.stringify(trimmed).replace(/</g, "\\u003c");
+    const optsArg = opts?.internal === true ? ",{internal:true}" : "";
     return this.runScript(
       window,
       `(function(){try{if(typeof window.__lunacPetAgentChat!=="function"){return false;}` +
-        `window.__lunacPetAgentChat(${payload});return true;}catch(e){return false;}})()`,
+        `window.__lunacPetAgentChat(${payload}${optsArg});return true;}catch(e){return false;}})()`,
     );
   }
 
@@ -1170,21 +1198,23 @@ export class PetWindowController {
    */
   async agentChatIfIdle(
     text: string,
-    window: PetWindowLike | null = this.window,
+    opts?: { internal?: boolean },
   ): Promise<boolean> {
+    const window = this.window;
     const trimmed = text.trim();
     if (!trimmed || !window || window.isDestroyed()) {
       return false;
     }
     if (typeof window.executeJavaScript !== "function") {
-      return this.agentChat(trimmed, window);
+      return this.agentChat(trimmed, opts);
     }
     const payload = JSON.stringify(trimmed).replace(/</g, "\\u003c");
+    const optsArg = opts?.internal === true ? ",{internal:true}" : "";
     const code =
       `(function(){try{if(typeof window.__lunacPetProactiveChat==="function"){` +
-      `return window.__lunacPetProactiveChat(${payload})===true;}` +
+      `return window.__lunacPetProactiveChat(${payload}${optsArg})===true;}` +
       `if(typeof window.__lunacPetAgentChat==="function"){` +
-      `window.__lunacPetAgentChat(${payload});return true;}return false;}` +
+      `window.__lunacPetAgentChat(${payload}${optsArg});return true;}return false;}` +
       `catch(e){return false;}})()`;
     try {
       const result = await Promise.resolve(window.executeJavaScript(code));

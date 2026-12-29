@@ -344,6 +344,7 @@ function getScreenshotOverlay(): ScreenshotOverlayController {
  */
 async function fetchScreenshotWindowRects(options?: {
   excludeHwnds?: string[];
+  excludePid?: number;
 }): Promise<
   Array<{ x: number; y: number; w: number; h: number; title: string }>
 > {
@@ -354,10 +355,15 @@ async function fetchScreenshotWindowRects(options?: {
   const excludeHwnds = (options?.excludeHwnds ?? [])
     .map((item) => String(item ?? "").trim())
     .filter((item) => item.length > 0);
-  const query =
-    excludeHwnds.length > 0
-      ? `?exclude_hwnd=${encodeURIComponent(excludeHwnds.join(","))}`
-      : "";
+  const params: string[] = [];
+  if (excludeHwnds.length > 0) {
+    params.push(`exclude_hwnd=${encodeURIComponent(excludeHwnds.join(","))}`);
+  }
+  const excludePid = Number(options?.excludePid);
+  if (Number.isFinite(excludePid) && excludePid > 0) {
+    params.push(`exclude_pid=${Math.trunc(excludePid)}`);
+  }
+  const query = params.length > 0 ? `?${params.join("&")}` : "";
   try {
     const response = await fetch(
       `http://127.0.0.1:${handshake.port}/api/tools/screenshot/windows${query}`,
@@ -406,7 +412,8 @@ async function fetchForegroundWindowRect(): Promise<{
   h: number;
   title: string;
 } | null> {
-  const rects = await fetchScreenshotWindowRects();
+  // 任务 1：排除本进程（桌宠窗 / 控制台 / 主进程全部窗口），只认用户真正在操作的外部应用。
+  const rects = await fetchScreenshotWindowRects({ excludePid: process.pid });
   const top = rects[0];
   if (!top || !(top.w > 0) || !(top.h > 0)) {
     return null;
@@ -1992,11 +1999,14 @@ interface PetProactiveContext {
   windowInfo?: { processName?: string; title?: string };
   privacy: boolean;
   foregroundTitle: string;
+  /** 任务 1：同一 ROI 由 daemon WinRT OCR 读到的真实文字（≤ 260 字，空串=没有可读文字）。 */
+  ocrExcerpt?: string;
 }
 
 /**
  * 切片 B：把「实时看屏 + 情感陪伴」拼成一条简短提示交给桌宠专属 `pet` 槽位。
  * 隐私窗口绝不传任何可窥探内容，只让模型做一句轻柔关心。
+ * 任务 1：所见即所说 —— 有真实 OCR 文本就只许基于它回应，严禁编造画面细节。
  */
 function buildProactiveCompanionPrompt(ctx: PetProactiveContext): string {
   const tail =
@@ -2009,29 +2019,124 @@ function buildProactiveCompanionPrompt(ctx: PetProactiveContext): string {
       tail
     );
   }
-  const lines: string[] = [
-    "你正在实时陪伴用户，下面是你此刻能感知到的屏幕上下文。",
-    `事件类型：${ctx.kind || "proactive"}`,
-  ];
-  if (ctx.windowInfo?.processName) {
-    lines.push(`前景应用：${ctx.windowInfo.processName}`);
+  const processName = (ctx.windowInfo?.processName || "").trim();
+  const windowTitle = (ctx.foregroundTitle || ctx.windowInfo?.title || "").trim();
+  const ocrExcerpt = (ctx.ocrExcerpt || "").trim().slice(0, 260);
+  const contextBlock: string[] = ["<pet_context>"];
+  if (processName) {
+    contextBlock.push(`process: ${processName}`);
   }
-  const windowTitle = ctx.foregroundTitle || ctx.windowInfo?.title || "";
   if (windowTitle) {
-    lines.push(`用户当前前景窗口标题：${windowTitle}`);
+    contextBlock.push(`window_title: ${windowTitle}`);
   }
+  contextBlock.push(`ocr_excerpt: ${ocrExcerpt || "（无可读文字）"}`);
+  contextBlock.push("</pet_context>");
+  const lines: string[] = [
+    "你正在实时陪伴用户，下面是此刻真实看到的屏幕上下文（唯一依据，不得脑补）：",
+    ...contextBlock,
+  ];
+  lines.push(`事件类型：${ctx.kind || "proactive"}`);
   if (ctx.title) {
     lines.push(`事件标题：${ctx.title}`);
   }
   if (ctx.message) {
     lines.push(`事件原始文案：${ctx.message}`);
   }
+  if (ocrExcerpt) {
+    lines.push(
+      "硬性要求：必须基于上面 ocr_excerpt / 窗口标题里真实看到的画面与文字内容，具体地回应 1 到 2 句；" +
+        "严禁编造画面里没有的内容、身份或细节。",
+    );
+  } else {
+    lines.push(
+      "硬性要求：此刻没有可读文字（纯视频 / 游戏画面或空白桌面），只结合前景应用名做一句自然的轻声陪伴，" +
+        "不要胡乱猜测具体画面细节。",
+    );
+  }
   lines.push(
-    "请以你当前的人格、结合用户此刻正在看或正在做的真实画面，用 1 到 2 句自然温柔的话主动和用户搭话，" +
+    "请以你当前的人格、用 1 到 2 句自然温柔的话主动和用户搭话，" +
       "并视情况搭配合适的 [motion:...] / [hotkey:...] / [param:...] 标签；" +
       tail,
   );
   return lines.join("\n");
+}
+
+/**
+ * 任务 1：把归一化 ROI 折算成主屏物理像素矩形，供 `POST /api/pet/context/capture` 同 ROI OCR。
+ * 坏数据 / 拿不到主屏一律返回 `null`。
+ */
+function proactiveRoiPhysicalRect(
+  roi: ProactiveRoi,
+): { x: number; y: number; w: number; h: number } | null {
+  try {
+    const display = screen.getPrimaryDisplay();
+    const bounds = display.bounds;
+    const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
+    const x = Math.round((bounds.x + roi.x * bounds.width) * scale);
+    const y = Math.round((bounds.y + roi.y * bounds.height) * scale);
+    const w = Math.round(roi.width * bounds.width * scale);
+    const h = Math.round(roi.height * bounds.height * scale);
+    if (!(w > 0) || !(h > 0)) {
+      return null;
+    }
+    return { x, y, w, h };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 任务 1：同一 ROI 调 `POST /api/pet/context/capture` 取 daemon 的 WinRT OCR 文本。
+ * 2.5s 超时；任何失败静默降级为空串（只按窗口标题 / 应用名回应）。
+ */
+async function captureProactiveOcrExcerpt(
+  handshake: DaemonHandshake,
+  rect: { x: number; y: number; w: number; h: number },
+): Promise<string> {
+  if (!(rect.w > 0) || !(rect.h > 0)) {
+    return "";
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${handshake.port}/api/pet/context/capture`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${handshake.token}`,
+        },
+        body: JSON.stringify({
+          rect: {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            w: Math.round(rect.w),
+            h: Math.round(rect.h),
+          },
+        }),
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) {
+      return "";
+    }
+    const payload = (await response.json()) as {
+      ocrExcerpt?: unknown;
+      ocr_excerpt?: unknown;
+    } | null;
+    const raw =
+      typeof payload?.ocrExcerpt === "string"
+        ? payload.ocrExcerpt
+        : typeof payload?.ocr_excerpt === "string"
+          ? payload.ocr_excerpt
+          : "";
+    return raw.replace(/\s+/g, " ").trim().slice(0, 260);
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -2164,6 +2269,19 @@ async function drainPetProactiveEvents(): Promise<void> {
         title: windowInfo?.title || foregroundTitle || title || undefined,
       };
       const verdict = isPrivacyProtectedWindow(privacyInfo);
+      // 任务 1：同一 ROI 的 WinRT OCR —— 隐私窗口一律不抓；有前景物理矩形就用它，
+      // 没有就退回事件自带 roi 折算的物理矩形；都拿不到就只按窗口标题 / 应用名回应。
+      let ocrExcerpt = "";
+      if (verdict.blocked !== true) {
+        const captureRect = top
+          ? { x: top.x, y: top.y, w: top.w, h: top.h }
+          : roi
+            ? proactiveRoiPhysicalRect(roi)
+            : null;
+        if (captureRect) {
+          ocrExcerpt = await captureProactiveOcrExcerpt(handshake, captureRect);
+        }
+      }
       lastContext = {
         kind,
         title,
@@ -2171,6 +2289,7 @@ async function drainPetProactiveEvents(): Promise<void> {
         windowInfo: privacyInfo,
         privacy: verdict.blocked === true,
         foregroundTitle,
+        ocrExcerpt,
       };
     }
     if (!lastContext) {
@@ -2185,7 +2304,11 @@ async function drainPetProactiveEvents(): Promise<void> {
     }
     let delivered = false;
     try {
-      delivered = await controller.agentChatIfIdle(buildProactiveCompanionPrompt(context));
+      // 任务 1：内部看屏提示词绝不作为「我」的用户消息写进历史（internal: true）。
+      delivered = await controller.agentChatIfIdle(
+        buildProactiveCompanionPrompt(context),
+        { internal: true },
+      );
     } catch {
       delivered = false;
     }

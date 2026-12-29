@@ -808,15 +808,13 @@ pub fn needs_approval(name: &str) -> bool {
             // 问不代表每次都弹卡：前端按运行方式决定（自动档静默放行），复盘 fork 的
             // 写入也走同一条路（见 main.rs 的 `run_review_fork`）。
             | "Remember"
-            // `PetGrowth`（2026-10-13 人格地基）**要问** —— 与 `Remember` **同一条判据**：
-            // 它写的是**跨会话、会在用户没看见时被注入以后每一轮**的持久文本（成长笔记注入
-            // 桌宠轮）；「只追加 / 封顶 / 落盘前脱敏」都不改变「持久副作用」这个事实，
-            // 故与 `Remember` 一视同仁（前端仍按运行方式决定）。
-            // ⚠️ `PetPersonaSuggest` **刻意不在这里**（2026-10-13）：它**只写一条「建议」**、
-            // **不改任何会被注入的内容** —— 建议要用户之后亲手「接受 → 合并」才生效，与
-            // `Remember`「直接写进以后每轮上下文」判然不同。判据：**只写建议 ≠ 直接改人格**；
-            // 若这里也弹卡，就对「改人格」这道门问两次（建议时一次、合并时一次），第一道可省。
-            | "PetGrowth"
+            // ⚠️ `PetGrowth` / `PetPersonaSuggest`（S1b 桌宠人格自举分流）**刻意不在这里**：
+            //   · `PetGrowth` 已在 `tool_dispatch.rs` 的 `pet_self_write_gate` 里被严格限定
+            //     只在 `slot == "pet"` 生效、每轮 <= 1 条；无审批弹窗的桌宠对话流里，审批闸
+            //     会把这条自举路径直接卡死。
+            //   · `PetPersonaSuggest` 只写一条「建议」、不改任何会被注入的内容 —— 建议要用户
+            //     之后亲手「接受 → 合并」才生效（合并那道门仍要人裁决），判据：**只写建议
+            //     ≠ 直接改人格**。
             // `Agent` **要问**：它自己不直接碰本机，但它派生的是一个**能写文件、能跑命令**
             // 的子代理 —— 「派一个代理出去干活」这个决定本身值得确认。
             // 子代理内部的每次写操作**仍会各自再走一次审批**（见 `run_subagent`），
@@ -5149,11 +5147,12 @@ mod tests {
     /// **必须走桥**、必须串行；且**没有任何一件能写核心人格**
     /// —— 桥只给「只追加」两条，合并只能走宿主命令（AI 侧到不了）。
     ///
-    /// 「要不要弹卡」两件**刻意不同**：
-    ///   · `PetGrowth` **要**（与 `Remember` 同判据：写的是跨会话、会被注入以后每一轮的持久文本）。
-    ///   · `PetPersonaSuggest` **不要** —— 它**只写一条「建议」**、**不改任何会被注入的内容**，
-    ///     真要生效还需用户之后亲手「接受 → 合并」。判据：**只写建议 ≠ 直接改人格**，
-    ///     故第一道门可省（若这里也弹卡，就对「改人格」问两次）。
+    /// 「要不要弹卡」（S1b 桌宠人格自举分流）两件**都免交互审批**：
+    ///   · `PetGrowth` 在 `tool_dispatch.rs` 的 `pet_self_write_gate` 里已严格限定只在
+    ///     `slot == "pet"` 生效、每轮 <= 1 条；无审批弹窗的桌宠对话流里不能被审批闸卡死。
+    ///   · `PetPersonaSuggest` **只写一条「建议」**、**不改任何会被注入的内容**，真要生效
+    ///     还需用户之后亲手「接受 → 合并」。判据：**只写建议 ≠ 直接改人格**。
+    ///   · `Remember` **仍要审批**（写的是跨会话、会被注入以后每一轮的持久记忆）。
     #[test]
     fn pet_self_tools_are_bridge_only_serial_and_append_only() {
         let all = defs(&[]);
@@ -5163,14 +5162,18 @@ mod tests {
             assert!(!gated_in_read_only(n), "{n} 不在「只读档仍要问」那张表里");
             assert!(!parallel_safe(n), "{n} 走单线程 stdio 桥，必须串行");
         }
-        // 审批口径两件不同：成长笔记要（与 Remember 同判据），人格建议不要（只写建议、不改注入内容）
+        // 审批口径：桌宠两件走 `pet_self_write_gate` 自举分流 ⇒ 免交互审批；`Remember` 不变。
         assert!(
-            needs_approval("PetGrowth") && needs_approval("Remember"),
-            "PetGrowth 写跨会话持久文本，与 Remember 同判据：要审批"
+            !needs_approval("PetGrowth"),
+            "PetGrowth 只在 slot == pet 生效且每轮 <= 1 条 ⇒ 桌宠分流下不弹卡"
         );
         assert!(
             !needs_approval("PetPersonaSuggest"),
             "PetPersonaSuggest 只写「建议」、不改任何注入内容，等用户合并才生效 ⇒ 不弹卡"
+        );
+        assert!(
+            needs_approval("Remember"),
+            "Remember 仍写跨会话持久记忆（注入以后每轮）⇒ 保持要审批"
         );
         // schema 是一等公民形状，且**只有 content**（没有「改核心人格」那种入参形态）
         for t in [pet_growth_tool(), persona_suggestion_tool()] {

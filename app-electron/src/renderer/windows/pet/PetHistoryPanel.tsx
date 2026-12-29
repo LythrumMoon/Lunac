@@ -30,6 +30,8 @@ export interface PetHistorySession {
 export interface PetHistoryMessage {
   role: "user" | "assistant";
   text: string;
+  /** 切片 S3：这一条是桌宠主动陪伴说出来的（没有对应的「我」消息）。 */
+  proactive?: boolean;
 }
 
 /** 落盘的一轮对话：`state/pet-sessions/<id>.json` 里的 `turns[]`。 */
@@ -46,17 +48,39 @@ function normalizeTurns(value: unknown): RawTurn[] {
   return value.filter((item): item is RawTurn => Boolean(item) && typeof item === "object");
 }
 
+/**
+ * 主动陪伴那一轮的 `user` 只有两种形态：空串，或旧版残留的长内部提示词。
+ * 后者在展示层直接吞掉，旧历史立刻变干净。
+ */
+const PROACTIVE_INTERNAL_PREFIXES: ReadonlyArray<string> = [
+  "你正在实时陪伴用户，下面是你此刻能感知到的屏幕上下文",
+  "你正在实时陪伴用户",
+];
+
+function isProactiveTurn(user: string): boolean {
+  if (!user) {
+    return true;
+  }
+  return PROACTIVE_INTERNAL_PREFIXES.some((prefix) => user.startsWith(prefix));
+}
+
 /** 一轮对话展开成 `我` + `桌宠` 两条消息（空白的直接丢掉）。 */
 function turnsToMessages(turns: RawTurn[]): PetHistoryMessage[] {
   const out: PetHistoryMessage[] = [];
   for (const turn of turns) {
     const user = typeof turn.user === "string" ? turn.user.trim() : "";
     const answer = typeof turn.answer === "string" ? turn.answer.trim() : "";
-    if (user) {
+    // 切片 S3：主动陪伴不渲染「我」的空气泡，只留桌宠回复 + 「主动陪伴」微徽标。
+    const proactive = isProactiveTurn(user);
+    if (!proactive && user) {
       out.push({ role: "user", text: user });
     }
     if (answer) {
-      out.push({ role: "assistant", text: answer });
+      const message: PetHistoryMessage = { role: "assistant", text: answer };
+      if (proactive) {
+        message.proactive = true;
+      }
+      out.push(message);
     }
   }
   return out;
@@ -385,6 +409,24 @@ export function PetHistoryPanel({ onNotice }: PetHistoryPanelProps) {
               >
                 <span className="lunac-pet-history__who">
                   {message.role === "user" ? "我" : peerName}
+                  {message.proactive ? (
+                    <span
+                      data-proactive-badge="true"
+                      style={{
+                        display: "inline-block",
+                        marginLeft: 6,
+                        padding: "0 5px",
+                        border: "1px solid var(--lunac-pet-border)",
+                        borderRadius: "var(--lunac-pet-radius-sm)",
+                        fontSize: 10.5,
+                        lineHeight: 1.7,
+                        fontWeight: 400,
+                        color: "var(--lunac-pet-muted)",
+                      }}
+                    >
+                      主动陪伴
+                    </span>
+                  ) : null}
                 </span>
                 <div className="lunac-pet-history__bubble">{message.text}</div>
               </div>

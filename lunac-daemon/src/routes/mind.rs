@@ -55,6 +55,35 @@ pub fn review(root: &Path, body: &[u8]) -> Response {
     }))
 }
 
+/// `POST /api/mind/delete`：真删除一条提案（物理删行 + 指纹拉黑，永不复活）。
+///
+/// body `{ "id": "<proposal_id>" }`；不存在返回 404。
+pub fn delete(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let Some(id) = value.get("id").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "id is required");
+    };
+    let result = mind_graph::delete_proposal_json(root, id);
+    let parsed: Value = serde_json::from_str(&result)
+        .unwrap_or_else(|_| json!({ "ok": false, "deleted": false, "error": result.clone() }));
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Response::ok(parsed);
+    }
+    let reason = parsed
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("delete failed")
+        .to_string();
+    if reason.contains("提案不存在") {
+        Response::error("404 Not Found", reason)
+    } else {
+        Response::error("500 Internal Server Error", reason)
+    }
+}
+
 pub fn embed_stats(root: &Path) -> Response {
     match mind_graph::embedding_stats_json(root) {
         Ok(value) => Response::ok(json!({ "ok": true, "stats": value })),
@@ -433,6 +462,65 @@ mod tests {
         // 空 body 走默认 10 条。
         let empty = super::super::dispatch(&root, "POST", "/api/mind/distill", &[]);
         assert_eq!(empty.status, "200 OK");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `POST /api/mind/delete`：真删除提案后列表查不到，再次提炼不会复活。
+    #[test]
+    fn delete_route_removes_proposal_and_blocks_resurrection() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-daemon-mind-delete-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let session = json!({
+            "id": "sess-mind-delete",
+            "title": "修复登录超时",
+            "workspace": "D:\\work\\lunac",
+            "createdAt": 1,
+            "updatedAt": 20,
+            "steps": [
+                {"kind": "user", "text": "登录接口又超时了，不对，先看日志"},
+                {"kind": "toolUse", "name": "Read", "detail": "{}"},
+                {"kind": "toolResult", "text": "error: timeout"},
+                {"kind": "toolUse", "name": "Edit", "detail": "{}"},
+                {"kind": "toolResult", "text": "ok"},
+                {"kind": "assistant", "text": "已把超时重试改成指数退避并补上日志。"}
+            ],
+            "messages": []
+        });
+        lunac_core::chat_history::upsert(&root, &session).unwrap();
+        let distilled = lunac_core::mind_graph::distill_recent_sessions(&root, 10).unwrap();
+        assert!(distilled.pending_total >= 1, "必须先有可删的待审提案");
+        let listed: Value =
+            serde_json::from_str(&mind_graph::list_proposals_json(&root, "all")).unwrap();
+        let id = listed["proposals"][0]["id"].as_str().unwrap().to_string();
+
+        let response = delete(&root, json!({ "id": id }).to_string().as_bytes());
+        assert_eq!(response.status, "200 OK");
+        let deleted: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(deleted["ok"], json!(true));
+        assert_eq!(deleted["deleted"], json!(true));
+        assert_eq!(deleted["id"], json!(id));
+
+        let after: Value =
+            serde_json::from_str(&mind_graph::list_proposals_json(&root, "all")).unwrap();
+        assert!(
+            after["proposals"].as_array().unwrap().is_empty(),
+            "真删除后列表必须查不到"
+        );
+
+        // 再次提炼：同一条提案不得复活。
+        let again = lunac_core::mind_graph::distill_recent_sessions(&root, 10).unwrap();
+        assert_eq!(again.pending_total, 0, "已删提案不得被重新写回来");
+
+        // 缺 id -> 400；未知 id -> 404。
+        let missing_id = delete(&root, b"{}");
+        assert!(missing_id.status.starts_with("400"), "缺 id 必须 400");
+        let unknown = delete(&root, json!({ "id": "prop:nope" }).to_string().as_bytes());
+        assert!(unknown.status.starts_with("404"), "未知 id 必须 404");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

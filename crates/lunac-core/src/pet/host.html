@@ -2201,6 +2201,8 @@ function openChatBar() {
   if (!bar) return;
   bar.classList.add('on');
   bubbleLayout();
+  // 切片 S2：先让 Electron 宿主拿回真实 Win32 焦点，中文输入法才贴在输入框下方。
+  post({ type: 'chat-focus' });
   try { $('chatIn').focus(); } catch (e) {}
 }
 function closeChatBar() {
@@ -2244,6 +2246,13 @@ function sendChatLine() {
   input.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatLine(); }
     if (ev.key === 'Escape') { ev.preventDefault(); closeChatBar(); }
+  });
+  // 切片 S2：点进 / 聚焦输入框就向宿主要一次真实窗口焦点，修复中文 IME 候选框跳左上角。
+  input.addEventListener('mousedown', function () {
+    post({ type: 'chat-focus' });
+  });
+  input.addEventListener('focus', function () {
+    post({ type: 'chat-focus' });
   });
   // Slice P1：输入栏右侧重复的 `×` 已移除，关闭统一由 `#galBox` 右上角单枚 `×` 接管。
   $('chatStop').addEventListener('click', function () {
@@ -2463,7 +2472,7 @@ window.__lunacPetProactiveChat = function (text) {
   if (!prompt) return false;
   if (petChatActive) return false;
   // 走与用户对话同一条入口（若已被 `initLunacPetV3` 包装，也会记下本轮状态）。
-  if (typeof window.__lunacPetAgentChat === 'function') window.__lunacPetAgentChat(prompt);
+  if (typeof window.__lunacPetAgentChat === 'function') window.__lunacPetAgentChat(prompt, arguments[1]);
   else petChatStart(prompt);
   return true;
 };
@@ -6184,6 +6193,9 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '#galText{max-height:112px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;color:rgba(243,240,234,0.98);transition:max-height 180ms ease;}',
     '#galBox.expanded #galText{max-height:240px;}',
     '#galText.gal-more{-webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,1) calc(100% - 22px),rgba(0,0,0,0));mask-image:linear-gradient(to bottom,rgba(0,0,0,1) calc(100% - 22px),rgba(0,0,0,0));}',
+    // 切片 S2：内嵌表情包区（`#galMedia`）—— 没图时完全不占位，有图就是一张柔和圆角贴纸。
+    '#galMedia:empty{display:none;}',
+    '#galMedia img{max-width:100%;max-height:140px;border-radius:8px;object-fit:contain;display:block;margin-top:6px;}',
     '#galFoot{flex:none;}',
     '#galDivider{height:0;background:rgba(255,255,255,0.1);transition:height 180ms ease;}',
     '#galBox.chat-open #galDivider{height:1px;}',
@@ -6473,10 +6485,11 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '<path d="M4 6.5 8 10.5 12 6.5"/></svg></button>' +
     '<button id="galReply" type="button" title="展开 / 收起输入框">回复</button>' +
     '<button id="galClose" type="button" title="关闭回答框" aria-label="关闭回答框">×</button>' +
-    '</div><div id="galText"></div><div id="galFoot"><div id="galDivider"></div></div>';
+    '</div><div id="galText"></div><div id="galMedia"></div><div id="galFoot"><div id="galDivider"></div></div>';
   document.body.appendChild(galBox);
   var galNameEl = galBox.querySelector('#galName');
   var galTextEl = galBox.querySelector('#galText');
+  var galMediaEl = galBox.querySelector('#galMedia');
   var galExpandBtn = galBox.querySelector('#galExpand');
   var galReplyBtn = galBox.querySelector('#galReply');
   var galCloseBtn = galBox.querySelector('#galClose');
@@ -6484,7 +6497,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   // V5 切片 3：输入栏整块嵌进 `#galBox` 最底端（divider 已在它上方），皮肤自然包住输入栏。
   var galChatBar = $('chatbar');
   if (galChatBar && galFootEl) { galFootEl.appendChild(galChatBar); }
-  var galState = { timer: 0, round: { user: '', answer: '' }, pinned: true, expanded: false, chatOpen: false, persona: '', typing: null, ttsSpeaking: false };
+  var galState = { timer: 0, round: { user: '', answer: '', source: '' }, pinned: true, expanded: false, chatOpen: false, persona: '', typing: null, ttsSpeaking: false };
   /// Slice P1 遗留的浅色文字标记（`galClass` 会读它挂 `.tone-dark`）。
   /// CSS-2 起配色全由纯 CSS 皮肤的内联色决定，这里只声明、不再置 'dark'，
   /// 免得 `.tone-dark` 的固定深色把皮肤配好的浅底深字冲掉。
@@ -6594,10 +6607,20 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (uiSkinTone === 'dark') names.push('tone-dark');
     return names.join(' ');
   }
+  /// 切片 S2：把一条消息里的表情包贴纸画进 `#galMedia`（最多一张；先清空再画）。
+  /// URL 安全校验复用既有 `bubbleAppendImage`（只认 https / 本机 loopback / lunac-asset）。
+  function galSetMedia(mediaList) {
+    var box = galMediaEl || $('galMedia');
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    var list = mediaList || [];
+    if (!list.length) return;
+    bubbleAppendImage(box, list[0].url, list[0].alt);
+  }
   function galPaint(text, cls) {
     var value = String(text == null ? '' : text);
-    // 正文被清空 = 新一轮发言开始：恢复自动滚底。
-    if (!value) galState.pinned = true;
+    // 正文被清空 = 新一轮发言开始：恢复自动滚底，旧贴纸一并清掉。
+    if (!value) { galState.pinned = true; galSetMedia([]); }
     galTextEl.textContent = value;
     galBox.className = galClass(cls);
     galScrollEnd();
@@ -6609,6 +6632,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (galState.chatOpen) closeChatBar();
     galBox.className = '';
     galTextEl.textContent = '';
+    galSetMedia([]);
     galState.round.user = '';
     galState.round.answer = '';
   }
@@ -6707,6 +6731,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     var body = { personaId: galPersonaId(), user: galState.round.user, answer: answer };
     galState.round.user = '';
     galState.round.answer = '';
+    galState.round.source = '';
     try {
       fetch(petChatUrl('/api/pet/sessions/append'), {
         method: 'POST',
@@ -6780,10 +6805,11 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   /// 主动开口说话的唯一入口：返回 `false` 表示这次没有可显示的正文。
   /// Slice Z2：走打字机逐字吐字，吐完才开始计 8 秒自动隐藏。
   function galSay(text, opts) {
-    var raw = bubbleSplitMedia(String(text == null ? '' : text)).text;
+    // 切片 S2：同时拆出正文与表情包贴纸（`![alt](url)`）。
+    var split = bubbleSplitMedia(String(text == null ? '' : text));
     // 先同步执行表演指令（动作 / 热键 / 参数）再拿干净正文渲染与朗读。
-    var line = petExtractAndRunPerformance(raw);
-    if (!line) return false;
+    var line = petExtractAndRunPerformance(split.text);
+    if (!line && !split.media.length) return false;
     // Slice H2：发言期间保持互动帧率（60 FPS），打完字再回落。
     if (typeof window.__lunacPetMarkInteract === 'function') window.__lunacPetMarkInteract();
     // 整段发言不会再有 `say-done` 收尾：上一轮先落盘，本轮立刻写进回答框。
@@ -6791,9 +6817,15 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     galCancelType();
     galClearFade();
     galOpen();
+    galState.round.user = '';
+    galState.round.source = 'proactive';
     galState.round.answer = line;
     galNod();
     galType(line, opts, function () { galScheduleFade(); });
+    // 切片 S2：贴纸画进 `#galMedia`（须在 `galType` 的 `galPaint('')` 清空之后）。
+    galSetMedia(split.media);
+    // 切片 S2：主动反应 / 兜底台词 100% 立刻落盘进当前人格会话历史。
+    galAppendSession();
     // Slice H2：主动搭话 / 整句发言也自动朗读（后端按开关决定是否出声）。
     galSpeakText(line);
     return true;
@@ -6815,9 +6847,11 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   var galBaseBubbleOn = bubbleOn;
   bubbleOn = function (m) {
     if (m && typeof m === 'object' && String(m.type || '') === 'say') {
-      var said = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
       // Slice P1：整句发言统一从 `galSay` 走（主动事件 / 测试主动搭话同一条链路）。
-      if (!galSay(said, { durationMs: m.durationMs })) { galOpen(); galCancelType(); galPaint('', ''); }
+      // 切片 S2：原文直接交给 `galSay`，由它同时拆出正文与表情包。
+      if (!galSay(String(m.text == null ? '' : m.text), { durationMs: m.durationMs })) {
+        galOpen(); galCancelType(); galPaint('', '');
+      }
       return;
     }
     if (m && typeof m === 'object' && String(m.type || '') === 'tts-start') {
@@ -6859,10 +6893,13 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (type === 'say-done') {
       var rawAnswerText = String(galState.round.answer || '');
       if (!rawAnswerText.trim()) { return; }
-      var answerText = petExtractAndRunPerformance(rawAnswerText);
+      // 切片 S2：收尾时把正文里的 `![alt](url)` 抽出来，正文进 `#galText`，贴纸进 `#galMedia`。
+      var doneSplit = bubbleSplitMedia(rawAnswerText);
+      var answerText = petExtractAndRunPerformance(doneSplit.text);
       galCancelType();
       galState.round.answer = answerText;
       galPaint(answerText, '');
+      galSetMedia(doneSplit.media);
       // Slice H2：AI 对话回复收尾 ⇒ 自动朗读整段回答（须在 `galAppendSession`
       // 把 `round.answer` 清空之前取出来）。
       galSpeakText(answerText);
@@ -6871,13 +6908,19 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       return;
     }
     if (type === 'say-media') {
-      var mediaText = bubbleSplitMedia(String(m.text == null ? '' : m.text)).text;
+      // 切片 S2：`say-media` 同时兼容结构化 `m.url` 与正文里的 `![alt](url)`。
+      var mediaSplit = bubbleSplitMedia(String(m.text == null ? '' : m.text));
+      var mediaText = mediaSplit.text;
+      var mediaList = mediaSplit.media.slice();
+      if (m.url) mediaList.unshift({ url: String(m.url), alt: String(m.alt == null ? '' : m.alt) });
       galCancelType();
       galClearFade();
       galOpen();
       galState.round.answer = mediaText;
       galAppendSession();
       galType(mediaText, { durationMs: m.durationMs }, function () { galScheduleFade(); });
+      // 切片 S2：贴纸画在打字机清屏之后。
+      galSetMedia(mediaList);
       return;
     }
     if (type === 'say-error') {
@@ -6893,8 +6936,15 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   // 记下用户这一轮的提问，收尾时与回答一起落盘。
   var galBaseChat = window.__lunacPetAgentChat;
   if (typeof galBaseChat === 'function') {
-    window.__lunacPetAgentChat = function (text) {
-      galState.round.user = String(text == null ? '' : text).trim();
+    window.__lunacPetAgentChat = function (text, opts) {
+      if (opts && opts.internal === true) {
+        // 切片 S2：内部结构化看屏提示词绝不作为「我」的用户消息写进历史。
+        galState.round.user = '';
+        galState.round.source = 'proactive';
+      } else {
+        galState.round.user = String(text == null ? '' : text).trim();
+        galState.round.source = 'user';
+      }
       galState.round.answer = '';
       return galBaseChat.apply(this, arguments);
     };

@@ -810,6 +810,22 @@ export function AiSettingsHost({
     [client, loadMind, loadProposals, proposalStatus],
   );
 
+  /**
+   * 切片 S3：「删除」升级为真删除——后端把这条建议从待审列表里彻底摘掉
+   * （`POST /api/mind/delete`），删完立刻刷新数据库列表与统计计数，重进页面
+   * 不会再看到已删掉的旧条目。
+   */
+  const deleteProposal = useCallback(
+    async (id: string) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/mind/delete", { id });
+      await Promise.all([loadProposals(proposalStatus), loadMind()]);
+    },
+    [client, loadMind, loadProposals, proposalStatus],
+  );
+
   const reindexMind = useCallback(async () => {
     if (!client) {
       return;
@@ -958,9 +974,9 @@ export function AiSettingsHost({
         onReject: (id) => {
           void rejectProposal(id);
         },
-        // Batch 11：「删除」= 丢弃这条建议（后端拒绝即只改状态、不留残余边）。
+        // Batch 11 → 切片 S3：「删除」= 真删除（后端摘掉这条建议），不再是只改状态。
         onDelete: (id) => {
-          void rejectProposal(id);
+          void deleteProposal(id);
         },
         onReindex: reindexMind,
         onDistill: distillMind,

@@ -22,6 +22,7 @@ import { WindowHeader } from "../../components/WindowHeader";
 import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 import { PetHistoryPanel } from "./PetHistoryPanel";
+import { PetPersonaSuggestions } from "./PetPersonaSuggestions";
 import { PetTouchZonePane } from "./PetTouchZonePane";
 import { PetUiSkinPane } from "./PetUiSkinPane";
 import {
@@ -188,6 +189,9 @@ export function chainStepDurations(
 export interface PetPersonaOption extends PetPersonaRecord {
   scope?: string;
 }
+
+/** 切片 S3：人格「提示词自举建议」已抽成独立子模块，这里只做类型转出。 */
+export type { PetPersonaSuggestion } from "./PetPersonaSuggestions";
 
 export interface PetConsoleProps {
   initialTab?: PetTab;
@@ -2855,6 +2859,15 @@ export function PetConsole({
       </section>
     ) : null;
 
+  /**
+   * 切片 S3：专注模式关掉后后端快照里可能还残留上一次的 `blockedReason: "dnd"`，
+   * 本地先把这种情况当成「没被挡住」，不再误显示「专注勿扰中」。
+   */
+  const liveBlockedReason =
+    !proactiveDnd && proactiveLive?.blockedReason === "dnd"
+      ? null
+      : (proactiveLive?.blockedReason ?? null);
+
   return (
     <section className="lunac-pet-console" aria-label="桌宠控制台">
       <WindowHeader
@@ -3338,7 +3351,7 @@ export function PetConsole({
                     ? "已静默"
                     : localConfig.visible === false
                       ? "已暂停 · 桌宠未显示"
-                      : (proactiveBlockedLabel(proactiveLive?.blockedReason) ??
+                      : (proactiveBlockedLabel(liveBlockedReason) ??
                         (proactiveLive && proactiveLive.nextTriggerInSecs !== null
                           ? proactiveLive.nextTriggerInSecs > 0
                             ? `运行中 · 下次搭话 ${formatCountdown(proactiveLive.nextTriggerInSecs)}`
@@ -3368,10 +3381,10 @@ export function PetConsole({
               <div className="lunac-pet-row">
                 <ToggleSwitch
                   on={proactiveDnd}
-                  label="全屏 / 专注勿扰自动静音"
+                  label="专注模式（全屏/游戏时自动免打扰）"
                   onChange={(next) => {
                     setProactiveDnd(next);
-                    flash(next ? "已开启全屏勿扰" : "已关闭全屏勿扰");
+                    flash(next ? "已开启专注模式" : "已关闭专注模式");
                     if (daemon) {
                       void petPost("/api/pet/proactive", { dnd: next }).catch(() => undefined);
                     }
@@ -3894,6 +3907,12 @@ export function PetConsole({
             <div className="lunac-pet-note">
               点卡片切换桌宠当前人格；右上角笔形按钮打开该人格的详细设置（称呼、回复篇幅、思考力度、提示词与专属记忆）。
             </div>
+            {/* 切片 S3：提示词自举建议抽成独立子模块，控制台只留这一行挂载。 */}
+            <PetPersonaSuggestions
+              personaId={personaId}
+              onNotice={flash}
+              onAdopted={reloadPetPersonas}
+            />
           </Card>
         ) : null}
         {tab === "history" ? <PetHistoryPanel onNotice={flash} /> : null}

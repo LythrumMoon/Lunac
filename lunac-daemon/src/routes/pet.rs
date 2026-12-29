@@ -6,7 +6,7 @@
 //! `pet-state.json` is kept in sync for older consumers and the existing tests.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
@@ -1080,6 +1080,8 @@ fn proactive_visibility(body: &[u8]) -> Response {
 fn sync_proactive_flags(value: &Value) {
     if let Some(dnd) = value.get("dnd").and_then(Value::as_bool) {
         lunac_core::pet_proactive::set_dnd(dnd);
+        // Slice S1a：专注模式是纯用户开关，感知引擎的勿扰闸与它同源。
+        lunac_core::pet_perception::set_focus_dnd_enabled(dnd);
     }
     if let Some(map) = value.get("scenes").and_then(Value::as_object) {
         let scenes: std::collections::HashMap<String, bool> = map
@@ -1111,6 +1113,16 @@ pub fn hydrate_proactive_from_disk(root: &Path) {
         return;
     }
     apply_proactive_from_disk(root);
+    // Slice S1a：回灌时把盘上的 `proactive.dnd` 同步给感知引擎的专注勿扰开关
+    // （缺字段时保持引擎当前值，与 `sync_proactive_flags` 同口径）。
+    if let Some(dnd) = pet::load_config(root)
+        .extra
+        .get("proactive")
+        .and_then(|value| value.get("dnd"))
+        .and_then(Value::as_bool)
+    {
+        lunac_core::pet_perception::set_focus_dnd_enabled(dnd);
+    }
 }
 
 /// 读盘上的 `pet-state.json` **原始文本**（不叠加默认值）—— 只看盘上真有的字段，
@@ -1970,6 +1982,331 @@ fn mouse_hook_poll() -> Response {
     Response::ok(json!({ "ok": true, "event": event }))
 }
 
+// ── 真看屏 ROI WinRT OCR（Slice S1a）──────────────────────────────
+
+/// 单次 ROI 识别摘录的字数上限（按 Unicode 标量计，喂给主动搭话够用且不烧上下文）。
+const CAPTURE_EXCERPT_MAX_CHARS: usize = 260;
+/// ROI 单边像素上限（与 `screenshot_native` 的坏参数护栏同口径）。
+const CAPTURE_RECT_MAX_SIDE: i64 = 16_384;
+
+/// 当前 unix 毫秒（建议池条目的 id / createdAtMs 用）。
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 解析可选 `{ "rect": { "x", "y", "w", "h" } }`：宽高必须同时 `> 0`，
+/// 否则返回 `None`（交给 Win32 侧取光标所在显示器）。
+fn parse_capture_rect_value(value: Option<&Value>) -> Option<(i32, i32, i32, i32)> {
+    let rect = value?;
+    let coord = |key: &str| rect.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let w = coord("w").min(CAPTURE_RECT_MAX_SIDE);
+    let h = coord("h").min(CAPTURE_RECT_MAX_SIDE);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let clamp_i32 = |raw: i64| raw.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    Some((clamp_i32(coord("x")), clamp_i32(coord("y")), w as i32, h as i32))
+}
+
+/// OCR 行清洗：压缩空白、丢掉纯符号噪点、行级去重，最后截到字数上限。
+fn clean_ocr_excerpt(lines: &[String]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for raw in lines {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() || !line.chars().any(|ch| ch.is_alphanumeric()) {
+            continue;
+        }
+        if kept.iter().any(|existing| existing == &line) {
+            continue;
+        }
+        total += line.chars().count();
+        kept.push(line);
+        if total >= CAPTURE_EXCERPT_MAX_CHARS {
+            break;
+        }
+    }
+    kept.join("\n")
+        .chars()
+        .take(CAPTURE_EXCERPT_MAX_CHARS)
+        .collect()
+}
+
+/// `POST /api/pet/context/capture` — 真看屏 ROI WinRT OCR 采集。
+///
+/// 请求体可带 `{ "rect": { "x", "y", "w", "h" } }`（物理像素，缺省取光标所在显示器）。
+/// 抓屏复用 `screenshot_native` 的 `GET /api/tools/screenshot/capture`（原生 BitBlt），
+/// BMP 落临时文件后交给 `lunac_core::ocr::recognize_image`（本地 WinRT，0 Token），
+/// 临时文件用完立刻删除。任何失败都静默回空摘录，绝不打断主动链路。
+fn context_capture(root: &Path, body: &[u8]) -> Response {
+    let empty = || Response::ok(json!({ "ok": true, "ocrExcerpt": "", "charCount": 0 }));
+    let payload = body_json(body).unwrap_or_else(|_| json!({}));
+    let target = match parse_capture_rect_value(payload.get("rect")) {
+        Some((x, y, w, h)) => {
+            format!("/api/pet/context/capture?x={x}&y={y}&w={w}&h={h}")
+        }
+        None => "/api/pet/context/capture".to_string(),
+    };
+    let captured = super::screenshot_native::dispatch(root, "GET", "capture", &target, &[]);
+    let Some(bmp) = captured.binary.filter(|bytes| !bytes.is_empty()) else {
+        return empty();
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "lunac-pet-roi-{}-{}.bmp",
+        std::process::id(),
+        unix_millis()
+    ));
+    if std::fs::write(&tmp, &bmp).is_err() {
+        return empty();
+    }
+    let recognized = lunac_core::ocr::recognize_image(root, &tmp.display().to_string(), "chs");
+    let _ = std::fs::remove_file(&tmp);
+    let excerpt = match recognized {
+        Ok(lines) => clean_ocr_excerpt(&lines),
+        Err(_) => String::new(),
+    };
+    let char_count = excerpt.chars().count();
+    Response::ok(json!({
+        "ok": true,
+        "ocrExcerpt": excerpt,
+        "charCount": char_count,
+    }))
+}
+
+// ── 桌宠人格提示词自举建议池（Slice S1a）──────────────────────────
+
+/// 待审建议池路径：`<root>/state/pet-persona-suggestions.json`（无 BOM UTF-8）。
+fn persona_suggestions_path(root: &Path) -> PathBuf {
+    root.join("state").join("pet-persona-suggestions.json")
+}
+
+fn load_persona_suggestions(root: &Path) -> Vec<Value> {
+    std::fs::read_to_string(persona_suggestions_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("suggestions")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default()
+}
+
+fn save_persona_suggestions(root: &Path, items: &[Value]) -> Result<(), String> {
+    let path = persona_suggestions_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
+    }
+    let text = serde_json::to_string_pretty(&json!({ "suggestions": items }))
+        .map_err(|error| format!("序列化失败：{error}"))?;
+    std::fs::write(&path, text).map_err(|error| format!("写入失败：{error}"))
+}
+
+/// `GET /api/pet/persona/suggestions[?personaId=<id>]` — 待审建议列表。
+fn persona_suggestions_get(root: &Path, target: &str) -> Response {
+    let filter = query_param(target, "personaId").unwrap_or_default();
+    let filter = filter.trim();
+    let suggestions: Vec<Value> = load_persona_suggestions(root)
+        .into_iter()
+        .filter(|item| {
+            filter.is_empty()
+                || item.get("personaId").and_then(Value::as_str) == Some(filter)
+        })
+        .collect();
+    Response::ok(json!({ "ok": true, "suggestions": suggestions }))
+}
+
+/// `POST /api/pet/persona/suggestions/add` — 去重追加一条待审建议（绝不改 personas.json）。
+fn persona_suggestions_add(root: &Path, body: &[u8]) -> Response {
+    let payload = match request_object(body) {
+        Ok(map) => Value::Object(map),
+        Err(response) => return response,
+    };
+    let persona_id = payload
+        .get("personaId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let suggestion = payload
+        .get("suggestion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if persona_id.is_empty() || suggestion.is_empty() {
+        return Response::error("400 Bad Request", "personaId and suggestion are required");
+    }
+    let reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut items = load_persona_suggestions(root);
+    if items.iter().any(|item| {
+        item.get("personaId").and_then(Value::as_str) == Some(persona_id.as_str())
+            && item.get("suggestion").and_then(Value::as_str) == Some(suggestion.as_str())
+    }) {
+        return Response::ok(json!({
+            "ok": true,
+            "duplicate": true,
+            "suggestions": items,
+        }));
+    }
+    static SUGGESTION_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = unix_millis();
+    let seq = SUGGESTION_SEQ.fetch_add(1, Ordering::SeqCst);
+    items.push(json!({
+        "id": format!("pgs-{stamp}-{seq}"),
+        "personaId": persona_id,
+        "suggestion": suggestion,
+        "reason": reason,
+        "createdAtMs": stamp,
+    }));
+    match save_persona_suggestions(root, &items) {
+        Ok(()) => Response::ok(json!({
+            "ok": true,
+            "duplicate": false,
+            "suggestions": items,
+        })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+/// `POST /api/pet/persona/suggestions/adopt` — 把建议文本（或用户编辑后的文本）安全
+/// 追加到 `config/pet/personas.json` 对应人格的 `prompt` 字段末尾（只改 `prompt`，
+/// 不动任何其他字段），并从待审池删除该条。
+fn persona_suggestions_adopt(root: &Path, body: &[u8]) -> Response {
+    let payload = match request_object(body) {
+        Ok(map) => Value::Object(map),
+        Err(response) => return response,
+    };
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Response::error("400 Bad Request", "id is required");
+    }
+    let mut items = load_persona_suggestions(root);
+    let Some(position) = items
+        .iter()
+        .position(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    else {
+        return Response::ok(json!({ "ok": false, "error": "建议不存在或已被处理" }));
+    };
+    let entry = items[position].clone();
+    let persona_id = entry
+        .get("personaId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let suggestion = payload
+        .get("editedText")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            entry
+                .get("suggestion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        });
+    if persona_id.is_empty() || suggestion.is_empty() {
+        return Response::ok(json!({ "ok": false, "error": "建议内容为空，无法并入人格提示词" }));
+    }
+
+    let path = root.join("config").join("pet").join("personas.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Response::ok(json!({ "ok": false, "error": "找不到人格配置 personas.json" }));
+    };
+    let Ok(mut store) = serde_json::from_str::<Value>(&raw) else {
+        return Response::ok(json!({ "ok": false, "error": "人格配置损坏，无法写入" }));
+    };
+    let Some(persona) = store
+        .get_mut("personas")
+        .and_then(Value::as_array_mut)
+        .and_then(|personas| {
+            personas
+                .iter_mut()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(persona_id.as_str()))
+        })
+    else {
+        return Response::ok(json!({ "ok": false, "error": "找不到对应人格" }));
+    };
+    let Some(object) = persona.as_object_mut() else {
+        return Response::ok(json!({ "ok": false, "error": "人格条目格式异常" }));
+    };
+    let previous = object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim_end()
+        .to_string();
+    let merged_prompt = if previous.is_empty() {
+        suggestion
+    } else {
+        format!("{previous}\n{suggestion}")
+    };
+    object.insert("prompt".to_string(), Value::String(merged_prompt.clone()));
+    let Ok(text) = serde_json::to_string_pretty(&store) else {
+        return Response::ok(json!({ "ok": false, "error": "序列化人格配置失败" }));
+    };
+    if let Err(error) = std::fs::write(&path, text) {
+        return Response::ok(json!({ "ok": false, "error": format!("写入人格配置失败：{error}") }));
+    }
+    items.remove(position);
+    if let Err(error) = save_persona_suggestions(root, &items) {
+        return Response::ok(json!({ "ok": false, "error": error }));
+    }
+    Response::ok(json!({
+        "ok": true,
+        "personaId": persona_id,
+        "prompt": merged_prompt,
+        "suggestions": items,
+    }))
+}
+
+/// `POST /api/pet/persona/suggestions/delete` — 从待审池物理删除该条。
+fn persona_suggestions_delete(root: &Path, body: &[u8]) -> Response {
+    let payload = match request_object(body) {
+        Ok(map) => Value::Object(map),
+        Err(response) => return response,
+    };
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Response::error("400 Bad Request", "id is required");
+    }
+    let mut items = load_persona_suggestions(root);
+    let before = items.len();
+    items.retain(|item| item.get("id").and_then(Value::as_str) != Some(id.as_str()));
+    let removed = before.saturating_sub(items.len());
+    match save_persona_suggestions(root, &items) {
+        Ok(()) => Response::ok(json!({
+            "ok": true,
+            "removed": removed,
+            "suggestions": items,
+        })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
     if method == "GET" && rest == "host.html" {
         return host_html(target);
@@ -2026,11 +2363,18 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "voice/download/resume") => voice_download_resume(),
         ("POST", "voice/import-zip") => voice_import_zip(root, body),
         ("POST", "voice/speak") => voice_speak(root, body),
+        // Slice S1a：真看屏 ROI WinRT OCR 采集（失败静默回空摘录）。
+        ("POST", "context/capture") => context_capture(root, body),
         ("GET", "persona") => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))
         }
         ("POST", "persona") => persona_post(root, body),
+        // Slice S1a：人格提示词自举建议池（待审 → 采纳并入 prompt / 删除）。
+        ("GET", "persona/suggestions") => persona_suggestions_get(root, target),
+        ("POST", "persona/suggestions/add") => persona_suggestions_add(root, body),
+        ("POST", "persona/suggestions/adopt") => persona_suggestions_adopt(root, body),
+        ("POST", "persona/suggestions/delete") => persona_suggestions_delete(root, body),
         ("GET", "personas") => {
             let state = load_state(root);
             let active = state["persona"]["activePetPersonaId"]
@@ -2530,6 +2874,125 @@ mod tests {
             br#"{"action":"whatever"}"#,
         );
         assert_eq!(unknown.status, "200 OK");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ocr_excerpt_cleans_dedupes_and_caps_chars() {
+        let lines = vec![
+            "   ".to_string(),
+            "---".to_string(),
+            "Hello   world".to_string(),
+            "Hello world".to_string(),
+            "第二行：内容".to_string(),
+        ];
+        assert_eq!(clean_ocr_excerpt(&lines), "Hello world\n第二行：内容");
+        let capped = clean_ocr_excerpt(&["汉".repeat(400)]);
+        assert_eq!(capped.chars().count(), CAPTURE_EXCERPT_MAX_CHARS);
+    }
+
+    #[test]
+    fn persona_suggestions_flow_add_dedupe_adopt_and_delete() {
+        let root = temp_root("persona-suggestions");
+        // 准备一份 personas.json（含其他字段，采纳时只准动 prompt）。
+        let personas_path = root.join("config").join("pet").join("personas.json");
+        std::fs::create_dir_all(personas_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &personas_path,
+            serde_json::to_string_pretty(&json!({
+                "personas": [{
+                    "id": "gentle",
+                    "name": "温柔",
+                    "prompt": "原有提示词",
+                    "builtin": true,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let added = dispatch(
+            &root,
+            "POST",
+            "persona/suggestions/add",
+            "/api/pet/persona/suggestions/add",
+            r#"{"personaId":"gentle","suggestion":"多说一句关心的话","reason":"用户偏好"}"#
+                .as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&added.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["duplicate"], false);
+        let id = value["suggestions"][0]["id"].as_str().unwrap().to_string();
+
+        // 同一条再加一次：去重，不新增条目。
+        let again = dispatch(
+            &root,
+            "POST",
+            "persona/suggestions/add",
+            "/api/pet/persona/suggestions/add",
+            r#"{"personaId":"gentle","suggestion":"多说一句关心的话"}"#.as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&again.body).unwrap();
+        assert_eq!(value["duplicate"], true);
+        assert_eq!(value["suggestions"].as_array().unwrap().len(), 1);
+
+        // 池文件无 BOM（首字节直接是 `{`）。
+        let raw = std::fs::read(persona_suggestions_path(&root)).unwrap();
+        assert_eq!(raw.first().copied(), Some(b'{'));
+
+        let listed = dispatch(
+            &root,
+            "GET",
+            "persona/suggestions",
+            "/api/pet/persona/suggestions?personaId=gentle",
+            b"",
+        );
+        let value: Value = serde_json::from_str(&listed.body).unwrap();
+        assert_eq!(value["suggestions"].as_array().unwrap().len(), 1);
+
+        // 采纳：只把编辑后的文本追加到 gentle 的 prompt 末尾，其他字段原样保留。
+        let adopted = dispatch(
+            &root,
+            "POST",
+            "persona/suggestions/adopt",
+            "/api/pet/persona/suggestions/adopt",
+            format!(r#"{{"id":"{id}","editedText":"被编辑后的建议"}}"#).as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&adopted.body).unwrap();
+        assert_eq!(value["ok"], true);
+        let store: Value =
+            serde_json::from_str(&std::fs::read_to_string(&personas_path).unwrap()).unwrap();
+        assert_eq!(store["personas"][0]["prompt"], "原有提示词\n被编辑后的建议");
+        assert_eq!(store["personas"][0]["name"], "温柔");
+        assert_eq!(store["personas"][0]["builtin"], true);
+        assert!(
+            load_persona_suggestions(&root).is_empty(),
+            "采纳后应从待审池删除"
+        );
+
+        // 再塞一条并物理删除。
+        dispatch(
+            &root,
+            "POST",
+            "persona/suggestions/add",
+            "/api/pet/persona/suggestions/add",
+            r#"{"personaId":"gentle","suggestion":"再加一句"}"#.as_bytes(),
+        );
+        let id = load_persona_suggestions(&root)[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deleted = dispatch(
+            &root,
+            "POST",
+            "persona/suggestions/delete",
+            "/api/pet/persona/suggestions/delete",
+            format!(r#"{{"id":"{id}"}}"#).as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&deleted.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["removed"], 1);
+        assert!(load_persona_suggestions(&root).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 }

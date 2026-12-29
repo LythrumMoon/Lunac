@@ -586,6 +586,7 @@ fn dispatch_scoped(
         ("POST", "/api/mind/retrieve") => mind::retrieve(root, body),
         ("GET", "/api/mind/proposals") => mind::proposals(root, target),
         ("POST", "/api/mind/review") => mind::review(root, body),
+        ("POST", "/api/mind/delete") => mind::delete(root, body),
         ("GET", "/api/mind/embed-stats") => mind::embed_stats(root),
         ("POST", "/api/mind/reindex") => mind::reindex(root),
         ("POST", "/api/mind/rebuild") => mind::reindex(root),

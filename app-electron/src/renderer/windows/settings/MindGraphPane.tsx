@@ -529,10 +529,24 @@ export function MindGraphPane({
   }, [decided, proposals]);
 
   const layout = useMemo(() => layoutRoadmap(visible), [visible]);
-  const selected = useMemo(
-    () => proposals.find((proposal) => proposal.id === selectedId) ?? null,
-    [proposals, selectedId],
-  );
+  /** 选中项已被删除（本地先消失、或宿主重拉后后端已摘掉）就不再算选中。 */
+  const selected = useMemo(() => {
+    if (!selectedId || deletedIds.has(selectedId)) {
+      return null;
+    }
+    return proposals.find((proposal) => proposal.id === selectedId) ?? null;
+  }, [deletedIds, proposals, selectedId]);
+
+  // 切片 S3：删除后（或列表重拉后这条建议已经不在了）收起详情抽屉，
+  // 避免抽屉挂在一个已删除的空壳上。
+  useEffect(() => {
+    if (!selectedId) {
+      return;
+    }
+    if (deletedIds.has(selectedId) || !proposals.some((proposal) => proposal.id === selectedId)) {
+      setSelectedId("");
+    }
+  }, [deletedIds, proposals, selectedId]);
 
   // 选中项换了就把「一句话」草稿重新灌一次。
   useEffect(() => {

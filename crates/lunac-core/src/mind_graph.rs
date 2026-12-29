@@ -405,6 +405,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS mind_proposals_status ON mind_proposals(status);
 
+        -- 真删除黑名单（S1b）：用户删掉的提案按内容指纹记在这里，
+        -- 之后 `distill_recent_sessions` / 慢循环再提炼到同一句垃圾时直接跳过，永不复活。
+        CREATE TABLE IF NOT EXISTS dismissed_fingerprints (
+            fingerprint  TEXT PRIMARY KEY,
+            dismissed_at INTEGER NOT NULL
+        );
+
         -- Stage 5.1（CMD-095）混合检索的 int8 向量侧表：一个节点一条向量。
         -- 与 mind_nodes 同库同事务写入；摘除节点时同步清理，保证 0 孤儿向量。
         CREATE TABLE IF NOT EXISTS mind_embeddings (
@@ -1327,43 +1334,47 @@ fn consolidate_episode_with_content(
             } else {
                 content.after_text.trim().to_string()
             };
-            tx.execute(
-                "INSERT INTO mind_proposals
-                 (id, kind, scope, title, body, source_episode_id, surprise, status, created_ms,
-                  target_path, before_text, after_text, rationale, source_excerpt, novelty)
-                 VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, 'pending', ?7,
-                         ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT(id) DO UPDATE SET
-                    scope = excluded.scope,
-                    title = excluded.title,
-                    body = excluded.body,
-                    surprise = excluded.surprise,
-                    status = 'pending',
-                    created_ms = excluded.created_ms,
-                    target_path = excluded.target_path,
-                    before_text = excluded.before_text,
-                    after_text = excluded.after_text,
-                    rationale = excluded.rationale,
-                    source_excerpt = excluded.source_excerpt,
-                    novelty = excluded.novelty",
-                params![
-                    id,
-                    episode.scope,
-                    episode.title,
-                    body,
-                    episode_id,
-                    episode.surprise,
-                    now,
-                    content.target_path,
-                    content.before_text,
-                    content.after_text,
-                    content.rationale,
-                    content.source_excerpt,
-                    content.novelty,
-                ],
-            )
-            .map_err(|e| format!("写入认知提案失败: {e}"))?;
-            proposal_id = Some(id);
+            // 永不复活：用户真删除过的提案（内容指纹已进黑名单）不得被任何入口重新写出。
+            let dismissed = fingerprint_dismissed(&tx, &proposal_fingerprint(&episode.title, &body))?;
+            if !dismissed {
+                tx.execute(
+                    "INSERT INTO mind_proposals
+                     (id, kind, scope, title, body, source_episode_id, surprise, status, created_ms,
+                      target_path, before_text, after_text, rationale, source_excerpt, novelty)
+                     VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, 'pending', ?7,
+                             ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT(id) DO UPDATE SET
+                        scope = excluded.scope,
+                        title = excluded.title,
+                        body = excluded.body,
+                        surprise = excluded.surprise,
+                        status = 'pending',
+                        created_ms = excluded.created_ms,
+                        target_path = excluded.target_path,
+                        before_text = excluded.before_text,
+                        after_text = excluded.after_text,
+                        rationale = excluded.rationale,
+                        source_excerpt = excluded.source_excerpt,
+                        novelty = excluded.novelty",
+                    params![
+                        id,
+                        episode.scope,
+                        episode.title,
+                        body,
+                        episode_id,
+                        episode.surprise,
+                        now,
+                        content.target_path,
+                        content.before_text,
+                        content.after_text,
+                        content.rationale,
+                        content.source_excerpt,
+                        content.novelty,
+                    ],
+                )
+                .map_err(|e| format!("写入认知提案失败: {e}"))?;
+                proposal_id = Some(id);
+            }
         }
     }
 
@@ -2388,6 +2399,8 @@ pub struct DistillReport {
 ///   · 只写 `mind_proposals`（`pending`），**绝不**自动修改活跃人格 / 技能；
 ///   · 提案 id 是 `prop:ep:<session_id>`，重复点击只会刷新同一条，不会生成重复条目；
 ///   · 已批准 / 已拒绝的提案不会被重新翻成 `pending`。
+///   · 去噪：一次性查询 / 测试 / 评分指令（无持久偏好信号）整条跳过；
+///   · 用户真删除过的提案（指纹在黑名单里）永不复活。
 ///
 /// `max_sessions == 0` 时用默认的 10 条。会话为空库时安静返回零计数。
 pub fn distill_recent_sessions(
@@ -2405,6 +2418,11 @@ pub fn distill_recent_sessions(
         ..DistillReport::default()
     };
     for session in &sessions {
+        // 去噪：一次性查询 / 测试 / 评分指令不进待审提案（含持久偏好信号的才保留）。
+        if distill_candidate_is_noise(&SessionFacts::collect(session)) {
+            continue;
+        }
+        // 已被真删除的提案在 `consolidate_episode_with_content` 里按指纹跳过，永不复活。
         let outcome = consolidate_session_snapshot(root, session)?;
         if outcome.proposal_id.is_some() {
             report.proposals_created += 1;
@@ -2412,6 +2430,59 @@ pub fn distill_recent_sessions(
     }
     report.pending_total = pending_proposal_count(root)?;
     Ok(report)
+}
+
+/// 持久偏好 / 纠正 / 规范信号词：命中才算值得沉淀进认知库的候选。
+const PERSISTENT_SIGNALS: &[&str] = &[
+    "以后", "不要", "禁止", "必须", "一律", "偏好", "记住", "默认", "规范", "风格", "称呼",
+];
+
+/// 一次性查询 / 测试 / 评分指令的开头词：不含持久信号的这类句子只配当一次性请求。
+const ONE_OFF_QUERY_PREFIXES: &[&str] = &[
+    "看一下", "查看", "帮我", "评分", "测试", "修改一个", "怎么", "为什么", "是什么",
+];
+
+fn has_persistent_signal(text: &str) -> bool {
+    PERSISTENT_SIGNALS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// 一次性查询句：以查询 / 测试 / 评分指令开头，且完全不含持久偏好信号词。
+fn is_one_off_query(text: &str) -> bool {
+    let trimmed = text.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '-' | '*' | '+' | '>' | '·' | '。' | '，' | ',')
+    });
+    if trimmed.is_empty() || has_persistent_signal(trimmed) {
+        return false;
+    }
+    ONE_OFF_QUERY_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// 提炼去噪：跳过纯一次性问答 / 测试 / 评分会话，只保留有持久价值的高质量提案。
+///
+/// 会话含用户纠正、失败后恢复、上游蒸馏事实，或提案正文里出现明确持久偏好信号
+/// （「以后 / 不要 / 禁止 / 必须 / 一律 / 偏好 / 记住 / 默认 / 规范 / 风格 / 称呼」）时保留；
+/// 否则当且仅当每一轮用户输入都是一次性查询指令时整条跳过。
+fn distill_candidate_is_noise(facts: &SessionFacts) -> bool {
+    if facts.user_correction || facts.failed_and_recovered || !facts.distilled_facts.is_empty() {
+        return false;
+    }
+    if has_persistent_signal(&facts.proposal_after_text()) {
+        return false;
+    }
+    let prompts: Vec<&str> = facts
+        .user_prompts
+        .iter()
+        .map(|prompt| prompt.trim())
+        .filter(|prompt| !prompt.is_empty())
+        .collect();
+    if prompts.is_empty() {
+        return false;
+    }
+    prompts.iter().all(|prompt| is_one_off_query(prompt))
 }
 
 fn pending_proposal_count(root: &Path) -> Result<usize, String> {
@@ -2701,6 +2772,83 @@ fn review_proposal(
         "promoted": approve,
         "sourceEpisodeId": source,
     }))
+}
+
+/// 提案内容指纹：标题 + 正文的归一化哈希。同一条垃圾提案重新提炼时指纹一致，
+/// 所以删过一次就再也不会被写回来（永不复活）。
+fn proposal_fingerprint(title: &str, body: &str) -> String {
+    short_hash(&format!(
+        "{}\n{}",
+        normalize_text(title),
+        normalize_text(body)
+    ))
+}
+
+fn fingerprint_dismissed(conn: &Connection, fingerprint: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM dismissed_fingerprints WHERE fingerprint = ?1",
+        params![fingerprint],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|hit| hit.is_some())
+    .map_err(|e| format!("读取删除指纹失败: {e}"))
+}
+
+/// 真删除一条提案：先把内容指纹写进 `dismissed_fingerprints`（永不复活），
+/// 再物理删掉 `mind_proposals` 里的那一行。
+pub fn delete_proposal_json(root: &Path, proposal_id: &str) -> String {
+    match delete_proposal(root, proposal_id) {
+        Ok(value) => value.to_string(),
+        Err(reason) => json!({ "ok": false, "deleted": false, "error": reason }).to_string(),
+    }
+}
+
+fn delete_proposal(root: &Path, proposal_id: &str) -> Result<Value, String> {
+    let id = proposal_id.trim();
+    if id.is_empty() {
+        return Err("提案 id 不能为空".to_string());
+    }
+    let mut conn = open(root)?;
+    let now = now_ms();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("打开删除提案事务失败: {e}"))?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT title, after_text, body FROM mind_proposals WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("读取提案失败: {e}"))?;
+    let Some((title, after_text, body)) = row else {
+        return Err(format!("提案不存在: {id}"));
+    };
+    // 与写入时同一口径：after_text 为空时提案正文就是落库的 body。
+    let text = if after_text.trim().is_empty() {
+        body
+    } else {
+        after_text
+    };
+    let fingerprint = proposal_fingerprint(&title, &text);
+    tx.execute(
+        "INSERT INTO dismissed_fingerprints (fingerprint, dismissed_at) VALUES (?1, ?2)
+         ON CONFLICT(fingerprint) DO UPDATE SET dismissed_at = excluded.dismissed_at",
+        params![fingerprint, now],
+    )
+    .map_err(|e| format!("记录删除指纹失败: {e}"))?;
+    tx.execute("DELETE FROM mind_proposals WHERE id = ?1", params![id])
+        .map_err(|e| format!("删除提案失败: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("提交删除提案事务失败: {e}"))?;
+    Ok(json!({ "ok": true, "deleted": true, "id": id }))
 }
 
 /// 回填 / 刷新 `mind_embeddings`：补齐所有缺失或模型过期的节点向量。
@@ -4259,6 +4407,63 @@ enum ChatTrack { direct, orchestrated }
         // 限条数只扫最近的 N 条；0 = 默认 10 条。
         assert_eq!(distill_recent_sessions(&root, 1).unwrap().sessions_scanned, 1);
         assert_eq!(distill_recent_sessions(&root, 0).unwrap().sessions_scanned, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 真删除：`delete_proposal_json` 物理删行后列表查不到，再次提炼也不会复活同一句垃圾。
+    #[test]
+    fn delete_proposal_json_physically_deletes_and_never_resurrects() {
+        let root = temp_root("proposal-delete");
+        let session = json!({
+            "id": "sess-delete",
+            "title": "修复发布脚本",
+            "workspace": "D:\\work\\lunac",
+            "createdAt": 1,
+            "updatedAt": 10,
+            "steps": [
+                {"kind": "user", "text": "发布脚本失败了，重来一次"},
+                {"kind": "toolUse", "name": "Read", "detail": "{}"},
+                {"kind": "toolResult", "text": "error: not found"},
+                {"kind": "toolUse", "name": "Edit", "detail": "{}"},
+                {"kind": "toolResult", "text": "ok"},
+                {"kind": "assistant", "text": "已修复发布脚本并跑通测试"}
+            ],
+            "messages": []
+        });
+        crate::chat_history::upsert(&root, &session).unwrap();
+        distill_recent_sessions(&root, 10).unwrap();
+        let proposals = list_proposals(&root, "all").unwrap();
+        let id = proposals.as_array().unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(pending_proposal_count(&root).unwrap(), 1);
+
+        let deleted: Value = serde_json::from_str(&delete_proposal_json(&root, &id)).unwrap();
+        assert_eq!(deleted["ok"], json!(true));
+        assert_eq!(deleted["deleted"], json!(true));
+        assert_eq!(deleted["id"], json!(id));
+        assert!(
+            list_proposals(&root, "all")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "真删除后列表必须查不到"
+        );
+
+        // 再次提炼：同一句垃圾提案进了指纹黑名单，不得复活。
+        let again = distill_recent_sessions(&root, 10).unwrap();
+        assert_eq!(again.pending_total, 0, "已删提案不得被重新写回来");
+        assert!(list_proposals(&root, "all")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // 不存在的 id：明确失败，不静默成功。
+        let missing: Value = serde_json::from_str(&delete_proposal_json(&root, "prop:nope")).unwrap();
+        assert_eq!(missing["ok"], json!(false));
         let _ = std::fs::remove_dir_all(&root);
     }
 
