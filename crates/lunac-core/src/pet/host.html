@@ -943,11 +943,14 @@ function startBreath() {
   stopBreath();
   var img = $('img');
   function tick(now) {
-    rafId = requestAnimationFrame(tick);
-    if (!cfg || cfg.model || !cfg.image) return;
+    // Slice H2：只有「纯图片模式」（`cfg.image` 且没有 `cfg.model`）才需要这条漂移
+    // 循环。Live2D 模式下这里没有任何活干 —— 直接停表（`rafId = 0` 且**不再**递归
+    // 调度下一帧），彻底掐掉一份全程空转的 requestAnimationFrame。
+    if (!cfg || cfg.model || !cfg.image) { rafId = 0; return; }
     var wobble = Math.sin((now - t0) / 1400) * 3;
     // translate 放在 scale 之前 ⇒ 位移是屏幕像素（与 v1 imgTransform 同口径）。
     img.style.transform = 'translate(' + cfg.offsetX + 'px,' + (cfg.offsetY + wobble) + 'px) scale(' + cfg.scale + ')';
+    rafId = requestAnimationFrame(tick);
   }
   rafId = requestAnimationFrame(tick);
 }
@@ -955,6 +958,9 @@ function startBreath() {
 function destroyModel() {
   if (handle) { try { handle.destroy(); } catch (e) {} }
   handle = null;
+  // Slice H2：句柄没了 ⇒ 限帧状态作废，下一具模型重新探测。
+  petFpsApplied = 0;
+  petFpsSettable = null;
   mountedKey = '';
   motionGroup = '';
   // Pet V4 切片 D：引擎实例没了 ⇒ 不再 ready，挂着的续播定时器一并作废；
@@ -1106,6 +1112,8 @@ async function mountModelNow(c, token) {
   }
   handle = h;
   mountedKey = c.model;
+  // Slice H2：新句柄上来先按当前互动状态设一次帧率（互动 60 / 待机 30）。
+  try { petSyncFpsForHandle(); } catch (e) {}
   // Batch A：覆层 / 圈选窗口切换会让 GPU 上下文短暂丢失，不 preventDefault 的话
   // 浏览器不会再发 restored，模型就直接消失。这里直接钉在 canvas 自身上。
   try {
@@ -1570,6 +1578,19 @@ var shapeDrag = null;
 /// Electron 宿主：拖窗外框 / 拖边调大小（松手回写 winX/winY/winW/winH）。
 var winDrag = null;
 var winResize = null;
+// Slice H2：拖边缩放的 `resize-move` 兜底节流累加器（只在句柄摸不到 maxFPS 时启用）。
+var resizePend = null;
+var resizeFlushAt = 0;
+var resizeTimer = 0;
+function flushResizeMove() {
+  resizeTimer = 0;
+  if (!resizePend) return;
+  var d = resizePend;
+  resizePend = null;
+  resizeFlushAt = Date.now();
+  if (!d.dw && !d.dh && !d.dx && !d.dy) return;
+  post({ type: 'resize-move', dw: d.dw, dh: d.dh, dx: d.dx, dy: d.dy });
+}
 var stage = $('stage');
 function edgeDelta(edge, dx, dy) {
   var dw = 0, dh = 0, mx = 0, my = 0;
@@ -1618,9 +1639,22 @@ window.addEventListener('mousemove', function (ev) {
     var dyr = ev.screenY - winResize.y;
     if (dxr || dyr) {
       var d = edgeDelta(winResize.edge, dxr, dyr);
-      post({ type: 'resize-move', dw: d.dw, dh: d.dh, dx: d.dx, dy: d.dy });
       winResize.x = ev.screenX;
       winResize.y = ev.screenY;
+      // Slice H2 兜底节流：引擎句柄能限帧时逐事件直发（原样）；摸不到 `maxFPS`
+      // 时限帧手段在页面这一侧够不着，只能把逐像素的 `resize-move` 攒够 100ms
+      // 再发一次 —— 否则宿主每移动一像素就重建一次 WebGL 帧缓冲。
+      // 纯图片模式 / 没有引擎句柄时没有 WebGL 帧缓冲可建，逐事件直发即可。
+      if (!handle || petMaxFpsAvailable()) {
+        post({ type: 'resize-move', dw: d.dw, dh: d.dh, dx: d.dx, dy: d.dy });
+      } else {
+        if (!resizePend) resizePend = { dw: 0, dh: 0, dx: 0, dy: 0 };
+        resizePend.dw += d.dw; resizePend.dh += d.dh;
+        resizePend.dx += d.dx; resizePend.dy += d.dy;
+        var waitResize = 100 - (Date.now() - resizeFlushAt);
+        if (waitResize <= 0) { if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; } flushResizeMove(); }
+        else if (!resizeTimer) resizeTimer = setTimeout(flushResizeMove, waitResize);
+      }
     }
     return;
   }
@@ -1659,6 +1693,9 @@ window.addEventListener('mouseup', function () {
   }
   if (winResize) {
     winResize = null;
+    // Slice H2：节流档里还没发出去的那截位移先补发，再收尾提交尺寸。
+    if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
+    flushResizeMove();
     post({ type: 'bounds-commit' });
     return;
   }
@@ -1684,6 +1721,8 @@ window.addEventListener('mouseup', function () {
     ev.preventDefault();
     ev.stopPropagation();
     winResize = { edge: edge, x: ev.screenX, y: ev.screenY };
+    resizePend = null;
+    resizeFlushAt = 0;
     post({ type: 'resize-edge', edge: edge });
   }
   Array.prototype.forEach.call(document.querySelectorAll('.resize-edge'), function (el) {
@@ -1743,6 +1782,89 @@ window.addEventListener('blur', function () {
 window.addEventListener('focus', function () {
   if (hiddenPaused) pauseRendering(false);
 });
+
+// ── Slice H2：智能动态帧率（互动 60 FPS / 静止待机 30 FPS）────────────────
+// 引擎句柄暴露 `setMaxFps`（或内部 PixiJS `app.ticker.maxFPS`）时直接设：
+// 用户一有互动（鼠标 / 滚轮 / 语音 / 动作 / 打字机）立刻拉回 60 FPS，静止超过
+// 3 秒且无语音无动作时自动降到 30 FPS。两条都摸不到时自动降级 —— 边缘拖拽缩放
+// 那条逐像素的 `resize-move` 改走 100ms 节流（见 mousemove 里的 `winResize` 分支），
+// 免得每移动一像素就让宿主重建一次 WebGL 帧缓冲。
+var PET_FPS_ACTIVE = 60;
+var PET_FPS_IDLE = 30;
+var PET_IDLE_FPS_MS = 3000;
+var petFpsApplied = 0;        // 最近一次成功写进引擎的帧率
+var petFpsSettable = null;    // null = 还没探测；false = 句柄不支持（不再重试）
+var petLastInteractAt = Date.now();
+var petIdleFpsTimer = 0;
+var petFpsBusyHooks = [];
+/// 注册「此刻是否正忙（语音 / 动作 / 打字机 / 手势弹簧）」的探测钩子。
+function petOnFpsBusy(fn) { if (typeof fn === 'function') petFpsBusyHooks.push(fn); }
+function petFpsBusy() {
+  for (var i = 0; i < petFpsBusyHooks.length; i++) {
+    try { if (petFpsBusyHooks[i]()) return true; } catch (e) {}
+  }
+  return false;
+}
+/// 把帧率写进引擎句柄：优先 `setMaxFps`，退而求其次内部 PixiJS ticker。
+function petWriteMaxFps(fps) {
+  if (!handle) return false;
+  if (typeof handle.setMaxFps === 'function') {
+    try { handle.setMaxFps(fps); return true; } catch (e) { return false; }
+  }
+  var tk = null;
+  try { tk = (handle.app && handle.app.ticker) || handle.ticker || null; } catch (e) {}
+  if (tk && typeof tk === 'object') {
+    try { tk.maxFPS = fps; return true; } catch (e) {}
+  }
+  return false;
+}
+/// 句柄到底能不能限帧（拖拽缩放的 100ms 节流兜底看它）。
+function petMaxFpsAvailable() { return petFpsSettable === true; }
+function petApplyFps(fps) {
+  if (!handle) return false;
+  if (petFpsSettable === false) return false;
+  if (petFpsApplied === fps && petFpsSettable === true) return true;
+  var ok = petWriteMaxFps(fps);
+  petFpsSettable = ok;
+  petFpsApplied = ok ? fps : 0;
+  return ok;
+}
+/// 排一拍「静止后降帧」：全流程只挂一条 setTimeout，空闲时零开销（不新增 rAF）。
+function petScheduleIdleFps() {
+  if (petIdleFpsTimer) return;
+  petIdleFpsTimer = setTimeout(function () {
+    petIdleFpsTimer = 0;
+    if (document.hidden || hiddenPaused) return;
+    // 这一拍里其实还在互动 / 还在忙 ⇒ 续排下一拍，帧率保持在 60。
+    if (Date.now() - petLastInteractAt < PET_IDLE_FPS_MS || petFpsBusy()) {
+      petScheduleIdleFps();
+      return;
+    }
+    petApplyFps(PET_FPS_IDLE);
+  }, PET_IDLE_FPS_MS + 200);
+}
+/// 记一次「正在互动」：立刻回到 60 FPS，并重新排一拍静止降帧。
+function petMarkInteract() {
+  petLastInteractAt = Date.now();
+  if (!hiddenPaused) petApplyFps(PET_FPS_ACTIVE);
+  petScheduleIdleFps();
+}
+window.__lunacPetMarkInteract = petMarkInteract;
+/// 新挂上的引擎实例：重探限帧能力，并按「刚刚是否还在互动」给初始帧率。
+function petSyncFpsForHandle() {
+  petFpsApplied = 0;
+  petFpsSettable = null;
+  if (!handle) return;
+  petApplyFps(Date.now() - petLastInteractAt < PET_IDLE_FPS_MS ? PET_FPS_ACTIVE : PET_FPS_IDLE);
+}
+(function wireFpsInteract() {
+  if (IS_CONSOLE) return;
+  var passive = { passive: true };
+  ['pointermove', 'pointerdown', 'wheel'].forEach(function (name) {
+    window.addEventListener(name, petMarkInteract, passive);
+  });
+  petScheduleIdleFps();
+})();
 
 // ── 缩放：普通滚轮 = 居中缩放；Alt+滚轮 = **以指针为锚**缩放（Item 9）──// 锚定公式：`ratio = next / oldScale`，`ox = dx - (dx - oldOx) * ratio`（y 同理），
 // 其中 dx / dy 是光标相对舞台中心的偏移。这样「光标下的那一点」缩放前后不动，
@@ -2440,6 +2562,7 @@ function petHandleMessage(payload) {
       } else {
         handle.playMotion('Lunac', idx, 1);
       }
+      petMarkInteract();
       post({ type: 'motion', ok: true });
     } catch (e) {
       post({ type: 'motion', ok: false, error: String((e && e.message) || e) });
@@ -2461,6 +2584,7 @@ function petHandleMessage(payload) {
   if (m.type === 'chain') {
     // 动作链：`steps` 里每步 `{ group, index, delayMs }`，按序播；`loop` 决定整链循环。
     // 用一个递增的代号作废上一轮（重新播链时旧链必须停，否则两轮同时推进）。
+    petMarkInteract();
     playChain(m.chain, !!m.loop, ++chainToken);
     return;
   }
@@ -2480,6 +2604,8 @@ function petHandleMessage(payload) {
     if (!handle || typeof handle.setMouthOpen !== 'function') return;
     var level = m.value === null || m.value === undefined ? null : Number(m.value);
     try { handle.setMouthOpen(level === null || !isFinite(level) ? null : level); } catch (e) {}
+    // 口型在动 ⇒ 正在朗读，互动档 60 FPS 保持住。
+    petMarkInteract();
     return;
   }
   if (m.type === 'tts-done') {
@@ -5822,6 +5948,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '.lp3-capsule button:hover{border-color:#7ea8ff;background:rgba(36,42,56,0.92);}',
     '.lp3-radial{position:fixed;width:168px;height:168px;margin:-84px 0 0 -84px;pointer-events:none;opacity:0;transform:scale(0.86);transition:opacity 180ms ease,transform 180ms ease;z-index:48;}',
     '.lp3-radial.open{opacity:1;transform:scale(1);pointer-events:auto;}',
+    // Slice H2：收起态彻底退出合成（不再挂一层透明元素与毛玻璃），只有 `.open` 才上屏。
+    '.lp3-radial:not(.open){display:none;backdrop-filter:none;-webkit-backdrop-filter:none;}',
     '.lp3-radial-btn{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;border:1px solid rgba(255,255,255,0.2);background:rgba(18,20,26,0.86);color:#f3f2ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:9.5px;cursor:pointer;backdrop-filter:blur(12px);transition:transform 140ms ease,border-color 140ms ease;}',
     '.lp3-radial-btn:hover{transform:scale(1.1);border-color:#7ea8ff;}',
     '.lp3-radial-btn--hide{border:1.5px solid rgba(224,108,108,0.85);color:#f28b8b;background:rgba(36,18,22,0.88);}',
@@ -5833,6 +5961,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '.lp3-filament{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:41;}',
     '.lp3-aura{position:fixed;left:50%;bottom:10px;width:120px;height:12px;margin-left:-60px;border-radius:999px;pointer-events:none;opacity:0;transition:opacity 300ms ease;z-index:5;background:radial-gradient(ellipse at center,rgba(126,168,255,0.45),transparent 72%);}',
     '.lp3-aura[data-mode="music"],.lp3-aura[data-mode="thinking"],.lp3-aura[data-mode="done"]{opacity:1;animation:lp3Pulse 2.4s ease-in-out infinite;}',
+    // Slice H2：待机态的氛围光带整块隐藏，空闲时不占任何额外 DWM 合成层。
+    '.lp3-aura[data-mode="idle"]{display:none;backdrop-filter:none;-webkit-backdrop-filter:none;}',
     '@keyframes lp3Pulse{0%,100%{transform:scaleX(0.92);opacity:0.55;}50%{transform:scaleX(1.12);opacity:1;}}',
     'body[data-lp3-peek="true"] #stage{transform:translateX(62%);opacity:0.78;transition:transform 260ms ease,opacity 260ms ease;}',
     'body[data-lp3-peek="true"]:hover #stage{transform:translateX(0);opacity:1;}',
@@ -5840,6 +5970,9 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     // 自定义皮肤整块盖住它；顶部旧气泡不再参与任何布局。
     '#galBox{position:fixed;left:8px;right:8px;bottom:8px;display:none;z-index:30;flex-direction:column;gap:0;padding:8px 10px 9px;background:rgba(20,22,28,0.92);border:1px solid rgba(255,255,255,0.16);border-radius:14px;backdrop-filter:blur(14px);font:12.5px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:rgba(243,240,234,0.96);box-shadow:0 8px 24px rgba(0,0,0,0.34);}',
     '#galBox.on{display:flex;}',
+    // Slice H2：回答框关闭态连毛玻璃一起撤掉（`#galBox` 基线的 blur(14px) 只在 `.on` 生效），
+    // 透明窗空闲时不再为 `#galBox` 单独保留一层 backdrop-filter 合成。
+    '#galBox:not(.on){display:none;backdrop-filter:none;-webkit-backdrop-filter:none;}',
     '#galHead{display:flex;align-items:center;gap:6px;margin-bottom:6px;}',
     '#galName{flex:1;min-width:0;font-size:11.5px;font-weight:600;letter-spacing:0.02em;color:rgba(207,200,187,0.95);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
     '#galHead button{appearance:none;flex:none;height:20px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);color:rgba(243,240,234,0.9);font:11px/1 system-ui,"Microsoft YaHei",sans-serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;width:auto;}',
@@ -5974,7 +6107,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
 
   // 原型 4：纯线性 SVG 6 键环状轮盘（X1：6 键对称，每 60° 一格，从 -90° 起）
   //   12 点 对话（状态切换）· 2 点 看屏幕 · 4 点 静音
-  //   6 点 隐藏（语义红）· 8 点 贴边 · 10 点 控制台；中心永远是「取消（×）」。
+  //   6 点 隐藏（语义红）· 8 点 穿透（Slice H2 起取代旧的「贴边」）· 10 点 控制台；
+  //   中心永远是「取消（×）」。
   var radial = document.createElement('div');
   radial.className = 'lp3-radial';
   var radialItems = [
@@ -5982,11 +6116,13 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     { id: 'vision', label: '看屏幕', svg: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>' },
     { id: 'mute', label: '静音', svg: '<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/>' },
     { id: 'hide', label: '隐藏', svg: '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/>' },
-    { id: 'peek', label: '贴边', svg: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>' },
+    { id: 'through', label: '穿透', svg: '<path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/><path d="M13 13l6 6" stroke-dasharray="2 2"/>' },
     { id: 'console', label: '控制台', svg: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3"/>' }
   ];
   // 环形菜单里的「对话」按钮句柄（打开菜单时要按当前状态打 `.is-on` 高亮）。
   var radialChatBtn = null;
+  // 「穿透」按钮句柄（Slice H2）：打开菜单时按 `cfg.clickThrough` 打 `.is-on` 高亮。
+  var radialThroughBtn = null;
   /// 「对话」的状态：回答框已打开（`.on`）或输入栏已展开 ⇒ 高亮 + 再点是收起。
   function galChatShown() {
     try {
@@ -6007,6 +6143,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     b.style.left = rx + 'px';
     b.style.top = ry + 'px';
     if (item.id === 'chat') radialChatBtn = b;
+    if (item.id === 'through') radialThroughBtn = b;
     b.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' + item.svg + '</svg><span>' + item.label + '</span>';
     b.addEventListener('click', function (ev) {
       ev.stopPropagation();
@@ -6027,8 +6164,16 @@ if (!IS_CONSOLE) post({ type: 'ready' });
         window.__lunacPetSubtitle('已切换语音静音状态', 2200);
       } else if (item.id === 'hide') {
         post({ type: 'hide-pet' });
-      } else if (item.id === 'peek') window.__lunacPetTogglePeek();
-      else if (item.id === 'console') post({ type: 'open-console' });
+      } else if (item.id === 'through') {
+        // Slice H2：环形菜单里的「穿透」直接切鼠标穿透，**绝不弹 window.confirm**
+        // （原生确认框在透明 WebGL 窗上是 DWM 崩溃红线）。页面先在本地把
+        // `cfg.clickThrough` 同步过来（边缘抓取区当场跟着撤/回），再交给宿主落盘。
+        var nextThrough = !(cfg && cfg.clickThrough);
+        if (cfg) { cfg.clickThrough = nextThrough; syncResizeEdges(); }
+        post({ type: 'through', value: nextThrough, persist: true });
+        if (radialThroughBtn) radialThroughBtn.classList.toggle('is-on', nextThrough);
+        window.__lunacPetSubtitle(nextThrough ? '已开启鼠标穿透（按住 Alt + 右键可再次呼出菜单）' : '已关闭鼠标穿透', 2600);
+      } else if (item.id === 'console') post({ type: 'open-console' });
     });
     radial.appendChild(b);
   });
@@ -6062,6 +6207,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     radial.classList.toggle('open');
     if (opening) {
       if (radialChatBtn) radialChatBtn.classList.toggle('is-on', galChatShown());
+      if (radialThroughBtn) radialThroughBtn.classList.toggle('is-on', !!(cfg && cfg.clickThrough));
       post({ type: 'radial-state', open: true });
     } else {
       post({ type: 'radial-state', open: false });
@@ -6131,6 +6277,29 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     try { token = uiSkinToken(); } catch (e) {}
     if (token) headers.Authorization = 'Bearer ' + token;
     return headers;
+  }
+  /// Slice H2：把一段话交给后端朗读（`/api/pet/voice/speak`）。后端按用户的
+  /// 「朗读回复」开关决定要不要真出声 —— 关掉时直接 `{ ok: false }`，这里静默
+  /// 忽略，绝不弹错。真的出声时拿回音频时长，转手喂给打字机
+  /// （`__lunacPetSyncVoiceDuration`），逐字节奏自动贴合语音语速。
+  function galSpeakText(text) {
+    var clean = String(text == null ? '' : text).trim();
+    if (!clean) return;
+    try {
+      fetch(petChatUrl('/api/pet/voice/speak'), {
+        method: 'POST',
+        headers: galAuthHeaders(),
+        body: JSON.stringify({ text: clean })
+      }).then(function (res) { return res && res.ok ? res.json() : null; })
+        .then(function (data) {
+          if (!data || data.ok !== true) return;
+          var ms = Number(data.durationMs);
+          if (!(ms > 0)) return;
+          if (typeof window.__lunacPetSyncVoiceDuration === 'function') {
+            window.__lunacPetSyncVoiceDuration(ms);
+          }
+        }).catch(function () {});
+    } catch (e) {}
   }
   /// `#galName` 回读 `/api/pet/personas`：显示当前人格名，拉不到就保留「桌宠」。
   function galLoadPersona() {
@@ -6379,6 +6548,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   function galSay(text, opts) {
     var line = bubbleSplitMedia(String(text == null ? '' : text)).text;
     if (!line) return false;
+    // Slice H2：发言期间保持互动帧率（60 FPS），打完字再回落。
+    if (typeof window.__lunacPetMarkInteract === 'function') window.__lunacPetMarkInteract();
     // 整段发言不会再有 `say-done` 收尾：上一轮先落盘，本轮立刻写进回答框。
     galAppendSession();
     galCancelType();
@@ -6387,6 +6558,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     galState.round.answer = line;
     galNod();
     galType(line, opts, function () { galScheduleFade(); });
+    // Slice H2：主动搭话 / 整句发言也自动朗读（后端按开关决定是否出声）。
+    galSpeakText(line);
     return true;
   }
 
@@ -6414,6 +6587,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (m && typeof m === 'object' && String(m.type || '') === 'tts-start') {
       // Slice Z2：朗读开始 —— 正在打字的话贴合语音时长，并在朗读期间冻住自动隐藏。
       galState.ttsSpeaking = true;
+      if (typeof window.__lunacPetMarkInteract === 'function') window.__lunacPetMarkInteract();
       galClearFade();
       if (m.durationMs != null && typeof window.__lunacPetSyncVoiceDuration === 'function') {
         window.__lunacPetSyncVoiceDuration(m.durationMs);
@@ -6431,6 +6605,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (type === 'say-delta') {
       var delta = String(m.text == null ? '' : m.text);
       if (!delta) { return; }
+      if (typeof window.__lunacPetMarkInteract === 'function') window.__lunacPetMarkInteract();
       galCancelType();
       // 流式输出期间不自动隐藏。
       galClearFade();
@@ -6445,9 +6620,13 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       return;
     }
     if (type === 'say-done') {
-      if (!String(galState.round.answer || '').trim()) { return; }
+      var answerText = String(galState.round.answer || '');
+      if (!answerText.trim()) { return; }
       galCancelType();
-      galPaint(galState.round.answer, '');
+      galPaint(answerText, '');
+      // Slice H2：AI 对话回复收尾 ⇒ 自动朗读整段回答（须在 `galAppendSession`
+      // 把 `round.answer` 清空之前取出来）。
+      galSpeakText(answerText);
       galAppendSession();
       galScheduleFade();
       return;
@@ -7619,6 +7798,17 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   window.addEventListener('blur', function () {
     if (TOUCH.stroke.tracking || TOUCH.stroke.on) touchStrokeEnd();
   });
+
+  // Slice H2：告诉动态帧率器「此刻正忙」的几路来源（朗读 / 打字机 / 手势弹簧 /
+  // 视线瞥视）—— 只要有一条还在动，就不许从 60 FPS 降到 30 FPS。
+  if (typeof petOnFpsBusy === 'function') {
+    petOnFpsBusy(function () {
+      if (galState.ttsSpeaking || galState.timer) return true;
+      if (tap.raf || TOUCH.raf) return true;
+      var glance = window.__lunacPetGlanceState;
+      return !!(glance && glance.on);
+    });
+  }
 
   // 首个渲染前就把皮肤拉起来（取不到时是默认深色毛玻璃，不影响别的功能）。
   uiSkinReload(null);

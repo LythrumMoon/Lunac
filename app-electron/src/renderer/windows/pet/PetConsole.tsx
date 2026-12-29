@@ -341,6 +341,8 @@ type PetLiveStatePayload = {
   rotation?: number;
   offsetX?: number;
   offsetY?: number;
+  /** 环形菜单 / 右键菜单切换穿透后会广播回来，用来刷新本窗口的按钮态。 */
+  clickThrough?: boolean;
   activeLoopMotionId?: string;
   activeLoopChainId?: string;
   updatedAt?: number;
@@ -1481,6 +1483,28 @@ export function PetConsole({
         }
         if (payload.proactive) {
           setProactiveDraft({ ...DEFAULT_PROACTIVE, ...payload.proactive });
+          // 切片 H3：勿扰与场景触发器是用户改过就要记住的偏好，挂载时一并回填。
+          const proactiveRaw = payload.proactive as { dnd?: unknown; scenes?: unknown };
+          if (typeof proactiveRaw.dnd === "boolean") {
+            setProactiveDnd(proactiveRaw.dnd);
+          }
+          if (
+            proactiveRaw.scenes &&
+            typeof proactiveRaw.scenes === "object" &&
+            !Array.isArray(proactiveRaw.scenes)
+          ) {
+            const loadedScenes: Record<string, boolean> = {};
+            for (const [id, value] of Object.entries(
+              proactiveRaw.scenes as Record<string, unknown>,
+            )) {
+              if (typeof value === "boolean") {
+                loadedScenes[id] = value;
+              }
+            }
+            if (Object.keys(loadedScenes).length > 0) {
+              setProactiveScenes((prev) => ({ ...prev, ...loadedScenes }));
+            }
+          }
         }
         // Batch A：冷却秒数可能挂在顶层（`config.proactiveCooldownSecs`），
         // 也可能写在 `proactive.cooldownSecs` 里，两处都认。
@@ -1882,6 +1906,9 @@ export function PetConsole({
         return;
       }
       const patch: PetConfigState = { visible: payload.visible !== false };
+      if (typeof payload.clickThrough === "boolean") {
+        patch.clickThrough = payload.clickThrough;
+      }
       for (const key of ["scale", "rotation", "offsetX", "offsetY"] as const) {
         const value = payload[key];
         if (typeof value === "number" && Number.isFinite(value)) {
@@ -3242,6 +3269,9 @@ export function PetConsole({
                   onChange={(next) => {
                     setProactiveDnd(next);
                     flash(next ? "已开启全屏勿扰" : "已关闭全屏勿扰");
+                    if (daemon) {
+                      void petPost("/api/pet/proactive", { dnd: next }).catch(() => undefined);
+                    }
                   }}
                 />
               </div>
@@ -3296,8 +3326,14 @@ export function PetConsole({
                       label={scene.label}
                       hideLabel
                       onChange={(next) => {
-                        setProactiveScenes((prev) => ({ ...prev, [scene.id]: next }));
+                        const nextScenes = { ...proactiveScenes, [scene.id]: next };
+                        setProactiveScenes(nextScenes);
                         flash(`${scene.label}已${next ? "开启" : "关闭"}`);
+                        if (daemon) {
+                          void petPost("/api/pet/proactive", { scenes: nextScenes }).catch(
+                            () => undefined,
+                          );
+                        }
                       }}
                     />
                   </div>

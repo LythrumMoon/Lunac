@@ -1610,6 +1610,13 @@ pub fn speak_preview_json(root: &Path, text: &str) -> String {
     speak_impl(root, text, true)
 }
 
+/// 前端打字机用的轻量时长估算（Slice H1b）：按字符数与语速折算，
+/// 夹在 `800..=30000` 毫秒 —— 合成还在排队时就能先把唇形节奏告诉你。
+fn estimated_duration_ms(text: &str, speed: f32) -> u64 {
+    let raw = (text.chars().count() as f32 * 220.0) / speed.max(0.5);
+    (raw as u64).clamp(800, 30_000)
+}
+
 fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
     let config = load(root);
     let text = text.trim();
@@ -1619,6 +1626,8 @@ fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
     if text.is_empty() {
         return serde_json::json!({ "ok": false, "error": "没有要朗读的文本" }).to_string();
     }
+    // 排队即返回的 `durationMs`：前端拿它立刻对齐打字机语速（真实时长后面只记日志）。
+    let duration_ms = estimated_duration_ms(text, config.speed);
     if config.engine == "edge-tts" {
         let spoken = text.to_string();
         let rate = ((config.speed - 1.0) * 6.0).round().clamp(-6.0, 6.0) as i32;
@@ -1639,7 +1648,13 @@ fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
                 Err(e) => crate::pet::tts_done(false, &format!("无法调用系统语音：{e}")),
             }
         });
-        return serde_json::json!({ "ok": true, "queued": true, "engine": "edge-tts" }).to_string();
+        return serde_json::json!({
+            "ok": true,
+            "queued": true,
+            "engine": "edge-tts",
+            "durationMs": duration_ms,
+        })
+        .to_string();
     }
     if config.engine == ENGINE_ZIPVOICE {
         if config.reference_audio.is_empty() || !Path::new(&config.reference_audio).is_file() {
@@ -1676,8 +1691,13 @@ fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
                 }
             }
         });
-        return serde_json::json!({ "ok": true, "queued": true, "engine": ENGINE_ZIPVOICE })
-            .to_string();
+        return serde_json::json!({
+            "ok": true,
+            "queued": true,
+            "engine": ENGINE_ZIPVOICE,
+            "durationMs": duration_ms,
+        })
+        .to_string();
     }
     if config.reference_audio.is_empty() || !Path::new(&config.reference_audio).is_file() {
         return serde_json::json!({ "ok": false, "error": "参考音频未导入或文件不存在" })
@@ -1706,7 +1726,7 @@ fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
             crate::pet::tts_done(false, &reason);
         }
     });
-    serde_json::json!({ "ok": true, "queued": true }).to_string()
+    serde_json::json!({ "ok": true, "queued": true, "durationMs": duration_ms }).to_string()
 }
 
 fn synthesize_and_play(
@@ -2117,6 +2137,21 @@ impl<'a> PcmInfo<'a> {
     }
 }
 
+/// 一段 WAV 的播放时长（毫秒，Slice H1b）。
+///
+/// 只看 `data` 块的字节数与 `fmt ` 里的声道 / 位深 / 采样率，不解码；
+/// 头不合法或采样率为 0 时返回 0（宁可不报时长，也不能 panic）。
+pub fn wav_duration_ms(wav: &[u8]) -> u64 {
+    let Some(info) = PcmInfo::parse(wav) else {
+        return 0;
+    };
+    let frame_bytes = info.channels as u64 * (info.bits / 8) as u64;
+    if frame_bytes == 0 || info.sample_rate == 0 {
+        return 0;
+    }
+    (info.data.len() as u64) / frame_bytes * 1000 / info.sample_rate as u64
+}
+
 /// 边播边推口型（CMD-035）：把 [`mouth_envelope`] 的每一格发给桌宠窗的模型。
 ///
 /// 与播放**并行**跑（独立线程 + 截止时间），播完或超时都会补一条 `null` 把嘴合上；
@@ -2162,6 +2197,11 @@ fn play_wav(path: &Path, volume: f32) -> Result<(), String> {
 /// 播放与口型互不阻塞：口型线程出错只丢口型，出声照旧。
 fn play_wav_with_mouth(path: &Path, volume: f32) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取音频失败：{e}"))?;
+    // Slice H1b：真实 WAV 字节到手后再把实测时长记一笔日志（与排队时的估算对照）。
+    let real_ms = wav_duration_ms(&bytes);
+    if real_ms > 0 {
+        crate::log::info(format!("[pet-tts] 实际音频时长 {real_ms} ms"));
+    }
     let envelope = mouth_envelope(&bytes);
     let mouth = if envelope.is_empty() {
         None

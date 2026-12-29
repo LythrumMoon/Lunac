@@ -246,15 +246,44 @@ fn pet_active_persona_id(root: &Path, value: &Value) -> String {
         .to_string()
 }
 
+/// 读该人格专属的长期记忆文件 `state/pet-memory/<id>.md`。
+///
+/// 文件名口径与 `routes::pet_v4` 的落盘规则保持一致（只留 ASCII 字母数字 / `-` / `_`，
+/// 最多 48 字符）—— 控制台写进去的那份记忆，这里读得到，也不会被 id 里的斜杠带出目录。
+/// 正文去首尾空白后按**字符**截断在 1800 以内（按字节截会切坏中文）；空文件返回 `None`。
+fn pet_persona_memory(root: &Path, persona_id: &str) -> Option<String> {
+    let safe: String = persona_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    let path = root
+        .join("state")
+        .join("pet-memory")
+        .join(format!("{safe}.md"));
+    let raw = std::fs::read_to_string(path).ok()?;
+    let text: String = raw.trim().chars().take(1800).collect();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 /// Slice S3：把桌宠当前人格的设定拼成一段轻量指令前缀。
 ///
 /// 只给 `slot == "pet"` 用 —— 主聊天槽位的 system prompt / 人格库一个字节都不动，
 /// 这样在桌宠控制台切换人格（如切到「绯华（狐仙母亲）」）后，下一句立刻按新人格口吻回复。
-/// 返回 `None` 表示该人格的 `prompt` 为空（无设定可注入），调用方按原样发送。
+///
+/// Slice H1a：人格来源优先是桌宠独立人格库 `config/pet/personas.json`（整份文件都是
+/// 桌宠人格，自定义人格只存在这里），未命中才回退旧的 `config/ai/personas.json`；
+/// 命中的人格还会带上它自己的长期记忆 `state/pet-memory/<id>.md`。
+/// 返回 `None` 表示既无设定也无记忆可注入（调用方按原样发送）。
 fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
-    let raw = lunac_core::chat_settings::personas_json(root);
-    let store: Value = serde_json::from_str(&raw).ok()?;
-    let items = store.get("personas").and_then(Value::as_array)?;
     let text_of = |item: &Value, key: &str| -> String {
         item.get(key)
             .and_then(Value::as_str)
@@ -262,58 +291,104 @@ fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
             .trim()
             .to_string()
     };
-    let is_pet = |item: &Value| -> bool {
-        let scope = text_of(item, "scope");
-        scope == "pet" || scope == "both"
-    };
     let desired = pet_active_persona_id(root, value);
-    let stored = store
-        .get("activePetId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    // 请求里带来的 id 可能已过期（人格被删 / 改名）⇒ 退回人格库记着的激活 id，
-    // 再退到最后一条桌宠作用域人格，避免「切了人格但注入的还是旧设定」。
-    let persona = [desired.as_str(), stored.as_str()]
-        .into_iter()
-        .filter(|id| !id.is_empty())
-        .find_map(|id| {
+    // 1) 优先：桌宠独立人格库 `config/pet/personas.json`。不需要 `scope == "pet"`
+    //    过滤 —— 整个文件都是桌宠人格（`fox-mother-queen` 这类自定义人格只存在这里，
+    //    `config/ai/personas.json` 里根本没有）。
+    let pet_store = read_json_file(&root.join("config").join("pet").join("personas.json"));
+    let persona: Value = pet_store
+        .get("personas")
+        .and_then(Value::as_array)
+        .and_then(|items| {
             items
                 .iter()
-                .find(|item| is_pet(item) && text_of(item, "id") == id)
+                .find(|item| !desired.is_empty() && text_of(item, "id") == desired)
+                .cloned()
         })
-        .or_else(|| items.iter().find(|item| is_pet(item)))?;
-    let prompt = text_of(persona, "prompt");
-    if prompt.is_empty() {
-        return None;
-    }
-    let name = {
-        let name = text_of(persona, "name");
-        if name.is_empty() {
-            text_of(persona, "id")
-        } else {
-            name
+        .or_else(|| {
+            // 2) 回退：旧的 `config/ai/personas.json`（`scope == pet / both`）。
+            let raw = lunac_core::chat_settings::personas_json(root);
+            let store: Value = serde_json::from_str(&raw).ok()?;
+            let items = store.get("personas").and_then(Value::as_array)?;
+            let is_pet = |item: &Value| -> bool {
+                let scope = text_of(item, "scope");
+                scope == "pet" || scope == "both"
+            };
+            let stored = store
+                .get("activePetId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            // 请求里带来的 id 可能已过期（人格被删 / 改名）⇒ 退回人格库记着的激活 id，
+            // 再退到最后一条桌宠作用域人格，避免「切了人格但注入的还是旧设定」。
+            let found = [desired.as_str(), stored.as_str()]
+                .into_iter()
+                .filter(|id| !id.is_empty())
+                .find_map(|id| {
+                    items
+                        .iter()
+                        .find(|item| is_pet(item) && text_of(item, "id") == id)
+                })
+                .or_else(|| items.iter().find(|item| is_pet(item)))
+                .cloned();
+            found
+        })?;
+
+    let mut lines: Vec<String> = Vec::new();
+    let prompt = text_of(&persona, "prompt");
+    if !prompt.is_empty() {
+        let name = {
+            let name = text_of(&persona, "name");
+            if name.is_empty() {
+                text_of(&persona, "id")
+            } else {
+                name
+            }
+        };
+        let address = text_of(&persona, "address");
+        let reply_length = text_of(&persona, "replyLength");
+        let role = text_of(&persona, "role");
+        lines.push("[桌宠对话人格设定 —— 仅本次桌宠回复生效]".to_string());
+        if !name.is_empty() {
+            lines.push(format!("人格名称：{name}"));
         }
-    };
-    let address = text_of(persona, "address");
-    let reply_length = text_of(persona, "replyLength");
-    let role = text_of(persona, "role");
-    let mut lines = vec!["[桌宠对话人格设定 —— 仅本次桌宠回复生效]".to_string()];
-    if !name.is_empty() {
-        lines.push(format!("人格名称：{name}"));
+        if !address.is_empty() {
+            lines.push(format!("称呼用户：{address}"));
+        }
+        if !reply_length.is_empty() {
+            lines.push(format!("回复篇幅：{reply_length}"));
+        }
+        if !role.is_empty() {
+            lines.push(role);
+        }
+        lines.push(prompt);
     }
-    if !address.is_empty() {
-        lines.push(format!("称呼用户：{address}"));
+
+    // Slice H1a：该人格专属长期记忆。`memoryEnabled` 缺省为 true —— 只有显式 false 才跳过。
+    let memory_enabled = persona
+        .get("memoryEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if memory_enabled {
+        let memory_id = {
+            let id = text_of(&persona, "id");
+            if id.is_empty() {
+                desired.clone()
+            } else {
+                id
+            }
+        };
+        if let Some(memory) = pet_persona_memory(root, &memory_id) {
+            lines.push(format!("[该人格专属长期记忆]\n{memory}"));
+        }
     }
-    if !reply_length.is_empty() {
-        lines.push(format!("回复篇幅：{reply_length}"));
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
     }
-    if !role.is_empty() {
-        lines.push(role);
-    }
-    lines.push(prompt);
-    Some(lines.join("\n"))
 }
 
 /// Build the `{"type":"user"}` line for a plain prompt request, applying the

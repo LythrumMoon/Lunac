@@ -1521,7 +1521,7 @@ function getPetController(): PetWindowController {
         return;
       }
       if (action.type === "voice-mute-toggle") {
-        void postPetRoute("/api/pet/voice", { enabled: false });
+        void togglePetVoiceMute();
         return;
       }
       if (action.type === "hide-pet") {
@@ -1756,6 +1756,66 @@ async function postPetRoute(route: string, payload: Record<string, unknown>): Pr
 }
 
 /**
+ * 环形菜单「静音」：先读权威 `/api/pet/voice` 的当前 `enabled` 再取反落盘。
+ * 以前硬编码 `{ enabled: false }`，点第二次还是继续静音 —— 永远取消不了静音。
+ */
+async function togglePetVoiceMute(): Promise<void> {
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
+    return;
+  }
+  let currentEnabled = true;
+  try {
+    const response = await fetch(`http://127.0.0.1:${handshake.port}/api/pet/voice`, {
+      headers: { Authorization: `Bearer ${handshake.token}` },
+    });
+    if (response.ok) {
+      const payload = (await response.json()) as {
+        status?: { enabled?: unknown };
+        voice?: { enabled?: unknown };
+      } | null;
+      const read = payload?.status?.enabled ?? payload?.voice?.enabled;
+      if (typeof read === "boolean") {
+        currentEnabled = read;
+      }
+    }
+  } catch {
+    // daemon 重启中：按「当前启用」处理，下面取反后落到静音。
+  }
+  await postPetRoute("/api/pet/voice", { enabled: !currentEnabled });
+}
+
+/**
+ * 环形菜单 / 热键的「鼠标穿透」：`host.html` 只发
+ * `{ type: "through", value, persist }`，控制器的 `handleHostEvent` 不认这条
+ * 消息，所以在进控制器之前由这里落地 —— 更新控制器（真正应用穿透）、
+ * 落盘 `POST /api/pet/config`，并广播实时状态让控制台的「鼠标穿透」按钮跟上。
+ * 返回 `true` 表示这条消息已被消费。
+ */
+function applyPetHostThrough(message: unknown): boolean {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  const raw = message as Record<string, unknown>;
+  if (raw.type !== "through") {
+    return false;
+  }
+  const controller = petController;
+  if (!controller) {
+    return true;
+  }
+  const current = controller.currentConfig.clickThrough === true;
+  const next = typeof raw.value === "boolean" ? raw.value : !current;
+  const merged = controller.updateConfig({ clickThrough: next });
+  const clickThrough = merged.clickThrough === true;
+  broadcastPetState();
+  if (raw.persist !== false) {
+    void postPetConfig({ clickThrough }).catch(() => undefined);
+  }
+  return true;
+}
+
+/**
  * 模块级一次性预填暂存：Launcher / 桌宠「看屏幕」都走同一条通道。
  * 目标窗口已就绪时立即 `webContents.send`，冷启动时留在暂存区由目标窗口挂载后拉取。
  */
@@ -1901,6 +1961,8 @@ function showPetContextMenu(): void {
  */
 interface PetLiveState {
   visible: boolean;
+  /** 环形菜单 / 右键菜单也能切穿透，随实时状态一起广播给控制台。 */
+  clickThrough?: boolean;
   winX?: number;
   winY?: number;
   winW?: number;
@@ -1931,7 +1993,16 @@ const petLiveState: PetLiveState = { visible: false, updatedAt: 0 };
 
 /** 当前实时快照：`visible` 永远取自真实显示窗是否活着。 */
 function petLiveSnapshot(): PetLiveState {
-  return { ...petLiveState, visible: Boolean(petController?.isOpen) };
+  const controller = petController;
+  const snapshot: PetLiveState = {
+    ...petLiveState,
+    visible: Boolean(controller?.isOpen),
+  };
+  // 只有显示窗活着时控制器里的穿透态才是权威值；隐藏期间不覆盖控制台自己的。
+  if (controller?.isOpen) {
+    snapshot.clickThrough = controller.currentConfig.clickThrough === true;
+  }
+  return snapshot;
 }
 
 /** 广播给所有渲染进程（控制台 / 显示窗 / 启动器控制中心）。 */
@@ -2979,6 +3050,9 @@ async function bootstrap(): Promise<void> {
   // `host.html` posts chatbar events through the preload bridge; only the live
   // display window has that preload, so the sender is not re-checked here.
   ipcMain.on("lunac:pet-host-event", (_event, message?: unknown): void => {
+    if (applyPetHostThrough(message)) {
+      return;
+    }
     petController?.handleHostEvent(message);
   });
   ipcMain.handle("lunac:register-hotkey", (_event, combo: string): boolean => {

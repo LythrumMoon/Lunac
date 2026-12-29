@@ -504,6 +504,13 @@ fn config_post(root: &Path, body: &[u8]) -> Response {
             lunac_core::pet_perception::ensure_started();
         }
     }
+    // Slice H1a：免打扰（`dnd`）与分场景开关（`scenes`）也随 config 同步进引擎。
+    // 嵌套 `proactive.{dnd,scenes}` 后同步，好让它盖过可能同时出现的顶层字段。
+    let proactive_patch = Value::Object(clean.clone());
+    sync_proactive_flags(&proactive_patch);
+    if let Some(proactive) = clean.get("proactive") {
+        sync_proactive_flags(proactive);
+    }
 
     // Keep `pet-state.json` in sync for older daemon consumers / tests. Merge
     // the requested patch (rather than serializing `PetConfig`) so numeric
@@ -907,6 +914,8 @@ fn proactive_post(root: &Path, body: &[u8]) -> Response {
     if let Some(secs) = merged.get("cooldownSecs").and_then(Value::as_u64) {
         lunac_core::pet_proactive::set_cooldown_secs(secs);
     }
+    // Slice H1a：免打扰与分场景开关同步进引擎（进程内，不落盘）。
+    sync_proactive_flags(&merged);
 
     Response::ok(json!({ "ok": true, "proactive": merged }))
 }
@@ -945,7 +954,12 @@ fn proactive_test(body: &[u8]) -> Response {
 ///
 /// Slice B1：同时带回活体感知的三项旁路数据 —— 0 Token 视线轻瞥目标、键鼠活跃
 /// 判定、情感调制快照。原有 `ok` / `events` 字段一字不动。
-fn proactive_drain() -> Response {
+fn proactive_drain(root: &Path) -> Response {
+    // Slice H1a：当前激活人格若在 `config/pet/personas.json` 里配了 `idleLines`，
+    // 取事件之前先把它同步进引擎 —— 换人格后待机台词立刻跟着换。
+    if let Some(lines) = active_persona_idle_lines(root) {
+        lunac_core::pet_proactive::set_custom_idle_lines(lines);
+    }
     // Slice X1：先在**消费之前**判打字心流。打过字时不能再调 `drain_or_idle_json()`：
     // 它会把已到期的真实事件/心跳直接标记为已投递并重置 `last_fired_at`，
     // 事件就这样被下游的 `typingActive` 静静吞掉，停手后还得再等一整轮冷却。
@@ -1005,6 +1019,119 @@ fn proactive_visibility(body: &[u8]) -> Response {
         lunac_core::pet_perception::ensure_started();
     }
     Response::ok(json!({ "ok": true, "visible": visible }))
+}
+
+/// 把 `proactive` 段里的 `dnd` / `scenes` 同步进进程内主动搭话引擎（Slice H1a）。
+///
+/// `dnd` 只认 bool；`scenes` 只收值为 bool 的键 —— 其余类型一律忽略，别让一份
+/// 手改坏的配置把引擎写脏。
+fn sync_proactive_flags(value: &Value) {
+    if let Some(dnd) = value.get("dnd").and_then(Value::as_bool) {
+        lunac_core::pet_proactive::set_dnd(dnd);
+    }
+    if let Some(map) = value.get("scenes").and_then(Value::as_object) {
+        let scenes: std::collections::HashMap<String, bool> = map
+            .iter()
+            .filter_map(|(key, flag)| flag.as_bool().map(|on| (key.clone(), on)))
+            .collect();
+        lunac_core::pet_proactive::set_scenes(scenes);
+    }
+}
+
+/// 当前激活桌宠人格自定义的待机台词（`config/pet/personas.json` 的 `idleLines`）。
+///
+/// 返回 `None` 表示人格库读不到 / 找不到激活人格（此时不动引擎里的台词）；
+/// 返回 `Some(vec![])` 表示这个人格没配台词 —— 显式清空，别留着上一个人格的。
+fn active_persona_idle_lines(root: &Path) -> Option<Vec<String>> {
+    let path = root.join("config").join("pet").join("personas.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let store: Value = serde_json::from_str(&raw).ok()?;
+    let items = store.get("personas").and_then(Value::as_array)?;
+    let state = load_state(root);
+    let active = state["persona"]["activePetPersonaId"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let persona = if active.is_empty() {
+        items.first()?
+    } else {
+        items
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(active.as_str()))?
+    };
+    let lines: Vec<String> = persona
+        .get("idleLines")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(lines)
+}
+
+/// `POST /api/pet/voice/speak` — 桌宠气泡「念出来」（Slice H1a）。
+///
+/// 走 `pet_voice::speak_json` 这个唯一入口（合成 + 播放都在后台线程，立即返回）。
+/// 总开关关着时不当作错误：回 `{ ok: false, skipped: true, error: "语音朗读已关闭" }`，
+/// 让调用方安静跳过，不在控制台弹红字。
+fn voice_speak(root: &Path, body: &[u8]) -> Response {
+    let payload = body_json(body).unwrap_or_else(|_| json!({}));
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Response::ok(json!({ "ok": false, "error": "没有要朗读的文本" }));
+    }
+    if !pet_voice::load(root).enabled {
+        return Response::ok(json!({ "ok": false, "skipped": true, "error": "语音朗读已关闭" }));
+    }
+    let raw = pet_voice::speak_json(root, &text);
+    Response::ok(
+        serde_json::from_str::<Value>(&raw)
+            .unwrap_or_else(|_| json!({ "ok": false, "error": "语音服务没有返回有效结果" })),
+    )
+}
+
+/// `POST /api/pet/persona` — 保存 `persona` 段；激活人格换了就顺手重置 `pet` 槽位。
+///
+/// 桌宠槽位是常驻进程：人格换了却留着上一轮的上下文 ⇒ 语气、称呼、专属记忆全是
+/// 旧人格的。停掉槽位后，下一句会以干净上下文 + 新人格（含新记忆文件）重新开始。
+fn persona_post(root: &Path, body: &[u8]) -> Response {
+    let state = load_state(root);
+    let previous = state["persona"]["activePetPersonaId"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let response = patch_state_section(root, "persona", body);
+    let saved = serde_json::from_str::<Value>(&response.body)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let incoming = body_json(body)
+        .unwrap_or_else(|_| json!({}))
+        .get("activePetPersonaId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if saved && !incoming.is_empty() && incoming != previous {
+        // 只有落盘成功、且确实是换了一个人格时才停 —— 重复保存同一个 id 不该打断对话。
+        if lunac_core::agent::running_slot(lunac_core::agent::SLOT_PET) {
+            lunac_core::agent::stop_slot(lunac_core::agent::SLOT_PET);
+        }
+    }
+    response
 }
 
 fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
@@ -1714,7 +1841,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         // Batch 21：主动搭话引擎的事件表（进程内，不落盘）。
         ("GET", "proactive/events") => proactive_events(),
         ("POST", "proactive/test") => proactive_test(body),
-        ("POST", "proactive/drain") => proactive_drain(),
+        ("POST", "proactive/drain") => proactive_drain(root),
         ("POST", "proactive/visibility") => proactive_visibility(body),
         ("GET", "voice") => voice_get(root),
         ("POST", "voice") => voice_post(root, body),
@@ -1723,11 +1850,12 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "voice/download/pause") => voice_download_pause(),
         ("POST", "voice/download/resume") => voice_download_resume(),
         ("POST", "voice/import-zip") => voice_import_zip(root, body),
+        ("POST", "voice/speak") => voice_speak(root, body),
         ("GET", "persona") => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))
         }
-        ("POST", "persona") => patch_state_section(root, "persona", body),
+        ("POST", "persona") => persona_post(root, body),
         ("GET", "personas") => {
             let state = load_state(root);
             let active = state["persona"]["activePetPersonaId"]

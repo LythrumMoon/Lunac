@@ -89,6 +89,13 @@ pub struct ProactiveState {
     pub last_reason: String,
     next_id: u64,
     events: VecDeque<ProactiveEvent>,
+    /// 全屏 / 专注勿扰自动静音（Slice H1b，默认开）。
+    dnd: bool,
+    /// 5 个场景触发器的开关（`buildDone` / `downloadDone` / `idleRemind` /
+    /// `highLoad`…）：缺省视为开启，只有显式 `false` 才拦。
+    scenes: std::collections::HashMap<String, bool>,
+    /// 人格专属空闲句（Slice H1b）：非空时顶掉内置心跳语料。
+    custom_idle_lines: Vec<String>,
 }
 
 impl Default for ProactiveState {
@@ -101,6 +108,9 @@ impl Default for ProactiveState {
             last_reason: String::new(),
             next_id: 1,
             events: VecDeque::new(),
+            dnd: true,
+            scenes: std::collections::HashMap::new(),
+            custom_idle_lines: Vec::new(),
         }
     }
 }
@@ -112,6 +122,24 @@ impl ProactiveState {
 
     pub fn set_cooldown_secs(&mut self, secs: u64) {
         self.cooldown_secs = clamp_cooldown(secs);
+    }
+
+    /// 全屏 / 专注勿扰自动静音开关（默认开）。
+    pub fn set_dnd(&mut self, dnd: bool) {
+        self.dnd = dnd;
+    }
+
+    /// 5 个场景触发器的开关表：缺省视为开启，只有显式 `false` 才拦。
+    pub fn set_scenes(&mut self, scenes: std::collections::HashMap<String, bool>) {
+        self.scenes = scenes;
+    }
+
+    /// 人格专属空闲句（空表 = 回落内置心跳语料）。
+    pub fn set_custom_idle_lines(&mut self, lines: Vec<String>) {
+        self.custom_idle_lines = lines
+            .into_iter()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
     }
 
     /// 距下一次允许发起还差多少秒（0 = 已解禁 / 从没发过）。
@@ -165,6 +193,17 @@ impl ProactiveState {
         if !is_test && self.cooldown_remaining(now) > 0 {
             return None;
         }
+        // Slice H1b：全屏 / 专注勿扰静默 + 5 场景触发器的显式关停（`test` 两条都绕开）。
+        if !is_test {
+            if self.dnd && crate::pet_perception::affect_snapshot().dnd >= 0.9 {
+                return None;
+            }
+            if let Some(key) = scene_key_for_kind(&kind) {
+                if self.scenes.get(key) == Some(&false) {
+                    return None;
+                }
+            }
+        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let event = ProactiveEvent {
@@ -213,13 +252,26 @@ impl ProactiveState {
         if now.saturating_sub(base) < self.cooldown_secs {
             return Vec::new();
         }
+        // Slice H1b：勿扰 / `idleRemind` 关停时连心跳都不产。
+        if self.dnd && crate::pet_perception::affect_snapshot().dnd >= 0.9 {
+            return Vec::new();
+        }
+        if self.scenes.get("idleRemind") == Some(&false) {
+            return Vec::new();
+        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+        let message = if self.custom_idle_lines.is_empty() {
+            heartbeat_message(now)
+        } else {
+            let index = (now as usize) % self.custom_idle_lines.len();
+            self.custom_idle_lines[index].clone()
+        };
         let event = ProactiveEvent {
             id,
             kind: "idle".to_string(),
             title: title_for("idle"),
-            message: heartbeat_message(now),
+            message,
             at: now,
             delivered: true,
             roi: None,
@@ -244,6 +296,8 @@ impl ProactiveState {
             "lastFiredAt": self.last_fired_at,
             "lastReason": self.last_reason,
             "pending": self.has_pending(),
+            "dnd": self.dnd,
+            "scenes": self.scenes,
             "events": events,
         })
         .to_string()
@@ -386,9 +440,35 @@ pub fn set_enabled(enabled: bool) {
     with_state(|state| state.set_enabled(enabled));
 }
 
+/// 事件种类 ⇒ 5 场景触发器里的开关键（`None` = 不归任何场景管，如 `"test"`）。
+pub fn scene_key_for_kind(kind: &str) -> Option<&'static str> {
+    match normalize_kind(kind).as_str() {
+        "chat_done" | "chat_error" => Some("buildDone"),
+        "download_done" | "download_error" => Some("downloadDone"),
+        "idle" => Some("idleRemind"),
+        "audio_disconnect" => Some("highLoad"),
+        _ => None,
+    }
+}
+
 /// 设置冷却（自动 clamp 到 `15..=3600`）。
 pub fn set_cooldown_secs(secs: u64) {
     with_state(|state| state.set_cooldown_secs(secs));
+}
+
+/// 全屏 / 专注勿扰自动静音开关。
+pub fn set_dnd(dnd: bool) {
+    with_state(|state| state.set_dnd(dnd));
+}
+
+/// 5 个场景触发器的开关表（缺省视为开启）。
+pub fn set_scenes(scenes: std::collections::HashMap<String, bool>) {
+    with_state(|state| state.set_scenes(scenes));
+}
+
+/// 人格专属空闲句（空表 = 回落内置心跳语料）。
+pub fn set_custom_idle_lines(lines: Vec<String>) {
+    with_state(|state| state.set_custom_idle_lines(lines));
 }
 
 /// 还有多少秒才允许下一条主动消息（0 = 已解禁 / 从没发过）。
@@ -600,6 +680,46 @@ mod tests {
             "关掉开关后绝不产出 idle"
         );
         assert!(!state.has_pending());
+    }
+
+    #[test]
+    fn scenes_gate_their_events_and_custom_idle_lines_take_over_the_heartbeat() {
+        assert_eq!(scene_key_for_kind("chat_done"), Some("buildDone"));
+        assert_eq!(scene_key_for_kind("download_error"), Some("downloadDone"));
+        assert_eq!(scene_key_for_kind("audio_disconnect"), Some("highLoad"));
+        assert_eq!(scene_key_for_kind("test"), None, "test 不归任何场景管");
+
+        let mut state = fresh();
+        // 关掉 dnd 闸，避免进程级感知快照干扰本用例。
+        state.set_dnd(false);
+        let mut scenes = std::collections::HashMap::new();
+        scenes.insert("downloadDone".to_string(), false);
+        scenes.insert("idleRemind".to_string(), false);
+        state.set_scenes(scenes);
+        assert!(
+            state.record("download_done", "pet", 100).is_none(),
+            "downloadDone 关掉后对应事件必须被拦下"
+        );
+        assert!(
+            state.record("chat_done", "聊完", 100).is_some(),
+            "没被关的场景照常放行"
+        );
+        let _ = state.drain_pending();
+        let ready_at = 100 + DEFAULT_COOLDOWN_SECS;
+        assert!(
+            state.drain_or_idle(ready_at).is_empty(),
+            "idleRemind 关掉后不该产出心跳"
+        );
+
+        // 场景恢复默认（缺省视为开启）+ 人格专属句。
+        state.set_scenes(std::collections::HashMap::new());
+        let lines = vec!["专属句一".to_string(), "专属句二".to_string()];
+        state.set_custom_idle_lines(lines);
+        let at = ready_at + 1;
+        let taken = state.drain_or_idle(at);
+        assert_eq!(taken.len(), 1);
+        let expected = ["专属句一", "专属句二"][(at as usize) % 2];
+        assert_eq!(taken[0].message, expected, "custom_idle_lines 必须顶掉内置心跳句");
     }
 
     #[test]
