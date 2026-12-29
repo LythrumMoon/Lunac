@@ -597,9 +597,9 @@ fn pi_asrc_drift_is_clamped_within_half_percent() {
         assert!(low < 0.0);
     }
 
-    // 真正交给 ASRC 的步长也只允许偏离基准 ±0.5%。
+    // 真正交给 ASRC 的步长也只允许偏离基准 ±0.5%（跨采样率）。
     let telemetry = Arc::new(Telemetry::default());
-    // 46.875k → 48k：走重采样路（同速率现在是直通，不再经过 PI 步长）。
+    // 46.875k → 48k：跨采样率，步长偏离上限仍是 MAX_RATE_NUDGE。
     let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
     let mut handler = OutputHandler::new(
         fifo.clone(),
@@ -729,7 +729,7 @@ fn adaptive_jitter_rises_on_underrun_and_decays_after_ten_stable_seconds() {
 }
 
 #[test]
-fn same_rate_output_skips_the_resampling_path() {
+fn same_rate_output_still_runs_pi_clock_drift_control() {
     let telemetry = Arc::new(Telemetry::default());
     let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
     let same = OutputHandler::new(
@@ -741,7 +741,7 @@ fn same_rate_output_skips_the_resampling_path() {
         PROFILE_LOW_LATENCY,
         telemetry.clone(),
     );
-    assert!(same.passthrough, "同采样率应直接跳过重采样");
+    assert!(same.same_rate, "同名采样率模式必须被标记（但仍走 PI 漂移控制）");
     let resampled = OutputHandler::new(
         fifo.clone(),
         2,
@@ -751,25 +751,87 @@ fn same_rate_output_skips_the_resampling_path() {
         PROFILE_LOW_LATENCY,
         telemetry,
     );
-    assert!(!resampled.passthrough, "不同采样率仍要走重采样");
+    assert!(!resampled.same_rate, "不同采样率不是同名采样率模式");
 
-    // 直通路的顺序与增益：攒够 target 后逐帧原样出来（增益淡入到 1 之后）。
+    // 同名采样率也要吸收时钟漂移：VB-Cable 采集比物理 DAC 快 100 ppm，
+    // 持续 6 秒（600 个 10ms 回调）不欠载、不撑爆、无相位跳变。
     let telemetry = Arc::new(Telemetry::default());
     let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+    let target_frames = frames_for_ms(48_000, STANDARD_TARGET_MS);
     let mut handler = OutputHandler::new(
         fifo.clone(),
         1,
         48_000,
         48_000,
-        1,
+        target_frames,
         PROFILE_STANDARD,
-        telemetry,
+        telemetry.clone(),
     );
-    fifo.push_slice(&[0.25; 300]);
-    let mut out = vec![0.0f32; 300];
-    handler.fill(&mut out);
-    assert_eq!(handler.step, 1.0, "直通路不参与 PI 步长微调");
-    assert_eq!(out[299], 0.25, "淡入走完后应逐样本原样输出");
+    // 预缓冲先攒到目标水线之上一点（贴近真实稳态）。
+    fifo.push_slice(&vec![0.25; target_frames + 60]);
+    let chunk = 480usize;
+    let mut out = vec![0.0f32; chunk];
+    let mut last = 0.0f32;
+    let mut max_step = 0.0f32;
+    let mut credit = 0.0f64;
+    let capture_ratio = 1.0 + 100.0 / 1.0e6;
+    for _ in 0..600 {
+        // 采集侧按 100 ppm 偏快灌入：每个输出回调多出 0.048 个样本。
+        credit += chunk as f64 * capture_ratio;
+        let push = credit.floor() as usize;
+        credit -= push as f64;
+        let written = fifo.push_slice(&vec![0.25; push]);
+        assert_eq!(written, push, "环形缓冲被撑爆：PI 没有把填充拉回目标");
+        handler.fill(&mut out);
+        assert!(
+            (handler.step - 1.0).abs() <= SAME_RATE_MAX_RATE_NUDGE + 1e-9,
+            "同名采样率的步长修正必须收窄在 ±1500 ppm 内：step={}",
+            handler.step
+        );
+        for &value in &out {
+            max_step = max_step.max((value - last).abs());
+            last = value;
+        }
+    }
+    assert_eq!(
+        telemetry.underrun_count.load(Ordering::Relaxed),
+        0,
+        "100 ppm 时钟漂移下不能欠载（欠载淡出 / 重整 = 电流声）"
+    );
+    assert!(
+        max_step <= 0.01,
+        "输出出现相位跳变 / 爆音：max_step={max_step}"
+    );
+    let midpoint_fill = fifo.len() + chunk / 2;
+    assert!(
+        (midpoint_fill as f64 - target_frames as f64).abs() <= target_frames as f64 * 0.25,
+        "填充中值应稳定在目标水线附近：midpoint_fill={midpoint_fill} post_fill={} target={target_frames}",
+        fifo.len()
+    );
+}
+
+#[test]
+fn hermite4_interpolates_6khz_sine_far_better_than_linear() {
+    // 48k 采样下的 6kHz 正弦：相邻样本相位步进 π/4。
+    let step = 2.0 * std::f32::consts::PI * 6_000.0 / 48_000.0;
+    let sample = |n: i32| (step * n as f32).sin();
+    let mut hermite_worst = 0.0f32;
+    let mut linear_worst = 0.0f32;
+    for t in [0.25f32, 0.5, 0.75] {
+        let (y0, y1, y2, y3) = (sample(-1), sample(0), sample(1), sample(2));
+        let expected = (step * t).sin();
+        let cubic = hermite4(y0, y1, y2, y3, t);
+        let linear = y1 + (y2 - y1) * t;
+        hermite_worst = hermite_worst.max((cubic - expected).abs());
+        linear_worst = linear_worst.max((linear - expected).abs());
+    }
+    assert!(
+        hermite_worst < linear_worst * 0.4,
+        "Hermite 误差应明显优于线性插值：hermite={hermite_worst} linear={linear_worst}"
+    );
+    // 零相位严格直通（零插值染色）。
+    assert_eq!(hermite4(0.5, -0.25, 0.75, -1.0, 0.0), -0.25);
+    assert_eq!(hermite4(0.5, -0.25, 0.75, -1.0, 5e-7), -0.25);
 }
 
 #[test]

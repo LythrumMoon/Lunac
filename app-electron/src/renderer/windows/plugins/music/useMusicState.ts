@@ -155,6 +155,22 @@ export function useMusicState(props: MusicWindowProps) {
   /** Whether `queueList` came from a real daemon payload rather than props. */
   const queuesRestoredRef = useRef(false);
   /**
+   * A bare window must not flush `DEFAULT_PLAYBACK` over the stored snapshot
+   * before the daemon state has been read back once.
+   */
+  const daemonHydratedRef = useRef(tracks !== undefined);
+  /** Latest loader closure, so timers / subscriptions never call a stale one. */
+  const loadDaemonLibraryRef = useRef<() => Promise<MusicTrack[]>>(async () => []);
+  const daemonRetryTimerRef = useRef<number | null>(null);
+  const daemonRetryScheduledRef = useRef(false);
+  const spotifyStateRef = useRef<SpotifySession>({
+    ...(stored?.spotify ?? {}),
+    ...spotify,
+    connected: spotify.connected ?? stored?.spotify?.connected ?? false,
+    playlists: spotify.playlists ?? stored?.spotify?.playlists ?? [],
+    devices: spotify.devices ?? stored?.spotify?.devices ?? [],
+  });
+  /**
    * SVG 内部 id（`linearGradient` / `textPath` 引用）—— 刻意不带 `lunac-`
    * 前缀：它们不是 CSS 类名，静态检查会把它当成「写了类名却没写样式」的钩子。
    */
@@ -177,6 +193,7 @@ export function useMusicState(props: MusicWindowProps) {
    * re-read it whenever the window is asked to refresh.
    */
   const loadDaemonLibrary = async (): Promise<MusicTrack[]> => {
+    let daemonError = false;
     try {
       const res = await daemonGetJson<{
         state?: MusicDaemonState;
@@ -205,17 +222,92 @@ export function useMusicState(props: MusicWindowProps) {
           });
         }
       }
-      // The daemon owns playback state too: restore the play mode (when the
-      // window is uncontrolled) so a restart keeps 随机 / 单曲循环.
-      const daemonMode = (res as unknown as { state?: MusicDaemonState }).state?.playback?.mode;
-      if (!onPlaybackChange && daemonMode && MODE_ORDER.includes(daemonMode)) {
-        setPlaybackState((current) => ({ ...current, mode: daemonMode }));
+      // The daemon owns playback state too: restore mode / volume / the last
+      // track (when the window is uncontrolled) so a restart keeps 随机 /
+      // 单曲循环 / 音量 / 上次播放位置.
+      const daemonPlayback = res?.state?.playback;
+      if (!onPlaybackChange && daemonPlayback) {
+        setPlaybackState((current) => {
+          const next = { ...current };
+          if (daemonPlayback.mode && MODE_ORDER.includes(daemonPlayback.mode)) {
+            next.mode = daemonPlayback.mode;
+          }
+          if (
+            typeof daemonPlayback.volume === "number" &&
+            Number.isFinite(daemonPlayback.volume) &&
+            daemonPlayback.volume >= 0 &&
+            daemonPlayback.volume <= 1
+          ) {
+            next.volume = daemonPlayback.volume;
+          }
+          // Only backfill when the window has no track yet: never yank a track
+          // the user already picked by hand.
+          const daemonPath = typeof daemonPlayback.path === "string" ? daemonPlayback.path : "";
+          if (!current.path && daemonPath) {
+            next.path = daemonPath;
+            next.title =
+              typeof daemonPlayback.title === "string" && daemonPlayback.title
+                ? daemonPlayback.title
+                : trackTitleFromPath(daemonPath);
+            if (
+              typeof daemonPlayback.positionMs === "number" &&
+              Number.isFinite(daemonPlayback.positionMs) &&
+              daemonPlayback.positionMs > 0
+            ) {
+              next.positionMs = daemonPlayback.positionMs;
+            }
+          }
+          return next;
+        });
+        const daemonQueueId =
+          typeof daemonPlayback.queueId === "string" ? daemonPlayback.queueId : "";
+        if (daemonQueueId) {
+          setActiveQueue((current) => (current ? current : daemonQueueId));
+        }
       }
+      // Spotify session settings live in the daemon state file as well; only
+      // backfill when the renderer has no client id configured yet.
+      const daemonSpotify = res?.state?.spotify;
+      if (daemonSpotify && !spotifyStateRef.current.clientId) {
+        const daemonClientId =
+          typeof daemonSpotify.clientId === "string" ? daemonSpotify.clientId : "";
+        if (daemonClientId) {
+          setClientId((current) => (current ? current : daemonClientId));
+          if (
+            typeof daemonSpotify.port === "number" &&
+            Number.isFinite(daemonSpotify.port) &&
+            daemonSpotify.port > 0
+          ) {
+            const nextPort = String(daemonSpotify.port);
+            setPort((current) => (current ? current : nextPort));
+          }
+          setSpotifyState((current) => ({
+            ...current,
+            clientId: daemonClientId,
+            ...(typeof daemonSpotify.port === "number" &&
+            Number.isFinite(daemonSpotify.port)
+              ? { port: daemonSpotify.port }
+              : {}),
+            ...(typeof daemonSpotify.device === "string" && daemonSpotify.device
+              ? { device: daemonSpotify.device }
+              : {}),
+            connected: daemonSpotify.connected === true,
+            playlists: Array.isArray(daemonSpotify.playlists)
+              ? daemonSpotify.playlists
+              : (current.playlists ?? []),
+            devices: Array.isArray(daemonSpotify.devices)
+              ? daemonSpotify.devices
+              : (current.devices ?? []),
+          }));
+        }
+      }
+      daemonHydratedRef.current = true;
       if (scanned.length > 0) {
         return scanned;
       }
     } catch {
       // the daemon may be unreachable; fall back to an explicit scan
+      daemonError = true;
     }
     try {
       // `POST /api/music/scan` answers `{ ok, count, tracks }` with the
@@ -223,23 +315,77 @@ export function useMusicState(props: MusicWindowProps) {
       const scanned = daemonTracksFromScan(await daemonPostJson("/api/music/scan", {}));
       if (scanned.length > 0) {
         setDaemonTracks(scanned);
+        daemonHydratedRef.current = true;
         return scanned;
       }
     } catch {
       // keep whatever the library already had
+      daemonError = true;
+    }
+    // 音频引擎刚被拉起时 `/api/music/state` 可能瞬态 502 / 连不上：安排一次
+    // 延迟重试，别让曲库与配置永远空着。
+    if (daemonError && !daemonRetryScheduledRef.current) {
+      daemonRetryScheduledRef.current = true;
+      daemonRetryTimerRef.current = window.setTimeout(() => {
+        daemonRetryTimerRef.current = null;
+        void loadDaemonLibraryRef.current();
+      }, 600);
     }
     return [];
   };
+
+  loadDaemonLibraryRef.current = loadDaemonLibrary;
+  spotifyStateRef.current = spotifyState;
 
   useEffect(() => {
     if (tracks !== undefined) {
       return;
     }
-    void loadDaemonLibrary();
+    void loadDaemonLibraryRef.current();
     // Only the uncontrolled mount needs the initial daemon read; later
     // refreshes are pulled explicitly by the picker and the refresh button.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracks === undefined]);
+
+  /**
+   * 首次挂载时 daemon 可能还没就绪：收到新的 daemon 握手（热更新 / 重启）或
+   * 窗口重新可见时，只要曲库还是空的就自动再拉一次 `/api/music/state`。
+   */
+  useEffect(() => {
+    if (tracks !== undefined) {
+      return;
+    }
+    const reloadIfEmpty = () => {
+      if (libraryRef.current.length === 0) {
+        void loadDaemonLibraryRef.current();
+      }
+    };
+    const unsubscribe = window.lunac?.onDaemonChanged?.(() => {
+      reloadIfEmpty();
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [tracks]);
+
+  useEffect(() => {
+    if (tracks !== undefined || !windowActive) {
+      return;
+    }
+    if (libraryRef.current.length === 0) {
+      void loadDaemonLibraryRef.current();
+    }
+  }, [tracks, windowActive]);
+
+  useEffect(
+    () => () => {
+      if (daemonRetryTimerRef.current !== null) {
+        window.clearTimeout(daemonRetryTimerRef.current);
+        daemonRetryTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   /**
    * 每次渲染都把最新快照记到 ref：节流定时器与 `beforeunload` 读它，
@@ -260,6 +406,10 @@ export function useMusicState(props: MusicWindowProps) {
       return;
     }
     const flush = () => {
+      // 裸挂载时 daemon 状态还没回填，此时落盘会把本地存储洗成默认空值。
+      if (!daemonHydratedRef.current) {
+        return;
+      }
       const snapshot = persistSnapshotRef.current;
       if (!snapshot) {
         return;
@@ -302,6 +452,9 @@ export function useMusicState(props: MusicWindowProps) {
       return;
     }
     const timer = window.setInterval(() => {
+      if (!daemonHydratedRef.current) {
+        return;
+      }
       const snapshot = persistSnapshotRef.current;
       if (!snapshot) {
         return;

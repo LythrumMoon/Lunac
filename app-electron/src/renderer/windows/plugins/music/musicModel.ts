@@ -305,7 +305,15 @@ export function trackTitleFromPath(path: string): string {
 
 export interface MusicDaemonState {
   library?: { roots?: string[]; tracks?: Array<{ path?: string }> };
-  playback?: { mode?: PlayMode };
+  playback?: {
+    path?: string;
+    title?: string;
+    positionMs?: number;
+    volume?: number;
+    mode?: PlayMode;
+    queueId?: string;
+  };
+  spotify?: Partial<SpotifySession>;
   queues?: unknown;
   [key: string]: unknown;
 }

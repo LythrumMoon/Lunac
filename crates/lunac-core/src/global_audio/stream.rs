@@ -216,17 +216,36 @@ impl AdaptiveJitter {
     }
 }
 
+/// 4 点 Catmull-Rom / Hermite 三次插值（`y1` / `y2` 之间，相位 `t ∈ [0,1)`）。
+///
+/// 线性插值的镜像抑制只有约 -26 dB，分数相位下高频会折返成「电流泛音」；
+/// 4 点三次插值的旁瓣低得多。`t <= 1e-6` 直接返回 `y1`：稳态零相位零误差直通。
+pub(super) fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    if t <= 1e-6 {
+        return y1;
+    }
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
 pub(super) struct OutputHandler {
     pub(super) fifo: Fifo,
     pub(super) out_channels: usize,
+    /// 上一帧（`y1`）。
     pub(super) prev: Vec<f32>,
+    /// 上上一帧（`y0`；与 `prev` 同长，`new()` 里一次性分配，热路径零分配）。
+    pub(super) prev2: Vec<f32>,
     pub(super) frac: f64,
     pub(super) base_step: f64,
     pub(super) step: f64,
     pub(super) in_rate: u32,
     pub(super) target_frames: usize,
-    /// 采集与播放采样率相等：直接跳过重采样路径，逐帧直通。
-    pub(super) passthrough: bool,
+    /// 采集与播放采样率相等：仍走 PI + 三次插值（时钟漂移补偿），只是步长上限
+    /// 收窄到 `SAME_RATE_MAX_RATE_NUDGE`、死区内保持 1.0 步长直通。
+    pub(super) same_rate: bool,
     /// 预缓冲中：输出静音，直到环形缓冲达到 target。
     pub(super) priming: bool,
     /// 当前淡入 / 淡出增益（0..1）。
@@ -261,13 +280,14 @@ impl OutputHandler {
             fifo,
             out_channels: out_channels.max(1),
             prev: vec![0.0; out_channels.max(1)],
+            prev2: vec![0.0; out_channels.max(1)],
             // 1.0 = 第一帧先把源流的第一帧搬进 `prev`。
             frac: 1.0,
             base_step,
             step: base_step,
             in_rate: in_rate.max(1),
             target_frames: target_frames.max(1),
-            passthrough: rate_known && in_rate == out_rate,
+            same_rate: rate_known && in_rate == out_rate,
             priming: true,
             fade_gain: 0.0,
             starving: false,
@@ -298,7 +318,7 @@ impl OutputHandler {
             .store(latency_x10, Ordering::Relaxed);
     }
 
-    /// 淡入 / 淡出推进（重采样与直通两条路共用同一套逻辑）。
+    /// 淡入 / 淡出推进。
     pub(super) fn step_fade(&mut self) {
         let target_gain = if self.starving { 0.0 } else { 1.0 };
         if self.fade_gain < target_gain {
@@ -312,62 +332,42 @@ impl OutputHandler {
         }
     }
 
-    /// 同采样率直通：跳过插值 / PI 重采样，逐帧从环形缓冲拷出。
-    pub(super) fn fill_passthrough<T>(&mut self, data: &mut [T])
-    where
-        T: SizedSample + FromSample<f32>,
-    {
-        let channels = self.out_channels;
-        let fifo = Arc::clone(&self.fifo);
-        for frame in data.chunks_mut(channels) {
-            if self.priming {
-                if fifo.len() / channels < self.target_frames {
-                    for slot in frame.iter_mut() {
-                        *slot = T::from_sample(0.0f32);
-                    }
-                    continue;
-                }
-                self.priming = false;
-            }
-            if fifo.len() >= channels {
-                for slot in self.prev.iter_mut() {
-                    *slot = fifo.pop().unwrap_or(0.0);
-                }
-                self.starving = false;
-            } else if !self.starving {
-                // 欠载：绝不把 prev 硬置零（那是一个 square-wave 台阶）。
-                // 只把增益在 128 帧里平滑拉到 0，攒够 target 后再淡入。
-                self.starving = true;
-                self.telemetry
-                    .underrun_count
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            self.step_fade();
-            for (index, slot) in frame.iter_mut().enumerate() {
-                let channel = index % channels;
-                let value = self.prev[channel] * self.fade_gain;
-                *slot = T::from_sample(value.clamp(-1.0, 1.0));
-            }
-        }
-    }
-
-    /// 线性重采样（输入 / 输出采样率不同时）；同速率直接走 `fill_passthrough`。
+    /// PI 时钟漂移补偿 + 4 点 Hermite 三次插值。
+    ///
+    /// 同名采样率也走这条路：两边不是同一个时钟，跳过 ASRC 会被 ppm 级漂移
+    /// 周期性顶爆 / 抽干环形缓冲（电流声）。同速率下步长上限收窄到 ±1500 ppm，
+    /// 且稳态（死区内 + 积分归零 + 整相位）保持精确 1.0 步长直通。
     pub(super) fn fill<T>(&mut self, data: &mut [T])
     where
         T: SizedSample + FromSample<f32>,
     {
         self.begin_callback();
-        if self.passthrough {
-            self.fill_passthrough(data);
-            return;
-        }
         let channels = self.out_channels;
         let fifo = Arc::clone(&self.fifo);
 
         // 每个输出回调只更新一次 PI，而不是逐样本。
         let fill_frames = fifo.len() / channels;
         let nudge = self.pi.nudge(fill_frames, self.target_frames);
-        self.step = self.base_step * (1.0 + nudge.clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE));
+        if self.same_rate {
+            let error = (fill_frames as f64 - self.target_frames as f64)
+                / self.target_frames as f64;
+            // 回调边界上 frac 的稳态值是 1.0（刚好攒够一帧相位）；0 与 1 都是整相位。
+            let integer_phase = self.frac < 1e-4 || (self.frac - 1.0).abs() < 1e-4;
+            if error.abs() < SAME_RATE_DEADBAND_RATIO
+                && self.pi.integral.abs() < 1e-4
+                && integer_phase
+            {
+                self.step = 1.0;
+            } else {
+                let clamped = nudge.clamp(
+                    -SAME_RATE_MAX_RATE_NUDGE,
+                    SAME_RATE_MAX_RATE_NUDGE,
+                );
+                self.step = 1.0 + clamped;
+            }
+        } else {
+            self.step = self.base_step * (1.0 + nudge.clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE));
+        }
 
         for frame in data.chunks_mut(channels) {
             if self.priming {
@@ -383,6 +383,7 @@ impl OutputHandler {
             while self.frac >= 1.0 {
                 self.frac -= 1.0;
                 if fifo.len() >= channels {
+                    self.prev2.copy_from_slice(&self.prev);
                     for slot in self.prev.iter_mut() {
                         *slot = fifo.pop().unwrap_or(0.0);
                     }
@@ -405,8 +406,11 @@ impl OutputHandler {
 
             for (index, slot) in frame.iter_mut().enumerate() {
                 let channel = index % channels;
-                let next = fifo.peek(channel).unwrap_or(self.prev[channel]);
-                let value = self.prev[channel] + (next - self.prev[channel]) * self.frac as f32;
+                let y0 = self.prev2[channel];
+                let y1 = self.prev[channel];
+                let y2 = fifo.peek(channel).unwrap_or(y1);
+                let y3 = fifo.peek(channels + channel).unwrap_or(y2);
+                let value = hermite4(y0, y1, y2, y3, self.frac as f32);
                 *slot = T::from_sample((value * self.fade_gain).clamp(-1.0, 1.0));
             }
             self.frac += self.step;

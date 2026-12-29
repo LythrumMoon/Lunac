@@ -102,6 +102,14 @@ const FADE_FRAMES: u32 = 128;
 const FADE_STEP: f32 = 1.0 / FADE_FRAMES as f32;
 /// 时钟漂移控制器上限：±0.5%。
 const MAX_RATE_NUDGE: f64 = 0.005;
+/// 同采样率（输入 == 输出）时的时钟漂移上限：±1500 ppm。
+///
+/// 同名采样率**不代表同一个时钟**：VB-Cable 虚拟声卡的采集时钟与物理 DAC 的
+/// 晶振永远差 20–200 ppm。±1500 ppm 足以覆盖任何 PC 晶振差，且听不出音高变化。
+const SAME_RATE_MAX_RATE_NUDGE: f64 = 0.0015;
+/// 同采样率死区比例：填充落在目标 ±12%（48kHz / 25ms 下约 ±3ms）内、且积分项
+/// 与小数相位都已经归零时，保持精确 1.0 步长直通 —— 稳态下零插值染色。
+const SAME_RATE_DEADBAND_RATIO: f64 = 0.12;
 /// PI 控制器比例 / 积分系数（每次输出回调更新一次，值刻意很小）。
 const PI_KP: f64 = 0.02;
 const PI_KI: f64 = 0.0005;
