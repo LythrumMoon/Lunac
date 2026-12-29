@@ -10,6 +10,12 @@
 //!
 //! 这个脚本在**本 crate 编译之前**运行，此时依赖（含 `webview2-com-sys`）的 build
 //! script 产物已经就位，所以直接把它复制到两个位置即可，不引入任何额外依赖。
+//!
+//! 另一件事（阶段 1 · 域 A · 切片 A2）：`src/pet/host.html` 已拆成「HTML 壳 +
+//! `src/pet/parts/*` 分片」，这里在编译期按占位符 `/* @LUNAC_PART:<文件名> */`
+//! 原样拼接成 `OUT_DIR/host.html`，供 `src/pet.rs` 的 `HOST_HTML` 用
+//! `include_str!(concat!(env!("OUT_DIR"), "/host.html"))` 引入。拼接不做任何加工，
+//! 产物与拆分前的单文件逐字节一致。
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     // 标准 Cargo 协议：本文件自身变化时重跑（它不在 `src/` 下，Cargo 不会自动跟踪）。
     println!("cargo:rerun-if-changed=build.rs");
+
+    // A2：桌宠 host 页面拼接。放在最前面，非 Windows 目标也要产出来（那里没有 DLL 要做）。
+    splice_host_html();
 
     // 只有 Windows 目标才有这个 DLL；其余平台什么都不做。
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -142,4 +151,50 @@ fn is_identical(a: &Path, b: &Path) -> bool {
         (Ok(da), Ok(db)) => da == db,
         _ => false,
     }
+}
+
+/// A2：把 `src/pet/host.html`（HTML 壳）里的占位符 `/* @LUNAC_PART:<文件名> */`
+/// 逐个替换成 `src/pet/parts/<文件名>` 的原文，写到 `OUT_DIR/host.html`。
+///
+/// 纯拼接：不改一个字节，占位符之外的壳文本原样保留，所以产物与拆分前逐字节一致。
+/// 壳或任一分片变了都要重跑本脚本（`rerun-if-changed`），否则改分片不会触发重编。
+fn splice_host_html() {
+    let manifest = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置"),
+    );
+    let pet_dir = manifest.join("src").join("pet");
+    let shell_path = pet_dir.join("host.html");
+    println!("cargo:rerun-if-changed={}", shell_path.display());
+
+    let shell = std::fs::read_to_string(&shell_path)
+        .unwrap_or_else(|e| panic!("读取 {} 失败: {}", shell_path.display(), e));
+    let parts_dir = pet_dir.join("parts");
+
+    const OPEN: &str = "/* @LUNAC_PART:";
+    let mut out = String::with_capacity(shell.len());
+    let mut rest = shell.as_str();
+    while let Some(i) = rest.find(OPEN) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + OPEN.len()..];
+        let end = after
+            .find("*/")
+            .unwrap_or_else(|| panic!("{} 里的占位符没有闭合的 `*/`", shell_path.display()));
+        let name = after[..end].trim();
+        let part_path = parts_dir.join(name);
+        println!("cargo:rerun-if-changed={}", part_path.display());
+        let part = std::fs::read_to_string(&part_path)
+            .unwrap_or_else(|e| panic!("读取分片 {} 失败: {}", part_path.display(), e));
+        out.push_str(&part);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR 未设置"));
+    let dst = out_dir.join("host.html");
+    // 内容没变就不重写：避免每次构建刷新 mtime、连带 `include_str!` 的下游重编。
+    if std::fs::read_to_string(&dst).ok().as_deref() == Some(out.as_str()) {
+        return;
+    }
+    std::fs::write(&dst, out.as_bytes())
+        .unwrap_or_else(|e| panic!("写入 {} 失败: {}", dst.display(), e));
 }

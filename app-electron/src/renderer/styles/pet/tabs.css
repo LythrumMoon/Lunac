@@ -1,0 +1,390 @@
+/* ------------------------------------------------------------------ */
+/* Playback progress bars (motion + chain)                             */
+/* ------------------------------------------------------------------ */
+
+.lunac-pet-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius-sm);
+  background: var(--lunac-pet-bg);
+}
+
+.lunac-pet-progress__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-pet-progress__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-pet-fg);
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-pet-progress[data-playing="false"] .lunac-pet-progress__name {
+  color: var(--lunac-pet-muted);
+}
+
+.lunac-pet-progress__step {
+  flex: 0 0 auto;
+  color: var(--lunac-pet-muted);
+  font-family: var(--lunac-pet-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-pet-progress__time {
+  flex: 0 0 auto;
+  color: var(--lunac-pet-muted);
+  font-family: var(--lunac-pet-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-pet-progress__track {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--lunac-pet-track);
+}
+
+.lunac-pet-progress__fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--lunac-pet-accent);
+}
+
+.lunac-pet-progress__fill[data-animating="true"] {
+  transition: width 220ms linear;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hotkey rows / voice fields / misc                                   */
+/* ------------------------------------------------------------------ */
+
+/* Collapsed advanced parameters (voice page): one row until opened. */
+.lunac-pet-advanced {
+  min-width: 0;
+}
+
+.lunac-pet-advanced > summary {
+  cursor: pointer;
+  color: var(--lunac-pet-muted);
+  font-size: 11.5px;
+  line-height: 22px;
+  list-style: none;
+}
+
+.lunac-pet-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lunac-pet-advanced > summary::before {
+  content: "+";
+  display: inline-block;
+  width: 12px;
+  font-family: var(--lunac-pet-mono);
+}
+
+.lunac-pet-advanced[open] > summary::before {
+  content: "-";
+}
+
+.lunac-pet-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 96px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px dashed var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius-sm);
+  background: transparent;
+  color: var(--lunac-pet-muted);
+  font-family: var(--lunac-pet-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lunac-pet-key:hover {
+  color: var(--lunac-pet-fg);
+  border-color: var(--lunac-pet-accent);
+}
+
+.lunac-pet-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-pet-field__label {
+  flex: 0 0 auto;
+  width: 56px;
+  color: var(--lunac-pet-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.lunac-pet-field--grow {
+  flex: 1 1 180px;
+}
+
+.lunac-pet-slider-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-pet-slider-line__label {
+  flex: 0 0 56px;
+  color: var(--lunac-pet-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.lunac-pet-slider-line__value {
+  flex: 0 0 44px;
+  color: var(--lunac-pet-fg);
+  font-family: var(--lunac-pet-mono);
+  font-size: 11.5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-pet-numline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-pet-numline__label {
+  color: var(--lunac-pet-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.lunac-pet-alias-editor {
+  display: flex;
+  gap: 6px;
+  padding: 4px 0 4px 34px;
+}
+
+.lunac-pet-notice {
+  flex: 0 0 auto;
+  padding: 6px 14px;
+  border-top: 1px solid var(--lunac-pet-border);
+  color: var(--lunac-pet-muted);
+  font-size: 11.5px;
+}
+
+.lunac-pet-notice[data-error="true"] {
+  color: var(--lunac-pet-danger);
+}
+
+.lunac-pet-key[data-recording="true"] {
+  border-color: var(--lunac-pet-accent);
+  color: var(--lunac-pet-accent);
+}
+
+/* ------------------------------------------------------------------ */
+/* PetConsole Proactive Bento / Voice Download Card / Persona 2x2 Grid */
+/* (Pet V4 切片 A：从 windows/pet/PetConsole.css 归并到此，样式钩子一律在 styles/ 下) */
+/* ------------------------------------------------------------------ */
+
+.lunac-pet-bento {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+  padding-bottom: 44px;
+}
+
+.lunac-pet-scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-pet-scene-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-2);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-pet-scene-row:hover {
+  border-color: var(--lunac-border-strong, var(--lunac-border));
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-pet-scene-row__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.lunac-pet-scene-row__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lunac-text-primary);
+  line-height: 1.35;
+}
+
+.lunac-pet-scene-row__desc {
+  font-size: 11.5px;
+  color: var(--lunac-text-secondary);
+  line-height: 1.4;
+}
+
+/* 语音运行包下载卡：在通用依赖卡上只需补一条竖向节奏。 */
+.lunac-pet-voice-dl {
+  display: block;
+  margin-top: 10px;
+  margin-bottom: 10px;
+}
+
+.lunac-pet-voice-dl__actions {
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.lunac-pet-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--lunac-border);
+}
+
+.lunac-pet-persona-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+/* Pet V4 切片 A：卡片 + 右上角编辑按钮的定位容器。 */
+.lunac-pet-persona-cell {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.lunac-pet-persona-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-pet-persona-card:hover {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-pet-persona-card[data-active="true"] {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-pet-persona-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  /* 让出卡片右上角那枚编辑按钮的位置。 */
+  padding-right: 24px;
+}
+
+.lunac-pet-persona-card__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lunac-text-primary);
+}
+
+.lunac-pet-persona-card__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--lunac-border);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.lunac-pet-persona-card[data-active="true"] .lunac-pet-persona-card__dot {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-accent);
+}
+
+.lunac-pet-persona-card__desc {
+  font-size: 11.5px;
+  color: var(--lunac-text-secondary);
+  line-height: 1.45;
+}
+
+.lunac-pet-persona-card__edit {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--lunac-pet-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lunac-pet-muted);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.lunac-pet-persona-card__edit:hover {
+  border-color: var(--lunac-pet-border);
+  background: var(--lunac-pet-track);
+  color: var(--lunac-pet-fg);
+}
+
+.lunac-pet-field {
+  gap: 12px;
+}
+
+.lunac-pet-field__label {
+  min-width: 96px;
+  flex-shrink: 0;
+}
+
+.lunac-pet-field--spaced {
+  gap: 12px;
+  margin-top: 6px;
+}

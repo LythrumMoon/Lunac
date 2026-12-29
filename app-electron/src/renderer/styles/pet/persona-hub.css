@@ -1,0 +1,823 @@
+/* ------------------------------------------------------------------ */
+/* Pet V4 切片 A：桌宠专属人格编辑弹窗（原 windows/pet/PetPersonaEditorModal.css） */
+/* ------------------------------------------------------------------ */
+
+.lunac-pet-persona-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.lunac-pet-persona-modal__card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(560px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  padding: 18px 20px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+}
+
+.lunac-pet-persona-modal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lunac-pet-persona-modal__title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--lunac-text);
+}
+
+.lunac-pet-persona-modal__row {
+  display: flex;
+  gap: 12px;
+}
+
+.lunac-pet-persona-modal__row > .lunac-pet-persona-modal__field {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.lunac-pet-persona-modal__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lunac-pet-persona-modal__label {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-pet-persona-modal__input,
+.lunac-pet-persona-modal__textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-sunken);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.lunac-pet-persona-modal__textarea {
+  resize: vertical;
+}
+
+.lunac-pet-persona-modal__input:focus,
+.lunac-pet-persona-modal__textarea:focus {
+  outline: none;
+  border-color: var(--lunac-accent);
+}
+
+.lunac-pet-persona-modal__pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lunac-pet-persona-modal__pill {
+  height: 24px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.lunac-pet-persona-modal__pill:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-pet-persona-modal__pill[data-active="true"] {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
+.lunac-pet-persona-modal__memory {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--lunac-border);
+}
+
+.lunac-pet-persona-modal__memory-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lunac-pet-persona-modal__note {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.lunac-pet-persona-modal__notice {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-1);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-pet-persona-modal__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--lunac-border);
+}
+
+.lunac-pet-persona-modal__spacer {
+  flex: 1 1 auto;
+}
+
+.lunac-pet-persona-modal__btn {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text-dim);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.lunac-pet-persona-modal__btn:hover:not(:disabled) {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+.lunac-pet-persona-modal__btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lunac-pet-persona-modal__btn--primary {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+.lunac-pet-persona-modal__btn--danger {
+  border-color: rgba(var(--lunac-danger-rgb), 0.45);
+  color: var(--lunac-danger);
+}
+
+.lunac-pet-persona-modal__btn--danger:hover:not(:disabled) {
+  border-color: var(--lunac-danger);
+  color: var(--lunac-danger);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Slice S1：对话历史分页（左人格列表 + 右气泡消息流，左右独立滚动）    */
+/* ------------------------------------------------------------------ */
+
+/* 分页自己撑满内容区，滚动交给左右两栏，外层不再整页滚。 */
+.lunac-pet-content[data-tab="history"] {
+  overflow: hidden;
+}
+
+.lunac-pet-history {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius);
+  background: var(--lunac-pet-surface);
+  overflow: hidden;
+}
+
+/* ---- 左栏：人格列表 ---- */
+
+.lunac-pet-history__side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--lunac-pet-border);
+  background: var(--lunac-pet-bg);
+}
+
+.lunac-pet-history__side-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 8px;
+  border-bottom: 1px solid var(--lunac-pet-border);
+}
+
+.lunac-pet-history__search {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
+  height: 26px;
+}
+
+.lunac-pet-history__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.lunac-pet-history__item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 7px 8px 7px 6px;
+  border: none;
+  border-left: 2px solid transparent;
+  border-radius: var(--lunac-pet-radius-sm);
+  background: transparent;
+  color: var(--lunac-pet-muted);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.lunac-pet-history__item:hover {
+  background: rgba(var(--lunac-pet-accent-rgb), 0.07);
+  color: var(--lunac-pet-fg);
+}
+
+.lunac-pet-history__item[data-active="true"] {
+  border-left-color: var(--lunac-pet-accent);
+  background: rgba(var(--lunac-pet-accent-rgb), 0.13);
+  color: var(--lunac-pet-fg);
+}
+
+.lunac-pet-history__item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-pet-history__dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lunac-pet-dot);
+}
+
+.lunac-pet-history__dot[data-on="true"] {
+  background: var(--lunac-pet-accent);
+}
+
+.lunac-pet-history__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-pet-history__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--lunac-pet-track);
+  color: var(--lunac-pet-muted);
+  font-family: var(--lunac-pet-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.lunac-pet-history__item[data-active="true"] .lunac-pet-history__count {
+  background: rgba(var(--lunac-pet-accent-rgb), 0.2);
+  color: var(--lunac-pet-accent);
+}
+
+.lunac-pet-history__time {
+  padding-left: 12px;
+  color: var(--lunac-pet-muted);
+  font-family: var(--lunac-pet-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- 右栏：工具栏 + 消息流 ---- */
+
+.lunac-pet-history__main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lunac-pet-history__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--lunac-pet-border);
+  background: var(--lunac-pet-surface);
+}
+
+.lunac-pet-history__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--lunac-pet-fg);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-pet-history__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.lunac-pet-history__error {
+  flex: 0 0 auto;
+  padding: 8px 12px 0;
+  color: var(--lunac-pet-danger);
+}
+
+.lunac-pet-history__stream {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px 14px;
+  overflow-y: auto;
+}
+
+.lunac-pet-history__empty {
+  margin: auto;
+  color: var(--lunac-pet-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* 左右分边气泡：右边「我」，左边当前人格。 */
+.lunac-pet-history__msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 78%;
+}
+
+.lunac-pet-history__msg[data-role="user"] {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.lunac-pet-history__msg[data-role="assistant"] {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.lunac-pet-history__who {
+  color: var(--lunac-pet-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.lunac-pet-history__bubble {
+  max-width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: 10px;
+  background: var(--lunac-pet-bg);
+  color: var(--lunac-pet-fg);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.lunac-pet-history__msg[data-role="user"] .lunac-pet-history__bubble {
+  border-color: rgba(var(--lunac-pet-accent-rgb), 0.34);
+  background: rgba(var(--lunac-pet-accent-rgb), 0.12);
+}
+
+/* ------------------------------------------------------------------ */
+/* Slice W5：4 合 1「人格与对话」中枢 + 自举树画布                        */
+/* ------------------------------------------------------------------ */
+
+/* 中枢自己撑满内容区，滚动交给左右两栏，外层不再整页滚。 */
+.lunac-pet-content[data-tab="persona"] {
+  overflow: hidden;
+}
+
+.lunac-pet-hub {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius);
+  background: var(--lunac-pet-surface);
+  overflow: hidden;
+}
+
+.lunac-pet-hub__rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 8px;
+  border-right: 1px solid var(--lunac-pet-border);
+  background: var(--lunac-pet-bg);
+}
+
+.lunac-pet-hub__rail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-pet-hub__rail-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-pet-hub__rail-btn {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--lunac-pet-radius-sm);
+  background: transparent;
+  color: var(--lunac-pet-fg);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+.lunac-pet-hub__rail-btn:hover {
+  background: rgba(var(--lunac-pet-accent-rgb), 0.08);
+}
+
+.lunac-pet-hub__rail-btn[data-active="true"] {
+  border-color: rgba(var(--lunac-pet-accent-rgb), 0.4);
+  background: rgba(var(--lunac-pet-accent-rgb), 0.14);
+  color: var(--lunac-pet-accent-strong);
+}
+
+.lunac-pet-hub__rail-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-pet-hub__rail-edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: var(--lunac-pet-radius-sm);
+  background: transparent;
+  color: var(--lunac-pet-muted);
+}
+
+.lunac-pet-hub__rail-edit:hover {
+  border-color: var(--lunac-pet-border);
+  color: var(--lunac-pet-accent-strong);
+}
+
+.lunac-pet-hub__main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 12px 12px;
+}
+
+.lunac-pet-hub__subtabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.lunac-pet-hub__subtab {
+  height: 26px;
+  padding: 0 12px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-pet-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.lunac-pet-hub__subtab:hover {
+  color: var(--lunac-pet-fg);
+}
+
+.lunac-pet-hub__subtab[data-active="true"] {
+  border-color: rgba(var(--lunac-pet-accent-rgb), 0.5);
+  background: rgba(var(--lunac-pet-accent-rgb), 0.14);
+  color: var(--lunac-pet-accent-strong);
+}
+
+.lunac-pet-hub__pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-pet-hub__pane--fill {
+  overflow: hidden;
+}
+
+.lunac-pet-hub__persona-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-pet-hub__persona-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--lunac-pet-fg);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-pet-hub__prompt {
+  max-height: 132px;
+  padding: 8px 10px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius-sm);
+  background: var(--lunac-pet-bg);
+  color: var(--lunac-pet-fg);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 自举树画布（纯 SVG 贝塞尔 + HTML 节点卡片）---- */
+
+.lunac-pet-tree__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.lunac-pet-tree__title {
+  color: var(--lunac-pet-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-pet-tree__count {
+  color: var(--lunac-pet-muted);
+  font-size: 11.5px;
+}
+
+.lunac-pet-tree__zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  padding: 1px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: 999px;
+  background: var(--lunac-pet-bg);
+}
+
+.lunac-pet-tree__zoom-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-pet-fg);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.lunac-pet-tree__zoom-btn:hover {
+  background: rgba(var(--lunac-pet-accent-rgb), 0.14);
+}
+
+.lunac-pet-tree__zoom-value {
+  min-width: 42px;
+  color: var(--lunac-pet-muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.lunac-pet-tree__viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 260px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius-sm);
+  background: var(--lunac-pet-bg);
+  overflow: hidden;
+  touch-action: none;
+}
+
+.lunac-pet-tree__canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+.lunac-pet-tree__edges {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.lunac-pet-tree__edge {
+  fill: none;
+  stroke: var(--lunac-pet-border);
+  stroke-width: 1.4;
+}
+
+.lunac-pet-tree__edge[data-active="true"] {
+  stroke: rgba(var(--lunac-pet-accent-rgb), 0.72);
+  stroke-width: 1.8;
+}
+
+.lunac-pet-tree__root,
+.lunac-pet-tree__node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius);
+  background: var(--lunac-pet-surface);
+  color: var(--lunac-pet-fg);
+  font-family: inherit;
+  text-align: left;
+}
+
+.lunac-pet-tree__root {
+  border-color: rgba(var(--lunac-pet-accent-rgb), 0.42);
+}
+
+.lunac-pet-tree__root-label {
+  color: var(--lunac-pet-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-pet-tree__root-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-pet-accent-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-pet-tree__node {
+  cursor: pointer;
+}
+
+.lunac-pet-tree__node:hover {
+  border-color: rgba(var(--lunac-pet-accent-rgb), 0.4);
+}
+
+.lunac-pet-tree__node[data-active="true"] {
+  border-color: var(--lunac-pet-accent);
+  background: rgba(var(--lunac-pet-accent-rgb), 0.12);
+}
+
+.lunac-pet-tree__node-reason {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-pet-fg);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.lunac-pet-tree__detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--lunac-pet-border);
+  border-radius: var(--lunac-pet-radius-sm);
+  background: var(--lunac-pet-bg);
+}
+
+.lunac-pet-tree__detail-reason {
+  color: var(--lunac-pet-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+/* 嵌入中枢时隐藏左侧重复的人格会话栏。 */
+.lunac-pet-history[data-embedded="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.lunac-pet-history[data-embedded="true"] .lunac-pet-history__bar {
+  padding-left: 14px;
+}

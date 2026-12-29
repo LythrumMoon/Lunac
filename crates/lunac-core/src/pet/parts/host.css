@@ -1,0 +1,365 @@
+html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden;
+  -webkit-user-select:none;user-select:none;}
+#stage{position:fixed;inset:0;display:flex;align-items:flex-end;justify-content:center;cursor:grab;}
+#stage.dragging{cursor:grabbing;}
+/* Alt+左键拖动形象：光标提示 + 关掉过渡，拖动要跟手（有 transition 会拖出「橡皮筋」）。 */
+#stage.shaping{cursor:move;}
+#stage.shaping #l2d,#stage.shaping #img{transition:none!important;}
+#img{display:none;max-width:100%;max-height:100%;object-fit:contain;object-position:bottom center;
+  transform-origin:50% 100%;pointer-events:none;-webkit-user-drag:none;
+  filter:drop-shadow(0 6px 14px rgba(0,0,0,.35));}
+#l2d{position:absolute;inset:0;display:none;}
+#l2d canvas{display:block;}
+#empty{position:absolute;left:50%;bottom:38%;transform:translateX(-50%);text-align:center;
+  font:12px/1.7 system-ui,'Microsoft YaHei',sans-serif;color:rgba(240,240,240,.85);
+  background:rgba(32,32,36,.72);border:1px solid rgba(255,255,255,.16);border-radius:10px;
+  padding:9px 13px;display:none;backdrop-filter:blur(14px);}
+#empty span{font-size:11px;opacity:.75;}
+#err{position:fixed;left:8px;right:8px;bottom:8px;display:none;font:11px/1.55 system-ui,sans-serif;
+  color:#ff9a9a;background:rgba(30,30,34,.94);border:1px solid rgba(255,120,120,.42);
+  border-radius:8px;padding:6px 9px;word-break:break-all;}
+#bubble{position:fixed;left:8px;right:8px;top:8px;max-height:260px;overflow-y:auto;display:none;
+  font:12px/1.6 system-ui,'Microsoft YaHei',sans-serif;color:#f3f0ea;
+  background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);border-radius:10px;
+  padding:8px 11px;word-break:break-word;white-space:pre-wrap;
+  backdrop-filter:blur(12px);}
+/* V5 切片 3：顶部旧气泡停用（DOM 留给旧逻辑写入，永不显示），发言统一进下方 `#galBox`。 */
+#bubble.on{display:none;}
+#bubble.err{color:#ff9a9a;border-color:rgba(255,120,120,.45);}
+#bubble.thinking #bubbleText::after{content:'\2026';animation:bubbleBlink 1s steps(2,end) infinite;}
+@keyframes bubbleBlink{50%{opacity:.25}}
+/* 气泡里的贴纸 / 表情（Batch 21）：容器跟文字同宽，图自己按上限缩放。 */
+#bubbleMedia:empty{display:none;}
+#bubbleMedia img{max-width:100%;max-height:180px;border-radius:8px;object-fit:contain;
+  display:block;margin-top:6px;}
+/* AI 对话栏（V5 切片 3）：整体嵌进 `#galBox` 最底端，上方由 1px 柔和分割线隔开；
+   展开 / 收起用 max-height + opacity 过渡，底色与边框一律交给 `#galBox`。 */
+/* 切片 W3：三框统一皮肤变量源 —— `#galBox` / `#chatbar` / `#stickerPop` 全部消费
+   这一份 `--pet-surface-*`；`applyUiSkin` 会把计算后的皮肤写进 `:root`，这里只是
+   默认暗夜磨砂（与旧 `#galBox` 固定值完全一致）。 */
+:root{--pet-surface-bg:rgba(20,22,28,0.92);--pet-surface-border:rgba(255,255,255,0.16);
+  --pet-surface-text:rgba(243,240,234,0.96);--pet-surface-name:rgba(207,200,187,0.95);
+  --pet-surface-radius:14px;--pet-surface-blur:blur(14px);
+  --pet-surface-shadow:0 8px 24px rgba(0,0,0,0.34);}
+#chatbar{position:static;flex:none;display:flex;gap:6px;align-items:center;
+  max-height:0;padding:0;opacity:0;overflow:hidden;pointer-events:none;
+  font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;color:var(--pet-surface-text);
+  transition:max-height .18s ease,opacity .18s ease,padding .18s ease;}
+#chatbar.on{max-height:48px;padding:7px 0 0;opacity:1;pointer-events:auto;}
+#chatIn{flex:1;min-width:0;appearance:none;background:rgba(255,255,255,.06);
+  color:var(--pet-surface-text);
+  border:1px solid var(--pet-surface-border);border-radius:7px;padding:5px 8px;
+  font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;outline:none;}
+#chatIn:focus{border-color:var(--pet-surface-name);}
+#chatIn::placeholder{color:rgba(243,240,234,.42);}
+#chatbar button{appearance:none;flex:none;width:26px;height:26px;border:0;border-radius:7px;
+  background:rgba(255,255,255,.08);color:var(--pet-surface-text);cursor:pointer;
+  font:13px/1 system-ui,sans-serif;
+  display:flex;align-items:center;justify-content:center;padding:0;}
+#chatbar button:hover{background:rgba(255,255,255,.16);}
+#chatbar button.on{background:rgba(255,120,120,.28);color:#ffd6d6;}
+#chatbar button[disabled]{opacity:.4;cursor:default;}
+/* 麦克风 / 停止是线性 SVG（禁止 emoji 当图标）；录制时只换图标不换文字。 */
+#chatMic .ic-stop{display:none;}
+#chatMic.on .ic-mic{display:none;}
+#chatMic.on .ic-stop{display:block;}
+/* 右下角缩放把手（CMD-035 Item 1）：只在鼠标进窗时可见。 */
+#resize{position:fixed;right:2px;bottom:2px;width:14px;height:14px;display:none;cursor:nwse-resize;
+  opacity:0;transition:opacity .15s;z-index:5;}
+#resize::after{content:'';position:absolute;right:3px;bottom:3px;width:8px;height:8px;
+  border-right:2px solid rgba(240,240,240,.55);border-bottom:2px solid rgba(240,240,240,.55);}
+body:hover #resize{display:block;opacity:1;}
+body.dragging #resize{display:none;}
+/* 8 方向缩放条（CMD-054）：10px 透明抓取区，方向由光标形状提示。
+   Win32 宿主接管原生拖拽循环，Electron 宿主走 `resize-edge` / `resize-move`。
+   切片 C：抓取区 6px → 10px（四角 14px）并把层级提到 25 —— 贴在 `#stage` / `#l2d`
+   之上、`#galBox`(30) 与 `.lp3-radial`(95) 之下，鼠标贴边立刻能抓到并出现缩放光标。 */
+.resize-edge{position:fixed;z-index:25;display:none;}
+body.edges-on .resize-edge{display:block;}
+.resize-edge.n{top:0;left:10px;right:10px;height:10px;cursor:ns-resize;}
+.resize-edge.s{bottom:0;left:10px;right:10px;height:10px;cursor:ns-resize;}
+.resize-edge.w{left:0;top:10px;bottom:10px;width:10px;cursor:ew-resize;}
+.resize-edge.e{right:0;top:10px;bottom:10px;width:10px;cursor:ew-resize;}
+.resize-edge.nw{left:0;top:0;width:14px;height:14px;cursor:nwse-resize;}
+.resize-edge.se{right:0;bottom:0;width:14px;height:14px;cursor:nwse-resize;}
+.resize-edge.ne{right:0;top:0;width:14px;height:14px;cursor:nesw-resize;}
+.resize-edge.sw{left:0;bottom:0;width:14px;height:14px;cursor:nesw-resize;}
+/* 右键菜单已换成宿主侧的 Win32 原生弹出菜单（CMD-062 Item 4）：
+   WebView 内自绘菜单会溢出桌宠窗的边界，贴边时被裁掉 / 点不到。 */
+
+
+/* ── 控制台（Item 5 / 6 / 12）：独立窗，深石墨底色，全自定义控件 ── */
+:root{--pb:#16181B;--pb2:#1B1E22;--pb3:#2A2D31;--pline:rgba(255,255,255,.14);
+  --pfg:#E8E5DF;--pfg2:#9a948a;--paccent:#CFC8BB;}
+/* 滚动条全局统一：4px 宽、2px 圆角、无边框，轨道透明（含下拉菜单内部）。 */
+::-webkit-scrollbar{width:4px;height:4px;}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.18);border:0;border-radius:2px;}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.32);}
+::-webkit-scrollbar-track{background:transparent;}
+/* v1 的滑动轨道开关：所有开关都用它，禁掉 WebView2 原生 checkbox 外观。 */
+.settings-toggle{position:relative;display:inline-block;width:36px;height:20px;flex:none;cursor:pointer;
+  vertical-align:middle;}
+.settings-toggle input{position:absolute;opacity:0;width:0;height:0;margin:0;}
+.settings-toggle .track{position:absolute;inset:0;background:#2A2D31;
+  border:1px solid rgba(255,255,255,.14);border-radius:10px;transition:background .15s,border-color .15s;}
+.settings-toggle .thumb{position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;
+  background:#8b8579;transition:transform .15s,background .15s;pointer-events:none;}
+.settings-toggle input:checked ~ .track{background:rgba(207,200,187,.2);border-color:#CFC8BB;}
+.settings-toggle input:checked ~ .thumb{transform:translateX(16px);background:#CFC8BB;}
+.settings-toggle input:focus-visible ~ .track{outline:1px solid rgba(207,200,187,.6);outline-offset:1px;}
+/* v1 的主题滑条（`pet-range` + `pet-val`）：控制台的缩放 / 旋转 / 偏移 / 调试参数 / 语音全用它。
+   轨道与滑块的配色走 :root 那套石墨色，不用 WebView2 的默认外观。 */
+.pet-range{appearance:none;-webkit-appearance:none;height:18px;background:transparent;cursor:pointer;
+  flex:1;min-width:110px;margin:0;}
+.pet-range::-webkit-slider-runnable-track{height:4px;border-radius:2px;
+  background:linear-gradient(to right,rgba(207,200,187,.85) 0,rgba(207,200,187,.85) var(--fill,50%),
+    #2A2D31 var(--fill,50%),#2A2D31 100%);border:1px solid rgba(255,255,255,.12);}
+.pet-range::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:11px;height:11px;
+  margin-top:-4.5px;border-radius:50%;background:#CFC8BB;border:0;
+  box-shadow:0 0 0 1px rgba(0,0,0,.45);}
+.pet-range:hover::-webkit-slider-thumb{background:#E8E5DF;}
+.pet-range:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 2px rgba(207,200,187,.45);}
+.pet-range:disabled{opacity:.4;cursor:default;}
+.pet-val{color:#CFC8BB;font-variant-numeric:tabular-nums;min-width:52px;text-align:right;flex:none;}
+.cons-field.range{min-width:260px;}
+.cons-field.range input.cons-in[type=number]{width:64px;}
+/* 调试页参数行：一行一个参数 = 名字 + 滑条 + 当前值。 */
+.dbg-row{display:flex;align-items:center;gap:8px;padding:2px 0;}
+.dbg-row .dbg-name{flex:none;width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:#b8b2a8;font-family:Consolas,monospace;font-size:11px;}
+.dbg-row .pet-val{min-width:56px;font-size:11px;}
+.dbg-empty{color:#8f8a80;font-size:11px;}
+.expr-wrap{display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow:auto;}
+button.expr-btn{appearance:none;background:#16181B;color:#c9c3b8;border:1px solid rgba(255,255,255,.14);
+  border-radius:14px;padding:3px 10px;font:inherit;font-size:11px;cursor:pointer;}
+button.expr-btn:hover{border-color:rgba(207,200,187,.55);color:#E8E5DF;}
+button.expr-btn.on{background:rgba(207,200,187,.16);border-color:#CFC8BB;color:#CFC8BB;}
+/* 自定义下拉（页面里不许出现原生 select 控件）。 */
+.pet-select{position:relative;display:inline-block;min-width:150px;max-width:100%;}
+.pet-select-btn{position:relative;width:100%;text-align:left;background:#1B1E22;color:#E8E5DF;
+  border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:5px 24px 5px 8px;
+  font:inherit;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pet-select-btn:hover{border-color:rgba(255,255,255,.24);}
+.pet-select-btn::after{content:'';position:absolute;right:10px;top:50%;width:6px;height:6px;
+  margin-top:-4px;border-right:1px solid #9a948a;border-bottom:1px solid #9a948a;
+  transform:rotate(45deg);}
+.pet-select-menu{position:absolute;left:0;right:0;top:calc(100% + 4px);max-height:220px;overflow:auto;
+  display:none;background:#2A2D31;border:1px solid rgba(255,255,255,.14);border-radius:6px;
+  padding:3px;z-index:30;box-shadow:0 8px 22px rgba(0,0,0,.45);}
+.pet-select.open .pet-select-menu{display:block;}
+/* CMD-060 Item 4：菜单展开时改成 `position:fixed`，由 `placePetSelect`
+   按按钮的 `getBoundingClientRect()` 算位置 —— 否则 `.cons-list`（overflow:auto）
+   会把菜单裁掉，只有一条热键时尤其明显。 */
+.pet-select.open .pet-select-menu{position:fixed;left:auto;right:auto;top:auto;}
+.pet-select-opt{padding:4px 8px;border-radius:4px;cursor:pointer;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;}
+.pet-select-opt:hover{background:rgba(255,255,255,.08);}
+.pet-select-opt.sel{color:#CFC8BB;}
+#console{position:fixed;inset:0;display:none;flex-direction:column;background:#16181B;color:#E8E5DF;
+  font:12px/1.55 system-ui,'Microsoft YaHei',sans-serif;overflow:hidden;
+  -webkit-user-select:auto;user-select:auto;}
+#console.on{display:flex;}
+body.console-mode{background:#16181B!important;cursor:default!important;}
+.cons-top{flex:none;border-bottom:1px solid rgba(255,255,255,.1);background:#1B1E22;}
+.cons-titlebar{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;
+  cursor:move;-webkit-user-select:none;user-select:none;}
+.cons-title{font-size:12px;letter-spacing:.4px;color:#D8D3C9;flex:1;}
+.cons-x{appearance:none;background:none;border:1px solid rgba(255,255,255,.14);color:#c9c3b8;
+  border-radius:6px;padding:0;width:26px;height:22px;flex:none;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;}
+.cons-x svg{display:block;pointer-events:none;}
+.cons-x:hover{border-color:rgba(255,120,120,.55);color:#ff9a9a;}
+.cons-body{padding:8px 10px 10px;display:flex;flex-direction:column;gap:8px;}
+.cons-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.cons-field{display:flex;align-items:center;gap:6px;flex:1;min-width:220px;}
+.cons-field.narrow{flex:none;min-width:0;}
+.cons-field label{color:#9a948a;white-space:nowrap;}
+input.cons-in,textarea.cons-in,select.cons-in{background:#16181B;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 7px;font:inherit;min-width:0;outline:none;}
+input.cons-in:focus,textarea.cons-in:focus,select.cons-in:focus{border-color:rgba(207,200,187,.65);}
+select.cons-in{flex:1;}
+#petPersonaPicker{flex:1;min-width:0;}
+#petPersonaPicker select{width:100%;}
+/* 「更换形象」跳进来时闪一下边框：焦点已经进去了，但要让人一眼看到是哪个框。 */
+input.cons-in.pulse{border-color:rgba(207,200,187,.9);box-shadow:0 0 0 2px rgba(207,200,187,.22);}
+.cons-field .cons-in{flex:1;}
+input.cons-in[type=number]{width:78px;flex:none;}
+/* 数字框一律不带 WebView2 / Chromium 的原生上下箭头：控制台的滑条已经有精确输入，
+   两个控件并排时箭头会把数字挤掉半个字（CMD-055 Item 2）。 */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
+input[type="number"]{appearance:textfield;-moz-appearance:textfield;}
+button.cons-btn{appearance:none;background:#1B1E22;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 11px;font:inherit;cursor:pointer;white-space:nowrap;}
+button.cons-btn:hover{background:#22262b;border-color:rgba(255,255,255,.26);}
+button.cons-btn.primary{border-color:rgba(207,200,187,.55);color:#CFC8BB;}
+button.cons-btn.danger{border-color:rgba(255,120,120,.45);color:#ff9a9a;}
+button.cons-btn:disabled{opacity:.45;cursor:default;}
+.cons-tabs{display:flex;gap:2px;padding:0 10px 8px;}
+.cons-tab{appearance:none;background:none;border:0;border-bottom:2px solid transparent;color:#8f8a80;
+  padding:6px 12px;font:inherit;cursor:pointer;}
+.cons-tab:hover{color:#cfc8bb;}
+.cons-tab.on{color:#E8E5DF;border-bottom-color:#CFC8BB;}
+/* CMD-055 Item 3.3：页签切换不再用 `display:none`（Blink 会把隐藏页里的
+   `<input type="range">` 布局树整个拆掉，切回来时滑块被重排到轨道起点）。
+   改成 position 叠放 + visibility：布局树始终存在，滑块位置不会被重置。 */
+.cons-pages{flex:1;position:relative;overflow:hidden;padding:0;}
+.cons-page{position:absolute;inset:0;display:flex;flex-direction:column;gap:10px;
+  padding:10px 12px 16px;visibility:hidden;pointer-events:none;overflow:hidden;}
+/* CMD-055R：`.cons-pages` 只是定位容器（不是 flex 容器），所以 `.cons-page.on`
+   用 `position:relative;flex:1` 撑不出高度 —— 参数一多就被裁掉、滚不动。
+   统一 absolute + inset:0，让当前页自己当滚动容器（也消掉页签切换时的定位翻转）。 */
+.cons-page.on{position:absolute;inset:0;visibility:visible;
+  pointer-events:auto;overflow:auto;}
+.cons-card{background:#1B1E22;border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:9px 11px;
+  display:flex;flex-direction:column;gap:7px;}
+.cons-card h4{margin:0;font-size:11px;font-weight:500;color:#9a948a;letter-spacing:.5px;}
+.cons-item{display:flex;align-items:center;gap:8px;padding:4px 0;
+  border-bottom:1px solid rgba(255,255,255,.06);}
+.cons-item:last-child{border-bottom:0;}
+.cons-item .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.cons-item .keys{font-family:Consolas,monospace;color:#CFC8BB;min-width:128px;}
+.cons-item.recording .keys{color:#ffd479;}
+.cons-hint{color:#8f8a80;font-size:11px;}
+.cons-list{max-height:230px;overflow:auto;display:flex;flex-direction:column;}
+.cons-empty{color:#8f8a80;padding:6px 0;}
+/* 动作播放进度（CMD-035）：引擎按 ~12Hz 报 curIndex/elapsedMs，这里只画一条。 */
+.cons-progress{height:3px;border-radius:2px;background:rgba(255,255,255,.09);overflow:hidden;
+  margin:2px 0 6px;display:none;}
+.cons-progress.on{display:block;}
+.cons-progress span{display:block;height:100%;width:0;background:#CFC8BB;transition:width .08s linear;}
+/* CMD-060 Item 7：语音页的「运行包状态」徽标与手动下载链接按钮。 */
+.voice-dl{margin-top:2px;}
+.voice-badge{flex:none;border:1px solid rgba(255,255,255,.16);border-radius:10px;padding:1px 9px;
+  color:#9a948a;font-size:11px;}
+.voice-badge.ok{border-color:rgba(150,220,160,.5);color:#9fe0a8;}
+.voice-badge.miss{border-color:rgba(255,170,120,.5);color:#ffb98a;}
+.cons-btn.link{border:0;background:none;color:#9fb8d8;padding:2px 4px;text-decoration:underline;}
+.cons-btn.link:hover{background:none;color:#cfe0f5;}
+.cons-item-idle{margin-left:auto;flex:none;display:flex;align-items:center;gap:4px;color:#9a948a;
+  font-size:10px;}
+
+/* ── 新增热键弹层（CMD-060 Item 5）：和 #picker 同一套遮罩 / 卡片观感 ── */
+#hotkeyModal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+  background:rgba(10,11,13,.62);z-index:80;padding:20px;}
+#hotkeyModal.on{display:flex;}
+.hk-box{display:flex;flex-direction:column;width:100%;max-width:420px;max-height:100%;
+  background:#16181B;border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);}
+.hk-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;flex:none;
+  background:#1B1E22;border-bottom:1px solid rgba(255,255,255,.1);}
+.hk-title{flex:1;color:#E8E5DF;font-size:12px;letter-spacing:.4px;}
+.hk-body{display:flex;flex-direction:column;gap:8px;padding:10px;}
+.hk-field{display:flex;align-items:center;gap:8px;}
+.hk-field>label{flex:none;width:64px;color:#9a948a;}
+.hk-field .cons-in,.hk-field .pet-select{flex:1;min-width:0;}
+.hk-field .pet-select{min-width:0;}
+.hk-foot{display:flex;justify-content:flex-end;gap:8px;padding:0 10px 10px;}
+
+/* ── CMD-061：动作 / 动作链 / 参数别名的四个弹层（与 #hotkeyModal 同一套观感）── */
+.hm{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+  background:rgba(10,11,13,.62);z-index:80;padding:20px;}
+.hm.on{display:flex;}
+.hm-box{display:flex;flex-direction:column;width:100%;max-width:560px;max-height:100%;
+  background:#16181B;border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);}
+.hm-box.wide{max-width:680px;}
+.hm-box.narrow{max-width:420px;}
+.hm-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;flex:none;
+  background:#1B1E22;border-bottom:1px solid rgba(255,255,255,.1);}
+.hm-title{flex:1;color:#E8E5DF;font-size:12px;letter-spacing:.4px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;}
+.hm-body{display:flex;flex-direction:column;gap:8px;padding:10px;overflow:auto;min-height:0;}
+.hm-field{display:flex;align-items:center;gap:8px;}
+.hm-field>label{flex:none;width:74px;color:#9a948a;}
+.hm-field .cons-in,.hm-field .pet-select{flex:1;min-width:0;}
+.hm-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:0 10px 10px;
+  flex:none;}
+.hm-foot .hm-left{margin-right:auto;display:flex;gap:8px;}
+/* 列表行内的图标按钮（深石墨底、零 emoji）：动作 / 动作链行共用。 */
+.icon-btn{appearance:none;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  width:24px;height:24px;padding:0;border-radius:6px;cursor:pointer;font:inherit;
+  background:#1B1E22;border:1px solid rgba(255,255,255,.14);color:#c9c3b8;}
+.icon-btn:hover{background:#22262b;color:#E8E5DF;border-color:rgba(255,255,255,.26);}
+.icon-btn.on{border-color:rgba(207,200,187,.62);color:#CFC8BB;background:#24272B;}
+.icon-btn.danger:hover{border-color:rgba(255,120,120,.55);color:#ff9a9a;}
+.icon-btn svg{width:13px;height:13px;display:block;}
+.cons-item .row-actions{margin-left:auto;flex:none;display:flex;align-items:center;gap:5px;}
+.cons-item .sub{color:#8f8a80;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;}
+/* 动作参数链的步骤卡片（编号 + 类型徽标 + 一行控件）。 */
+.step-card{display:flex;flex-direction:column;gap:6px;padding:7px 8px;border-radius:7px;
+  background:#1B1E22;border:1px solid rgba(255,255,255,.1);}
+.step-head{display:flex;align-items:center;gap:6px;}
+.step-no{flex:none;color:#8f8a80;font-size:10.5px;min-width:14px;}
+.step-badge{flex:none;border:1px solid rgba(207,200,187,.5);border-radius:4px;padding:0 5px;
+  color:#CFC8BB;font-size:9.5px;}
+.step-head .grow{flex:1;min-width:0;}
+.step-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.step-row>label{flex:none;color:#9a948a;font-size:10.5px;min-width:44px;}
+.step-row .cons-in{flex:1;min-width:64px;}
+.step-row .pet-range{flex:2;min-width:80px;}
+.dbg-alias{flex:none;color:#CFC8BB;font-size:10.5px;max-width:96px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;}
+.dbg-alias-btn{width:20px;height:20px;}
+/* 调试页参数行：别名的说明太长时只留 tooltip，行内不换行。 */
+.hm-hint{color:#8f8a80;font-size:11px;}
+
+/* ── 应用内目录选择器（#picker）：与 Flutter 侧 folder_picker 同一套观感 ── */#picker{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+  background:rgba(10,11,13,.62);z-index:80;padding:20px;}
+#picker.on{display:flex;}
+.pk-box{display:flex;flex-direction:column;width:100%;max-width:760px;height:100%;max-height:520px;
+  background:#16181B;border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);}
+.pk-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;flex:none;
+  background:#1B1E22;border-bottom:1px solid rgba(255,255,255,.1);}
+.pk-title{flex:1;color:#E8E5DF;font-size:12px;letter-spacing:.4px;}
+.pk-x{appearance:none;background:none;border:1px solid rgba(255,255,255,.14);color:#c9c3b8;
+  border-radius:6px;padding:2px 10px;font:inherit;cursor:pointer;}
+.pk-x:hover{border-color:rgba(255,120,120,.55);color:#ff9a9a;}
+.pk-bar{display:flex;align-items:center;gap:6px;padding:8px 10px 0;flex:none;}
+.pk-icon{appearance:none;background:#1B1E22;color:#c9c3b8;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;width:26px;height:26px;line-height:1;font:inherit;cursor:pointer;flex:none;}
+.pk-icon:hover{background:#22262b;color:#E8E5DF;}
+.pk-icon:disabled{opacity:.4;cursor:default;}
+/* CMD-062 Item 5：刷新改成 SVG 图标（原来写「刷新」两个汉字，26px 的方框装不下）。 */
+.pk-icon-svg{display:flex;align-items:center;justify-content:center;padding:0;}
+.pk-icon-svg svg{display:block;}
+.pk-in{flex:1;min-width:0;background:#16181B;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 8px;font:inherit;outline:none;}
+.pk-in:focus{border-color:rgba(207,200,187,.65);}
+.pk-btn{appearance:none;background:#1B1E22;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 11px;font:inherit;cursor:pointer;white-space:nowrap;flex:none;}
+.pk-btn:hover{background:#22262b;border-color:rgba(255,255,255,.26);}
+.pk-btn.primary{border-color:rgba(207,200,187,.55);color:#CFC8BB;}
+.pk-search{padding:6px 10px 0;}
+.pk-body{flex:1;display:flex;min-height:0;padding:8px 10px 0;}
+.pk-side{width:150px;flex:none;overflow:auto;padding-right:6px;}
+.pk-side h5{margin:6px 6px 3px;font-size:10px;font-weight:500;color:#8f8a80;letter-spacing:.4px;}
+.pk-side-row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;cursor:pointer;
+  color:#c9c3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pk-side-row:hover{background:rgba(255,255,255,.06);color:#E8E5DF;}
+.pk-side-row.on{background:#2A2D31;color:#E8E5DF;}
+.pk-split{width:1px;flex:none;background:rgba(255,255,255,.1);}
+.pk-list{flex:1;min-width:0;overflow:auto;padding:0 6px;}
+.pk-row{display:flex;align-items:center;gap:7px;padding:4px 7px;border-radius:4px;cursor:pointer;
+  border:1px solid transparent;color:#E8E5DF;}
+.pk-row:hover{background:rgba(255,255,255,.06);}
+.pk-row.on{background:#2A2D31;border-color:#CFC8BB;}
+.pk-row .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.pk-row .sub{color:#8f8a80;font-size:10px;white-space:nowrap;}
+.pk-row .badge{color:#CFC8BB;border:1px solid rgba(207,200,187,.5);border-radius:4px;
+  padding:0 4px;font-size:9px;}
+.pk-prev{width:190px;flex:none;overflow:auto;padding:0 4px 0 8px;}
+.pk-prev h6{margin:0 0 4px;font-size:12px;font-weight:600;color:#E8E5DF;word-break:break-all;}
+.pk-prev .pv-line{color:#9a948a;font-size:10px;word-break:break-all;margin-bottom:3px;}
+.pk-prev .pv-badge{display:inline-block;color:#CFC8BB;border:1px solid rgba(207,200,187,.5);
+  border-radius:4px;padding:1px 5px;font-size:9px;margin-top:4px;}
+.pk-empty{color:#8f8a80;padding:10px 6px;}
+.pk-foot{display:flex;align-items:center;gap:6px;padding:8px 10px;flex:none;
+  border-top:1px solid rgba(255,255,255,.1);}
+.pk-target{flex:1;min-width:0;color:#9a948a;font-size:10.5px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;}
+/* 控制台窄的时候先砍预览栏，再窄砍侧栏，列表始终留着。 */
+@media (max-width:620px){.pk-prev{display:none;}}
+@media (max-width:460px){.pk-side,.pk-split{display:none;}}
