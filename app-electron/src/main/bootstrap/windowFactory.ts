@@ -124,7 +124,7 @@ export function resolveAssetIcon(filename: string): Electron.NativeImage {
   const candidates = [
     path.join(process.resourcesPath ?? "", "assets", filename),
     path.join(app.getAppPath(), "assets", filename),
-    path.join(__dirname, "../../assets", filename),
+    path.join(__dirname, "../../../assets", filename),
     path.join(process.cwd(), "assets", filename),
   ];
   for (const candidate of candidates) {
@@ -141,7 +141,7 @@ export function resolveAssetIcon(filename: string): Electron.NativeImage {
 }
 
 export function createPool(): WindowPool {
-  const preload = path.join(__dirname, "../preload/index.js");
+  const preload = path.join(__dirname, "../../preload/index.js");
   const windowIcon = resolveAssetIcon(process.platform === "win32" ? "app_icon.ico" : "tray_icon.png");
   return new WindowPool({
     isQuitting: () => bootState.quitting,
@@ -230,7 +230,7 @@ export function createPool(): WindowPool {
 
 /** `app.asar` 内置的渲染入口：热切不可用时的永远兵。 */
 export function rendererBundleEntry(): string {
-  return path.join(__dirname, "../renderer/index.html");
+  return path.join(__dirname, "../../renderer/index.html");
 }
 
 /** 新窗口应该加载的入口：已生效的热切版本，否则内置副本。 */

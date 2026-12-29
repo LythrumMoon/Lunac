@@ -36,7 +36,7 @@ export function getPetController(): PetWindowController {
   if (bootState.petController) {
     return bootState.petController;
   }
-  const preload = path.join(__dirname, "../preload/index.js");
+  const preload = path.join(__dirname, "../../preload/index.js");
   const hostPath = resolvePetHostPath(app.getAppPath(), process.resourcesPath ?? "");
   bootState.petController = new PetWindowController({
     createWindow: (options) => {

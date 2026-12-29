@@ -10,7 +10,7 @@ import { bootState } from "./state";
 export function getDetachedPreviews(): DetachedPreviewWindowController {
   if (!bootState.detachedPreviews) {
     bootState.detachedPreviews = new DetachedPreviewWindowController({
-      preloadPath: path.join(__dirname, "../preload/index.js"),
+      preloadPath: path.join(__dirname, "../../preload/index.js"),
       icon: resolveAssetIcon(process.platform === "win32" ? "app_icon.ico" : "tray_icon.png"),
       devServerUrl: process.env.VITE_DEV_SERVER_URL,
       rendererEntry: activeRendererEntry,
