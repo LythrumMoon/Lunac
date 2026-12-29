@@ -1804,6 +1804,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lunac-pet"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "lunac_core"
 version = "0.1.0"
 dependencies = [
@@ -1824,6 +1832,7 @@ dependencies = [
  "image",
  "lofty",
  "lunac-indexer",
+ "lunac-pet",
  "ml-kem",
  "native-tls",
  "portable-pty",

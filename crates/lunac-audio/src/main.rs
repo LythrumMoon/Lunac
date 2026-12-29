@@ -96,7 +96,8 @@ mod routes {
     }
 
     /// 与 `lunac-daemon` 同口径的数据根解析：`LUNAC_DATA_DIR` / `LUNAC_ROOT_DIR`，
-    /// 都缺省时回落到可执行文件所在目录。
+    /// 都缺省时回落到可执行文件所在目录；若该目录名为 `resources`（安装包内的
+    /// 资源子目录），则取其父目录作为安装根，避免配置落进 `resources\config`。
     pub fn data_root() -> PathBuf {
         for key in ["LUNAC_DATA_DIR", "LUNAC_ROOT_DIR"] {
             if let Some(value) = std::env::var_os(key) {
@@ -105,10 +106,21 @@ mod routes {
                 }
             }
         }
-        std::env::current_exe()
+        let Some(dir) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."))
+        else {
+            return PathBuf::from(".");
+        };
+        let is_resources = dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("resources"));
+        if is_resources {
+            if let Some(parent) = dir.parent() {
+                return parent.to_path_buf();
+            }
+        }
+        dir
     }
 
     /// 一次性初始化进程级模块。

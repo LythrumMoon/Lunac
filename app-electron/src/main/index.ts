@@ -1231,7 +1231,13 @@ async function ensureAudioEngine(): Promise<AudioEngineHandshake | null> {
   if (!executable) {
     return null;
   }
-  const controller = new AudioEngineProcess(executable, { onExit: clearAudioBridge });
+  // 数据根必须与 daemon 同口径：否则音频引擎会按 exe 所在目录（安装包的
+  // `resources\`）去读 tuning / music，导致配置写进 `resources\config`。
+  const root = resolveRoot();
+  const controller = new AudioEngineProcess(executable, {
+    env: daemonEnv(root, executable, app.getAppPath()),
+    onExit: clearAudioBridge,
+  });
   audioEngine = controller;
   const starting = controller
     .start()
