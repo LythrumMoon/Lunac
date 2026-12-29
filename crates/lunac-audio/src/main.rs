@@ -56,7 +56,7 @@ mod routes {
     // 所以这里要四层 `..` 才回到仓库根，再进 `lunac-daemon/src/routes/`。
     #[path = "../../../../lunac-daemon/src/routes/music.rs"]
     pub mod music;
-    #[path = "../../../../lunac-daemon/src/routes/tuning.rs"]
+    #[path = "../../../../lunac-daemon/src/routes/tuning/mod.rs"]
     pub mod tuning;
 
     pub struct Response {

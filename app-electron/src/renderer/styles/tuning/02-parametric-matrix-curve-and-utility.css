@@ -1,0 +1,687 @@
+/* Embedded live frequency response curve ---------------------------- */
+
+.lunac-tuning__inline-curve {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 10px 0;
+  padding: 6px 8px 8px;
+  border: 1px solid rgba(var(--lunac-tuning-silver-rgb), 0.12);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(var(--lunac-tuning-graphite-rgb), 0.5), rgba(var(--lunac-tuning-ink-rgb), 0.42));
+}
+
+.lunac-tuning__inline-curve-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-tuning__inline-curve-title {
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.lunac-tuning__inline-curve-range {
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid rgba(var(--lunac-tuning-silver-rgb), 0.12);
+  border-radius: 7px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.45);
+}
+
+.lunac-tuning__inline-curve-option {
+  min-width: 46px;
+  padding: 3px 6px;
+  font-size: 9px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.lunac-tuning__inline-curve-canvas {
+  position: relative;
+  width: 100%;
+  height: 108px;
+}
+
+.lunac-tuning__inline-curve-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.lunac-tuning__inline-curve-bg {
+  fill: rgba(var(--lunac-tuning-ink-rgb), 0.62);
+}
+
+.lunac-tuning__inline-curve-grid {
+  stroke: rgba(var(--lunac-tuning-silver-rgb), 0.1);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.lunac-tuning__inline-curve-grid--zero {
+  stroke: rgba(var(--lunac-tuning-steel-rgb), 0.5);
+}
+
+.lunac-tuning__inline-curve-path {
+  fill: none;
+  stroke: var(--lunac-tuning-silver);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 4px var(--lunac-tuning-glow));
+}
+
+.lunac-tuning__inline-curve-dot {
+  fill: rgba(var(--lunac-tuning-ink-rgb), 0.9);
+  stroke: var(--lunac-tuning-silver-dim);
+  stroke-width: 1.2;
+  cursor: ns-resize;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 140ms ease;
+}
+
+.lunac-tuning__inline-curve-dot[data-on="false"] {
+  opacity: 0.32;
+}
+
+.lunac-tuning__inline-curve-dot[data-active="true"] {
+  fill: var(--lunac-tuning-silver);
+  stroke: var(--lunac-tuning-text-bright);
+}
+
+.lunac-tuning__inline-curve-tip-bg {
+  fill: rgba(var(--lunac-tuning-shadow-rgb), 0.88);
+  stroke: rgba(var(--lunac-tuning-silver-rgb), 0.3);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.lunac-tuning__inline-curve-tip-text {
+  fill: var(--lunac-tuning-text-bright);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+}
+
+/* Utility column ---------------------------------------------------- */
+
+.lunac-tuning__utility-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px;
+}
+
+.lunac-tuning__utility-buttons--prominent {
+  margin-top: 0;
+  padding-bottom: 0;
+}
+
+.lunac-tuning__glass-button {
+  min-height: 30px;
+  padding: 6px 10px;
+  border: 1px solid rgba(220, 226, 234, 0.22);
+  border-radius: 8px;
+  background:
+    linear-gradient(180deg, rgba(220, 226, 234, 0.1), rgba(127, 147, 170, 0.03)),
+    rgba(10, 13, 18, 0.46);
+  color: #c3cdd9;
+  font-size: 10.5px;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+
+.lunac-tuning__glass-button:hover {
+  border-color: rgba(220, 226, 234, 0.46);
+  color: var(--lunac-tuning-silver);
+  box-shadow: 0 0 14px rgba(155, 176, 199, 0.16);
+}
+
+.lunac-tuning__glass-button--accent {
+  min-height: 40px;
+  border-color: rgba(155, 176, 199, 0.42);
+  background:
+    linear-gradient(180deg, rgba(155, 176, 199, 0.2), rgba(127, 147, 170, 0.06)),
+    rgba(12, 16, 22, 0.55);
+  color: #eef3f9;
+  box-shadow:
+    0 0 18px rgba(155, 176, 199, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.lunac-tuning__channel-target {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px;
+}
+
+.lunac-tuning__effect-label {
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.lunac-tuning__channel-target [role="radiogroup"] {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lunac-tuning__segment {
+  padding: 6px 8px;
+  border: 1px solid rgba(220, 226, 234, 0.16);
+  border-radius: 7px;
+  background: rgba(8, 11, 16, 0.36);
+  color: #9fabb9;
+  font-size: 9.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-tuning__segment[data-active="true"] {
+  border-color: rgba(155, 176, 199, 0.55);
+  background: rgba(155, 176, 199, 0.18);
+  color: #eef3f9;
+}
+
+/* Overlays ---------------------------------------------------------- */
+
+.lunac-tuning__overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 52px 24px 88px;
+  background:
+    radial-gradient(circle at 50% 30%, rgba(127, 147, 170, 0.14), transparent 55%),
+    rgba(5, 7, 10, 0.68);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.lunac-tuning__graph-panel,
+.lunac-tuning__effects-panel,
+.lunac-tuning__overlay-card {
+  display: flex;
+  width: min(920px, calc(100vw - 48px));
+  max-height: 100%;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid rgba(220, 226, 234, 0.28);
+  border-radius: 16px;
+  background:
+    radial-gradient(circle at 20% 0%, rgba(155, 176, 199, 0.12), transparent 46%),
+    linear-gradient(160deg, rgba(22, 27, 35, 0.94), rgba(9, 12, 17, 0.94));
+  box-shadow:
+    0 30px 80px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(125%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+  animation: lunac-tuning-rise 200ms ease;
+}
+
+.lunac-tuning__overlay-card {
+  width: min(440px, calc(100vw - 48px));
+  gap: 12px;
+  padding: 0 16px 16px;
+}
+
+.lunac-tuning__effects-panel {
+  width: min(760px, calc(100vw - 48px));
+}
+
+.lunac-tuning__overlay-text {
+  margin: 0;
+  color: var(--lunac-tuning-silver-dim);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.lunac-tuning__overlay-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* VB-Cable driver download progress ------------------------------- */
+
+.lunac-tuning__vbcable-file {
+  overflow: hidden;
+  color: var(--lunac-tuning-text-soft);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-tuning__vbcable-track {
+  display: block;
+  overflow: hidden;
+  height: 6px;
+  border: 1px solid var(--lunac-tuning-line);
+  border-radius: 999px;
+  background: rgba(var(--lunac-tuning-meter-rgb), 0.7);
+}
+
+.lunac-tuning__vbcable-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--lunac-tuning-slate), var(--lunac-tuning-silver));
+  transition: width 200ms ease;
+}
+
+.lunac-tuning__vbcable-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--lunac-tuning-slate-light);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+@keyframes lunac-tuning-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.lunac-tuning__panel-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid rgba(220, 226, 234, 0.12);
+}
+
+.lunac-tuning__peak {
+  padding: 5px 10px;
+  border: 1px solid rgba(155, 176, 199, 0.42);
+  border-radius: 999px;
+  background: rgba(155, 176, 199, 0.12);
+  color: #eef3f9;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-shadow: 0 0 12px rgba(220, 226, 234, 0.35);
+  white-space: nowrap;
+}
+
+.lunac-tuning__graph-body {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  padding: 12px 16px 14px;
+}
+
+.lunac-tuning__graph {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: calc(100vh - 210px);
+  border: 1px solid rgba(220, 226, 234, 0.12);
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(127, 147, 170, 0.08), transparent 56%),
+    rgba(5, 8, 12, 0.82);
+  touch-action: none;
+}
+
+.lunac-tuning__graph-bg {
+  fill: rgba(7, 10, 14, 0.5);
+}
+
+.lunac-tuning__graph-grid {
+  stroke: rgba(220, 226, 234, 0.1);
+  stroke-width: 1;
+}
+
+.lunac-tuning__graph-grid--zero {
+  stroke: rgba(220, 226, 234, 0.55);
+  stroke-width: 1.2;
+}
+
+.lunac-tuning__graph-axis {
+  fill: rgba(220, 226, 234, 0.46);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 8px;
+}
+
+.lunac-tuning__graph-curve {
+  fill: none;
+  stroke: url(#tuning-curve-grad);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 三条叠加曲线共用同一条基线的几何，只在描边色 / 虚实上区分。 */
+.lunac-tuning__graph-curve--raw {
+  stroke: rgba(var(--lunac-tuning-steel-rgb), 0.55);
+  stroke-width: 1.4;
+  stroke-dasharray: 3 3;
+}
+
+.lunac-tuning__graph-curve--eq {
+  stroke: rgba(var(--lunac-tuning-steel-light-rgb), 0.85);
+  stroke-width: 1.8;
+}
+
+.lunac-tuning__graph-curve--predicted {
+  stroke: rgba(var(--lunac-tuning-silver-rgb), 0.95);
+  stroke-width: 2;
+}
+
+.lunac-tuning__graph-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 0 0 10px;
+}
+
+.lunac-tuning__graph-range {
+  display: inline-flex;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid var(--lunac-tuning-line);
+  border-radius: 7px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.45);
+}
+
+.lunac-tuning__graph-source {
+  overflow: hidden;
+  max-width: 220px;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-tuning__graph-error {
+  color: var(--lunac-tuning-danger-soft);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.lunac-tuning__graph-dot {
+  fill: rgba(220, 226, 234, 0.16);
+  stroke: rgba(220, 226, 234, 0.9);
+  stroke-width: 1.4;
+  cursor: default;
+}
+
+.lunac-tuning__graph-dot:active {
+  cursor: default;
+}
+
+.lunac-tuning__graph-dot-core {
+  fill: #eef3f9;
+  pointer-events: none;
+  filter: drop-shadow(0 0 4px rgba(220, 226, 234, 0.8));
+}
+
+.lunac-tuning__graph-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 10px 2px 0;
+  color: var(--lunac-tuning-slate-light);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 9px;
+}
+
+.lunac-tuning__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #c3cdd9;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.lunac-tuning__check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--lunac-tuning-slate);
+}
+
+/* Effects panel ----------------------------------------------------- */
+
+.lunac-tuning__effects-grid {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 奇数张卡片的末项自动跨两列，网格保持对称。 */
+.lunac-tuning__effects-grid > .lunac-tuning__effect-card:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+.lunac-tuning__effect-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid rgba(220, 226, 234, 0.14);
+  border-radius: 12px;
+  background:
+    linear-gradient(180deg, rgba(220, 226, 234, 0.06), rgba(8, 11, 16, 0.28)),
+    rgba(12, 16, 22, 0.42);
+}
+
+.lunac-tuning__effect-card .lunac-tuning__effect-label {
+  align-self: flex-start;
+}
+
+.lunac-tuning__effect-hint {
+  color: rgba(220, 226, 234, 0.42);
+  font-size: 9px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.lunac-tuning__knob {
+  display: grid;
+  width: 68px;
+  height: 68px;
+  place-items: center;
+  border-radius: 50%;
+  outline: none;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.lunac-tuning__knob:focus-visible {
+  box-shadow: 0 0 0 2px rgba(220, 226, 234, 0.55);
+}
+
+.lunac-tuning__knob-dial {
+  position: relative;
+  width: 62px;
+  height: 62px;
+  border: 1px solid rgba(238, 243, 249, 0.5);
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 38% 30%, rgba(255, 255, 255, 0.85), transparent 28%),
+    repeating-radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.1) 0 1px, transparent 1px 5px),
+    conic-gradient(
+      from 215deg,
+      #f7f9fc 0deg,
+      #b5bfcc 42deg,
+      #7f93aa 96deg,
+      #eef3f9 148deg,
+      #8d99a8 208deg,
+      #dce2ea 262deg,
+      #6d7b8d 318deg,
+      #f7f9fc 360deg
+    );
+  box-shadow:
+    0 12px 26px rgba(0, 0, 0, 0.55),
+    inset 0 1px 2px rgba(255, 255, 255, 0.55),
+    inset 0 -2px 4px rgba(0, 0, 0, 0.42),
+    0 0 20px rgba(155, 176, 199, 0.18);
+  transition: transform 90ms linear;
+}
+
+.lunac-tuning__knob-marker {
+  position: absolute;
+  left: 50%;
+  top: 4px;
+  width: 2px;
+  height: 11px;
+  margin-left: -1px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #eef3f9, var(--lunac-tuning-slate));
+  box-shadow: 0 0 6px rgba(220, 226, 234, 0.7);
+}
+
+.lunac-tuning__delay-input {
+  width: 78px;
+  height: 24px;
+  text-align: center;
+}
+
+.lunac-tuning__ir-row {
+  display: flex;
+  width: 100%;
+  gap: 6px;
+}
+
+.lunac-tuning__ir-row .lunac-tuning__text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-tuning__copy-matrix {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 2px;
+}
+
+.lunac-tuning__effect-card--planned {
+  align-items: stretch;
+  grid-column: 1 / -1;
+  gap: 6px;
+}
+
+/* Phase 2 controls -------------------------------------------------- */
+
+.lunac-tuning__phase-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-tuning__phase-label {
+  flex: 0 0 auto;
+  min-width: 88px;
+  color: rgba(220, 226, 234, 0.6);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.lunac-tuning__phase-row .lunac-tuning__range {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-tuning__phase-row .lunac-tuning__number {
+  width: 64px;
+  flex: 0 0 auto;
+}
+
+.lunac-tuning__phase-value {
+  flex: 0 0 auto;
+  min-width: 62px;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.lunac-tuning__range:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.lunac-tuning__segmented {
+  display: flex;
+  width: 100%;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid rgba(220, 226, 234, 0.12);
+  border-radius: 9px;
+  background: rgba(8, 11, 16, 0.45);
+}
+
+.lunac-tuning__segment {
+  flex: 1 1 0;
+  padding: 6px 4px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(220, 226, 234, 0.6);
+  font: inherit;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.lunac-tuning__segment:hover {
+  color: rgba(236, 242, 249, 0.86);
+  background: rgba(155, 176, 199, 0.1);
+}
+
+.lunac-tuning__segment[data-active="true"] {
+  color: #eef3f9;
+  border-color: rgba(155, 176, 199, 0.4);
+  background:
+    linear-gradient(180deg, rgba(156, 170, 186, 0.45), rgba(36, 44, 55, 0.7));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 12px rgba(4, 7, 11, 0.45);
+}
+
+.lunac-tuning__segment:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(155, 176, 199, 0.55);
+}
+

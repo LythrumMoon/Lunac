@@ -1,0 +1,701 @@
+/* Mini player ------------------------------------------------------ */
+
+.lunac-music[data-mini="true"] {
+  background: linear-gradient(120deg, var(--lunac-music-mini-bg-1), var(--lunac-music-mini-bg-2));
+}
+
+.lunac-music[data-mini="true"] > .lunac-window-header {
+  display: none;
+}
+
+.lunac-music__mini {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  gap: 10px;
+  padding: 28px 14px 12px;
+  border-radius: 18px;
+  overflow: hidden;
+  -webkit-app-region: drag;
+}
+
+.lunac-music__mini-winbar {
+  position: absolute;
+  top: 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-winbar[data-side="left"] {
+  left: 8px;
+}
+
+.lunac-music__mini-winbar[data-side="right"] {
+  right: 8px;
+}
+
+/* 顶部中间的拖拽把手：本身就是窗口拖动区，不画光标（禁令：禁 cursor: grab）。 */
+.lunac-music__mini-drag {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  width: 34px;
+  height: 4px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: rgba(var(--lunac-music-ink-rgb), 0.22);
+  -webkit-app-region: drag;
+}
+
+.lunac-music__mini-winbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--lunac-music-ink-rgb), 0.72);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-music__mini-winbar button:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.14);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__mini-winbar button[aria-pressed="true"] {
+  background: rgba(var(--lunac-music-primary-rgb), 0.22);
+  color: var(--lunac-music-text-strong);
+}
+
+.lunac-music__mini-vinyl {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  contain: layout paint;
+  flex: none;
+  border-radius: 50%;
+  background: repeating-radial-gradient(circle, var(--lunac-music-disc-5) 0 2px, var(--lunac-music-disc-4) 2px 4px);
+  box-shadow:
+    0 8px 24px rgba(var(--lunac-black-rgb), 0.6),
+    inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.2);
+}
+
+/* 大圆角封面：小窗的主体，播控层悬停时才浮现。 */
+.lunac-music__mini-cover {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  -webkit-app-region: drag;
+}
+
+.lunac-music__mini-cover .lunac-music__mini-vinyl {
+  width: 112px;
+  height: 112px;
+}
+
+.lunac-music__mini-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 14px;
+  background: rgba(var(--lunac-music-shadow-deep-rgb), 0.62);
+  opacity: 0;
+  transition: opacity 160ms ease;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-cover:hover .lunac-music__mini-overlay {
+  opacity: 1;
+}
+
+.lunac-music__mini-overlay:focus-within {
+  opacity: 1;
+}
+
+.lunac-music__mini-overlay button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(var(--lunac-music-ink-rgb), 0.82);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-music__mini-overlay button:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.16);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__mini-overlay button[aria-pressed="true"] {
+  color: var(--lunac-music-text-strong);
+}
+
+.lunac-music__mini-overlay .lunac-music__play {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(var(--lunac-music-primary-rgb), 0.32);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__mini-overlay .lunac-music__play:hover {
+  background: rgba(var(--lunac-music-primary-rgb), 0.48);
+}
+
+.lunac-music__mini-vinyl[data-spinning="true"] {
+  animation: lunac-vinyl-spin 14s linear infinite;
+}
+
+.lunac-music__mini-vinyl img {
+  position: absolute;
+  inset: 18%;
+  width: 64%;
+  height: 64%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.lunac-music__mini-spindle {
+  position: absolute;
+  left: 47%;
+  top: 47%;
+  width: 6%;
+  height: 6%;
+  border-radius: 50%;
+  background: var(--lunac-music-ink);
+  box-shadow: 0 0 4px var(--lunac-music-black);
+}
+
+.lunac-music__mini-main {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-music__mini-lyrics {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 2px;
+}
+
+.lunac-music__mini-lyric-current {
+  width: 100%;
+  overflow: hidden;
+  color: var(--lunac-music-text-strong);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__mini-lyric-next {
+  width: 100%;
+  overflow: hidden;
+  color: rgba(var(--lunac-music-ink-rgb), 0.45);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 300ms ease;
+}
+
+/* 紧贴封面的细进度条：左右等宽时间，中间复用 nowbar 那条细轨。 */
+.lunac-music__mini-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-progress .lunac-music__progress {
+  position: static;
+  flex: 1;
+  width: auto;
+  /* 与 nowbar 同一条 16px 热区：小窗也拖得动，不再只有 2px。 */
+  height: 16px;
+}
+
+.lunac-music__mini-time {
+  flex: none;
+  width: 34px;
+  color: rgba(var(--lunac-music-ink-rgb), 0.62);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.lunac-music__mini-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-foot-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.lunac-music__mini-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-music-text-strong);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__mini-artist {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: rgba(var(--lunac-music-ink-rgb), 0.5);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__mini-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.lunac-music__mini-foot-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--lunac-music-ink-rgb), 0.66);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-music__mini-foot-actions button:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.14);
+  color: var(--lunac-music-text-bright-2);
+}
+
+/* Spotify sheet ---------------------------------------------------- */
+/*
+ * 主题对齐本地音乐分页：背景 / 边框 / 卡片 / 按钮 / 曲目行全部复用
+ * `--lunac-music-*`，只有连接状态圆点是主题强调色。这里刻意不复用
+ * `.lunac-settings-*`（那是设置页的中性面板），否则两个分页看起来像两套皮。
+ */
+
+.lunac-music__spotify {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.lunac-music__sp-card {
+  margin: 8px 10px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 10px;
+  background: linear-gradient(
+    135deg,
+    rgba(var(--lunac-music-panel-2-rgb), 0.82),
+    rgba(var(--lunac-music-panel-3-rgb), 0.78)
+  );
+}
+
+.lunac-music__sp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.lunac-music__sp-title {
+  margin: 0;
+  color: var(--lunac-music-text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.lunac-music__sp-title::before {
+  content: "LINER NOTES";
+  display: block;
+  margin-bottom: 2px;
+  color: rgba(var(--lunac-music-ink-rgb), 0.45);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.14em;
+}
+
+/* 唯一的强调色落点：连接状态圆点。 */
+.lunac-music__sp-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: rgba(var(--lunac-music-ink-rgb), 0.3);
+  box-shadow: 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.18);
+}
+
+.lunac-music__sp-dot[data-connected="true"] {
+  background: var(--lunac-music-primary);
+  box-shadow: 0 0 8px rgba(var(--lunac-music-primary-rgb), 0.55);
+}
+
+.lunac-music__sp-dot[data-connected="true"][data-pending="true"] {
+  background: var(--lunac-music-text-faint);
+  box-shadow: 0 0 6px rgba(var(--lunac-music-primary-rgb), 0.35);
+}
+
+.lunac-music__sp-status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-music-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__sp-config {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.lunac-music__sp-field {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lunac-music__sp-field > span {
+  color: rgba(var(--lunac-music-ink-rgb), 0.58);
+  font-size: 10px;
+}
+
+.lunac-music__sp-field input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 6px;
+  outline: none;
+  background: rgba(var(--lunac-music-panel-5-rgb), 0.9);
+  color: var(--lunac-music-text);
+  font-size: 11.5px;
+}
+
+.lunac-music__sp-field input:focus {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.6);
+}
+
+.lunac-music__sp-btn {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.4);
+  border-radius: 6px;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--lunac-music-ink-rgb), 0.14),
+    rgba(var(--lunac-music-primary-rgb), 0.08)
+  );
+  color: var(--lunac-music-text-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-music__sp-btn:hover {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.65);
+  background: linear-gradient(
+    180deg,
+    rgba(var(--lunac-music-ink-rgb), 0.2),
+    rgba(var(--lunac-music-primary-rgb), 0.14)
+  );
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__sp-search {
+  margin: 8px 10px 0;
+  max-width: none;
+}
+
+/* 列表本身不滚动：整页只有一个滚动容器（`.lunac-music__spotify`），
+ * 免得出现第二层滚动条。 */
+.lunac-music__sp-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-music__sp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-music-text-soft);
+  text-align: left;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-music__sp-row:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.1);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__sp-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lunac-music__sp-row-title {
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__sp-row-sub {
+  overflow: hidden;
+  color: rgba(var(--lunac-music-ink-rgb), 0.5);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__sp-row .lunac-music__sp-btn {
+  padding: 3px 9px;
+}
+
+/* Independent queue window ----------------------------------------- */
+
+.lunac-queue-window {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: 12px;
+  background: radial-gradient(circle at 20% 0%, var(--lunac-music-queue-bg-1), var(--lunac-music-queue-bg-2) 70%);
+  color: var(--lunac-music-text-soft-11);
+}
+
+.lunac-queue-window__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(var(--lunac-music-primary-rgb), 0.2);
+}
+
+.lunac-queue-window__kicker {
+  color: var(--lunac-music-primary);
+  font-size: 9px;
+  letter-spacing: 0.2em;
+}
+
+.lunac-queue-window__head strong {
+  color: var(--lunac-music-text-soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.lunac-queue-window__spacer {
+  flex: 1;
+}
+
+.lunac-queue-window__action {
+  padding: 4px 10px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.3);
+  border-radius: 999px;
+  background: rgba(var(--lunac-music-primary-rgb), 0.08);
+  color: var(--lunac-music-text-soft-10);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.lunac-queue-window__action:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.lunac-queue-window__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-queue-window__close:hover {
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+}
+
+.lunac-queue-window__list {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.lunac-queue-window__sections {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.lunac-queue-window__sections > section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.lunac-queue-window__sections .lunac-queue-window__list {
+  flex: 0 0 auto;
+  overflow-y: visible;
+}
+
+.lunac-queue-window__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--lunac-music-text-soft-7);
+  font-size: 11.5px;
+}
+
+.lunac-queue-window__row[data-active="true"] {
+  border-color: rgba(var(--lunac-music-ink-rgb), 0.22);
+  background: rgba(var(--lunac-music-ink-rgb), 0.1);
+  color: var(--lunac-music-text-soft);
+}
+
+.lunac-queue-window__row:hover {
+  background: rgba(var(--lunac-music-primary-rgb), 0.07);
+}
+
+.lunac-queue-window__index {
+  width: 20px;
+  color: var(--lunac-music-text-dim);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 10px;
+}
+
+.lunac-queue-window__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-queue-window__playing {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  contain: layout paint;
+}
+
+.lunac-queue-window__playing i {
+  width: 2px;
+  height: 5px;
+  background: var(--lunac-music-ink);
+  animation: lunac-eq 700ms ease-in-out infinite alternate;
+}
+
+.lunac-queue-window__playing i:nth-child(2) {
+  height: 10px;
+  animation-delay: 160ms;
+}
+
+.lunac-queue-window__playing i:nth-child(3) {
+  height: 7px;
+  animation-delay: 320ms;
+}
+
+.lunac-queue-window__remove {
+  border: 0;
+  background: transparent;
+  color: var(--lunac-music-text-dim);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.lunac-queue-window__empty {
+  margin: auto;
+  color: var(--lunac-music-text-dim);
+  font-size: 11px;
+}
+

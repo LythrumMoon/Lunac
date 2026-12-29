@@ -1,0 +1,637 @@
+/* Live meter -------------------------------------------------------- */
+
+.lunac-tuning__meter-slot {
+  flex: none;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--lunac-tuning-line);
+  background: linear-gradient(
+    0deg,
+    rgba(var(--lunac-tuning-meter-rgb), 0.6),
+    rgba(var(--lunac-tuning-meter-deep-rgb), 0.12)
+  );
+  box-sizing: border-box;
+}
+
+.lunac-tuning__meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid rgba(220, 226, 234, 0.12);
+  border-radius: 10px;
+  background:
+    linear-gradient(180deg, rgba(220, 226, 234, 0.05), rgba(8, 11, 16, 0.3)),
+    rgba(12, 16, 22, 0.42);
+}
+
+.lunac-tuning__meter-bars {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lunac-tuning__meter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-tuning__meter-label {
+  flex: 0 0 10px;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.lunac-tuning__meter-track {
+  position: relative;
+  height: 7px;
+  flex: 1 1 auto;
+  overflow: hidden;
+  border-radius: 4px;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(220, 226, 234, 0.07) 0 2px,
+      rgba(8, 11, 16, 0) 2px 4px
+    ),
+    rgba(8, 11, 16, 0.72);
+  box-shadow: inset 0 0 0 1px rgba(220, 226, 234, 0.08);
+}
+
+.lunac-tuning__meter-rms {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #6f8298 0%, #9bb0c7 70%, #c2d1e0 100%);
+  opacity: 0.78;
+  transition: width 90ms linear;
+}
+
+.lunac-tuning__meter-peak {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  border-radius: 2px;
+  background: #eef3f9;
+  box-shadow: 0 0 6px rgba(238, 243, 249, 0.65);
+  transition: left 90ms linear;
+}
+
+.lunac-tuning__meter-readout {
+  flex: 0 0 44px;
+  color: rgba(220, 226, 234, 0.68);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.lunac-tuning__meter-scale {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 50px 0 16px;
+  color: rgba(220, 226, 234, 0.32);
+  font-size: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-tuning__meter-badges {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-end;
+}
+
+.lunac-tuning__meter-clip {
+  padding: 2px 6px;
+  border: 1px solid rgba(220, 226, 234, 0.14);
+  border-radius: 5px;
+  color: rgba(220, 226, 234, 0.4);
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.lunac-tuning__meter-clip[data-active="true"] {
+  border-color: rgba(214, 122, 122, 0.55);
+  color: #e7b3b3;
+  background: rgba(126, 46, 46, 0.28);
+}
+
+.lunac-tuning__segmented-toggle {
+  padding: 3px 8px;
+  border: 1px solid rgba(220, 226, 234, 0.16);
+  border-radius: 6px;
+  background: rgba(12, 16, 22, 0.5);
+  color: rgba(220, 226, 234, 0.62);
+  font: inherit;
+  font-size: 9px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.lunac-tuning__segmented-toggle:hover {
+  color: rgba(236, 242, 249, 0.9);
+  background: rgba(155, 176, 199, 0.12);
+}
+
+.lunac-tuning__segmented-toggle[data-active="true"] {
+  color: #eef3f9;
+  border-color: rgba(155, 176, 199, 0.42);
+  background: linear-gradient(180deg, rgba(156, 170, 186, 0.42), rgba(36, 44, 55, 0.7));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.lunac-tuning__segmented-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(155, 176, 199, 0.55);
+}
+
+.lunac-tuning__meter-reduction {
+  color: var(--lunac-tuning-slate-light);
+  font-size: 8px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+/* EAPO import / export ---------------------------------------------- */
+
+.lunac-tuning__eapo-panel {
+  display: flex;
+  width: min(560px, calc(100% - 48px));
+  max-height: calc(100% - 64px);
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px 18px;
+  border: 1px solid rgba(220, 226, 234, 0.18);
+  border-radius: 14px;
+  background:
+    linear-gradient(180deg, rgba(220, 226, 234, 0.08), rgba(8, 11, 16, 0.42)),
+    rgba(16, 21, 28, 0.92);
+  box-shadow:
+    0 24px 60px rgba(2, 4, 7, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(18px) saturate(120%);
+}
+
+.lunac-tuning__panel-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.lunac-tuning__panel-head strong {
+  display: block;
+  color: #eef3f9;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.lunac-tuning__kicker {
+  display: block;
+  color: rgba(220, 226, 234, 0.42);
+  font-size: 8px;
+  letter-spacing: 0.18em;
+}
+
+.lunac-tuning__spacer {
+  flex: 1 1 auto;
+}
+
+.lunac-tuning__eapo-text {
+  width: 100%;
+  min-height: 190px;
+  max-height: 46vh;
+  padding: 10px 12px;
+  border: 1px solid rgba(220, 226, 234, 0.14);
+  border-radius: 10px;
+  background: rgba(8, 11, 16, 0.62);
+  color: rgba(232, 238, 245, 0.88);
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+
+.lunac-tuning__eapo-text:focus-visible {
+  border-color: rgba(155, 176, 199, 0.5);
+  box-shadow: 0 0 0 2px rgba(155, 176, 199, 0.24);
+}
+
+.lunac-tuning__eapo-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-tuning__eapo-actions .lunac-tuning__glass-button[disabled] {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.lunac-tuning__eapo-error {
+  color: #e0a9a9;
+  font-size: 10px;
+}
+
+/* File-based EAPO / FR import-export -------------------------------- */
+
+/* 原生 file input 要被代码点开，但绝不占版面。 */
+.lunac-tuning__file-input {
+  display: none;
+}
+
+.lunac-tuning__dropzone {
+  display: flex;
+  min-height: 54px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--lunac-tuning-line-strong);
+  border-radius: 10px;
+  background: var(--lunac-tuning-obsidian-deep);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-tuning__dropzone[data-drag="true"] {
+  border-color: var(--lunac-tuning-slate-light);
+  background: rgba(155, 176, 199, 0.14);
+}
+
+.lunac-tuning__dropzone-hint {
+  color: rgba(220, 226, 234, 0.7);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.lunac-tuning__eapo-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.lunac-tuning__eapo-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--lunac-tuning-silver);
+  font-size: 11px;
+}
+
+.lunac-tuning__eapo-table {
+  display: flex;
+  max-height: 168px;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.lunac-tuning__eapo-row {
+  display: grid;
+  grid-template-columns: 24px 56px 1fr 1fr 60px;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(8, 11, 16, 0.42);
+  color: rgba(232, 238, 245, 0.82);
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 10.5px;
+}
+
+.lunac-tuning__eapo-row--head {
+  background: transparent;
+  color: rgba(220, 226, 234, 0.5);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-tuning__eapo-row[data-on="false"] {
+  opacity: 0.45;
+}
+
+/* FR 预览表只有三列（# / 频点 / 偏差）。 */
+.lunac-tuning__eapo-table--fr .lunac-tuning__eapo-row {
+  grid-template-columns: 24px 1fr 1fr;
+}
+
+/* 原文只作兜底：默认收起，需要时才展开核对。 */
+.lunac-tuning__eapo-raw summary {
+  color: rgba(220, 226, 234, 0.6);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-tuning__eapo-raw .lunac-tuning__eapo-text {
+  min-height: 120px;
+  margin-top: 6px;
+}
+
+/* Responsive -------------------------------------------------------- */
+
+@media (max-width: 1180px) {
+  .lunac-tuning__presets {
+    width: 158px;
+    min-width: 158px;
+  }
+
+  .lunac-tuning__utility {
+    width: 152px;
+    min-width: 152px;
+  }
+
+  .lunac-tuning__master-row {
+    grid-template-columns: minmax(68px, auto) minmax(36px, 1fr) 54px;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 980px) {
+  .lunac-tuning__master {
+    flex-wrap: wrap;
+  }
+
+  .lunac-tuning__master-power {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .lunac-tuning__effects-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .lunac-tuning__effect-card--planned {
+    grid-column: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lunac-tuning__graph-panel,
+  .lunac-tuning__effects-panel {
+    animation: none;
+  }
+
+  .lunac-tuning__knob-dial {
+    transition: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Utility column hooks: stepper / EAPO pair / spatial / preset /       */
+/* reset, plus the spatial overlay panel and the inline curve tooltip.  */
+/* Tokens only: every color reads a `--lunac-*` variable.               */
+/* ------------------------------------------------------------------ */
+
+.lunac-tuning__utility-stepper,
+.lunac-tuning__utility-spatial {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px;
+}
+
+.lunac-tuning__stepper-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.lunac-tuning__utility-pair {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px;
+}
+
+.lunac-tuning__utility-pair .lunac-tuning__glass-button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.lunac-tuning__spatial-toggle {
+  width: 100%;
+  justify-content: center;
+}
+
+.lunac-tuning__spatial-toggle[data-active="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.5);
+  color: var(--lunac-tuning-silver);
+}
+
+.lunac-tuning__spatial-panel {
+  display: flex;
+  width: min(720px, calc(100vw - 48px));
+  max-height: 100%;
+  flex-direction: column;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: var(--lunac-audio-glass-deep);
+  box-shadow: 0 24px 60px rgba(var(--lunac-black-rgb), 0.6);
+  backdrop-filter: blur(18px) saturate(125%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+}
+
+.lunac-tuning__spatial-body {
+  min-height: 0;
+  padding: 0 14px 14px;
+  overflow-y: auto;
+}
+
+.lunac-tuning__master-preamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-tuning__master-preamp em {
+  color: var(--lunac-text-muted);
+  font-size: 8.5px;
+  font-style: normal;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.lunac-tuning__master-preamp[data-on="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  color: var(--lunac-text);
+}
+
+.lunac-tuning__preset-overwrite-row {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px 0;
+}
+
+.lunac-tuning__preset-overwrite {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-tuning__reset-button[data-armed="true"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.6);
+  color: var(--lunac-danger);
+}
+
+.lunac-tuning__reset-hint {
+  color: var(--lunac-danger);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.lunac-tuning__effect-head {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lunac-tuning__inline-curve-tip {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 7px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-tuning-silver-rgb), 0.3);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-tuning-shadow-rgb), 0.88);
+  color: var(--lunac-tuning-text-bright);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -118%);
+}
+
+/* ------------------------------------------------------------------ */
+/* Slice G2: utility column anchors, compact speaker list, one-line FR  */
+/* drag bar and compact 4x2 effects grid. Tokens only.                  */
+/* ------------------------------------------------------------------ */
+
+.lunac-tuning__speaker-list {
+  display: flex;
+  max-height: 112px;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px;
+  overflow-y: auto;
+  border: 1px solid var(--lunac-tuning-line);
+  border-radius: 8px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.4);
+}
+
+.lunac-tuning__speaker-option {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.lunac-tuning__speaker-option:hover {
+  background: rgba(var(--lunac-tuning-silver-rgb), 0.08);
+  color: var(--lunac-tuning-silver);
+}
+
+.lunac-tuning__speaker-option[data-active="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.55);
+  background: rgba(var(--lunac-tuning-steel-rgb), 0.18);
+  color: var(--lunac-tuning-text-bright);
+}
+
+.lunac-tuning__effect-sublabel {
+  align-self: flex-start;
+  color: var(--lunac-tuning-silver-dim);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.lunac-tuning__delay-knob-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+}
+
+.lunac-tuning__delay-meta {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lunac-tuning__delay-meta .lunac-tuning__effect-hint {
+  text-align: left;
+}
+
+/* 放大版频曲线：1 行紧凑 FR 拖放条，纵向空间全让给画布。 */
+.lunac-tuning__dropzone--bar {
+  min-height: 0;
+  margin: 10px 16px 0;
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 6px 10px;
+}
+
+.lunac-tuning__dropzone--bar .lunac-tuning__dropzone-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__panel-head {
+  order: 0;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__dropzone--bar {
+  order: 1;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__graph-tools {
+  order: 2;
+  padding: 10px 16px 0;
+}
+
+.lunac-tuning__graph-panel > .lunac-tuning__graph-body {
+  order: 3;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-tuning__graph-panel .lunac-tuning__graph {
+  max-height: none;
+}
