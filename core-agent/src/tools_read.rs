@@ -14,6 +14,10 @@ use crate::ast_skeleton;
 
 /// Batch V4-2: multi-target `Read(targets[])` cap.
 pub(crate) const MAX_READ_TARGETS: usize = 6;
+/// S2-P0：大文件无 offset/limit 时自动返回结构大纲的阈值与展示上限。
+const OUTLINE_AUTO_MIN_LINES: usize = 600;
+const OUTLINE_HEADER_LINES: usize = 40;
+const OUTLINE_MAX_SYMBOLS: usize = 120;
 
 use crate::tools::{
     clip_line, current_model_name, current_model_supports_vision, decode_utf16,
@@ -425,6 +429,46 @@ fn skeleton_first_view(path: &Path, text: &str, lines: &[&str]) -> String {
     out
 }
 
+fn outline_auto_view(
+    path: &Path,
+    lines: &[&str],
+    symbols: &[lunac_indexer::code_index::CodeSymbol],
+) -> String {
+    let mut out = format!(
+        "# {} — {} lines total; outline view (> {} lines, no offset/limit)\n",
+        path.display(),
+        lines.len(),
+        OUTLINE_AUTO_MIN_LINES
+    );
+    let header = OUTLINE_HEADER_LINES.min(lines.len());
+    out.push_str(&format!("# first {header} lines:\n"));
+    for (idx, line) in lines.iter().take(header).enumerate() {
+        out.push_str(&format!(
+            "{}\t{}\n",
+            idx + 1,
+            clip_line(line, MAX_LINE_CHARS)
+        ));
+    }
+    out.push_str(&format!("# outline ({} symbols):\n", symbols.len()));
+    for sym in symbols.iter().take(OUTLINE_MAX_SYMBOLS) {
+        out.push_str(&format!(
+            "{} {} [L{}-L{}]\n",
+            sym.kind, sym.name, sym.start_line, sym.end_line
+        ));
+    }
+    if symbols.len() > OUTLINE_MAX_SYMBOLS {
+        out.push_str(&format!(
+            "... (+{} more symbols)\n",
+            symbols.len() - OUTLINE_MAX_SYMBOLS
+        ));
+    }
+    out.push_str(&format!(
+        "请使用 Read(file_path=\"{}\", offset=..., limit=...) 精准读取目标符号区间。\n",
+        path.display()
+    ));
+    out
+}
+
 fn read_one(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
     guard_read_for_tool(ctx, &path)?;
@@ -538,6 +582,12 @@ fn read_one(ctx: &Ctx, input: &Value) -> Result<String, String> {
     if let Some(symbol) = symbol_arg {
         return read_symbol_view(&path, &lines, &text, symbol);
     }
+    if !has_window && lines.len() > OUTLINE_AUTO_MIN_LINES {
+        let outline = lunac_indexer::code_index::outline_content(&path, &text);
+        if !outline.is_empty() {
+            return Ok(outline_auto_view(&path, &lines, &outline));
+        }
+    }
     if code_path && !has_window && lines.len() > ast_skeleton::SKELETON_LINE_THRESHOLD {
         return Ok(skeleton_first_view(&path, &text, &lines));
     }
@@ -621,6 +671,56 @@ mod tests {
         assert!(skeleton.contains("# first 40 lines:"), "{skeleton}");
         assert!(skeleton.contains("Read(file_path=") && skeleton.contains("symbol="), "{skeleton}");
         assert!(!skeleton.contains(&format!("{}\t// filler", big_lines)), "large file body must stay out of skeleton view");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_outline_view_for_large_file_without_window_and_raw_with_offset() {
+        let root = std::env::temp_dir().join(format!("lunac-s2p0-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let big = root.join("large.rs");
+        let mut body = String::from("pub fn alpha() {\n    let _ = 1;\n}\n");
+        for i in 0..640 {
+            body.push_str(&format!("// filler line {i}\n"));
+        }
+        body.push_str("pub fn omega() {\n    let _ = 2;\n}\n");
+        let total_lines = body.lines().count();
+        assert!(total_lines > 600);
+        fs::write(&big, &body).unwrap();
+
+        let outline = read(
+            &ctx,
+            &serde_json::json!({"file_path": big.display().to_string()}),
+        )
+        .unwrap();
+        assert!(outline.contains(&format!("{total_lines} lines total")), "{outline}");
+        assert!(outline.contains("# first 40 lines:"), "{outline}");
+        assert!(outline.contains("function alpha [L1-L3]"), "{outline}");
+        assert!(outline.contains("function omega [L644-L646]"), "{outline}");
+        assert!(outline.contains("请使用 Read(file_path="), "{outline}");
+        assert!(
+            !outline.contains("640\t// filler line 639"),
+            "body past header must not be dumped: {outline}"
+        );
+
+        let windowed = read(
+            &ctx,
+            &serde_json::json!({"file_path": big.display().to_string(), "offset": 640, "limit": 5}),
+        )
+        .unwrap();
+        assert!(windowed.contains("640\t// filler line 639"), "{windowed}");
+        assert!(windowed.contains("644\tpub fn omega()"), "{windowed}");
+
+        // 显式传 limit 也必须走原有窗口读取，而不是大纲视图。
+        let limited = read(
+            &ctx,
+            &serde_json::json!({"file_path": big.display().to_string(), "limit": 3}),
+        )
+        .unwrap();
+        assert!(limited.contains("1\tpub fn alpha()"), "{limited}");
+        assert!(!limited.contains("symbols):"), "{limited}");
         let _ = fs::remove_dir_all(&root);
     }
 }

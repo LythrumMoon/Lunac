@@ -417,6 +417,162 @@ pub(crate) fn repo_map(ctx: &Ctx, input: &Value) -> Result<String, String> {
     Ok(body)
 }
 
+// ── S2-P2：微型 RepoMap（≤ 800 token，动态上下文按需注入）────────────────────
+
+/// 微型 RepoMap 的默认 token 上限（≈ 2,400 字符）。
+#[allow(dead_code)]
+pub const MICRO_REPO_MAP_MAX_TOKENS: usize = 800;
+/// token → 字符的保守换算（1 token ≈ 3 字符）。
+#[allow(dead_code)]
+pub const MICRO_REPO_MAP_CHARS_PER_TOKEN: usize = 3;
+/// 扫描预算：文件数 / 递归深度 / 每文件代表符号数 / 单文件只读前缀。
+#[allow(dead_code)]
+const MICRO_REPO_MAP_MAX_FILES: usize = 200;
+#[allow(dead_code)]
+const MICRO_REPO_MAP_MAX_DEPTH: usize = 4;
+#[allow(dead_code)]
+const MICRO_REPO_MAP_MAX_SYMBOLS_PER_FILE: usize = 6;
+#[allow(dead_code)]
+const MICRO_REPO_MAP_READ_PREFIX: u64 = 32 * 1024;
+
+/// 微型 RepoMap：给**动态上下文**（可变层 / tail reminder）按需注入的一张
+/// 「顶层模块 → 关键源文件 → 代表性导出符号」小地图。
+///
+/// 与 `RepoMap` 工具的分工：不扫全仓、不做引用计数（那是重活），只扫顶层源码目录、
+/// 按「浅层优先」挑文件，**严格截断到 `max_tokens`（× 3 字符）以内**；空目录 /
+/// 没有可识别源文件时返回 `None`（调用方据此干脆不注入，不占预算）。
+/// 输出只进可变层，**绝不进冻结的系统提示词前缀**（Prompt Cache ≥ 97% 铁律）。
+#[allow(dead_code)]
+pub fn build_micro_repo_map(root: &Path, max_tokens: usize) -> Option<String> {
+    if max_tokens == 0 || !root.is_dir() {
+        return None;
+    }
+    let budget_chars = max_tokens.saturating_mul(MICRO_REPO_MAP_CHARS_PER_TOKEN);
+    let mut files: Vec<(usize, PathBuf)> = Vec::new();
+    micro_collect_files(root, 0, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let header = format!(
+        "[micro-repo-map] {} source file(s): top modules + representative symbols (approximate)\n",
+        files.len()
+    );
+    let mut out = micro_cap_chars(&header, budget_chars);
+    let mut used = out.chars().count();
+    for (_, path) in &files {
+        if used >= budget_chars {
+            break;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let symbols = micro_file_symbols(path);
+        let line = if symbols.is_empty() {
+            format!("{rel}\n")
+        } else {
+            format!("{rel}: {}\n", symbols.join(", "))
+        };
+        let remaining = budget_chars - used;
+        if line.chars().count() > remaining {
+            // 最后一行只写剩余预算装得下的前缀，然后收口 —— 绝不允许超预算。
+            if remaining >= 8 {
+                let tail = micro_cap_chars(&line, remaining);
+                out.push_str(&tail);
+            }
+            break;
+        }
+        used += line.chars().count();
+        out.push_str(&line);
+    }
+    Some(out)
+}
+
+/// 精确截到 `max` 字符（不追加后缀，保证不超过预算）。
+#[allow(dead_code)]
+fn micro_cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+/// 收集微型 RepoMap 的源文件：跳过 `SKIP_DIRS` / 隐藏目录 / 符号链接，深度与文件数封顶。
+#[allow(dead_code)]
+fn micro_collect_files(dir: &Path, depth: usize, out: &mut Vec<(usize, PathBuf)>) {
+    if depth > MICRO_REPO_MAP_MAX_DEPTH || out.len() >= MICRO_REPO_MAP_MAX_FILES {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<fs::DirEntry> = read.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        if out.len() >= MICRO_REPO_MAP_MAX_FILES {
+            return;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let skip = name.starts_with('.')
+                || SKIP_DIRS
+                    .iter()
+                    .any(|item| item.eq_ignore_ascii_case(name.as_str()));
+            if !skip {
+                subdirs.push(path);
+            }
+        } else if file_type.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lang_bit(&ext) != 0 {
+                out.push((depth, path));
+            }
+        }
+    }
+    for subdir in subdirs {
+        micro_collect_files(&subdir, depth + 1, out);
+    }
+}
+
+/// 单文件的代表性符号：只读前缀（不出全文件），最多取 `MICRO_REPO_MAP_MAX_SYMBOLS_PER_FILE` 个。
+#[allow(dead_code)]
+fn micro_file_symbols(path: &Path) -> Vec<String> {
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MICRO_REPO_MAP_READ_PREFIX)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if is_binary(&bytes) {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut symbols = extract_symbols(&text, &ext);
+    symbols.truncate(MICRO_REPO_MAP_MAX_SYMBOLS_PER_FILE);
+    symbols
+}
+
 /// 单条工具结果的**预算出口**（唯一出口，由 main.rs `run_tool` 调用 —— 只有那里
 /// 同时知道工具名与完整输出）。
 ///

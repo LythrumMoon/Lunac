@@ -24,12 +24,37 @@ pub fn chunk_source_file(path: &Path, display_path: &str) -> Result<Vec<CodeChun
     if lines.is_empty() {
         return Ok(Vec::new());
     }
-    if let Ok(symbols) = lunac_indexer::code_index::extract_file_symbols(path) {
+    // S2-P2：源码文件优先按 AST 符号边界切块（`outline_content` 只看路径 + 文本内容，
+    // 不落盘）；符号列表为空 ⇒ 无缝回退按行窗口。纯文本 / Markdown / 配置不走这条 ——
+    // 通用降级大纲对它们只会给出「分段标题」，拿来切块只会把正文切碎。
+    if is_ast_source_path(path) {
+        let symbols = lunac_indexer::code_index::outline_content(path, &text);
         if !symbols.is_empty() {
             return Ok(symbol_chunks(display_path, &lines, &symbols));
         }
     }
     Ok(line_window_chunks(display_path, &lines))
+}
+
+/// 走「AST 符号边界切块」的源码扩展名：与 indexer `outline_content` 的解析能力对齐
+/// （tree-sitter 七语言 + 提取内联脚本的 `.html`/`.htm` + 规则块的 `.css`/`.scss`）。
+/// 其余扩展名（`md` / `txt` / `toml` / `yaml` / `json` / `ini` / `cfg` / `xml` …）
+/// 一律回退按行窗口。
+const AST_SOURCE_EXTS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "c", "h", "html", "htm", "css",
+    "scss",
+];
+
+/// 该路径是否属于可做 AST 符号切块的源码文件。
+pub(super) fn is_ast_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            AST_SOURCE_EXTS
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(ext))
+        })
+        .unwrap_or(false)
 }
 
 pub(super) fn symbol_chunks(
@@ -61,13 +86,15 @@ pub(super) fn symbol_chunks(
             while window_start <= end && out.len() < MAX_CHUNKS_PER_FILE {
                 let window_end = (window_start + CHUNK_WINDOW_LINES - 1).min(end);
                 part += 1;
-                push_chunk(
+                let header = symbol_meta_header(&symbol.kind, &symbol.name, window_start, window_end);
+                push_chunk_with_header(
                     &mut out,
                     display_path,
                     &format!("{}#{part}", symbol.name),
                     lines,
                     window_start,
                     window_end,
+                    Some(&header),
                 );
                 if window_end >= end {
                     break;
@@ -75,13 +102,32 @@ pub(super) fn symbol_chunks(
                 window_start = window_end.saturating_sub(CHUNK_OVERLAP_LINES) + 1;
             }
         } else {
-            push_chunk(&mut out, display_path, &symbol.name, lines, start, end);
+            let header = symbol_meta_header(&symbol.kind, &symbol.name, start, end);
+            push_chunk_with_header(
+                &mut out,
+                display_path,
+                &symbol.name,
+                lines,
+                start,
+                end,
+                Some(&header),
+            );
         }
         if out.len() >= MAX_CHUNKS_PER_FILE {
             break;
         }
     }
     out
+}
+
+/// 符号块的元信息头：`// symbol: <kind> <name> (L<start>-L<end>)`。
+///
+/// 写进块正文首行，让 BM25 词项与向量 embedding 双向命中「文件 + 符号 + 行区间」；
+/// 空 kind 退化为 `symbol`（解析器没给类别时不至于出现空档）。
+pub(super) fn symbol_meta_header(kind: &str, name: &str, start: usize, end: usize) -> String {
+    let kind = kind.trim();
+    let kind = if kind.is_empty() { "symbol" } else { kind };
+    format!("// symbol: {kind} {name} (L{start}-L{end})")
 }
 
 pub(super) fn line_window_chunks(display_path: &str, lines: &[&str]) -> Vec<CodeChunk> {
@@ -119,10 +165,32 @@ pub(super) fn push_chunk(
     start: usize,
     end: usize,
 ) {
-    let content = clip_chars(&lines_slice(lines, start, end), MAX_CHUNK_CHARS);
-    if content.trim().is_empty() {
+    push_chunk_with_header(out, display_path, symbol, lines, start, end, None);
+}
+
+/// 同 [`push_chunk`]，但可在正文前加一行元信息头（符号块用它，且总长仍 ≤ `MAX_CHUNK_CHARS`）。
+pub(super) fn push_chunk_with_header(
+    out: &mut Vec<CodeChunk>,
+    display_path: &str,
+    symbol: &str,
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    header: Option<&str>,
+) {
+    let header = header.map(str::trim).filter(|h| !h.is_empty());
+    let reserved = header.map(|h| h.chars().count() + 1).unwrap_or(0);
+    let body = clip_chars(
+        &lines_slice(lines, start, end),
+        MAX_CHUNK_CHARS.saturating_sub(reserved).max(1),
+    );
+    if body.trim().is_empty() {
         return;
     }
+    let content = match header {
+        Some(h) => format!("{h}\n{body}"),
+        None => body,
+    };
     out.push(CodeChunk {
         path: display_path.to_string(),
         symbol: symbol.to_string(),

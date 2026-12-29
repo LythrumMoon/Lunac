@@ -386,6 +386,9 @@ impl CancelFlag for NoCancel {
 /// 这一份是给「没有控制块」的情形准备的（子代理 / 单发 / 单测）：沙箱同样要能被
 /// 回合取消打断，而那时没有任何 `ShellControl` 可读。
 #[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(test)]
 pub struct ShellCancel {
     pub stop: Arc<AtomicBool>,
     pub turn: Arc<AtomicBool>,

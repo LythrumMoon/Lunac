@@ -3,6 +3,7 @@
 // 由 compaction/tests.rs `include!` 拼入 `mod tests`；不是独立模块。
 
     use super::*;
+    use crate::conclusions;
 
     use crate::tests::{cfg_for_tests, cfg_pointing_at};
 

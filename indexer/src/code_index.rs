@@ -163,8 +163,6 @@ fn outline_cache() -> &'static Mutex<HashMap<PathBuf, OutlineCacheEntry>> {
 /// 进程内按 `(路径, mtime, size)` 缓存：同一文件未修改时重复调用是纯内存读取。
 /// 不支持的扩展名 / 超过 1 MB / 读取失败都返回可读的错误，而不是 panic。
 pub fn outline_file(path: &Path) -> Result<Vec<CodeSymbol>, String> {
-    let lang = Lang::for_path(path)
-        .ok_or_else(|| format!("unsupported source file (no tree-sitter grammar): {}", path.display()))?;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.is_dir() {
         return Err(format!("{} is a directory, not a source file", path.display()));
@@ -186,7 +184,14 @@ pub fn outline_file(path: &Path) -> Result<Vec<CodeSymbol>, String> {
     }
 
     let source = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let symbols = parse_symbols(lang, &source, &path.display().to_string())?;
+    if source.contains(&0) {
+        return Err(format!(
+            "unsupported binary source file (no tree-sitter grammar): {}",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8_lossy(&source);
+    let symbols = outline_content(path, &text);
     if let Ok(mut cache) = outline_cache().lock() {
         cache.insert(
             path.to_path_buf(),
@@ -234,6 +239,705 @@ fn parse_symbols(lang: Lang, source: &[u8], file: &str) -> Result<Vec<CodeSymbol
             && a.parent == b.parent
     });
     Ok(out)
+}
+
+/// 按路径 + 文本内容生成符号大纲（无需落盘，供 `Read` / `Grep` 与 `lunac-core` 复用）。
+///
+/// · 已支持的 Tree-sitter 语言（rs/ts/tsx/js/jsx/py/go/c/h）走 AST；
+/// · `.html` / `.htm` 提取内联 `<script>` / `<style>` 块（带起始行偏移）；
+/// · `.css` / `.scss` 提取顶级规则块 / 关键帧 / 媒体查询 / 分段注释；
+/// · 其他未知源码语言走通用轻量降级（常见定义行 + 分段标题）。
+pub fn outline_content(path: &Path, content: &str) -> Vec<CodeSymbol> {
+    let file = path.display().to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => outline_html(&file, content),
+        "css" | "scss" => css_outline(&file, content, 0),
+        _ => {
+            if let Some(lang) = Lang::for_path(path) {
+                match parse_symbols(lang, content.as_bytes(), &file) {
+                    Ok(symbols) => symbols,
+                    Err(_) => generic_outline(&file, content),
+                }
+            } else {
+                generic_outline(&file, content)
+            }
+        }
+    }
+}
+
+/// 返回包含 1-based `line` 的最小（最内层）符号。
+pub fn enclosing_symbol_for_line(path: &Path, content: &str, line: usize) -> Option<CodeSymbol> {
+    if line == 0 {
+        return None;
+    }
+    outline_content(path, content)
+        .into_iter()
+        .filter(|s| s.start_line <= line && line <= s.end_line)
+        .min_by_key(|s| {
+            (
+                s.end_line.saturating_sub(s.start_line),
+                std::cmp::Reverse(s.start_line),
+            )
+        })
+}
+
+// ── HTML / CSS / 通用降级大纲 ───────────────────────────────────────
+
+fn clip_signature(text: &str) -> String {
+    text.trim().chars().take(MAX_SIGNATURE_CHARS).collect()
+}
+
+fn clip_name(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sort_and_dedup_symbols(mut out: Vec<CodeSymbol>) -> Vec<CodeSymbol> {
+    out.sort_by(|a, b| {
+        a.start_line
+            .cmp(&b.start_line)
+            .then_with(|| b.end_line.cmp(&a.end_line))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    out.dedup_by(|a, b| {
+        a.start_line == b.start_line
+            && a.end_line == b.end_line
+            && a.kind == b.kind
+            && a.name == b.name
+            && a.parent == b.parent
+    });
+    out
+}
+
+fn line_at_byte(content: &str, byte_idx: usize) -> usize {
+    let end = byte_idx.min(content.len());
+    1 + content.as_bytes()[..end]
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count()
+}
+
+fn outline_html(file: &str, content: &str) -> Vec<CodeSymbol> {
+    let lower = content.to_ascii_lowercase();
+    let mut out: Vec<CodeSymbol> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let tag_start = pos + rel;
+        let after_name = tag_start + "<script".len();
+        if let Some(ch) = content[after_name..].chars().next() {
+            if !(ch.is_whitespace() || ch == '>' || ch == '/') {
+                pos = after_name;
+                continue;
+            }
+        }
+        let Some(gt_rel) = lower[after_name..].find('>') else { break };
+        let content_start = after_name + gt_rel + 1;
+        let Some(end_rel) = lower[content_start..].find("</script") else { break };
+        let content_end = content_start + end_rel;
+        let inner = &content[content_start..content_end];
+        let base_line = line_at_byte(content, content_start);
+        if let Ok(mut syms) = parse_symbols(Lang::JavaScript, inner.as_bytes(), file) {
+            for s in &mut syms {
+                s.start_line += base_line - 1;
+                s.end_line += base_line - 1;
+            }
+            out.append(&mut syms);
+        }
+        append_inline_sections(file, inner, base_line, &mut out);
+        pos = content_end + "</script".len();
+    }
+    pos = 0;
+    while let Some(rel) = lower[pos..].find("<style") {
+        let tag_start = pos + rel;
+        let after_name = tag_start + "<style".len();
+        if let Some(ch) = content[after_name..].chars().next() {
+            if !(ch.is_whitespace() || ch == '>' || ch == '/') {
+                pos = after_name;
+                continue;
+            }
+        }
+        let Some(gt_rel) = lower[after_name..].find('>') else { break };
+        let content_start = after_name + gt_rel + 1;
+        let Some(end_rel) = lower[content_start..].find("</style") else { break };
+        let content_end = content_start + end_rel;
+        let inner = &content[content_start..content_end];
+        let base_line = line_at_byte(content, content_start);
+        out.extend(css_outline(file, inner, base_line - 1));
+        pos = content_end + "</style".len();
+    }
+    sort_and_dedup_symbols(out)
+}
+
+fn append_inline_sections(
+    file: &str,
+    content: &str,
+    base_line: usize,
+    out: &mut Vec<CodeSymbol>,
+) {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return;
+    }
+    let mut sections: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(title) = section_title_from_code_line(trimmed) {
+            out.push(CodeSymbol {
+                file: file.to_string(),
+                name: title,
+                kind: "section".to_string(),
+                start_line: base_line + idx,
+                end_line: base_line + total - 1,
+                signature: clip_signature(trimmed),
+                parent: None,
+            });
+            sections.push(out.len() - 1);
+        }
+    }
+    let starts: Vec<usize> = sections.iter().map(|i| out[*i].start_line).collect();
+    for idx in sections {
+        let start = out[idx].start_line;
+        let end = starts
+            .iter()
+            .filter(|n| **n > start)
+            .min()
+            .map(|n| n - 1)
+            .unwrap_or(out[idx].end_line);
+        out[idx].end_line = end.max(start);
+    }
+}
+
+fn split_css_line(
+    line: &str,
+    in_comment: &mut bool,
+    buf: &mut String,
+) -> (String, Vec<String>) {
+    let mut code = String::new();
+    let mut comments = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if *in_comment {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                *in_comment = false;
+                comments.push(std::mem::take(buf));
+            } else {
+                buf.push(c);
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            *in_comment = true;
+            buf.clear();
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            let rest: String = chars.by_ref().collect();
+            if !rest.trim().is_empty() {
+                comments.push(rest);
+            }
+            break;
+        } else {
+            code.push(c);
+        }
+    }
+    (code, comments)
+}
+
+fn count_braces(line: &str) -> (usize, usize) {
+    let mut open = 0usize;
+    let mut close = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '{' => open += 1,
+            '}' => close += 1,
+            _ => {}
+        }
+    }
+    (open, close)
+}
+
+fn css_header_symbol(header: &str) -> Option<(&'static str, String)> {
+    let h = header.trim();
+    if h.is_empty() {
+        return None;
+    }
+    if let Some(rest) = h.strip_prefix('@') {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ':' || c == ';')
+            .unwrap_or(rest.len());
+        let kw_raw = &rest[..end];
+        let kw = kw_raw.trim_start_matches('-').to_ascii_lowercase();
+        let after = rest[end..].trim();
+        let kind: &'static str = if kw.contains("keyframes") {
+            "keyframes"
+        } else if kw == "media" {
+            "media"
+        } else if kw == "supports" {
+            "supports"
+        } else if kw == "font-face" {
+            "font-face"
+        } else if kw == "page" {
+            "page"
+        } else if kw == "layer" {
+            "layer"
+        } else {
+            "at-rule"
+        };
+        let name = if after.is_empty() {
+            if kw_raw.is_empty() { "at-rule".to_string() } else { kw_raw.to_string() }
+        } else if kw_raw.is_empty() {
+            after.to_string()
+        } else if kw == "font-face" || kw == "page" {
+            kw_raw.to_string()
+        } else {
+            collapse_ws(after)
+        };
+        return Some((kind, clip_name(&name, 120)));
+    }
+    Some(("selector", clip_name(&collapse_ws(h), 120)))
+}
+
+fn css_outline(file: &str, content: &str, line_offset: usize) -> Vec<CodeSymbol> {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let mut out: Vec<CodeSymbol> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut in_comment = false;
+    let mut comment_buf = String::new();
+    let mut pending = String::new();
+    let mut pending_start = 0usize;
+    let mut open_top: Option<usize> = None;
+    let mut section_indices: Vec<usize> = Vec::new();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let (code_part, comments) = split_css_line(raw_line, &mut in_comment, &mut comment_buf);
+        if depth == 0 {
+            for body in comments {
+                if let Some(title) = extract_heading_title(&body) {
+                    out.push(CodeSymbol {
+                        file: file.to_string(),
+                        name: title,
+                        kind: "section".to_string(),
+                        start_line: line_no + line_offset,
+                        end_line: total + line_offset,
+                        signature: clip_signature(&format!("/* {} */", body.trim())),
+                        parent: None,
+                    });
+                    section_indices.push(out.len() - 1);
+                }
+            }
+        }
+        let mut code: &str = code_part.as_str();
+        if depth == 0 {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                if let Some(brace_pos) = trimmed.find('{') {
+                    let before = trimmed[..brace_pos].trim();
+                    if !before.is_empty() {
+                        if pending.is_empty() {
+                            pending_start = line_no;
+                        }
+                        pending.push_str(before);
+                    }
+                    let header = collapse_ws(pending.trim());
+                    let start_line = if pending.is_empty() { line_no } else { pending_start };
+                    pending.clear();
+                    if let Some((kind, name)) = css_header_symbol(&header) {
+                        out.push(CodeSymbol {
+                            file: file.to_string(),
+                            name,
+                            kind: kind.to_string(),
+                            start_line: start_line + line_offset,
+                            end_line: line_no + line_offset,
+                            signature: clip_signature(&header),
+                            parent: None,
+                        });
+                        open_top = Some(out.len() - 1);
+                    }
+                    let rest = &trimmed[brace_pos..];
+                    let (o, c) = count_braces(rest);
+                    depth += o as i32 - c as i32;
+                    if depth <= 0 {
+                        depth = 0;
+                        if let Some(si) = open_top.take() {
+                            out[si].end_line = line_no + line_offset;
+                        }
+                    }
+                    code = "";
+                } else {
+                    if pending.is_empty() {
+                        pending_start = line_no;
+                    }
+                    pending.push_str(trimmed);
+                    pending.push(' ');
+                    code = "";
+                }
+            }
+        }
+        if !code.is_empty() && depth > 0 {
+            let (o, c) = count_braces(code);
+            depth += o as i32 - c as i32;
+            if depth <= 0 {
+                depth = 0;
+                if let Some(si) = open_top.take() {
+                    out[si].end_line = line_no + line_offset;
+                }
+            }
+        }
+    }
+    if let Some(si) = open_top.take() {
+        out[si].end_line = total + line_offset;
+    }
+    let starts: Vec<usize> = section_indices.iter().map(|i| out[*i].start_line).collect();
+    for idx in section_indices {
+        let start = out[idx].start_line;
+        let end = starts
+            .iter()
+            .filter(|n| **n > start)
+            .min()
+            .map(|n| n - 1)
+            .unwrap_or(total + line_offset);
+        out[idx].end_line = end.max(start);
+    }
+    sort_and_dedup_symbols(out)
+}
+
+fn has_decoration_run(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(2).any(|w| {
+        w[0] == w[1] && matches!(w[0], '─' | '━' | '═' | '=' | '-' | '*' | '~' | '#')
+    })
+}
+
+fn extract_heading_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !has_decoration_run(trimmed) {
+        return None;
+    }
+    let title = trimmed.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '─' | '━' | '═' | '=' | '-' | '*' | '~' | '#' | '/' | '!' | '<' | '>' | ';' | '%'
+            )
+    });
+    let collapsed = collapse_ws(title);
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(clip_name(&collapsed, 120))
+    }
+}
+
+fn section_title_from_code_line(trimmed: &str) -> Option<String> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = if let Some(r) = trimmed.strip_prefix("//") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("<!--") {
+        r.trim_end_matches("-->")
+    } else if let Some(r) = trimmed.strip_prefix("/*") {
+        r.trim_end_matches("*/")
+    } else if let Some(r) = trimmed.strip_prefix('#') {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("--") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix(';') {
+        r
+    } else if let Some(r) = trimmed.strip_prefix('%') {
+        r
+    } else {
+        return None;
+    };
+    extract_heading_title(body)
+}
+
+fn is_comment_only_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("<!--")
+        || trimmed.starts_with("--")
+        || trimmed.starts_with(';')
+}
+
+fn split_word(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let mut end = 0usize;
+    for (i, c) in s.char_indices() {
+        if c.is_alphanumeric() || c == '_' || c == '$' {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        None
+    } else {
+        Some((&s[..end], &s[end..]))
+    }
+}
+
+fn parse_def_name(after: &str) -> Option<String> {
+    let mut s = after.trim_start();
+    loop {
+        let before = s;
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '&' | '!'));
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+        }
+        if let Some(rest) = s.strip_prefix('<') {
+            let mut depth = 0i32;
+            let mut cut = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            cut = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(c) = cut {
+                s = &rest[c..];
+            } else {
+                return None;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    let mut name = String::new();
+    let mut rest = s;
+    while let Some(ch) = rest.chars().next() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            name.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else if let Some(tail) = rest.strip_prefix("::") {
+            if !name.is_empty() {
+                name.push_str("::");
+            }
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    let name = name.trim_end_matches(':').to_string();
+    if name.is_empty() || is_reserved_name(&name) {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else" | "for" | "while" | "loop" | "match" | "return" | "where" | "in" | "as"
+            | "let" | "mut" | "pub" | "fn" | "class" | "def" | "function" | "struct" | "enum"
+            | "trait" | "impl" | "type" | "const" | "var" | "new" | "self" | "this" | "super"
+            | "null" | "true" | "false" | "extends" | "implements" | "import" | "use" | "mod"
+            | "module" | "interface" | "namespace"
+    )
+}
+
+fn generic_def_from_line(trimmed: &str) -> Option<(String, String)> {
+    if trimmed.starts_with('@') || trimmed.starts_with("#[") {
+        return None;
+    }
+    let mut rest = trimmed;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after_paren) = rest.strip_prefix('(') {
+            if let Some(close) = after_paren.find(')') {
+                rest = &after_paren[close + 1..];
+                continue;
+            }
+            return None;
+        }
+        let Some((word, after)) = split_word(rest) else {
+            return None;
+        };
+        let word_l = word.to_ascii_lowercase();
+        if matches!(
+            word_l.as_str(),
+            "pub" | "export" | "default" | "declare" | "public" | "private" | "protected"
+                | "abstract" | "final" | "sealed" | "open" | "data" | "inline" | "extern"
+                | "static" | "async" | "unsafe" | "suspend" | "override" | "virtual" | "readonly"
+                | "inner" | "partial" | "leaf"
+        ) {
+            rest = after;
+            continue;
+        }
+        let after_kw = after.trim_start();
+        let (kind, name) = match word_l.as_str() {
+            "fn" | "function" | "func" | "fun" | "def" | "defp" | "defn" | "method"
+            | "procedure" | "sub" => ("function", parse_def_name(after_kw)?),
+            "class" | "struct" | "interface" | "enum" | "trait" | "impl" | "mod" | "module"
+            | "namespace" | "object" | "union" | "record" | "protocol" => {
+                let kind = if matches!(word_l.as_str(), "mod" | "module" | "namespace") {
+                    "module"
+                } else {
+                    word_l.as_str()
+                };
+                (kind, parse_def_name(after_kw)?)
+            }
+            "type" => ("type", parse_def_name(after_kw)?),
+            "const" | "let" | "var" | "val" => {
+                let name = parse_def_name(after_kw)?;
+                let is_fn = after_kw.contains("=>")
+                    || after_kw.contains("function")
+                    || after_kw.contains("->");
+                (if is_fn { "function" } else { "const" }, name)
+            }
+            _ => return None,
+        };
+        return Some((kind.to_string(), name));
+    }
+}
+
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn estimate_generic_end(lines: &[&str], start_idx: usize) -> usize {
+    let total = lines.len();
+    let def_line = lines[start_idx];
+    let (opens, closes) = count_braces(def_line);
+    if opens > closes {
+        let mut balance = opens as i32 - closes as i32;
+        for (offset, line) in lines.iter().enumerate().skip(start_idx + 1) {
+            let (o, c) = count_braces(line);
+            balance += o as i32 - c as i32;
+            if balance <= 0 {
+                return offset + 1;
+            }
+        }
+        return total;
+    }
+    let base_indent = indent_width(def_line);
+    let mut j = start_idx + 1;
+    let mut last_content = start_idx;
+    while j < total {
+        let line = lines[j];
+        if line.trim().is_empty() {
+            j += 1;
+            continue;
+        }
+        if indent_width(line) > base_indent {
+            last_content = j;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if last_content > start_idx {
+        return last_content + 1;
+    }
+    // Allman 风格：下一非空行是 `{`。
+    let mut next = start_idx + 1;
+    while next < total && lines[next].trim().is_empty() {
+        next += 1;
+    }
+    if next < total && lines[next].trim().starts_with('{') {
+        let mut balance = 0i32;
+        for (offset, line) in lines.iter().enumerate().skip(next) {
+            let (o, c) = count_braces(line);
+            balance += o as i32 - c as i32;
+            if balance <= 0 && (offset > next || o > 0) {
+                return offset + 1;
+            }
+        }
+        return total;
+    }
+    start_idx + 1
+}
+
+fn generic_outline(file: &str, content: &str) -> Vec<CodeSymbol> {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let mut out: Vec<CodeSymbol> = Vec::new();
+    let mut section_indices: Vec<usize> = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(title) = section_title_from_code_line(trimmed) {
+            out.push(CodeSymbol {
+                file: file.to_string(),
+                name: title,
+                kind: "section".to_string(),
+                start_line: idx + 1,
+                end_line: total.max(idx + 1),
+                signature: clip_signature(trimmed),
+                parent: None,
+            });
+            section_indices.push(out.len() - 1);
+            continue;
+        }
+        if is_comment_only_line(trimmed) {
+            continue;
+        }
+        if let Some((kind, name)) = generic_def_from_line(trimmed) {
+            let end_line = estimate_generic_end(&lines, idx).max(idx + 1);
+            out.push(CodeSymbol {
+                file: file.to_string(),
+                name,
+                kind,
+                start_line: idx + 1,
+                end_line,
+                signature: clip_signature(trimmed),
+                parent: None,
+            });
+        }
+    }
+    let starts: Vec<usize> = section_indices.iter().map(|i| out[*i].start_line).collect();
+    for idx in section_indices {
+        let start = out[idx].start_line;
+        let end = starts
+            .iter()
+            .filter(|n| **n > start)
+            .min()
+            .map(|n| n - 1)
+            .unwrap_or(total.max(start));
+        out[idx].end_line = end.max(start);
+    }
+    sort_and_dedup_symbols(out)
 }
 
 /// 深度优先遍历 AST：命中一个符号就把它当作后续子节点的 parent。
@@ -1259,11 +1963,137 @@ def main(argv):
     #[test]
     fn unsupported_and_oversized_files_error_cleanly() {
         let dir = TempDir::new("err");
+        let bin = dir.write("blob.bin", "hello\0world");
+        assert!(outline_file(&bin).unwrap_err().contains("unsupported"));
         let txt = dir.write("notes.txt", "hello");
-        assert!(outline_file(&txt).unwrap_err().contains("unsupported"));
+        assert!(outline_file(&txt).expect("generic fallback").is_empty());
         let mut huge = String::from("fn huge() {}\n");
         huge.push_str(&"// pad\n".repeat(200_000));
         let huge_path = dir.write("huge.rs", &huge);
         assert!(outline_file(&huge_path).unwrap_err().contains("larger than"));
+    }
+
+    #[test]
+    fn html_inline_script_and_style_are_outlined_with_line_offsets() {
+        let dir = TempDir::new("html");
+        let path = dir.write(
+            "page.html",
+            "<!doctype html>\n\
+             <html>\n\
+             <head>\n\
+             <style>\n\
+             .card { color: red; }\n\
+             @media (max-width: 600px) { .card { color: blue; } }\n\
+             </style>\n\
+             </head>\n\
+             <body>\n\
+             <script type=\"module\">\n\
+             function bootApp() {\n\
+               return 1;\n\
+             }\n\
+             class Panel {\n\
+               render() { return 2; }\n\
+             }\n\
+             </script>\n\
+             </body>\n\
+             </html>\n",
+        );
+        let symbols = outline_file(&path).expect("outline html");
+        let boot = symbols.iter().find(|s| s.name == "bootApp").expect("bootApp");
+        assert_eq!(boot.kind, "function");
+        assert_eq!(boot.start_line, 11);
+        assert_eq!(boot.end_line, 13);
+        assert!(symbols.iter().any(|s| s.name == "Panel" && s.kind == "class" && s.start_line == 14));
+        let selector = symbols.iter().find(|s| s.name == ".card").expect(".card selector");
+        assert_eq!(selector.kind, "selector");
+        assert_eq!((selector.start_line, selector.end_line), (5, 5));
+        let media = symbols.iter().find(|s| s.kind == "media").expect("media query");
+        assert_eq!((media.start_line, media.end_line), (6, 6));
+    }
+
+    #[test]
+    fn css_outlines_top_level_rules_keyframes_and_sections() {
+        let dir = TempDir::new("css");
+        let path = dir.write(
+            "site.scss",
+            "/* ── Layout ─────────────── */\n\
+             .shell {\n\
+               display: grid;\n\
+             }\n\
+             @keyframes fade {\n\
+               from { opacity: 0; }\n\
+               to { opacity: 1; }\n\
+             }\n\
+             @media (min-width: 900px) {\n\
+               .shell { grid-template-columns: 1fr 1fr; }\n\
+             }\n",
+        );
+        let symbols = outline_file(&path).expect("outline css");
+        let shell = symbols.iter().find(|s| s.name == ".shell").expect(".shell");
+        assert_eq!(shell.kind, "selector");
+        assert_eq!((shell.start_line, shell.end_line), (2, 4));
+        let kf = symbols.iter().find(|s| s.name == "fade").expect("keyframes");
+        assert_eq!(kf.kind, "keyframes");
+        assert_eq!((kf.start_line, kf.end_line), (5, 8));
+        let media = symbols.iter().find(|s| s.kind == "media").expect("media");
+        assert_eq!((media.start_line, media.end_line), (9, 11));
+        let section = symbols.iter().find(|s| s.kind == "section").expect("section");
+        assert!(section.name.contains("Layout"), "{}", section.name);
+        assert_eq!(section.start_line, 1);
+    }
+
+    #[test]
+    fn unknown_language_falls_back_to_generic_outline() {
+        let dir = TempDir::new("generic");
+        let path = dir.write(
+            "widget.zig",
+            "# === Core ===\n\
+             pub fn build(app: App) {\n\
+               const x = 1;\n\
+             }\n\
+             struct Widget {\n\
+               id: u32,\n\
+             }\n",
+        );
+        let symbols = outline_content(&path, &std::fs::read_to_string(&path).unwrap());
+        let build = symbols.iter().find(|s| s.name == "build").expect("build");
+        assert_eq!(build.kind, "function");
+        assert_eq!((build.start_line, build.end_line), (2, 4));
+        let widget = symbols.iter().find(|s| s.name == "Widget").expect("Widget");
+        assert_eq!(widget.kind, "struct");
+        assert!(symbols.iter().any(|s| s.kind == "section" && s.name.contains("Core")));
+
+        // 常见定义行：class / def / interface / export const
+        let generic = outline_content(
+            Path::new("unknown.foo"),
+            "class Alpha:\n    pass\n\ndef run():\n    return 1\n\ninterface Beta {\n}\n",
+        );
+        assert!(generic.iter().any(|s| s.name == "Alpha" && s.kind == "class"));
+        assert!(generic.iter().any(|s| s.name == "run" && s.kind == "function"));
+        assert!(generic.iter().any(|s| s.name == "Beta" && s.kind == "interface"));
+    }
+
+    #[test]
+    fn enclosing_symbol_for_line_picks_innermost_symbol() {
+        let dir = TempDir::new("enclosing");
+        let path = dir.write(
+            "mod.rs",
+            "pub struct Outer {\n\
+             n: i32,\n\
+             }\n\
+             impl Outer {\n\
+             pub fn inner(&self) {\n\
+             let x = 1;\n\
+             }\n\
+             }\n",
+        );
+        let content = std::fs::read_to_string(&path).unwrap();
+        let hit = enclosing_symbol_for_line(&path, &content, 6).expect("enclosing");
+        assert_eq!(hit.name, "inner");
+        assert_eq!((hit.start_line, hit.end_line), (5, 7));
+        let outer_hit = enclosing_symbol_for_line(&path, &content, 2).expect("outer");
+        assert_eq!(outer_hit.name, "Outer");
+        assert!(enclosing_symbol_for_line(&path, &content, 0).is_none());
+        assert!(enclosing_symbol_for_line(&path, "let x = 1;\n", 1).is_none());
     }
 }

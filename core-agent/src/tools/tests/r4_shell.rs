@@ -662,7 +662,7 @@ use super::*;
     fn background_handoff_message_forbids_sleep_polling() {
         // 与 `run_shell` 里那条 `format!` 同源（id 是唯一变量），故直接在源码里核对原文：
         // 这不依赖环境，也能挡住「有人把这段话删回去」。
-        let src = include_str!("tools.rs");
+        let src = concat!(include_str!("../mod.rs"), include_str!("../ctx.rs"), include_str!("../policy.rs"));
         let at = src
             .find("Command moved to the background (id={id})")
             .expect("转后台回执的原文必须在");

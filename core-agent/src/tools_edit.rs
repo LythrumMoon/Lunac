@@ -14,6 +14,8 @@ use serde::Serialize;
 
 use serde_json::{json, Value};
 
+use lunac_indexer::code_index::CodeSymbol;
+
 use crate::tools::{r4_guard_write, resolve, str_arg, write_blocked, Ctx};
 
 use crate::tools_read::{guard_stale_write, invalidate_read_cache, refresh_read_ledger};
@@ -231,6 +233,158 @@ pub(crate) fn nearest_line_hint(text: &str, old: &str) -> Option<(usize, String)
     None
 }
 
+// ── S2-P1：多处冲突符号消歧 + 可选 `symbol` 作用域锚定（2026-12-09）──────
+//
+// 痛点：大文件里 `old_string` 重复（`let mut x = 0;` / `});` / 同名分支 …）时，模型只
+// 拿到一句「匹配到 N 处」，接着整文件重读再猜。这里补两件事：
+//   1. 多匹配报错逐处列出 **1-based 行号 + 所属符号**（`enclosing_symbol_for_line`），
+//      并提示可加长上下文、或传 `symbol` 精准锚定；
+//   2. 传了 `symbol` ⇒ 用 `outline_content` 定位该符号的行区间，把查找替换**严格限定**
+//      在那一段字节切片内（只替换该区间再拼回全文）；找不到 / 多个同名符号都报错并列出候选。
+
+/// 多匹配报错里最多列几处匹配。
+const AMBIGUOUS_MATCH_LIMIT: usize = 8;
+/// `symbol` 定位失败时最多列几个候选符号。
+const SYMBOL_CANDIDATE_LIMIT: usize = 12;
+
+/// 每一行的起始字节偏移（下标 `i` = 第 `i + 1` 行的起始字节）。
+fn line_start_offsets(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+/// 1-based 闭区间行号 → 全文字节区间 `[start, end)`（整行，含行尾换行符）。
+///
+/// 行号越界 / 倒序返回 `None`：调用方据此报错，绝不猜一个范围出来。
+fn line_byte_range(text: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
+    if start_line == 0 || end_line < start_line {
+        return None;
+    }
+    let total_lines = text.lines().count();
+    if start_line > total_lines {
+        return None;
+    }
+    let starts = line_start_offsets(text);
+    let end_line = end_line.min(total_lines);
+    let start = *starts.get(start_line - 1)?;
+    let end = if end_line < total_lines {
+        *starts.get(end_line)?
+    } else {
+        text.len()
+    };
+    (start <= end && end <= text.len()).then_some((start, end))
+}
+
+/// 字节偏移 → 1-based 行号。
+fn line_of_byte(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count()
+        + 1
+}
+
+/// 多匹配报错：逐处列出 1-based 行号 + 所属符号（`- L128 [in function parse_header (L110-L165)]`），
+/// 最多前 [`AMBIGUOUS_MATCH_LIMIT`] 处；并提示可加长上下文或传 `symbol` 精准锚定。
+///
+/// `scope_text` = 实际做匹配的文本（全文，或 `symbol` 锚定后的行区间切片）；
+/// `line_base` = `scope_text` 首行在**整个文件**里的行号减一（全文时是 0），
+/// 这样报出的行号与 `Read` 看到的行号一致，`enclosing_symbol_for_line` 也在全文上取符号。
+fn ambiguous_match_error(
+    path: &Path,
+    full_text: &str,
+    scope_text: &str,
+    old: &str,
+    line_base: usize,
+    symbol: Option<&str>,
+) -> String {
+    let offsets: Vec<usize> = scope_text.match_indices(old).map(|(i, _)| i).collect();
+    let count = offsets.len();
+    let scope_note = match symbol {
+        Some(name) => format!(" inside symbol `{name}`"),
+        None => String::new(),
+    };
+    let mut out = format!(
+        "old_string appears {count} times in {}{scope_note} — include more surrounding context \
+         (or pass `symbol` to anchor the edit to one symbol's line range, or set replace_all=true \
+         to replace every occurrence). Matches:",
+        path.display()
+    );
+    for offset in offsets.iter().take(AMBIGUOUS_MATCH_LIMIT) {
+        let line = line_base + line_of_byte(scope_text, *offset);
+        match lunac_indexer::code_index::enclosing_symbol_for_line(path, full_text, line) {
+            Some(enclosing) => out.push_str(&format!(
+                "\n- L{line} [in {} {} (L{}-L{})]",
+                enclosing.kind, enclosing.name, enclosing.start_line, enclosing.end_line
+            )),
+            None => out.push_str(&format!("\n- L{line}")),
+        }
+    }
+    if count > AMBIGUOUS_MATCH_LIMIT {
+        out.push_str(&format!(
+            "\n- … and {} more match(es)",
+            count - AMBIGUOUS_MATCH_LIMIT
+        ));
+    }
+    out
+}
+
+/// 候选符号的短描述：`function foo (L10-L20); …`。
+fn describe_symbol_candidates(symbols: &[&CodeSymbol]) -> String {
+    symbols
+        .iter()
+        .take(SYMBOL_CANDIDATE_LIMIT)
+        .map(|s| format!("{} {} (L{}-L{})", s.kind, s.name, s.start_line, s.end_line))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// 在大纲里按名字定位**唯一**符号的 1-based 闭区间行号。
+///
+/// 精确匹配优先；没有精确命中时退到「名字包含」的模糊匹配（仍要求唯一）。
+/// 找不到 ⇒ 报错并列出文件里可选的符号；多个同名 ⇒ 报错并列出候选行号。
+fn resolve_symbol_range(path: &Path, content: &str, symbol: &str) -> Result<(usize, usize), String> {
+    let symbols = lunac_indexer::code_index::outline_content(path, content);
+    if symbols.is_empty() {
+        return Err(format!(
+            "symbol `{symbol}` not found in {}: no code symbols were recognized in this file \
+             (unsupported language, file too large, or no declarations)",
+            path.display()
+        ));
+    }
+    let exact: Vec<&CodeSymbol> = symbols.iter().filter(|s| s.name == symbol).collect();
+    let pool: Vec<&CodeSymbol> = if exact.is_empty() {
+        let lowered = symbol.to_ascii_lowercase();
+        symbols
+            .iter()
+            .filter(|s| s.name.to_ascii_lowercase().contains(&lowered))
+            .collect()
+    } else {
+        exact
+    };
+    match pool.len() {
+        1 => Ok((pool[0].start_line, pool[0].end_line)),
+        0 => {
+            let all: Vec<&CodeSymbol> = symbols.iter().collect();
+            Err(format!(
+                "symbol `{symbol}` not found in {} — available symbols: {}",
+                path.display(),
+                describe_symbol_candidates(&all)
+            ))
+        }
+        n => Err(format!(
+            "symbol `{symbol}` is ambiguous in {}: {n} symbols match — {}",
+            path.display(),
+            describe_symbol_candidates(&pool)
+        )),
+    }
+}
+
 /// 批量 `edits[]` 里的一项。
 struct BatchEdit {
     old_string: String,
@@ -313,9 +467,8 @@ fn apply_batch_edits(path: &Path, text: &str, edits: &[BatchEdit]) -> Result<(St
         }
         if count > 1 && !edit.replace_all {
             return Err(format!(
-                "edits[{index}]: old_string appears {count} times in {} — add more context or set \
-                 replace_all=true (no file was written)",
-                path.display()
+                "edits[{index}]: {} (no file was written)",
+                ambiguous_match_error(path, &current, &current, &old, 0, None)
             ));
         }
         current = if edit.replace_all {
@@ -339,8 +492,22 @@ pub(crate) fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // M9：磁盘 sha 与本会话最后一次 Read 不一致 ⇒ 拒绝，绝不覆盖外部修改。
     guard_stale_write(ctx, &path)?;
 
+    // S2-P1：可选 `symbol` —— 把查找替换严格限定在该符号的行区间内（大文件重复文本消歧）。
+    let symbol = input
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     // 批量形态：`edits[]` 一次性多点修改（先在内存里全量预检，全部通过才写盘）。
     if let Some(edits) = parse_batch_edits(input)? {
+        if let Some(name) = symbol {
+            return Err(format!(
+                "symbol `{name}` cannot be combined with edits[] — pass `symbol` on a single \
+                 old_string/new_string edit, or disambiguate each edits[] entry with more \
+                 context (no file was written)"
+            ));
+        }
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (updated, applied) = apply_batch_edits(&path, &text, &edits)?;
         let updated = normalize_write_content(&path, &updated)?;
@@ -365,16 +532,36 @@ pub(crate) fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .unwrap_or(false);
 
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // S2-P1：传了 `symbol` ⇒ 先在大纲里定位该符号的行区间，之后所有匹配 / 替换都只在
+    // 那一段字节切片里做（`scope` =（符号名, 该区间首行在整个文件里的行号, 起止字节））。
+    let scope = match symbol {
+        None => None,
+        Some(name) => {
+            let (start_line, end_line) = resolve_symbol_range(&path, &text, name)?;
+            let (start, end) = line_byte_range(&text, start_line, end_line).ok_or_else(|| {
+                format!(
+                    "symbol `{name}` line range L{start_line}-L{end_line} is out of range for {}",
+                    path.display()
+                )
+            })?;
+            Some((name, start_line, start, end))
+        }
+    };
+    // `scope_text` = 实际做匹配的文本；`line_base` = 它的首行在全文中前面有几行。
+    let (scope_text, line_base) = match &scope {
+        Some((_, start_line, start, end)) => (&text[*start..*end], start_line - 1),
+        None => (text.as_str(), 0),
+    };
     // `Read` 是拿 `str::lines()` 渲染的（行尾的 `\r` 被吃掉），所以调用方给的多行
     // `old_string` 一律是 LF；而 Windows 上的目标文件常是 CRLF ⇒ 直接匹配 0 次，
     // 报出来的就是「old_string not found」。命中 0 次时用 CRLF 形态重试一次，
     // 且 `new` 一起换成 CRLF —— 否则一次编辑就把目标段落混成混合行尾。
     let mut old = old;
     let mut new = new;
-    let mut count = text.matches(&old).count();
-    if count == 0 && !old.contains("\r\n") && old.contains('\n') && text.contains("\r\n") {
+    let mut count = scope_text.matches(&old).count();
+    if count == 0 && !old.contains("\r\n") && old.contains('\n') && scope_text.contains("\r\n") {
         let old_crlf = old.replace('\n', "\r\n");
-        let crlf_count = text.matches(&old_crlf).count();
+        let crlf_count = scope_text.matches(&old_crlf).count();
         if crlf_count > 0 {
             new = new.replace('\n', "\r\n");
             old = old_crlf;
@@ -384,22 +571,41 @@ pub(crate) fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     if count == 0 {
         // 2026-11-21 长跑：Edit 失败后模型会整文件重读再猜，140 次工具里最常见的浪费。
         // 这里直接给最近似的一行（行号 + 片段），让它只重读那一小段。
-        let hint = nearest_line_hint(&text, &old)
-            .map(|(line, snippet)| format!("; closest line {line}: {snippet}"))
+        // 带 `symbol` 时行号要补回全文件基准（`line_base`），才对得上 `Read` 的输出。
+        let hint = nearest_line_hint(scope_text, &old)
+            .map(|(line, snippet)| format!("; closest line {}: {snippet}", line + line_base))
             .unwrap_or_default();
-        return Err(format!("old_string not found in {}{hint}", path.display()));
-    }
-    if count > 1 && !replace_all {
+        let scope_note = match &scope {
+            Some((name, start_line, _, _)) => {
+                format!(" inside symbol `{name}` (starts at L{start_line})")
+            }
+            None => String::new(),
+        };
         return Err(format!(
-            "old_string appears {count} times in {} — add more context or set replace_all=true",
+            "old_string not found in {}{scope_note}{hint}",
             path.display()
         ));
     }
+    if count > 1 && !replace_all {
+        return Err(ambiguous_match_error(
+            &path,
+            &text,
+            scope_text,
+            &old,
+            line_base,
+            scope.as_ref().map(|(name, _, _, _)| *name),
+        ));
+    }
 
-    let updated = if replace_all {
-        text.replace(&old, &new)
+    // 只替换目标区间，再原样拼回全文（`symbol` 区间之外的内容逐字节不动）。
+    let replaced = if replace_all {
+        scope_text.replace(&old, &new)
     } else {
-        text.replacen(&old, &new, 1)
+        scope_text.replacen(&old, &new, 1)
+    };
+    let updated = match &scope {
+        Some((_, _, start, end)) => format!("{}{}{}", &text[..*start], replaced, &text[*end..]),
+        None => replaced,
     };
     // 与 Write 同一道编码闸：编辑后的全文也不得带 BOM，`.cmd` / `.bat` 不得含非 ASCII。
     let updated = normalize_write_content(&path, &updated)?;
@@ -653,4 +859,137 @@ fn detect_indent(text: &str) -> Vec<u8> {
         break; // 顶级键没有缩进 ⇒ 不是 pretty 输出，用默认
     }
     b" ".to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 两个函数里各有一行完全相同的 `let x = 1;` —— 多处匹配的典型夹具。
+    /// 行号：1 `fn alpha` / 2 `let x` / 3 `}` / 4 空行 / 5 `fn beta` / 6 `let x` / 7 `}`。
+    const SAMPLE: &str = "fn alpha() {\n    let x = 1;\n}\n\nfn beta() {\n    let x = 1;\n}\n";
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("lunac-s2p1-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// 多处重复文本 ⇒ 报错逐处给出 1-based 行号 + 所属符号，并提示可用 `symbol` 锚定。
+    #[test]
+    fn edit_ambiguous_match_error_lists_lines_and_enclosing_symbols() {
+        let root = temp_dir("ambiguous");
+        let file = root.join("sample.rs");
+        fs::write(&file, SAMPLE).unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let err = edit(
+            &ctx,
+            &json!({
+                "file_path": file.display().to_string(),
+                "old_string": "let x = 1;",
+                "new_string": "let x = 2;"
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("appears 2 times"), "{err}");
+        assert!(
+            err.contains("L2 [in function alpha (L1-L3)]"),
+            "第一处要带行号 + 所属符号：{err}"
+        );
+        assert!(
+            err.contains("L6 [in function beta (L5-L7)]"),
+            "第二处要带行号 + 所属符号：{err}"
+        );
+        assert!(err.contains("symbol"), "要提示可传 symbol 锚定：{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), SAMPLE, "报错路径不得落盘");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 传入 `symbol` ⇒ 只替换目标函数里的重复文本，另一个同名片段逐字节不动；
+    /// 符号内仍有多处匹配时报错会写明作用域与行号。
+    #[test]
+    fn edit_symbol_argument_scopes_replacement_to_one_function() {
+        let root = temp_dir("symbol-scope");
+        let file = root.join("sample.rs");
+        fs::write(&file, SAMPLE).unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let out = edit(
+            &ctx,
+            &json!({
+                "file_path": file.display().to_string(),
+                "old_string": "let x = 1;",
+                "new_string": "let x = 2;",
+                "symbol": "beta"
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("replaced 1 occurrence(s)"), "{out}");
+        let after = fs::read_to_string(&file).unwrap();
+        assert!(after.contains("fn alpha() {\n    let x = 1;"), "alpha 不得被改：{after}");
+        assert!(after.contains("fn beta() {\n    let x = 2;"), "beta 要改到：{after}");
+
+        // 目标符号内部就有两处同名文本 ⇒ 仍报多处匹配，但带上符号作用域与全文件行号。
+        let dup = root.join("dup.rs");
+        fs::write(&dup, "fn gamma() {\n    let y = 1;\n    let y = 1;\n}\n").unwrap();
+        let err = edit(
+            &ctx,
+            &json!({
+                "file_path": dup.display().to_string(),
+                "old_string": "let y = 1;",
+                "new_string": "let y = 2;",
+                "symbol": "gamma"
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("inside symbol `gamma`"), "{err}");
+        assert!(err.contains("L2 [in function gamma (L1-L4)]"), "{err}");
+        assert!(err.contains("L3 [in function gamma (L1-L4)]"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `symbol` 找不到 / 多个同名符号 ⇒ 清晰报错并列出候选（含行号），且不落盘。
+    #[test]
+    fn edit_symbol_argument_reports_missing_and_ambiguous_symbols() {
+        let root = temp_dir("symbol-lookup");
+        let file = root.join("sample.rs");
+        fs::write(&file, SAMPLE).unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let err = edit(
+            &ctx,
+            &json!({
+                "file_path": file.display().to_string(),
+                "old_string": "let x = 1;",
+                "new_string": "let x = 2;",
+                "symbol": "no_such_symbol"
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert!(err.contains("function alpha (L1-L3)"), "要列出候选符号：{err}");
+        assert!(err.contains("function beta (L5-L7)"), "要列出候选符号：{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), SAMPLE, "报错路径不得落盘");
+
+        // 两个 impl 里各有一个 `run` 方法 ⇒ 同名符号歧义，列出候选行号。
+        let dup = root.join("dup_impl.rs");
+        fs::write(
+            &dup,
+            "impl A {\n    fn run(&self) {\n        let z = 1;\n    }\n}\n\nimpl B {\n    fn run(&self) {\n        let z = 1;\n    }\n}\n",
+        )
+        .unwrap();
+        let err = edit(
+            &ctx,
+            &json!({
+                "file_path": dup.display().to_string(),
+                "old_string": "let z = 1;",
+                "new_string": "let z = 2;",
+                "symbol": "run"
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("method run (L2-L4)"), "{err}");
+        assert!(err.contains("method run (L8-L10)"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

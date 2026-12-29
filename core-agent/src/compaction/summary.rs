@@ -408,7 +408,9 @@ pub(crate) fn restore_after_compaction(
             (fallback_digest_of_dropped(dropped), None)
         };
         if !text.trim().is_empty() {
-            summary_text = Some(text);
+            // S2-P2：压缩保真 —— 把「已读代码锚点」小节钉在摘要末尾（幂等）。
+            // 模型摘要与兜底清单走同一个出口，两条路径都带锚点。
+            summary_text = Some(with_code_anchors(text, dropped));
         }
         // 优先用模型结构化段；拿不到（或段为空）⇒ 确定性抽取（**兜底路径也写索引**）。
         entries = match model_entries {

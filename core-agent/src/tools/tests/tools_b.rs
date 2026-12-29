@@ -756,6 +756,51 @@ use super::*;
         assert!(full.contains("dir0/file_0.rs"));
     }
 
+    /// S2-P2：微型 RepoMap 严格封顶在 `max_tokens × 3` 字符以内（默认 800 token ≈ 2,400 字符），
+    /// 只扫顶层源码目录（`target` / 隐藏目录跳过），空目录返回 `None`。
+    #[test]
+    fn micro_repo_map_respects_token_budget_and_empty_dir_is_none() {
+        let root = std::env::temp_dir().join(format!("lunac-micro-map-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        for i in 0..80 {
+            fs::write(
+                root.join("src").join(format!("module_{i}.rs")),
+                format!(
+                    "pub fn exported_symbol_{i}() {{}}\npub struct Struct{i} {{ pub field: u32 }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("target").join("generated.rs"),
+            "pub fn build_product_symbol() {}\n",
+        )
+        .unwrap();
+
+        let map = build_micro_repo_map(&root, MICRO_REPO_MAP_MAX_TOKENS)
+            .expect("非空工作区应产出微型 RepoMap");
+        assert!(
+            map.chars().count() <= MICRO_REPO_MAP_MAX_TOKENS * MICRO_REPO_MAP_CHARS_PER_TOKEN,
+            "微型 RepoMap 超预算：{} 字符",
+            map.chars().count()
+        );
+        assert!(map.contains("src/module_0.rs: exported_symbol_0"), "{map}");
+        assert!(
+            !map.contains("target/generated.rs"),
+            "构建产物目录必须跳过：{map}"
+        );
+        // 更小的预算同样严格封顶；空目录 / 零预算优雅返回 None。
+        let tiny = build_micro_repo_map(&root, 32).expect("小预算也应产出");
+        assert!(tiny.chars().count() <= 32 * MICRO_REPO_MAP_CHARS_PER_TOKEN);
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(build_micro_repo_map(&empty, MICRO_REPO_MAP_MAX_TOKENS).is_none());
+        assert!(build_micro_repo_map(&root, 0).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// **安全项：deny 不被绕过** —— 在 `deny_read_dirs` 内造一个目录 + 源文件，
     /// 断言骨架里**不出现**该目录的文件 / 符号，而正常目录的照常出现。
     /// 这是「RepoMap 不得成为读禁目录后门」的验收点（策略级过滤，见 forbidden.md §禁用 1.1）。

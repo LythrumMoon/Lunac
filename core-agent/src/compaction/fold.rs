@@ -422,3 +422,209 @@ pub(crate) fn fold_stale_tool_results(
     }
     folded
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// S2-P2：压缩保真 —— 「已读代码锚点」小节（`file::symbol [Lstart-Lend]`）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 「已读代码锚点」小节标题（同时是幂等判据：摘要里已有就不再追加）。
+pub(crate) const CODE_ANCHOR_HEADER: &str = "## 已读代码锚点";
+
+/// 锚点清单的条数上限与整段字符上限（小节要精简，不抢摘要主体预算）。
+pub(crate) const CODE_ANCHOR_MAX_ITEMS: usize = 40;
+pub(crate) const CODE_ANCHOR_MAX_CHARS: usize = 1_600;
+
+/// 单条锚点的字符上限（路径 + 符号名 + 区间，超长的路径直接截断）。
+pub(crate) const CODE_ANCHOR_ITEM_MAX_CHARS: usize = 200;
+
+/// 渲染「已读代码锚点」小节。空清单返回 `""`（不写空小节）。
+pub(crate) fn render_code_anchors(anchors: &[String]) -> String {
+    if anchors.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = vec![
+        CODE_ANCHOR_HEADER.to_string(),
+        "以下区间已在前序轮次读过，除非已修改否则勿重复重读；确需原文请用 Read / ReadSymbol \
+         指定 offset/limit 或符号名取窄行段。"
+            .to_string(),
+    ];
+    lines.extend(anchors.iter().map(|anchor| format!("- {anchor}")));
+    lines.join("\n")
+}
+
+/// 从被压缩 / 被折叠的历史消息里抽取「已读代码锚点」清单（保序去重、封顶）。
+///
+/// 只认只读代码探查三件套：
+///   * `ReadSymbol(path, symbol)` ⇒ `path::symbol [Lstart-Lend]`；
+///   * `Read(file_path, offset?, limit?)` ⇒ `path [Lstart-Lend]`；
+///   * `CodeOutline(path)` ⇒ `path [Lstart-Lend]`（大纲覆盖的整体行区间）。
+///
+/// 行区间优先取工具结果正文里的真实行号（`kind name [Lx-Ly]` 标记或 `N\t正文` 行号），
+/// 拿不到才退到入参 `offset`/`limit`；失败结果（`is_error`）与已折叠占位串一律跳过 ——
+/// 它们没有「已读」过任何内容，写进锚点只会诱导模型误以为已经看过。
+pub(crate) fn read_code_anchors(messages: &[Value]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    // 结果表：tool_use_id -> (is_error, 正文)
+    let mut results: HashMap<&str, (bool, String)> = HashMap::new();
+    for msg in messages {
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_error = block
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let body = tool_result_body_text(block).unwrap_or_default();
+            results.insert(id, (is_error, body));
+        }
+    }
+    let mut anchors: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_chars = 0usize;
+    for msg in messages {
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+            if !matches!(name, "Read" | "ReadSymbol" | "CodeOutline") {
+                continue;
+            }
+            let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+            let result = results.get(id);
+            if matches!(result, Some((true, _))) {
+                continue; // 失败结果没有真读到内容
+            }
+            let body = result.map(|(_, body)| body.as_str()).unwrap_or("");
+            if body.starts_with(FOLD_PREFIX) {
+                continue; // 已折叠占位串，不带可锚定的区间
+            }
+            let input = block.get("input").cloned().unwrap_or(Value::Null);
+            let Some(raw) = code_anchor_of(name, &input, body) else {
+                continue;
+            };
+            let one_line = crate::log::mask_secrets(&raw.replace(['\r', '\n'], " "));
+            let anchor = cap_chars(&one_line, CODE_ANCHOR_ITEM_MAX_CHARS);
+            if !seen.insert(anchor.clone()) {
+                continue;
+            }
+            let cost = anchor.chars().count() + 3; // "- " + "\n"
+            if anchors.len() >= CODE_ANCHOR_MAX_ITEMS || total_chars + cost > CODE_ANCHOR_MAX_CHARS {
+                break;
+            }
+            total_chars += cost;
+            anchors.push(anchor);
+        }
+    }
+    anchors
+}
+
+/// 单条工具调用 → 一条锚点串（`file::symbol [L-s]` / `file [L-s]` / `file::symbol` / `file`）。
+fn code_anchor_of(name: &str, input: &Value, body: &str) -> Option<String> {
+    let arg = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let path = arg("file_path").or_else(|| arg("path"))?;
+    let spans = line_spans(body);
+    let (symbol, span): (Option<&str>, Option<(usize, usize)>) = match name {
+        "ReadSymbol" => (
+            arg("symbol"),
+            spans.first().copied().or_else(|| read_body_line_span(body)),
+        ),
+        "CodeOutline" => {
+            let whole = spans
+                .iter()
+                .fold(None::<(usize, usize)>, |acc, (start, end)| match acc {
+                    Some((lo, hi)) => Some((lo.min(*start), hi.max(*end))),
+                    None => Some((*start, *end)),
+                });
+            (None, whole)
+        }
+        _ => (
+            arg("symbol"),
+            read_body_line_span(body).or_else(|| read_window_span(input)),
+        ),
+    };
+    Some(match (symbol, span) {
+        (Some(symbol), Some((start, end))) => format!("{path}::{symbol} [L{start}-L{end}]"),
+        (Some(symbol), None) => format!("{path}::{symbol}"),
+        (None, Some((start, end))) => format!("{path} [L{start}-L{end}]"),
+        (None, None) => path.to_string(),
+    })
+}
+
+/// 正文里所有 `[L<start>-L<end>]` 行号标记（CodeOutline / ReadSymbol 的结果头部格式）。
+fn line_spans(body: &str) -> Vec<(usize, usize)> {
+    fn split_number(text: &str) -> Option<(usize, &str)> {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let value = digits.parse::<usize>().ok()?;
+        Some((value, &text[digits.len()..]))
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for line in body.lines() {
+        let mut rest = line;
+        while let Some(pos) = rest.find("[L") {
+            rest = &rest[pos + 2..];
+            let Some((start, tail)) = split_number(rest) else {
+                continue;
+            };
+            let Some(tail) = tail.strip_prefix("-L") else {
+                continue;
+            };
+            let Some((end, after)) = split_number(tail) else {
+                continue;
+            };
+            rest = after;
+            if start > 0 && end >= start {
+                out.push((start, end));
+            }
+        }
+    }
+    out
+}
+
+/// Read 入参的行窗口：`offset` + `limit` ⇒ `[offset, offset+limit-1]`；
+/// 缺 limit 或 offset 非正时返回 `None`（行区间未知，锚点只带文件路径）。
+fn read_window_span(input: &Value) -> Option<(usize, usize)> {
+    let offset = input.get("offset").and_then(Value::as_u64)?;
+    let limit = input.get("limit").and_then(Value::as_u64)?;
+    if offset == 0 || limit == 0 {
+        return None;
+    }
+    Some((
+        offset as usize,
+        offset.saturating_add(limit - 1) as usize,
+    ))
+}
+
+/// 把「已读代码锚点」小节追加到压缩摘要末尾（幂等：摘要里已有该小节就不动）。
+pub(crate) fn with_code_anchors(summary: String, messages: &[Value]) -> String {
+    if summary.contains(CODE_ANCHOR_HEADER) {
+        return summary;
+    }
+    let block = render_code_anchors(&read_code_anchors(messages));
+    if block.is_empty() {
+        return summary;
+    }
+    let mut out = summary;
+    out.push_str("\n\n");
+    out.push_str(&block);
+    out
+}

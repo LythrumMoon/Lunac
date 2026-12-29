@@ -1330,7 +1330,7 @@ fn host_html_has_in_app_picker_and_no_native_dir_dialog() {
         assert!(HOST_HTML.contains(needle), "HOST_HTML 缺了 {needle}");
     }
     // 原生系统选目录框已经废弃：`list-dir` 只走 list_dir_json。
-    let source = include_str!("../pet.rs");
+    let source = concat!(include_str!("mod.rs"), include_str!("config.rs"), include_str!("models.rs"), include_str!("bridge.rs"), include_str!("console.rs"), include_str!("hotkeys.rs"), include_str!("import.rs"), include_str!("persona.rs"), include_str!("proactive.rs"), include_str!("screen.rs"), include_str!("sidecar.rs"), include_str!("windows_host/mod.rs"), include_str!("windows_host/window.rs"), include_str!("windows_host/webview.rs"), include_str!("windows_host/display.rs"), include_str!("windows_host/menu.rs"), include_str!("windows_host/messages.rs"));
     assert!(
         !source.contains("pick_dir_with_title(\"选择桌宠模型文件夹\")"),
         "pet.rs 还在弹原生选目录框"
@@ -1667,7 +1667,7 @@ fn idle_motion_files_are_absolute_paths() {
 #[cfg(windows)]
 #[test]
 fn native_context_menu_items_are_present() {
-    let src = include_str!("../pet.rs");
+    let src = concat!(include_str!("mod.rs"), include_str!("config.rs"), include_str!("models.rs"), include_str!("bridge.rs"), include_str!("console.rs"), include_str!("hotkeys.rs"), include_str!("import.rs"), include_str!("persona.rs"), include_str!("proactive.rs"), include_str!("screen.rs"), include_str!("sidecar.rs"), include_str!("windows_host/mod.rs"), include_str!("windows_host/window.rs"), include_str!("windows_host/webview.rs"), include_str!("windows_host/display.rs"), include_str!("windows_host/menu.rs"), include_str!("windows_host/messages.rs"));
     // 只看菜单构造那一段：别处的同名字符串（提示词之类）不该误判成菜单项。
     let start = src.find("fn show_context_menu").expect("找不到 show_context_menu");
     let body = &src[start..start + src[start..].find("fn rebuild_webview").unwrap_or(0)];
@@ -1701,7 +1701,7 @@ fn native_context_menu_items_are_present() {
 /// CMD-076 Item 1：快速退出必须存在且真的接在 `lunac_log_shutdown` 上。
 #[test]
 fn shutdown_fast_teardown_is_wired() {
-    let pet_src = include_str!("../pet.rs");
+    let pet_src = concat!(include_str!("mod.rs"), include_str!("config.rs"), include_str!("models.rs"), include_str!("bridge.rs"), include_str!("console.rs"), include_str!("hotkeys.rs"), include_str!("import.rs"), include_str!("persona.rs"), include_str!("proactive.rs"), include_str!("screen.rs"), include_str!("sidecar.rs"), include_str!("windows_host/mod.rs"), include_str!("windows_host/window.rs"), include_str!("windows_host/webview.rs"), include_str!("windows_host/display.rs"), include_str!("windows_host/menu.rs"), include_str!("windows_host/messages.rs"));
     assert!(pet_src.contains("pub fn shutdown()"));
     // 隐藏两个窗口 + 400ms 上限 + 20ms 轮询。
     assert!(pet_src.contains("SW_HIDE"));
@@ -1723,7 +1723,7 @@ fn cmd_076_page_and_hotkey_contracts() {
     assert!(HOST_HTML.contains("data-hk-index"));
     assert!(HOST_HTML.contains("未选用"));
     assert!(HOST_HTML.contains("开启鼠标穿透后，按住 Alt + 鼠标右键可呼出桌宠菜单，确定开启吗？"));
-    let pet_src = include_str!("../pet.rs");
+    let pet_src = concat!(include_str!("mod.rs"), include_str!("config.rs"), include_str!("models.rs"), include_str!("bridge.rs"), include_str!("console.rs"), include_str!("hotkeys.rs"), include_str!("import.rs"), include_str!("persona.rs"), include_str!("proactive.rs"), include_str!("screen.rs"), include_str!("sidecar.rs"), include_str!("windows_host/mod.rs"), include_str!("windows_host/window.rs"), include_str!("windows_host/webview.rs"), include_str!("windows_host/display.rs"), include_str!("windows_host/menu.rs"), include_str!("windows_host/messages.rs"));
     assert!(pet_src.contains("persist_hotkey_enabled"));
     assert!(pet_src.contains("fn confirm_click_through"));
     assert!(pet_src.contains("deliver_alt_rclick"));

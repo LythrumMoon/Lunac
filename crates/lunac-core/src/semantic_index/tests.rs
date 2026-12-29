@@ -1,6 +1,7 @@
 //! 单元测试：建库 / 缓存 / BM25 / 扩散 / 评测的真实 SQLite 与向量路径覆盖。
 
 use super::*;
+use crate::semantic_index::eval::hit_matches;
 use std::time::SystemTime;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -86,6 +87,54 @@ fn ast_chunking_uses_symbol_boundaries_for_rust_and_ts() {
     let text_chunks = chunk_source_file(&text, "notes.md").expect("text chunks");
     assert_eq!(text_chunks.len(), 1);
     assert!(text_chunks[0].symbol.starts_with("lines:"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// S2-P2：符号块首行带 `// symbol: <kind> <name> (Lstart-Lend)` 元信息，
+/// 行号区间仍是真实源码行；无符号的纯文本 / Markdown 优雅回退行窗口（不带元信息头）。
+#[test]
+fn symbol_chunks_carry_meta_header_and_text_falls_back() {
+    let root = temp_dir("ast-meta");
+    let rust = write_file(
+        &root,
+        "src/audio.rs",
+        "pub fn recover_audio_device() {\n    let _ = 1;\n}\n\npub struct AudioState {\n    pub rate: u32,\n}\n",
+    );
+    let chunks = chunk_source_file(&rust, "src/audio.rs").expect("rust chunks");
+    let recover = chunks
+        .iter()
+        .find(|chunk| chunk.symbol == "recover_audio_device")
+        .expect("recover chunk");
+    assert_eq!((recover.start_line, recover.end_line), (1, 3));
+    assert!(
+        recover
+            .content
+            .starts_with("// symbol: function recover_audio_device (L1-L3)\n"),
+        "{:?}",
+        recover.content
+    );
+    assert!(recover.content.contains("let _ = 1;"));
+    let state = chunks
+        .iter()
+        .find(|chunk| chunk.symbol == "AudioState")
+        .expect("state chunk");
+    assert!(
+        state
+            .content
+            .starts_with("// symbol: struct AudioState (L5-L7)\n"),
+        "{:?}",
+        state.content
+    );
+    assert!(state.content.chars().count() <= MAX_CHUNK_CHARS);
+
+    // 纯文本 / 配置：没有符号 ⇒ 回退行窗口，正文不得出现符号元信息头。
+    let notes = write_file(&root, "docs/notes.md", "# 标题\n\n- 一条记录\n");
+    let fallback = chunk_source_file(&notes, "docs/notes.md").expect("notes chunks");
+    assert!(!fallback.is_empty());
+    assert!(fallback.iter().all(|chunk| chunk.symbol.starts_with("lines:")));
+    assert!(fallback
+        .iter()
+        .all(|chunk| !chunk.content.contains("// symbol:")));
     let _ = fs::remove_dir_all(&root);
 }
 

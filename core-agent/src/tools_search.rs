@@ -445,14 +445,18 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
             let cap = max_per_file.unwrap_or(5);
             let mut lines: Vec<String> = Vec::new();
             let mut total = 0usize;
+            let mut outline: Option<Vec<lunac_indexer::code_index::CodeSymbol>> = None;
             for (i, line) in text.lines().enumerate() {
                 if re.is_match(line) {
                     total += 1;
                     if lines.len() < cap {
+                        let suffix =
+                            grep_enclosing_suffix(&mut outline, file, &text, i + 1);
                         lines.push(format!(
-                            "{}: {}",
+                            "{}: {}{}",
                             i + 1,
-                            clip_line(line.trim_end(), MAX_GREP_LINE_CHARS)
+                            clip_line(line.trim_end(), MAX_GREP_LINE_CHARS),
+                            suffix
                         ));
                     }
                 }
@@ -474,17 +478,20 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
             }
             continue;
         }
+        let mut outline: Option<Vec<lunac_indexer::code_index::CodeSymbol>> = None;
         for (i, line) in text.lines().enumerate() {
             if re.is_match(line) {
                 if hits.len() >= MAX_ENTRIES {
                     truncated = true;
                     break 'files;
                 }
+                let suffix = grep_enclosing_suffix(&mut outline, file, &text, i + 1);
                 hits.push(format!(
-                    "{}:{}:{}",
+                    "{}:{}:{}{}",
                     file.display(),
                     i + 1,
-                    clip_line(line.trim_end(), MAX_GREP_LINE_CHARS)
+                    clip_line(line.trim_end(), MAX_GREP_LINE_CHARS),
+                    suffix
                 ));
             }
         }
@@ -542,6 +549,48 @@ pub(crate) fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+/// 命中的行若落在某个代码符号区间内，追加 `[in kind name (Lstart-Lend)]` 标注；
+/// 找不到外层符号（顶层空行 / 非源码文本）时返回空串，避免噪声。
+fn enclosing_annotation(outline: &[lunac_indexer::code_index::CodeSymbol], line: usize) -> String {
+    let best = outline
+        .iter()
+        .filter(|s| s.start_line <= line && line <= s.end_line)
+        .min_by_key(|s| {
+            (
+                s.end_line.saturating_sub(s.start_line),
+                std::cmp::Reverse(s.start_line),
+            )
+        });
+    match best {
+        Some(sym) => {
+            let name = match &sym.parent {
+                Some(parent) if !parent.is_empty() => format!("{parent}::{}", sym.name),
+                _ => sym.name.clone(),
+            };
+            format!(
+                "  [in {} {} (L{}-L{})]",
+                sym.kind, name, sym.start_line, sym.end_line
+            )
+        }
+        None => String::new(),
+    }
+}
+
+fn grep_enclosing_suffix(
+    outline: &mut Option<Vec<lunac_indexer::code_index::CodeSymbol>>,
+    file: &Path,
+    text: &str,
+    line: usize,
+) -> String {
+    if outline.is_none() {
+        *outline = Some(lunac_indexer::code_index::outline_content(file, text));
+    }
+    outline
+        .as_deref()
+        .map(|o| enclosing_annotation(o, line))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +627,40 @@ mod tests {
         let only = grep(&ctx, &files_only).unwrap();
         assert!(only.contains("a.txt") && only.contains("b.txt"), "{only}");
         assert!(!only.contains("needle"), "files_only must not include content: {only}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_content_appends_enclosing_symbol_annotation() {
+        let root = std::env::temp_dir().join(format!("lunac-s2p0-grep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("sample.rs");
+        fs::write(
+            &src,
+            "pub fn outer() {\n    let needle = 1;\n}\n\nfn other() {\n    let x = 2;\n}\n",
+        )
+        .unwrap();
+        let plain = root.join("notes.txt");
+        fs::write(&plain, "needle in plain text\n").unwrap();
+        let ctx = crate::lsp::tests::test_ctx(&root);
+        let out = grep(
+            &ctx,
+            &serde_json::json!({
+                "pattern": "needle|let x",
+                "path": root.display().to_string()
+            }),
+        )
+        .unwrap();
+        assert!(
+            out.contains("[in function outer (L1-L3)]"),
+            "expected enclosing annotation for outer: {out}"
+        );
+        assert!(
+            out.contains("needle in plain text")
+                && !out.contains("notes.txt:1:needle in plain text  [in"),
+            "plain text must not get noisy annotation: {out}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

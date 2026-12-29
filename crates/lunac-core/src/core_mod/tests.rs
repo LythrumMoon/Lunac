@@ -61,6 +61,8 @@ mod ffi_guard_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_mod::*;
+    use std::ffi::{CStr, CString};
 
     #[test]
     fn status_is_nul_terminated_and_readable() {

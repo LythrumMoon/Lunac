@@ -243,6 +243,11 @@ pub(crate) fn run_query(
     // V2：只读漂移阶梯提醒阶段（0 = 未提醒 / 1 = 第 10 轮轻提醒已发 / 2 = 第 16 轮强提醒已发）。
     // 写类工具成功 ⇒ 复位为 0（见下方 `round_wrote` 分支）。
     let mut read_only_nudge_stage: u8 = 0;
+    // S2-P1：防只读死循环守卫 —— 连续「整轮只读」的步数，以及这一串只读步里访问过的
+    // 文件 / 行区间 / 符号摘要（去重、最多 12 条）。出现任意写 / 改 / 执行类工具即归零
+    // （见 `readonly_steps_progress`；第 8 步起每 4 步附一段收敛提醒）。
+    let mut consecutive_readonly_steps: usize = 0;
+    let mut readonly_visits: Vec<String> = Vec::new();
     // Batch V4-1：信息增益护栏 + 意图自动豁免（只读 Q&A / 审查 / 解释 / 日志诊断）。
     let read_only_intent = is_read_only_user_intent(prompt);
     let mut info_gain = InfoGainGuard::new();
@@ -3351,6 +3356,43 @@ pub(crate) fn run_query(
                 ));
             }
         }
+        // ── S2-P1：防只读死循环守卫（连续只读步数 → 8 / 12 / 16… 步收敛提醒）──────
+        // 与上面的「只读轮数」是两把尺子：这里只数**整轮调用全部是只读类工具**的步数，
+        // 任意写 / 改 / 执行类工具（`Edit` / `Write` / `ApplyPatch` / `PowerShell` …）
+        // 立即归零。提醒照样拼进**最后一条 `tool_result` 内部**（固定前缀一字不动）。
+        let round_all_readonly = round_is_all_readonly(&calls);
+        consecutive_readonly_steps = readonly_steps_progress(
+            consecutive_readonly_steps,
+            round_all_readonly,
+            !calls.is_empty(),
+        );
+        if round_all_readonly {
+            record_readonly_visits(&mut readonly_visits, &calls);
+        } else if !calls.is_empty() {
+            // 出现了写 / 改 / 执行类工具 ⇒ 这串只读步结束，访问摘要一并作废。
+            readonly_visits.clear();
+        }
+        if readonly_step_nudge_due(consecutive_readonly_steps)
+            && !stuck_now
+            && !interrupted
+            && append_hint_to_last_tool_result(
+                history,
+                &readonly_step_nudge_hint(consecutive_readonly_steps, &readonly_visits),
+            )
+        {
+            emit(json!({
+                "type": "system",
+                "subtype": "readonly_step_guard",
+                "steps": consecutive_readonly_steps,
+                "visited": readonly_visits.len(),
+            }));
+            log::warn(format!(
+                "防只读死循环：已连续 {} 步只读探索，已附带收敛提醒（首次第 {} 步，之后每 {} 步一次）",
+                consecutive_readonly_steps,
+                READONLY_STEP_NUDGE_FIRST,
+                READONLY_STEP_NUDGE_EVERY
+            ));
+        }
         // ── Batch 5：模糊需求先收敛（比 `no_edit_drift` 第 6 轮更早一次）──────
         // 只在用户提示本身没有落点时启用，整回合**最多 1 次**；`no_edit_streak`
         // 跨过第 3 轮后不再重复（`intent_converge_sent` 是硬幂等）。
@@ -3823,5 +3865,251 @@ pub(crate) fn run_query(
     if !paused_now {
         let cwd = tctx.cwd.clone();
         thread::spawn(move || fire_plain_hook("Stop", &cwd, json!({})));
+    }
+}
+
+// ── S2-P1：防只读死循环守卫（纯函数，单测覆盖）────────────────────────
+//
+// 与 `read_only_rounds`（只看「本轮有没有成功写过文件」，任何工具都计数）不同：这里只数
+// **整轮调用全是只读类工具**的步数，任意写 / 改 / 执行类工具（`Edit` / `Write` /
+// `ApplyPatch` / `PowerShell` …）立即归零；第 8 步起每 4 步（8 / 12 / 16 …）附一段收敛
+// 提醒，并列出这串只读步里读过的关键文件 / 行区间 / 符号摘要（去重、最多 12 条）。
+
+/// 计入「连续只读步数」的只读类工具（`PowerShell` 等执行类不算，且会把计数归零）。
+pub(crate) const READONLY_STEP_TOOLS: [&str; 7] = [
+    "Read",
+    "Grep",
+    "Glob",
+    "CodeOutline",
+    "FindSymbol",
+    "ReadSymbol",
+    "SemanticSearch",
+];
+/// 连续只读步数首次触发收敛提醒的步数。
+pub(crate) const READONLY_STEP_NUDGE_FIRST: usize = 8;
+/// 首次触发后每隔几步再提醒一次。
+pub(crate) const READONLY_STEP_NUDGE_EVERY: usize = 4;
+/// 只读访问摘要去重后最多保留几条（新的挤掉最旧的）。
+pub(crate) const READONLY_STEP_VISIT_CAP: usize = 12;
+
+/// 这一轮是不是「整轮只读」：非空，且每个调用都落在 [`READONLY_STEP_TOOLS`] 里。
+pub(crate) fn round_is_all_readonly(calls: &[(String, String, Value)]) -> bool {
+    !calls.is_empty()
+        && calls
+            .iter()
+            .all(|(_, name, _)| READONLY_STEP_TOOLS.contains(&name.as_str()))
+}
+
+/// 连续只读步数推进（纯函数）：
+///   · 本轮**有调用**且全部只读 ⇒ +1；
+///   · 本轮出现了读书之外的任何工具（写 / 改 / 执行 / 询问 …）⇒ 立即归零；
+///   · 本轮没有任何工具调用（模型直接作答收尾）⇒ 不变。
+pub(crate) fn readonly_steps_progress(
+    steps: usize,
+    round_all_readonly: bool,
+    round_has_calls: bool,
+) -> usize {
+    if !round_has_calls {
+        return steps;
+    }
+    if round_all_readonly {
+        steps.saturating_add(1).min(999)
+    } else {
+        0
+    }
+}
+
+/// 第 8 / 12 / 16 … 步该发提醒（首次 8 步，之后每 4 步一次）。
+pub(crate) fn readonly_step_nudge_due(steps: usize) -> bool {
+    steps >= READONLY_STEP_NUDGE_FIRST
+        && (steps - READONLY_STEP_NUDGE_FIRST) % READONLY_STEP_NUDGE_EVERY == 0
+}
+
+/// 一条只读调用 → 一行「读过哪里」的摘要（拿不到路径 / 关键词就返回 `None`，不硬凑）。
+pub(crate) fn readonly_visit_summary(name: &str, input: &Value) -> Option<String> {
+    let text_arg = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match name {
+        "Read" => {
+            let path = text_arg("file_path").or_else(|| text_arg("path"))?;
+            let offset = input.get("offset").and_then(Value::as_u64);
+            let limit = input.get("limit").and_then(Value::as_u64);
+            let range = match (offset, limit) {
+                (Some(start), Some(len)) => format!(
+                    " L{start}-L{}",
+                    start.saturating_add(len.saturating_sub(1)).max(start)
+                ),
+                (Some(start), None) => format!(" L{start}+"),
+                _ => String::new(),
+            };
+            match text_arg("symbol") {
+                Some(symbol) => Some(format!("Read {path}{range} ({symbol})")),
+                None => Some(format!("Read {path}{range}")),
+            }
+        }
+        "Grep" => {
+            let pattern = text_arg("pattern")?;
+            let path = text_arg("path");
+            Some(match path {
+                Some(path) => format!("Grep \"{pattern}\" in {path}"),
+                None => format!("Grep \"{pattern}\""),
+            })
+        }
+        "Glob" => {
+            let pattern = text_arg("pattern")?;
+            Some(match text_arg("path") {
+                Some(path) => format!("Glob {pattern} in {path}"),
+                None => format!("Glob {pattern}"),
+            })
+        }
+        "CodeOutline" | "ReadSymbol" => {
+            let path = text_arg("path").or_else(|| text_arg("file_path"))?;
+            Some(match text_arg("symbol") {
+                Some(symbol) => format!("{name} {symbol} @ {path}"),
+                None => format!("{name} {path}"),
+            })
+        }
+        "FindSymbol" => {
+            let query = text_arg("query")?;
+            Some(match text_arg("scope") {
+                Some(scope) => format!("FindSymbol {query} in {scope}"),
+                None => format!("FindSymbol {query}"),
+            })
+        }
+        "SemanticSearch" => {
+            let query = text_arg("query")?;
+            Some(format!("SemanticSearch \"{query}\""))
+        }
+        _ => None,
+    }
+}
+
+/// 记一条访问摘要：去重（同一条挪到最尾部），超过 [`READONLY_STEP_VISIT_CAP`] 丢最旧的。
+pub(crate) fn readonly_visit_push(visits: &mut Vec<String>, summary: String) {
+    if let Some(pos) = visits.iter().position(|v| v == &summary) {
+        visits.remove(pos);
+    }
+    visits.push(summary);
+    if visits.len() > READONLY_STEP_VISIT_CAP {
+        let overflow = visits.len() - READONLY_STEP_VISIT_CAP;
+        visits.drain(..overflow);
+    }
+}
+
+/// 把这一轮只读调用的访问摘要全部记进去（非只读类工具自动跳过）。
+pub(crate) fn record_readonly_visits(
+    visits: &mut Vec<String>,
+    calls: &[(String, String, Value)],
+) {
+    for (_, name, input) in calls {
+        if let Some(summary) = readonly_visit_summary(name, input) {
+            readonly_visit_push(visits, summary);
+        }
+    }
+}
+
+/// 只读步数收敛提醒正文（拼进最后一条 `tool_result` 内部，固定前缀一字不动）。
+pub(crate) fn readonly_step_nudge_hint(steps: usize, visits: &[String]) -> String {
+    let mut out = format!(
+        "[防只读死循环] 已连续只读探索 {steps} 步，请直接收敛进入编辑或给出结论，避免继续重复读取。"
+    );
+    if !visits.is_empty() {
+        out.push_str(" 这串只读步里已读过：");
+        out.push_str(&visits.join("；"));
+        out.push('。');
+    }
+    out.push_str(
+        " 下一步：用 Edit / ApplyPatch 落盘第一处改动（重复文本可用 `symbol` 参数锚定），\
+         或在可见回复里直接给出结论。",
+    );
+    out
+}
+
+#[cfg(test)]
+mod readonly_step_guard_tests {
+    use super::*;
+
+    fn call(name: &str, input: Value) -> (String, String, Value) {
+        ("t".to_string(), name.to_string(), input)
+    }
+
+    #[test]
+    fn consecutive_readonly_steps_count_and_reset_on_write() {
+        // 连续 7 轮只读 ⇒ 计数 7；写类 / 执行类工具出现 ⇒ 立即归零。
+        let mut steps = 0usize;
+        for _ in 0..7 {
+            steps = readonly_steps_progress(steps, true, true);
+        }
+        assert_eq!(steps, 7);
+        // 非只读轮（写 / 改 / 执行）⇒ 归零。
+        assert_eq!(readonly_steps_progress(steps, false, true), 0);
+        // 没有工具调用的收尾轮 ⇒ 原样不动（既不加也不清）。
+        assert_eq!(readonly_steps_progress(7, false, false), 7);
+        // 归零后重新累计。
+        assert_eq!(readonly_steps_progress(0, true, true), 1);
+    }
+
+    #[test]
+    fn readonly_nudge_fires_at_8_then_every_4_steps() {
+        let fired: Vec<usize> = (1..=20).filter(|step| readonly_step_nudge_due(*step)).collect();
+        assert_eq!(fired, vec![8, 12, 16, 20]);
+        assert!(!readonly_step_nudge_due(0));
+        assert!(!readonly_step_nudge_due(7));
+        assert!(!readonly_step_nudge_due(9));
+    }
+
+    #[test]
+    fn round_all_readonly_matches_the_seven_readonly_tools() {
+        let readonly = vec![
+            call("Read", json!({"file_path": "a.rs"})),
+            call("Grep", json!({"pattern": "fn"})),
+            call("Glob", json!({"pattern": "**/*.rs"})),
+            call("CodeOutline", json!({"path": "a.rs"})),
+            call("FindSymbol", json!({"query": "main"})),
+            call("ReadSymbol", json!({"path": "a.rs", "symbol": "main"})),
+            call("SemanticSearch", json!({"query": "权限报错"})),
+        ];
+        assert!(round_is_all_readonly(&readonly));
+        // 空轮不算只读轮（否则「直接作答」也会把步数推上去）。
+        assert!(!round_is_all_readonly(&[]));
+        // 任何写 / 改 / 执行类工具混进来 ⇒ 不算只读轮（计数归零）。
+        for name in ["Edit", "Write", "ApplyPatch", "PowerShell", "Cmd", "NotebookEdit"] {
+            let mixed = vec![call("Read", json!({"file_path": "a.rs"})), call(name, json!({}))];
+            assert!(!round_is_all_readonly(&mixed), "{name} 不得算只读轮");
+        }
+    }
+
+    #[test]
+    fn readonly_step_nudge_hint_lists_visited_targets_dedup_and_capped() {
+        let mut visits: Vec<String> = Vec::new();
+        let calls = vec![
+            call("Read", json!({"file_path": "core-agent/src/lib.rs", "offset": 100, "limit": 50})),
+            call("CodeOutline", json!({"path": "core-agent/src/tools_edit.rs"})),
+            call("FindSymbol", json!({"query": "parse_header"})),
+            // 重复读同一段 ⇒ 去重（挪到尾部，不重复出现）。
+            call("Read", json!({"file_path": "core-agent/src/lib.rs", "offset": 100, "limit": 50})),
+        ];
+        record_readonly_visits(&mut visits, &calls);
+        assert_eq!(visits.len(), 3, "重复读取同一区间必须去重：{visits:?}");
+        assert_eq!(visits[2], "Read core-agent/src/lib.rs L100-L149");
+        assert_eq!(visits[0], "CodeOutline core-agent/src/tools_edit.rs");
+        assert_eq!(visits[1], "FindSymbol parse_header");
+
+        // 上限 12 条：新摘要挤掉最旧的。
+        for i in 0..20 {
+            readonly_visit_push(&mut visits, format!("Read src/f{i}.rs"));
+        }
+        assert_eq!(visits.len(), READONLY_STEP_VISIT_CAP);
+        assert_eq!(visits.last().unwrap(), "Read src/f19.rs");
+
+        let hint = readonly_step_nudge_hint(8, &visits);
+        assert!(hint.contains("已连续只读探索 8 步"), "{hint}");
+        assert!(hint.contains("Read src/f19.rs"), "{hint}");
+        assert!(hint.contains("symbol"), "要提示可用 symbol 锚定：{hint}");
     }
 }

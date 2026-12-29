@@ -161,7 +161,6 @@ fn spawn_window() {
 }
 
 #[cfg(test)]
-#[path = "pet/tests.rs"]
 mod tests;
 
 #[cfg(test)]

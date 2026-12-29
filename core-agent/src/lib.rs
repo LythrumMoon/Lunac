@@ -380,3 +380,8 @@ mod turn_phase;
 
 mod runtime;
 pub use runtime::*;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub(crate) use crate::{cancel_test_guard, cfg_for_tests, cfg_pointing_at};
+}

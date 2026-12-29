@@ -641,6 +641,60 @@ core-agent/src/main.rs
         assert!(trace_index_lines(&[json!({"role":"user","content":[{"type":"text","text":"[summary of earlier conversation]"}]})]).is_empty());
     }
 
+    /// S2-P2：压缩历史里的 Read / ReadSymbol / CodeOutline 记录必须留下
+    /// `file::symbol [Lstart-Lend]` / `file [Lstart-Lend]` 锚点，且小节幂等。
+    #[test]
+    fn code_anchors_keep_read_symbol_line_spans() {
+        let dropped = vec![
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"src/audio.rs","offset":10,"limit":20}},
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r1","content":"10\tfn a() {}\n11\t}\n12\tfn b() {}"},
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"r2","name":"ReadSymbol","input":{"path":"src/audio.rs","symbol":"recover"}},
+                {"type":"tool_use","id":"r3","name":"CodeOutline","input":{"path":"src/win.ts"}},
+                {"type":"tool_use","id":"r4","name":"Read","input":{"file_path":"src/bad.rs"}},
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r2","content":"fn recover [L40-L55] src/audio.rs\n40\tfn recover() {}"},
+                {"type":"tool_result","tool_use_id":"r3","content":"fn step [L3-L9] sig\nclass Win [L11-L30] sig"},
+                {"type":"tool_result","tool_use_id":"r4","is_error":true,"content":"No such file"},
+            ]}),
+        ];
+        let anchors = read_code_anchors(&dropped);
+        assert!(
+            anchors.contains(&"src/audio.rs [L10-L12]".to_string()),
+            "{anchors:?}"
+        );
+        assert!(
+            anchors.contains(&"src/audio.rs::recover [L40-L55]".to_string()),
+            "{anchors:?}"
+        );
+        assert!(
+            anchors.contains(&"src/win.ts [L3-L30]".to_string()),
+            "{anchors:?}"
+        );
+        assert!(
+            !anchors.iter().any(|a| a.contains("bad.rs")),
+            "失败结果不得成锚点: {anchors:?}"
+        );
+
+        let summary = with_code_anchors("## Goal\n修复音频".to_string(), &dropped);
+        assert!(summary.contains(CODE_ANCHOR_HEADER), "{summary}");
+        assert!(
+            summary.contains("src/audio.rs::recover [L40-L55]"),
+            "{summary}"
+        );
+        assert!(summary.contains("勿重复重读"), "{summary}");
+        // 幂等：已有小节不再追加。
+        let again = with_code_anchors(summary.clone(), &dropped);
+        assert_eq!(again.matches(CODE_ANCHOR_HEADER).count(), 1);
+        // 没有代码探查 ⇒ 不写空小节。
+        assert_eq!(with_code_anchors("## Goal\nx".into(), &[]), "## Goal\nx");
+    }
+
 
 
     /// 结构化摘要提示词必须包含 reasoning / failures / coverage，而不只是五个旧段。

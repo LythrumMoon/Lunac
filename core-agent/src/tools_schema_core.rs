@@ -75,6 +75,7 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
                     "old_string": { "type": "string" },
                     "new_string": { "type": "string" },
                     "replace_all": { "type": "boolean", "description": "Replace every occurrence" },
+                    "symbol": { "type": "string", "description": "可选：限定只在指定符号名（函数/类/方法）行号区间内匹配替换，用于大文件多处重复文本消歧" },
                     "edits": {
                         "type": "array",
                         "description": "Batch form: several exact-string replacements applied in order in one atomic write. Cannot be combined with old_string/new_string.",
