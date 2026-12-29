@@ -13,7 +13,7 @@
 //! 单测各建各的实例，不碰进程级单例。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -414,12 +414,187 @@ pub fn affect_snapshot() -> AffectState {
     guard.affect()
 }
 
-/// 用户是否刚有键鼠输入（空闲毫秒数低于阈值）。非 Windows 平台恒为 `false`。
+/// 用户是否正在**打字**（距上次真实键盘输入的空闲毫秒数低于阈值）。
+///
+/// 只看真实键盘输入：鼠标移动 / 单纯点鼠标不算打字，否则用户一动鼠标看
+/// 控制台就一直被当成「输入避让中」，主动反应永远被拦。非 Windows 平台恒为 `false`。
 pub fn is_user_actively_typing(threshold_ms: u64) -> bool {
-    match last_input_idle_ms() {
+    match refresh_keyboard_activity_ms() {
         Some(idle) => idle < threshold_ms,
         None => false,
     }
+}
+
+/// 上次检测到真实键盘输入的 tick（`GetTickCount` 32 位毫秒口径，0 = 从未）。
+#[cfg_attr(not(windows), allow(dead_code))]
+static LAST_KEYBOARD_TICK: AtomicU64 = AtomicU64::new(0);
+/// 上次采样到的鼠标坐标（`(x << 32) | y` 打包；`u64::MAX` = 尚未采到）。
+#[cfg_attr(not(windows), allow(dead_code))]
+static LAST_CURSOR_PACKED: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 上次采到的 `GetLastInputInfo().dwTime`（0 = 尚未初始化）。
+#[cfg_attr(not(windows), allow(dead_code))]
+static LAST_INPUT_DW: AtomicU32 = AtomicU32::new(0);
+
+/// 一次键鼠采样（纯数据，便于单测）。
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+struct InputSample {
+    /// 当前 `GetTickCount()`（毫秒）。
+    now_ms: u64,
+    /// `GetLastInputInfo().dwTime`（0 = 读取失败）。
+    input_dw: u32,
+    /// 当前鼠标坐标（`None` = 读取失败）。
+    cursor: Option<(i32, i32)>,
+    /// 是否扫到了任意键盘虚拟键的按下（`GetAsyncKeyState` 高 / 低位）。
+    key_pressed: bool,
+}
+
+/// 纯函数：推进「真实键盘活动」状态机。
+///
+/// 规则：
+///   · 扫到键盘按键 ⇒ 键盘时间戳 = `now_ms`；
+///   · `dwTime` 变了但鼠标坐标完全没动（且已初始化）⇒ 发生了键盘敲击，
+///     键盘时间戳 = `dwTime`；
+///   · 只是鼠标在动（`dwTime` 变了且坐标也变了）⇒ **绝不**更新键盘时间戳。
+///
+/// 返回 `(键盘 tick, 最新 dwTime, 最新鼠标坐标)`；键盘 tick 为 `0` 表示从未敲键。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn observe_keyboard_activity(
+    prev_keyboard_tick: u64,
+    prev_input_dw: u32,
+    prev_cursor: Option<(i32, i32)>,
+    sample: InputSample,
+) -> (u64, u32, Option<(i32, i32)>) {
+    let mut tick = prev_keyboard_tick;
+    if sample.key_pressed {
+        tick = sample.now_ms;
+    } else if sample.input_dw != 0
+        && prev_input_dw != 0
+        && sample.input_dw != prev_input_dw
+        && sample.cursor.is_some()
+        && sample.cursor == prev_cursor
+    {
+        tick = sample.input_dw as u64;
+    }
+    let dw = if sample.input_dw != 0 {
+        sample.input_dw
+    } else {
+        prev_input_dw
+    };
+    let cursor = sample.cursor.or(prev_cursor);
+    (tick, dw, cursor)
+}
+
+/// 纯函数：距上次键盘输入的毫秒数（`u32` 环绕安全，与 `GetTickCount` 同口径）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn keyboard_idle_ms(keyboard_tick: u64, now_ms: u64) -> Option<u64> {
+    if keyboard_tick == 0 {
+        None
+    } else {
+        Some((now_ms as u32).wrapping_sub(keyboard_tick as u32) as u64)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pack_cursor(cursor: (i32, i32)) -> u64 {
+    ((cursor.0 as u32 as u64) << 32) | cursor.1 as u32 as u64
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unpack_cursor(packed: u64) -> Option<(i32, i32)> {
+    if packed == u64::MAX {
+        None
+    } else {
+        Some(((packed >> 32) as u32 as i32, packed as u32 as i32))
+    }
+}
+
+/// 采样一次真实键盘活动，返回距上次键盘输入的毫秒数（从未敲键 ⇒ `None`）。
+#[cfg(windows)]
+fn refresh_keyboard_activity_ms() -> Option<u64> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct LastInputInfo {
+        cbSize: u32,
+        dwTime: u32,
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+
+    // 只认键盘虚拟键：Backspace/Tab、Enter、Space、0-9/A-Z、小键盘、OEM 标点；
+    // **严格排除**鼠标键 0x01..=0x06 与 Shift/Ctrl/Alt 等纯修饰键。
+    const KEY_RANGES: [(i32, i32); 6] = [
+        (0x08, 0x09),
+        (0x0D, 0x0D),
+        (0x20, 0x20),
+        (0x30, 0x5A),
+        (0x60, 0x6F),
+        (0xBA, 0xDF),
+    ];
+
+    let now = unsafe { GetTickCount() } as u64;
+    let mut key_pressed = false;
+    'scan: for (start, end) in KEY_RANGES {
+        for vk in start..=end {
+            let state = unsafe { GetAsyncKeyState(vk) } as u16;
+            if state & 0x8001 != 0 {
+                key_pressed = true;
+                break 'scan;
+            }
+        }
+    }
+    let mut info = LastInputInfo {
+        cbSize: std::mem::size_of::<LastInputInfo>() as u32,
+        dwTime: 0,
+    };
+    let input_dw = if unsafe { GetLastInputInfo(&mut info) } != 0 {
+        info.dwTime
+    } else {
+        0
+    };
+    let mut point = Point { x: 0, y: 0 };
+    let cursor = if unsafe { GetCursorPos(&mut point) } != 0 {
+        Some((point.x, point.y))
+    } else {
+        None
+    };
+
+    let (tick, dw, cursor) = observe_keyboard_activity(
+        LAST_KEYBOARD_TICK.load(Ordering::Relaxed),
+        LAST_INPUT_DW.load(Ordering::Relaxed),
+        unpack_cursor(LAST_CURSOR_PACKED.load(Ordering::Relaxed)),
+        InputSample {
+            now_ms: now,
+            input_dw,
+            cursor,
+            key_pressed,
+        },
+    );
+    LAST_KEYBOARD_TICK.store(tick, Ordering::Relaxed);
+    LAST_INPUT_DW.store(dw, Ordering::Relaxed);
+    if let Some(cursor) = cursor {
+        LAST_CURSOR_PACKED.store(pack_cursor(cursor), Ordering::Relaxed);
+    }
+    keyboard_idle_ms(tick, now)
+}
+
+#[cfg(not(windows))]
+fn refresh_keyboard_activity_ms() -> Option<u64> {
+    None
 }
 
 // ── 平台感知（纯 Win32 FFI，零新 crate）─────────────────────────────
@@ -902,6 +1077,14 @@ fn perception_loop() {
 mod tests {
     use super::*;
 
+    /// 判定口径：距上次真实键盘输入 `< threshold_ms` 才算「正在打字」（从未敲键恒 `false`）。
+    fn is_typing_at(keyboard_tick: u64, now_ms: u64, threshold_ms: u64) -> bool {
+        match keyboard_idle_ms(keyboard_tick, now_ms) {
+            Some(idle) => idle < threshold_ms,
+            None => false,
+        }
+    }
+
     fn sample(idle_ms: u64) -> BehaviorSample {
         BehaviorSample {
             idle_ms,
@@ -1049,5 +1232,88 @@ mod tests {
         assert_eq!(value["care"], 1.0);
         assert_eq!(value["curiosity"], 0.0);
         assert_eq!(value["dnd"], 0.5);
+    }
+
+    #[test]
+    fn mouse_movement_alone_never_counts_as_typing() {
+        // 首次采样：记录基线（鼠标坐标 + dwTime），不算键盘输入。
+        let (mut tick, mut dw, mut cursor) = observe_keyboard_activity(
+            0,
+            0,
+            None,
+            InputSample {
+                now_ms: 1_000,
+                input_dw: 900,
+                cursor: Some((100, 100)),
+                key_pressed: false,
+            },
+        );
+        assert_eq!(tick, 0, "初始化不算键盘输入");
+        assert_eq!(dw, 900);
+        assert_eq!(cursor, Some((100, 100)));
+        assert!(!is_typing_at(tick, 1_500, 800));
+
+        // 仅鼠标移动：dwTime 前进、坐标也变了 ⇒ 绝不更新键盘时间戳。
+        let next = observe_keyboard_activity(
+            tick,
+            dw,
+            cursor,
+            InputSample {
+                now_ms: 2_000,
+                input_dw: 1_900,
+                cursor: Some((140, 120)),
+                key_pressed: false,
+            },
+        );
+        tick = next.0;
+        dw = next.1;
+        cursor = next.2;
+        assert_eq!(tick, 0, "鼠标移动不能算成键盘输入");
+        assert_eq!(dw, 1_900);
+        assert_eq!(cursor, Some((140, 120)));
+        assert!(
+            !is_typing_at(tick, 2_000, 800),
+            "只有鼠标在动时必须判为没有打字"
+        );
+
+        // 真实键盘敲击：扫到按键 ⇒ 立刻刷新键盘时间戳并触发打字避让。
+        let (tick, _, _) = observe_keyboard_activity(
+            tick,
+            dw,
+            cursor,
+            InputSample {
+                now_ms: 3_000,
+                input_dw: 3_000,
+                cursor: Some((140, 120)),
+                key_pressed: true,
+            },
+        );
+        assert_eq!(tick, 3_000);
+        assert!(is_typing_at(tick, 3_200, 800));
+        assert_eq!(keyboard_idle_ms(tick, 3_200), Some(200));
+        assert!(!is_typing_at(tick, 4_000, 800), "超过阈值就不再算正在打字");
+    }
+
+    #[test]
+    fn dw_change_without_cursor_movement_counts_as_keyboard() {
+        let prev = Some((50, 50));
+        // 已初始化 + dwTime 变了但鼠标坐标没动 ⇒ 键盘敲击。
+        let (tick, _, _) = observe_keyboard_activity(
+            0,
+            1_000,
+            prev,
+            InputSample {
+                now_ms: 1_500,
+                input_dw: 1_480,
+                cursor: prev,
+                key_pressed: false,
+            },
+        );
+        assert_eq!(tick, 1_480);
+        assert!(is_typing_at(tick, 1_600, 500));
+
+        // 从未检测到键盘输入 ⇒ 永不判为正在打字。
+        assert!(!is_typing_at(0, 10_000, 10_000));
+        assert_eq!(keyboard_idle_ms(0, 10_000), None);
     }
 }

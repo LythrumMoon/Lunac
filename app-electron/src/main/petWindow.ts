@@ -82,8 +82,22 @@ export interface PetWindowLike {
   isDestroyed(): boolean;
   isVisible(): boolean;
   setIgnoreMouseEvents(ignore: boolean, options?: { forward?: boolean }): void;
+  /** 穿透态呼出环形菜单 / 对话时临时放开可聚焦态，关闭后再按需收回。 */
+  setFocusable?(focusable: boolean): void;
   setAlwaysOnTop(alwaysOnTop: boolean): void;
   setBounds(bounds: PetWindowBounds): void;
+  /**
+   * 切片 C：只挪坐标、不动宽高。拖动窗体的逐帧位移优先走它 —— 把宽高一起塞进
+   * `setBounds` 会让 Windows 每帧重算窗口矩形并触发一次 WebGL 帧缓冲重建（画面闪）。
+   * 单测桩 / 旧实现不提供时回退 `setBounds`。
+   */
+  setPosition?(x: number, y: number): void;
+  /**
+   * 切片 C：Electron 33 在 Windows 下会**直接忽略** `resizable:false` 无边框透明窗的
+   * `setBounds` 宽高变化。拖边缩放前临时放开、收尾收回，保证缩放立刻生效且平时
+   * 不露出系统缩放边框。
+   */
+  setResizable?(resizable: boolean): void;
   /** Current window bounds; used by drag / resize to compute the next rect. */
   getBounds?(): PetWindowBounds;
   on(event: "closed", listener: () => void): void;
@@ -146,10 +160,17 @@ export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
     isDestroyed: () => window.isDestroyed(),
     isVisible: () => window.isVisible(),
     setIgnoreMouseEvents: (ignore, options) => window.setIgnoreMouseEvents(ignore, options),
+    setFocusable: (focusable) => {
+      if (!window.isDestroyed()) {
+        window.setFocusable(focusable);
+      }
+    },
     // X1：`screen-saver` 层级才能压在其他应用的全屏窗口之上，普通 `alwaysOnTop` 会被全屏顶掉。
     setAlwaysOnTop: (alwaysOnTop) =>
       window.setAlwaysOnTop(alwaysOnTop, alwaysOnTop ? "screen-saver" : "normal"),
     setBounds: (bounds) => window.setBounds(bounds),
+    setPosition: (x, y) => window.setPosition(x, y),
+    setResizable: (resizable) => window.setResizable(resizable),
     getBounds: () => window.getBounds(),
     on: (event, listener) => {
       window.on(event, listener);
@@ -303,6 +324,7 @@ export interface PetHostAction {
     | "context-menu"
     | "bounds-commit"
     | "transform-commit"
+    | "through"
     | "voice-request"
     | "voice-download"
     | "open-console"
@@ -313,6 +335,10 @@ export interface PetHostAction {
   bounds?: PetWindowBounds;
   action?: string;
   payload?: Record<string, unknown>;
+  /** `{ type: "through" }`：环形菜单 / 菜单切穿透后的权威值。 */
+  value?: boolean;
+  /** `{ type: "through" }`：是否要求主进程落盘（默认落盘）。 */
+  persist?: boolean;
 }
 
 /**
@@ -749,7 +775,8 @@ export class PetWindowController {
       return false;
     }
     this.chatOpen = true;
-    window.setIgnoreMouseEvents(false, { forward: true });
+    // 穿透态打开对话栏：解除穿透 + 放开可聚焦态（applyInteraction 是唯一判定口）。
+    this.applyInteraction(window);
     try {
       window.focus?.();
     } catch {
@@ -852,6 +879,22 @@ export class PetWindowController {
       this.applyClickThrough();
       return;
     }
+    // 环形菜单 / 热键的「穿透」开关：立刻更新内存配置、重算穿透与钩子，再交给主进程落盘。
+    if (type === "through") {
+      const rawValue = message.value;
+      const value =
+        typeof rawValue === "boolean" ? rawValue : !(this.config.clickThrough === true);
+      const persist = message.persist !== false;
+      this.config = { ...this.config, clickThrough: value };
+      const window = this.window;
+      if (window && !window.isDestroyed()) {
+        this.applyInteraction(window);
+      } else {
+        this.syncMouseHook(null);
+      }
+      this.onHostAction?.({ type: "through", value, persist });
+      return;
+    }
     // Slice P1：显示窗把模型参数写回 daemon 并重新加载完成后上报，这里广播给
     // 所有已打开窗口（控制台），让它立刻重拉 `GET /api/pet/params` 刷新滑块。
     if (type === "params-ready") {
@@ -867,12 +910,20 @@ export class PetWindowController {
         return;
       }
       const bounds = window.getBounds();
-      window.setBounds({
-        x: Math.round(bounds.x + dx),
-        y: Math.round(bounds.y + dy),
-        width: bounds.width,
-        height: bounds.height,
-      });
+      const nextX = Math.round(bounds.x + dx);
+      const nextY = Math.round(bounds.y + dy);
+      // 切片 C：优先 `setPosition` —— 只改坐标，不把宽高一起交给 `setBounds`，
+      // 免得每帧重算窗口尺寸 / 重建 WebGL 帧缓冲（拖动时画面闪）。
+      if (typeof window.setPosition === "function") {
+        window.setPosition(nextX, nextY);
+      } else {
+        window.setBounds({
+          x: nextX,
+          y: nextY,
+          width: bounds.width,
+          height: bounds.height,
+        });
+      }
       this.notifyMouseHookBounds(window);
       return;
     }
@@ -892,13 +943,22 @@ export class PetWindowController {
       // 贴在光标上、对边不动。以前只改宽高，往左拉反而从右侧撑开。
       const x = rawDx !== 0 ? Math.round(bounds.x + (bounds.width - width)) : bounds.x;
       const y = rawDy !== 0 ? Math.round(bounds.y + (bounds.height - height)) : bounds.y;
+      // 切片 C：窗口创建时是 `resizable:false`，Windows / Electron 会直接忽略这种
+      // 无边框透明窗的宽高变化 —— 缩放前必须临时放开 resizable，收尾在
+      // `bounds-commit` 里收回（否则平时会露出系统缩放边框）。
+      window.setResizable?.(true);
       window.setBounds({ x, y, width, height });
       this.notifyMouseHookBounds(window);
       return;
     }
     if (type === "bounds-commit") {
       const window = this.window;
-      if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+      if (!window || window.isDestroyed()) {
+        return;
+      }
+      // 切片 C：拖边缩放期间临时放开的 resizable 在这里收回。
+      window.setResizable?.(false);
+      if (typeof window.getBounds !== "function") {
         return;
       }
       const bounds = window.getBounds();
@@ -1104,6 +1164,36 @@ export class PetWindowController {
     );
   }
 
+  /**
+   * 切片 B：主进程主动搭话 —— 只有页面里的对话槽位空闲才发起，忙时返回 false
+   * 让调用方平滑退回事件自带的文案。老页面 / 最小窗口桩回退到普通 `agentChat`。
+   */
+  async agentChatIfIdle(
+    text: string,
+    window: PetWindowLike | null = this.window,
+  ): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed || !window || window.isDestroyed()) {
+      return false;
+    }
+    if (typeof window.executeJavaScript !== "function") {
+      return this.agentChat(trimmed, window);
+    }
+    const payload = JSON.stringify(trimmed).replace(/</g, "\\u003c");
+    const code =
+      `(function(){try{if(typeof window.__lunacPetProactiveChat==="function"){` +
+      `return window.__lunacPetProactiveChat(${payload})===true;}` +
+      `if(typeof window.__lunacPetAgentChat==="function"){` +
+      `window.__lunacPetAgentChat(${payload});return true;}return false;}` +
+      `catch(e){return false;}})()`;
+    try {
+      const result = await Promise.resolve(window.executeJavaScript(code));
+      return result === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Stops the pet page's in-flight chat turn. */
   stopAgentChat(window: PetWindowLike | null = this.window): boolean {
     if (!window || window.isDestroyed()) {
@@ -1147,8 +1237,18 @@ export class PetWindowController {
     const clickThrough = this.config.clickThrough === true;
     // Click-through yields while the chatbar is open, the radial menu is open or
     // Alt is held (the Alt + right-click menu privilege in click-through mode).
-    const ignore = clickThrough && !this.chatOpen && !this.radialOpen && !this.altBypass;
+    const interactive = Boolean(this.chatOpen || this.radialOpen || this.altBypass);
+    const ignore = clickThrough && !interactive;
     window.setIgnoreMouseEvents(ignore, { forward: true });
+    // 切片 B：穿透态呼出的环形菜单 / 对话必须能稳定接收点击与焦点，
+    // 关闭后且仍处于穿透态再把它收回不可聚焦。
+    if (typeof window.setFocusable === "function") {
+      try {
+        window.setFocusable(interactive || !clickThrough);
+      } catch {
+        // 最小窗口桩没有可聚焦能力：忽略即可。
+      }
+    }
     // 切片 2：穿透态 / 可见性的唯一判定都汇到这里，钩子跟着它按需启停。
     this.syncMouseHook(window);
   }

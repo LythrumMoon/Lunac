@@ -65,18 +65,20 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overf
   border-right:2px solid rgba(240,240,240,.55);border-bottom:2px solid rgba(240,240,240,.55);}
 body:hover #resize{display:block;opacity:1;}
 body.dragging #resize{display:none;}
-/* 8 方向原生缩放条（CMD-054）：6px 透明抓取区，方向由光标形状提示。
-   它们只是「告诉宿主按了哪条边」，真正的拖拽循环由 Win32 接管。 */
-.resize-edge{position:fixed;z-index:6;display:none;}
+/* 8 方向缩放条（CMD-054）：10px 透明抓取区，方向由光标形状提示。
+   Win32 宿主接管原生拖拽循环，Electron 宿主走 `resize-edge` / `resize-move`。
+   切片 C：抓取区 6px → 10px（四角 14px）并把层级提到 25 —— 贴在 `#stage` / `#l2d`
+   之上、`#galBox`(30) 与 `.lp3-radial`(95) 之下，鼠标贴边立刻能抓到并出现缩放光标。 */
+.resize-edge{position:fixed;z-index:25;display:none;}
 body.edges-on .resize-edge{display:block;}
-.resize-edge.n{top:0;left:6px;right:6px;height:6px;cursor:ns-resize;}
-.resize-edge.s{bottom:0;left:6px;right:6px;height:6px;cursor:ns-resize;}
-.resize-edge.w{left:0;top:6px;bottom:6px;width:6px;cursor:ew-resize;}
-.resize-edge.e{right:0;top:6px;bottom:6px;width:6px;cursor:ew-resize;}
-.resize-edge.nw{left:0;top:0;width:10px;height:10px;cursor:nwse-resize;}
-.resize-edge.se{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize;}
-.resize-edge.ne{right:0;top:0;width:10px;height:10px;cursor:nesw-resize;}
-.resize-edge.sw{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize;}
+.resize-edge.n{top:0;left:10px;right:10px;height:10px;cursor:ns-resize;}
+.resize-edge.s{bottom:0;left:10px;right:10px;height:10px;cursor:ns-resize;}
+.resize-edge.w{left:0;top:10px;bottom:10px;width:10px;cursor:ew-resize;}
+.resize-edge.e{right:0;top:10px;bottom:10px;width:10px;cursor:ew-resize;}
+.resize-edge.nw{left:0;top:0;width:14px;height:14px;cursor:nwse-resize;}
+.resize-edge.se{right:0;bottom:0;width:14px;height:14px;cursor:nwse-resize;}
+.resize-edge.ne{right:0;top:0;width:14px;height:14px;cursor:nesw-resize;}
+.resize-edge.sw{left:0;bottom:0;width:14px;height:14px;cursor:nesw-resize;}
 /* 右键菜单已换成宿主侧的 Win32 原生弹出菜单（CMD-062 Item 4）：
    WebView 内自绘菜单会溢出桌宠窗的边界，贴边时被裁掉 / 点不到。 */
 
@@ -1604,6 +1606,8 @@ function edgeDelta(edge, dx, dy) {
 }
 stage.addEventListener('mousedown', function (ev) {
   if (ev.button !== 0) return;
+  // 交互修复：环形菜单是独立浮层，点它（含 `Alt + 左键`）绝不能被舞台当成拖窗 / 挪形象。
+  if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial')) return;
   // 边缘 / 角的抓取区压在 `#stage` 上：命中它们就交给缩放，绝不进入窗口拖动。
   // （各抓取区自己也 `stopPropagation`，这里再挡一次是为了不依赖两个 handler 的注册顺序。）
   if (ev.target && ev.target.closest && ev.target.closest('.resize-edge, #resize')) return;
@@ -1734,6 +1738,8 @@ window.addEventListener('mouseup', function () {
   if (grip) {
     grip.addEventListener('mousedown', function (ev) { startEdge('se', ev); });
   }
+  // 切片 C：初始化就把抓取区状态同步一遍（`applyConfig` 里还会再同步一次）。
+  syncResizeEdges();
 })();
 
 // ── 穿透态 Alt 特权：按住 Alt 临时解除穿透，`Alt + 右键` 出原生菜单 ──
@@ -2183,6 +2189,7 @@ stage.addEventListener('contextmenu', function (ev) {
   }
 });
 document.addEventListener('mousedown', function (ev) {
+  if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial')) return;
   // 菜单是宿主画的原生菜单，页面里没有可点的东西；这里只保证点舞台时不残留旧气泡计时。
   if (ev.target === stage && bubbleTimer) { bubbleClear(0); }
 });
@@ -2267,6 +2274,8 @@ var petChatSocket = null;
 var petChatSeq = 0;
 var petChatStreamed = false;
 var petChatTimeout = null;
+// 对话槽位是否正在跑一轮（主动搭话据此判断要不要退回事件自带文案）。
+var petChatActive = false;
 
 /// Slice S3：一轮对话的首字超时统一在这里掐灭 —— 只在仍属于当前这一轮时动手，
 /// 换轮 / 手动停止后旧定时器即使漏跑也不会污染新一轮的气泡。
@@ -2306,12 +2315,14 @@ function petChatSay(text) {
 }
 function petChatDone() {
   petChatClearTimeout();
+  petChatActive = false;
   setChatBusy(false);
   bubbleOn({ type: 'say-done' });
   petChatDrop();
 }
 function petChatFail(text) {
   petChatClearTimeout();
+  petChatActive = false;
   setChatBusy(false);
   bubbleOn({ type: 'say-error', text: text || '对话服务暂时不可用' });
   petChatDrop();
@@ -2356,6 +2367,7 @@ function petChatStart(text) {
   var prompt = String(text == null ? '' : text).trim();
   if (!prompt) return;
   petChatSeq += 1;
+  petChatActive = true;
   var seq = petChatSeq;
   petChatDrop();
   petChatStreamed = false;
@@ -2416,7 +2428,7 @@ function petChatStart(text) {
     var thinking = !!(box && box.classList && box.classList.contains('thinking'));
     if (!petChatStreamed) {
       if (thinking) petChatFail('连接已断开，请重试');
-      else setChatBusy(false);
+      else { petChatActive = false; setChatBusy(false); }
       return;
     }
     petChatDone();
@@ -2432,6 +2444,7 @@ function petChatStart(text) {
 }
 function petChatStop() {
   petChatSeq += 1;
+  petChatActive = false;
   petChatClearTimeout();
   petChatDrop();
   setChatBusy(false);
@@ -2444,6 +2457,16 @@ function petChatStop() {
 }
 window.__lunacPetAgentChat = petChatStart;
 window.__lunacPetAgentStop = petChatStop;
+/// 主进程主动搭话入口：对话槽位忙时返回 `false`，由宿主退回事件自带的整句文案。
+window.__lunacPetProactiveChat = function (text) {
+  var prompt = String(text == null ? '' : text).trim();
+  if (!prompt) return false;
+  if (petChatActive) return false;
+  // 走与用户对话同一条入口（若已被 `initLunacPetV3` 包装，也会记下本轮状态）。
+  if (typeof window.__lunacPetAgentChat === 'function') window.__lunacPetAgentChat(prompt);
+  else petChatStart(prompt);
+  return true;
+};
 
 // ── 宿主 → 页面 ──
 // CMD-055 Item 4：**显示窗专有的消息只在显示窗执行**。控制台加载的是同一份
@@ -3037,6 +3060,164 @@ function revertHotkeyAction(action) {
 var hotkeyExprLayers = {};
 /// 每条表情热键的落地代际：`revertHotkeyAction` 会 +1 作废还没回来的 fetch。
 var hotkeyExprSeq = {};
+
+// ── 表演标签同步执行（`[motion:xxx]` / `[hotkey:xxx]` / `[param:Name=Value]`）──
+// 模型可能在回复 / 主动搭话里夹带舞台指令：正文只展示干净文本，指令在收尾时
+// 同步落到当前模型的 Live2D 句柄上。中英文冒号与空格都认。
+function petPerfRegexes() {
+  return {
+    motion: /\[\s*motion\s*[:：\s]\s*([^\]\n]+?)\s*\]/gi,
+    hotkey: /\[\s*hotkey\s*[:：\s]\s*([^\]\n]+?)\s*\]/gi,
+    param: /\[\s*param\s*[:：\s]\s*([^=\]：:＝\n]+?)\s*[=＝]\s*(-?[0-9]*\.?[0-9]+)\s*\]/gi
+  };
+}
+
+/// 只剥离表演标签（展示 / 朗读用），不触发任何动作；流式未闭合的标签尾巴也一起藏掉。
+function petStripPerformanceTags(rawText) {
+  var text = String(rawText == null ? '' : rawText);
+  var re = petPerfRegexes();
+  text = text.replace(re.param, ' ').replace(re.motion, ' ').replace(re.hotkey, ' ');
+  text = text.replace(/\[\s*(?:motion|hotkey|param)\b[^\]\n]*$/i, '');
+  return text
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+var petPerfLastKey = '';
+var petPerfLastAt = 0;
+var petPerfParamTimers = {};
+
+/// 按名字（不区分大小写 / 包含匹配）在当前模型的动作列表里找动作。
+function petFindMotionLoose(name) {
+  var want = String(name == null ? '' : name).trim();
+  if (!want) return null;
+  var exact = findMotionByName(want);
+  if (exact) return exact;
+  var lower = want.toLowerCase();
+  var list = ((CONS && CONS.motions) || []).concat((cfg && cfg.extraMotions) || []);
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i] || {};
+    var n = String(item.name || item.id || '').trim().toLowerCase();
+    if (!n) continue;
+    if (n.indexOf(lower) >= 0 || lower.indexOf(n) >= 0) return item;
+  }
+  return null;
+}
+
+/// 执行一条动作表演指令。
+function petRunMotion(name) {
+  var want = String(name == null ? '' : name).trim();
+  if (!want) return false;
+  var hit = petFindMotionLoose(want);
+  if (hit) {
+    var own = (CONS && CONS.motions) || [];
+    if (own.indexOf(hit) >= 0) { playMotionEntry(hit, false); return true; }
+    var extra = (cfg && cfg.extraMotions) || [];
+    var extraIdx = extra.indexOf(hit);
+    if (extraIdx >= 0 && handle && typeof handle.playMotion === 'function') {
+      try { handle.playMotion(MOTION_EXTRA_GROUP, extraIdx, 1); return true; } catch (e) {}
+    }
+    var again = findMotionByName(hit.name || hit.id || '');
+    if (again) { playMotionEntry(again, false); return true; }
+  }
+  // 句柄兜底：把名字当动作组名直接试播（不存在的组引擎会静默忽略）。
+  if (handle && typeof handle.playMotion === 'function') {
+    try { handle.playMotion(want, 0, 1); return true; } catch (e) {}
+  }
+  return false;
+}
+
+/// 执行一条热键表演指令：按名字匹配已配置的热键表，落同一条 `runHotkeyAction` 分支。
+function petRunHotkeyByName(name) {
+  var want = String(name == null ? '' : name).trim().toLowerCase();
+  if (!want) return false;
+  var lists = [];
+  if (cfg && Array.isArray(cfg.hotkeys)) lists.push(cfg.hotkeys);
+  if (CONS && Array.isArray(CONS.hotkeys) && CONS.hotkeys !== (cfg && cfg.hotkeys)) {
+    lists.push(CONS.hotkeys);
+  }
+  for (var li = 0; li < lists.length; li++) {
+    var list = lists[li] || [];
+    for (var i = 0; i < list.length; i++) {
+      var hk = list[i] || {};
+      var n = String(hk.name || '').trim().toLowerCase();
+      if (!n) continue;
+      if (n === want || n.indexOf(want) >= 0 || want.indexOf(n) >= 0) {
+        runHotkeyAction(hk.action || {});
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// 设置一个表情参数，3500ms 后平滑恢复模型默认值（不动 `cfg.params` 持久化调试参数）。
+function petRunParam(name, value) {
+  var id = String(name == null ? '' : name).trim();
+  if (!id || !handle || typeof handle.setParameter !== 'function') return false;
+  if (!isFinite(value)) return false;
+  var target = Number(value);
+  try { handle.setParameter(id, target); } catch (e) { return false; }
+  if (petPerfParamTimers[id]) clearTimeout(petPerfParamTimers[id]);
+  petPerfParamTimers[id] = setTimeout(function () {
+    delete petPerfParamTimers[id];
+    if (!handle) return;
+    var def = 0;
+    try {
+      var params = (handle.listCoreIds && handle.listCoreIds().parameters) || [];
+      for (var i = 0; i < params.length; i++) {
+        if (String((params[i] && params[i].id) || '') === id) {
+          def = Number(params[i].def) || 0;
+          break;
+        }
+      }
+      if (typeof handle.clearParameter === 'function') handle.clearParameter(id);
+      else handle.setParameter(id, def);
+    } catch (e) {}
+  }, 3500);
+  return true;
+}
+
+/// 从一段文本里提取并执行表演指令，返回干净展示文本。同一组指令 2500ms 内只触发一次。
+function petExtractAndRunPerformance(rawText) {
+  var raw = String(rawText == null ? '' : rawText);
+  var clean = petStripPerformanceTags(raw);
+  var motions = [];
+  var hotkeys = [];
+  var params = [];
+  var re = petPerfRegexes();
+  var m;
+  while ((m = re.motion.exec(raw))) {
+    var mv = String(m[1] || '').trim();
+    if (mv) motions.push(mv);
+  }
+  while ((m = re.hotkey.exec(raw))) {
+    var hk = String(m[1] || '').trim();
+    if (hk) hotkeys.push(hk);
+  }
+  while ((m = re.param.exec(raw))) {
+    var pn = String(m[1] || '').trim();
+    var pv = Number(m[2]);
+    if (pn && isFinite(pv)) params.push({ name: pn, value: pv });
+  }
+  if (motions.length || hotkeys.length || params.length) {
+    var key = motions.join('|') + '#' + hotkeys.join('|') + '#' +
+      params.map(function (p) { return p.name + '=' + p.value; }).join('|');
+    var now = Date.now();
+    if (key !== petPerfLastKey || now - petPerfLastAt > 2500) {
+      petPerfLastKey = key;
+      petPerfLastAt = now;
+      for (var i = 0; i < motions.length; i++) { try { petRunMotion(motions[i]); } catch (e) {} }
+      for (var j = 0; j < hotkeys.length; j++) { try { petRunHotkeyByName(hotkeys[j]); } catch (e) {} }
+      for (var k = 0; k < params.length; k++) {
+        try { petRunParam(params[k].name, params[k].value); } catch (e) {}
+      }
+    }
+  }
+  return clean;
+}
 
 /// 模型目录（`cfg.model` 去掉文件名），给 model3.json 里的相对表情路径拼绝对路径。
 function modelDir() {
@@ -5963,11 +6144,12 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     '.lp3-capsule.show{display:inline-flex;}',
     '.lp3-capsule button{padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,0.18);background:rgba(20,22,28,0.82);color:#f3f2ee;font-size:11.5px;cursor:pointer;backdrop-filter:blur(10px);}',
     '.lp3-capsule button:hover{border-color:#7ea8ff;background:rgba(36,42,56,0.92);}',
-    '.lp3-radial{position:fixed;width:168px;height:168px;margin:-84px 0 0 -84px;pointer-events:none;opacity:0;transform:scale(0.86);transition:opacity 180ms ease,transform 180ms ease;z-index:48;}',
+    '.lp3-radial{position:fixed;width:168px;height:168px;margin:-84px 0 0 -84px;pointer-events:none;opacity:0;transform:scale(0.86);transition:opacity 180ms ease,transform 180ms ease;z-index:95;}',
     '.lp3-radial.open{opacity:1;transform:scale(1);pointer-events:auto;}',
     // Slice H2：收起态彻底退出合成（不再挂一层透明元素与毛玻璃），只有 `.open` 才上屏。
     '.lp3-radial:not(.open){display:none;backdrop-filter:none;-webkit-backdrop-filter:none;}',
-    '.lp3-radial-btn{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;border:1px solid rgba(255,255,255,0.2);background:rgba(18,20,26,0.86);color:#f3f2ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:9.5px;cursor:pointer;backdrop-filter:blur(12px);transition:transform 140ms ease,border-color 140ms ease;}',
+    '.lp3-radial-btn{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;border:1px solid rgba(255,255,255,0.2);background:rgba(18,20,26,0.86);color:#f3f2ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:9.5px;cursor:pointer;pointer-events:auto;backdrop-filter:blur(12px);transition:transform 140ms ease,border-color 140ms ease;}',
+    '.lp3-radial-btn svg,.lp3-radial-btn span{pointer-events:none;}',
     '.lp3-radial-btn:hover{transform:scale(1.1);border-color:#7ea8ff;}',
     '.lp3-radial-btn--hide{border:1.5px solid rgba(224,108,108,0.85);color:#f28b8b;background:rgba(36,18,22,0.88);}',
     '.lp3-radial-btn--hide:hover{transform:scale(1.1);border-color:#ff6b6b;background:rgba(56,22,28,0.95);color:#ffd6d6;}',
@@ -6162,8 +6344,18 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     if (item.id === 'chat') radialChatBtn = b;
     if (item.id === 'through') radialThroughBtn = b;
     b.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' + item.svg + '</svg><span>' + item.label + '</span>';
-    b.addEventListener('click', function (ev) {
-      ev.stopPropagation();
+    // 交互修复：无边框透明窗 / `focusable: false` / 按住 `Alt + 左键` 时浏览器常吞掉 `click`，
+    // 所以动作统一落到 `mousedown`（不区分 `altKey`），`click` 只做兜底并阻断冒泡。
+    var lastRunAt = 0;
+    function runAction(ev) {
+      if (ev) {
+        if (typeof ev.button === 'number' && ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      var now = Date.now();
+      if (now - lastRunAt < 350) return;
+      lastRunAt = now;
       radialClose();
       if (item.id === 'chat') {
         // 状态切换：已经开着就收（对话框 + 输入栏一起关），没开才拉起来。
@@ -6191,7 +6383,9 @@ if (!IS_CONSOLE) post({ type: 'ready' });
         if (radialThroughBtn) radialThroughBtn.classList.toggle('is-on', nextThrough);
         window.__lunacPetSubtitle(nextThrough ? '已开启鼠标穿透（按住 Alt + 右键可再次呼出菜单）' : '已关闭鼠标穿透', 2600);
       } else if (item.id === 'console') post({ type: 'open-console' });
-    });
+    }
+    b.addEventListener('mousedown', runAction);
+    b.addEventListener('click', runAction);
     radial.appendChild(b);
   });
   // 轮盘正中心：同款圆形「取消（×）」—— 点击只收菜单，绝不隐藏桌宠（防误触）。
@@ -6202,10 +6396,20 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   cancelBtn.style.top = '84px';
   cancelBtn.title = '收起菜单';
   cancelBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg><span>取消</span>';
-  cancelBtn.addEventListener('click', function (ev) {
-    ev.stopPropagation();
+  var cancelLastRun = 0;
+  function runCancel(ev) {
+    if (ev) {
+      if (typeof ev.button === 'number' && ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+    var now = Date.now();
+    if (now - cancelLastRun < 350) return;
+    cancelLastRun = now;
     radialClose();
-  });
+  }
+  cancelBtn.addEventListener('mousedown', runCancel);
+  cancelBtn.addEventListener('click', runCancel);
   radial.appendChild(cancelBtn);
   document.body.appendChild(radial);
 
@@ -6239,6 +6443,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     window.__lunacPetOpenRadial(ev.clientX, ev.clientY);
   });
   document.addEventListener('click', function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial')) return;
     if (radial.classList.contains('open') && (!ev.target || !ev.target.closest || !ev.target.closest('.lp3-radial'))) {
       radialClose();
     }
@@ -6303,9 +6508,17 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   /// 「朗读回复」开关决定要不要真出声 —— 关掉时直接 `{ ok: false }`，这里静默
   /// 忽略，绝不弹错。真的出声时拿回音频时长，转手喂给打字机
   /// （`__lunacPetSyncVoiceDuration`），逐字节奏自动贴合语音语速。
+  // 单源去重：同一条发言即使同时经过 `say` 与 `say-done` 两条链路，也只播一次。
+  var lastSpokenText = '';
+  var lastSpokenAt = 0;
   function galSpeakText(text) {
-    var clean = String(text == null ? '' : text).trim();
+    // 先剥离表演标签：绝不把 `[motion:...]` / `[hotkey:...]` / `[param:...]` 念出来。
+    var clean = petStripPerformanceTags(text);
     if (!clean) return;
+    var now = Date.now();
+    if (clean === lastSpokenText && now - lastSpokenAt < 2500) return;
+    lastSpokenText = clean;
+    lastSpokenAt = now;
     try {
       fetch(petChatUrl('/api/pet/voice/speak'), {
         method: 'POST',
@@ -6567,7 +6780,9 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   /// 主动开口说话的唯一入口：返回 `false` 表示这次没有可显示的正文。
   /// Slice Z2：走打字机逐字吐字，吐完才开始计 8 秒自动隐藏。
   function galSay(text, opts) {
-    var line = bubbleSplitMedia(String(text == null ? '' : text)).text;
+    var raw = bubbleSplitMedia(String(text == null ? '' : text)).text;
+    // 先同步执行表演指令（动作 / 热键 / 参数）再拿干净正文渲染与朗读。
+    var line = petExtractAndRunPerformance(raw);
     if (!line) return false;
     // Slice H2：发言期间保持互动帧率（60 FPS），打完字再回落。
     if (typeof window.__lunacPetMarkInteract === 'function') window.__lunacPetMarkInteract();
@@ -6637,13 +6852,16 @@ if (!IS_CONSOLE) post({ type: 'ready' });
       }
       galState.round.answer += delta;
       galOpen();
-      galPaint(galState.round.answer, '');
+      // 流式输出期间隐藏表演标签（含尚未闭合的尾巴），收尾时再统一剥离。
+      galPaint(petStripPerformanceTags(galState.round.answer), '');
       return;
     }
     if (type === 'say-done') {
-      var answerText = String(galState.round.answer || '');
-      if (!answerText.trim()) { return; }
+      var rawAnswerText = String(galState.round.answer || '');
+      if (!rawAnswerText.trim()) { return; }
+      var answerText = petExtractAndRunPerformance(rawAnswerText);
       galCancelType();
+      galState.round.answer = answerText;
       galPaint(answerText, '');
       // Slice H2：AI 对话回复收尾 ⇒ 自动朗读整段回答（须在 `galAppendSession`
       // 把 `round.answer` 清空之前取出来）。
@@ -7247,6 +7465,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
   stage.addEventListener('mousedown', function (ev) {
     tapDown = null;
     if (ev.button !== 0 || ev.altKey) return;
+    if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial')) return;
     var l2d = $('l2d');
     if (!l2d || !ev.target || !l2d.contains(ev.target)) return;
     if (ev.target.closest && ev.target.closest('.resize-edge, #resize')) return;
@@ -7282,7 +7501,9 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     shoulder: [0.18, 0.42, 0.64, 0.18],
     body: [0.14, 0.58, 0.72, 0.40]
   };
-  var TOUCH_STROKE_REGION = 0.46;
+  // 切片 C：轻抚只认模型头顶这一小条（原来 0.46 盖住整个上半身，按住拖窗会被
+  // 轻抚吞掉）。其余身体 / 舞台区域按住左键移动超过 4px 直接进窗口拖动。
+  var TOUCH_STROKE_REGION = 0.24;
   var TOUCH_COMBO_WINDOW = 2500;
   var TOUCH = {
     profile: { version: 1, zones: [] },
@@ -7293,7 +7514,9 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     combo: { key: '', count: 0, at: 0 },
     stroke: {
       tracking: false, on: false, phase: 'idle', t0: 0, from: 0, ease: 0,
-      x: 0, want: 0, nx0: 0, travel: 0, box: null, lastX: 0, zoneStep: null
+      x: 0, want: 0, nx0: 0, travel: 0, box: null, lastX: 0, zoneStep: null,
+      // 切片 C：横向折返计数（只有来回轻抚才接管拖动）。
+      dir: 0, flips: 0
     },
     raf: 0,
     last: 0
@@ -7767,6 +7990,7 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     st.tracking = false;
     st.zoneStep = null;
     if (ev.button !== 0 || ev.altKey) return;
+    if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial')) return;
     if (!tapEnabled || !handle) return;
     var l2d = $('l2d');
     if (!l2d || !ev.target || !l2d.contains(ev.target)) return;
@@ -7783,6 +8007,8 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     st.box = box;
     st.nx0 = touchUnit(nx);
     st.travel = 0;
+    st.dir = 0;
+    st.flips = 0;
     st.lastX = ev.clientX;
     st.zoneStep = zone && zone.stroke ? zone.stroke : null;
   });
@@ -7799,12 +8025,20 @@ if (!IS_CONSOLE) post({ type: 'ready' });
     var ny = (ev.clientY - box.top) / box.height;
     if (!isFinite(nx) || !isFinite(ny)) return;
     if (!st.on) {
-      // 还没进入轻抚：走出脸部区域就放手，让窗口拖拽照旧生效。
+      // 还没进入轻抚：走出头顶区域就放手，让窗口拖拽照旧生效。
       if (ny > TOUCH_STROKE_REGION + 0.06) { st.tracking = false; return; }
-      st.travel += Math.abs(ev.clientX - st.lastX);
+      var stepX = ev.clientX - st.lastX;
+      if (stepX !== 0) {
+        var dirNow = stepX > 0 ? 1 : -1;
+        if (st.dir && dirNow !== st.dir) st.flips += 1;
+        st.dir = dirNow;
+      }
+      st.travel += Math.abs(stepX);
       st.lastX = ev.clientX;
       if (st.travel > 4) downAt = null;
-      if (st.travel >= 14) touchStrokeBegin();
+      // 切片 C：只有真的「横向来回」轻抚（有方向折返）才接管这次拖动；
+      // 单向按住拖拽不抢，留给窗口拖动。
+      if (st.travel >= 14 && st.flips >= 1) touchStrokeBegin();
       return;
     }
     downAt = null;
