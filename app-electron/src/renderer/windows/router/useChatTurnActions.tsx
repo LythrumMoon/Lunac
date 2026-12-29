@@ -21,6 +21,27 @@ import { localNoteTurn, turnAttachmentsFromInput, withAttachmentContext, ToolPro
 import { allocateNextChatSlot, BENCHMARK_SESSION_ID, SessionSync } from "./sessionHelpers";
 import { useCallback, useMemo, useEffect, useRef } from "react";
 
+/**
+ * 连接断开 / 拒绝类错误：`lunac-daemon` 崩溃或重启后端口失效，渲染层看到的
+ * 典型报错（`Failed to fetch` / `ECONNREFUSED` / `NetworkError` / socket / 502）。
+ */
+function isDaemonDisconnectedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const code = (error as { code?: unknown } | null)?.code;
+  const text = `${message} ${typeof code === "string" ? code : ""}`;
+  if (
+    /Failed to fetch|fetch failed|ECONNREFUSED|ECONNRESET|ERR_CONNECTION|NetworkError|network error|socket|\b502\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  // `daemon` 只匹配「不可达」语义，别把业务错误（如 handshake 校验失败）误判成断连。
+  return /daemon[^.\n]{0,24}(unavailable|unreachable|not reachable|offline|refused|not running|disconnected)/i.test(
+    text,
+  ) || /daemon\s*(未启动|不可达|已断开|连接失败)/.test(text);
+}
+
 export interface useChatTurnActionsDeps {
   activeCoreMode: CoreModeEffective;
   activeModelProfile: ModelProfile | undefined;
@@ -47,6 +68,8 @@ export interface useChatTurnActionsDeps {
   previewDismissedRef: RefObject<boolean>;
   pushAdvisory: (input: AdvisoryInput) => void;
   pushClassifiedError: (title: string, raw: unknown) => void;
+  /** 可选：主进程握手同步（断连后主动拉取新握手）。未注入时静默跳过。 */
+  refresh?: (() => void) | undefined;
   refreshHistory: () => void;
   respondToApprovalRef: RefObject<((requestId: string, decision: "allow" | "deny", updatedInput?: Record<string, unknown> | undefined, slotOverride?: string | undefined) => void) | null>;
   restoreSessionTurnsRef: RefObject<((id: string, onlyWhenEmpty: boolean) => void) | null>;
@@ -122,6 +145,7 @@ export function useChatTurnActions({
   previewDismissedRef,
   pushAdvisory,
   pushClassifiedError,
+  refresh,
   refreshHistory,
   respondToApprovalRef,
   restoreSessionTurnsRef,
@@ -451,9 +475,23 @@ export function useChatTurnActions({
       const outgoingPrompt = carryStoppedPrompt
         ? `[上一轮用户指令被提前停止，尚未收到回复]\n${promptTextWithInlineReferences(prevTurn!.user!.trim())}\n\n[当前用户消息]\n${prompt}`
         : prompt;
+      // 断连提示只写一条：`agentStart` 失败后 `agentSend` 会跟着一起失败。
+      let disconnectNoted = false;
+      const noteDisconnect = (error: unknown): void => {
+        if (disconnectNoted || !isDaemonDisconnectedError(error)) {
+          return;
+        }
+        disconnectNoted = true;
+        setSessionTurns(targetSessionId, (current) => [
+          ...current,
+          localNoteTurn("后台服务已断开，正在自动重连，请稍候重试…"),
+        ]);
+        // 主进程自动拉起新 daemon 后 port / token 会变，同步一次握手。
+        refresh?.();
+      };
       client
         .agentStart(slot)
-        .catch(() => {})
+        .catch((error: unknown) => noteDisconnect(error))
         .finally(() => {
           client
             .agentSend(slot, {
@@ -471,7 +509,10 @@ export function useChatTurnActions({
                 message: { role: "user", content: outgoingPrompt },
               }),
             })
-            .catch(() => setSessionRunning(targetSessionId, false));
+            .catch((error: unknown) => {
+              noteDisconnect(error);
+              setSessionRunning(targetSessionId, false);
+            });
         });
       refreshHistory();
     },
@@ -485,6 +526,7 @@ export function useChatTurnActions({
       handleRunMode,
       openSlotSocket,
       persistSessionTurns,
+      refresh,
       refreshHistory,
       setSessionRunning,
       setSessionTurns,
@@ -748,6 +790,14 @@ export function useChatTurnActions({
       const fail = (error: unknown) => {
         const message =
           error instanceof Error ? error.message : String(error ?? "未知错误");
+        if (isDaemonDisconnectedError(error)) {
+          // 侧对话同样不能把断连吞成裸错误：给明确的重连提示，但保留原始原因。
+          sideController.finish(
+            `（后台服务已断开，正在自动重连，请稍候重试… 原因：${message}）`,
+          );
+          refresh?.();
+          return;
+        }
         sideController.finish(`（侧对话发送失败：${message}）`);
       };
       void (async () => {
@@ -762,7 +812,7 @@ export function useChatTurnActions({
       return true;
     });
     return () => sideController.setSender(null);
-  }, [client, sideController, models, activeModelProfile, workspacePath]);
+  }, [client, sideController, models, activeModelProfile, refresh, workspacePath]);
   useEffect(() => {
     if (!sideChatOpen || !handshake || typeof WebSocket === "undefined") {
       return;

@@ -1,3 +1,6 @@
+use super::control::{
+    begin_speak, register_player, spawn_child, superseded, unregister_player, wait_child, PREEMPTED,
+};
 use super::*;
 
 /// 局部更新（只改 patch 里出现的键，其余保留）。返回 `{ok, error, status}`。
@@ -117,6 +120,9 @@ pub(super) fn estimated_duration_ms(text: &str, speed: f32) -> u64 {
 }
 
 pub(super) fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String {
+    // 块 ⑤：新一轮朗读先顶掉旧播放（新语音顶掉旧语音），并领走本轮代际 token ——
+    // 合成完成后、真正出声前再比对一次，被抢占就直接放弃播放。
+    let token = begin_speak();
     let config = load(root);
     let text = text.trim();
     if !config.enabled && !force_enabled {
@@ -132,20 +138,33 @@ pub(super) fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String
         let rate = ((config.speed - 1.0) * 6.0).round().clamp(-6.0, 6.0) as i32;
         let volume = (config.volume * 100.0).round().clamp(0.0, 100.0) as i32;
         std::thread::spawn(move || {
+            if superseded(token) {
+                return;
+            }
             let safe = spoken.replace('\'', "''");
             let script = format!(
                 "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = {rate}; $s.Volume = {volume}; $s.Speak('{safe}'); $s.Dispose()"
             );
-            let status = Command::new("powershell")
+            // 子进程登记进全局槽：`/api/pet/voice/stop` 与新语音都能当场把它掐掉。
+            let mut command = Command::new("powershell");
+            command
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            let status = match spawn_child(&mut command) {
+                Ok(slot) => wait_child(&slot),
+                Err(e) => Err(format!("无法调用系统语音：{e}")),
+            };
+            // 被抢占（代际已变）是正常流程（新一句顶掉旧一句），静默收手、不当故障报错。
+            if superseded(token) {
+                crate::log::info("[pet-tts] 系统语音朗读被新语音抢占，已中止".to_string());
+                return;
+            }
             match status {
                 Ok(s) if s.success() => crate::pet::tts_done(true, ""),
                 Ok(s) => crate::pet::tts_done(false, &format!("Edge/系统语音退出码 {}", s)),
-                Err(e) => crate::pet::tts_done(false, &format!("无法调用系统语音：{e}")),
-            }
+                Err(e) => crate::pet::tts_done(false, &e),
+            };
         });
         return serde_json::json!({
             "ok": true,
@@ -179,10 +198,14 @@ pub(super) fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String
         let root = root.to_path_buf();
         let text = text.to_string();
         std::thread::spawn(move || {
-            match synthesize_and_play_zipvoice(&root, &assets, &config, &text) {
+            match synthesize_and_play_zipvoice(&root, &assets, &config, &text, token) {
                 Ok(path) => {
                     crate::log::info(format!("[pet-tts] ZipVoice 已播放：{}", path.display()));
                     crate::pet::tts_done(true, "");
+                }
+                // 块 ⑤：被抢占是正常流程（新一句顶掉旧一句），不当作失败去报错。
+                Err(_) if superseded(token) => {
+                    crate::log::info("[pet-tts] ZipVoice 朗读被新语音抢占，已放弃播放".to_string());
                 }
                 Err(reason) => {
                     crate::log::warn(format!("[pet-tts] ZipVoice 合成/播放失败：{reason}"));
@@ -215,16 +238,22 @@ pub(super) fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String
     }
     let root = root.to_path_buf();
     let text = text.to_string();
-    std::thread::spawn(move || match synthesize_and_play(&root, &config, &text) {
-        Ok(path) => {
-            crate::log::info(format!("[pet-tts] 已播放：{}", path.display()));
-            crate::pet::tts_done(true, "");
-        }
-        Err(reason) => {
-            crate::log::warn(format!("[pet-tts] 合成/播放失败：{reason}"));
-            crate::pet::tts_done(false, &reason);
-        }
-    });
+    std::thread::spawn(
+        move || match synthesize_and_play(&root, &config, &text, token) {
+            Ok(path) => {
+                crate::log::info(format!("[pet-tts] 已播放：{}", path.display()));
+                crate::pet::tts_done(true, "");
+            }
+            // 块 ⑤：被抢占是正常流程（新一句顶掉旧一句），不当作失败去报错。
+            Err(_) if superseded(token) => {
+                crate::log::info("[pet-tts] 朗读被新语音抢占，已放弃播放".to_string());
+            }
+            Err(reason) => {
+                crate::log::warn(format!("[pet-tts] 合成/播放失败：{reason}"));
+                crate::pet::tts_done(false, &reason);
+            }
+        },
+    );
     serde_json::json!({ "ok": true, "queued": true, "durationMs": duration_ms }).to_string()
 }
 
@@ -232,6 +261,7 @@ pub(super) fn synthesize_and_play(
     root: &Path,
     config: &PetVoiceConfig,
     text: &str,
+    token: u64,
 ) -> Result<PathBuf, String> {
     let bytes = synthesize_wav(config, text)?;
     let dir = crate::paths::media_cache_dir(root).join("pet-tts");
@@ -240,7 +270,7 @@ pub(super) fn synthesize_and_play(
     std::fs::write(&path, bytes).map_err(|e| format!("写朗读音频失败：{e}"))?;
     // 播放结束后**删掉临时 wav**（P2）：旧实现只写不删，`temp/pet-tts` 一天能攒
     // 几百 MB（每次朗读一条）。播放失败也要删 —— 那条文件再也不会被用到。
-    let played = play_wav_with_mouth(&path, config.volume);
+    let played = play_wav_with_mouth(&path, config.volume, token);
     let _ = std::fs::remove_file(&path);
     played?;
     Ok(path)
@@ -256,7 +286,11 @@ pub(super) fn synthesize_and_play_zipvoice(
     assets: &ZipVoiceAssets,
     config: &PetVoiceConfig,
     text: &str,
+    token: u64,
 ) -> Result<PathBuf, String> {
+    if superseded(token) {
+        return Err(PREEMPTED.to_string());
+    }
     // 蒸馏版 4 步就够：配置里没改过（还是默认 8 步）时优先 4 步，改过就按配置夹到 1..=16。
     let steps = if config.num_steps == STEPS_DEFAULT {
         ZIPVOICE_STEPS_DEFAULT
@@ -264,12 +298,15 @@ pub(super) fn synthesize_and_play_zipvoice(
         config.num_steps.clamp(1, 16)
     };
     if assets.c_api_dll.is_some() {
-        match synthesize_zipvoice_via_capi(root, assets, config, text, steps) {
+        match synthesize_zipvoice_via_capi(root, assets, config, text, steps, token) {
             Ok(path) => return Ok(path),
             Err(reason) => crate::log::warn(format!(
                 "[pet-tts] ZipVoice C API 合成失败，回退无头 CLI：{reason}"
             )),
         }
+    }
+    if superseded(token) {
+        return Err(PREEMPTED.to_string());
     }
     let exe = assets
         .exe
@@ -341,9 +378,10 @@ pub(super) fn synthesize_and_play_zipvoice(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let status = command
-        .status()
-        .map_err(|e| format!("启动 ZipVoice 合成失败：{e}"))?;
+    // 块 ⑤：CLI 子进程登记进全局槽 —— 被新语音 / `/api/pet/voice/stop` 抢占时
+    // 会被当场 kill 掉，这一句直接作废（没必要再把它合成完）。
+    let slot = spawn_child(&mut command).map_err(|e| format!("启动 ZipVoice 合成失败：{e}"))?;
+    let status = wait_child(&slot)?;
     if !status.success() {
         let _ = std::fs::remove_file(&path);
         return Err(format!("ZipVoice 合成失败（退出码 {status}）"));
@@ -352,7 +390,7 @@ pub(super) fn synthesize_and_play_zipvoice(
         return Err("ZipVoice 没有产出音频文件".to_string());
     }
     // 与 gsv 同口径：播完（成功或失败）都删临时 wav，不留一地几百 MB 的残片。
-    let played = play_wav_with_mouth(&path, config.volume);
+    let played = play_wav_with_mouth(&path, config.volume, token);
     let _ = std::fs::remove_file(&path);
     played?;
     Ok(path)
@@ -368,7 +406,11 @@ pub(super) fn synthesize_zipvoice_via_capi(
     config: &PetVoiceConfig,
     text: &str,
     steps: i32,
+    token: u64,
 ) -> Result<PathBuf, String> {
+    if superseded(token) {
+        return Err(PREEMPTED.to_string());
+    }
     let dll = assets
         .c_api_dll
         .as_ref()
@@ -412,7 +454,7 @@ pub(super) fn synthesize_zipvoice_via_capi(
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建朗读临时目录失败：{e}"))?;
     let path = dir.join(format!("pet-{}.wav", crate::cron::now_ms()));
     std::fs::write(&path, wav).map_err(|e| format!("写朗读音频失败：{e}"))?;
-    let played = play_wav_with_mouth(&path, config.volume);
+    let played = play_wav_with_mouth(&path, config.volume, token);
     let _ = std::fs::remove_file(&path);
     played?;
     Ok(path)
@@ -656,7 +698,7 @@ pub fn wav_duration_ms(wav: &[u8]) -> u64 {
 /// 与播放**并行**跑（独立线程 + 截止时间），播完或超时都会补一条 `null` 把嘴合上；
 /// 窗口没开 / 引擎不支持 ⇒ 全程静默失败。**不做逐样本回调**：rodio 的 sink 在
 /// `sleep_until_end()` 期间拿不到播放位置，按墙钟推进与 `MOUTH_STEP_MS` 同精度。
-pub(super) fn drive_mouth(envelope: &[f32], volume: f32) {
+pub(super) fn drive_mouth(envelope: &[f32], volume: f32, token: u64) {
     if envelope.is_empty() {
         return;
     }
@@ -670,6 +712,10 @@ pub(super) fn drive_mouth(envelope: &[f32], volume: f32) {
         if due > now {
             std::thread::sleep(due - now);
         }
+        // 被抢占（新语音 / `/api/pet/voice/stop`）⇒ 立刻收口型，别再演完旧那一句。
+        if superseded(token) {
+            break;
+        }
         let _ = crate::pet::set_mouth_open(*level * value);
     }
     // 尾部必合：否则最后一口型会一直挂在模型上。
@@ -677,16 +723,33 @@ pub(super) fn drive_mouth(envelope: &[f32], volume: f32) {
 }
 
 /// 用 rodio 播一段 WAV（一次性 sink，播完即弃；与音乐播放互不干扰）。
-pub(super) fn play_wav(path: &Path, volume: f32) -> Result<(), String> {
+///
+/// 块 ⑤：`token` 是本轮朗读的代际号 —— 比对不过（已被新语音 / `stop_speaking` 抢占）
+/// 就**一声不出**直接放弃；播放期间把句柄登记进全局槽，好让别人能当场把它停掉。
+pub(super) fn play_wav(path: &Path, volume: f32, token: u64) -> Result<(), String> {
+    if superseded(token) {
+        return Err(PREEMPTED.to_string());
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("打开音频失败：{e}"))?;
     let decoder = rodio::Decoder::try_from(file).map_err(|e| format!("解码音频失败：{e}"))?;
     let mut device = rodio::DeviceSinkBuilder::open_default_sink()
         .map_err(|_| "没有可用的音频输出设备".to_string())?;
     device.log_on_drop(false);
-    let player = rodio::Player::connect_new(device.mixer());
+    let player = std::sync::Arc::new(rodio::Player::connect_new(device.mixer()));
+    register_player(&player);
+    // 登记之后再比对一次：抢占可能刚好落在「比对」与「登记」之间，那样它停不到我们。
+    if superseded(token) {
+        unregister_player(&player);
+        return Err(PREEMPTED.to_string());
+    }
     player.set_volume(volume.clamp(VOLUME_MIN, VOLUME_MAX));
     player.append(decoder);
     player.sleep_until_end();
+    unregister_player(&player);
+    // 播到一半被掐掉（`stop()` 让 `sleep_until_end` 提前返回）同样算被抢占。
+    if superseded(token) {
+        return Err(PREEMPTED.to_string());
+    }
     Ok(())
 }
 
@@ -694,7 +757,10 @@ pub(super) fn play_wav(path: &Path, volume: f32) -> Result<(), String> {
 ///
 /// 包络先从**文件字节**算出来（解码前，因为 `rodio::Decoder` 会吃掉 `File`），
 /// 播放与口型互不阻塞：口型线程出错只丢口型，出声照旧。
-pub(super) fn play_wav_with_mouth(path: &Path, volume: f32) -> Result<(), String> {
+pub(super) fn play_wav_with_mouth(path: &Path, volume: f32, token: u64) -> Result<(), String> {
+    if superseded(token) {
+        return Err(PREEMPTED.to_string());
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("读取音频失败：{e}"))?;
     // Slice H1b：真实 WAV 字节到手后再把实测时长记一笔日志（与排队时的估算对照）。
     let real_ms = wav_duration_ms(&bytes);
@@ -707,10 +773,10 @@ pub(super) fn play_wav_with_mouth(path: &Path, volume: f32) -> Result<(), String
     } else {
         let thread = std::thread::Builder::new()
             .name("lunac-pet-mouth".to_string())
-            .spawn(move || drive_mouth(&envelope, volume));
+            .spawn(move || drive_mouth(&envelope, volume, token));
         thread.ok()
     };
-    let played = play_wav(path, volume);
+    let played = play_wav(path, volume, token);
     // 播放已结束：口型线程按墙钟自然收尾；这里只兜底一次「合嘴」。
     let _ = crate::pet::set_mouth_open(-1.0);
     if let Some(thread) = mouth {

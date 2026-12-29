@@ -324,3 +324,21 @@ fn zipvoice_engine_round_trips_and_detects_assets() {
         "资产目录应指向 zipvoice_dir"
     );
 }
+
+/// 块 ⑤：`stop_speaking()` 幂等、非阻塞、绝不 panic —— 什么都没在播时连调多次也照常返回；
+/// 每调一次都把播放代际推进一格（还在合成的那一轮因此会在出声前放弃）。
+#[test]
+fn stop_speaking_is_idempotent_and_advances_generation() {
+    use std::sync::atomic::Ordering;
+    let generation = || super::control::SPEAK_GENERATION.load(Ordering::SeqCst);
+    let before = generation();
+    stop_speaking();
+    stop_speaking();
+    stop_speaking();
+    let after = generation();
+    assert!(after >= before + 3, "代际号必须单调递增：{before} -> {after}");
+    assert!(
+        super::control::superseded(before),
+        "旧 token 必须被判定为已抢占"
+    );
+}

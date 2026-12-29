@@ -113,14 +113,23 @@
 
   // ── 切片 W4：结构化触碰事件（去硬编码台词）────────────────────────────────
   // 0ms 即时物理层（弹簧 / 动作 / 表情 / 参数）照旧立刻执行；只有**没配 `step.say`**
-  // 的触碰才改发一条结构化事件给 `pet` 槽位：1200ms 防抖累加 `count`，8000ms 冷却 +
-  // 对话槽位忙时跳过，避免打断正在进行的这一轮或刷屏。
+  // 的触碰才改发一条结构化事件给 `pet` 槽位：1200ms 防抖累加 `count`，**35000ms**
+  // 冷却（块 ④ 触摸降噪）+ 槽位非空闲 / 输入栏开着时跳过，避免打断正在进行的这一轮
+  // 或刷屏。单次轻点永远只走本地物理层，绝不惊动大模型。
   var TOUCH_EVENT_DEBOUNCE_MS = 1200;
-  var TOUCH_EVENT_COOLDOWN_MS = 8000;
+  var TOUCH_EVENT_COOLDOWN_MS = 35000;
   var TOUCH_ZONE_LABELS = { head: '头顶', face: '脸颊', shoulder: '肩膀', body: '身体' };
   var touchEventTimer = 0;
   function touchStepHasSay(step) {
     return !!(step && typeof step === 'object' && String(step.say == null ? '' : step.say).trim());
+  }
+  /// 块 ④ 触摸降噪：只有连点（combo ≥ 3）或抚摸（stroke）才够格触发 AI 搭话；
+  /// 单次轻点的反馈全部由 0ms 本地物理层（弹簧 / 热区动作 / 表情 / 固定台词）给完。
+  function touchShouldSpeak(gesture, count) {
+    var g = String(gesture || '');
+    if (g === 'stroke') return true;
+    if (g === 'combo') return true;
+    return Number(count) >= 3;
   }
   /// 记一次触碰：1.2s 内的连续轻点累加 `count`，安静满 1.2s 才真正发出去。
   function touchEventSchedule(zoneKey, zoneLabel, gesture, now) {
@@ -146,14 +155,18 @@
     var gesture = String(ev.gesture || 'tap');
     ev.zone = ''; ev.label = ''; ev.gesture = ''; ev.count = 0; ev.at = 0;
     var now = touchNow();
-    // 冷却：距上次真正发给模型不足 8 秒，或这一轮还在思考 / 回复 ⇒ 跳过发送。
+    // 块 ④ 触摸降噪：单次轻点（combo < 3 且非抚摸）直接吞掉，不发任何模型请求。
+    if (!touchShouldSpeak(gesture, count)) return;
+    // 冷却：距上次真正发给模型不足 35 秒，或槽位非空闲 / 输入栏开着 ⇒ 跳过发送。
     if (ev.sentAt && now - ev.sentAt < TOUCH_EVENT_COOLDOWN_MS) return;
-    if (petChatActive) return;
+    if (petChatActive || petChatSource !== 'idle') return;
     ev.sentAt = now;
     touchEventSend(zone, label, gesture, count);
   }
   /// 结构化提示：一行 `[PET_EVENT]` JSON + 一句自然语言说明，走 `pet` 槽位。
   function touchEventSend(zone, label, gesture, count) {
+    // 块 ④：降噪闸门在这里再兜一道（任何直调路径也休想让单次轻点打给大模型）。
+    if (!touchShouldSpeak(gesture, count)) return;
     if (typeof window.__lunacPetAgentChat !== 'function') return;
     var line = '[PET_EVENT] ' + JSON.stringify({
       event: 'pet_touch', zone: zone, gesture: gesture, count: count
@@ -162,7 +175,10 @@
       '，连续 ' + count + ' 次）。请以当前人格用 1 句简短自然的话回应，' +
       '可搭配 [motion:...] / [param:...]，不要提及 JSON 或系统标签。';
     try {
-      window.__lunacPetAgentChat(prompt, { silentThinking: false, internalUser: true, touchZone: label });
+      // 块 ④：触摸反应是最低优先级的静默回合 —— 强制静默思考，绝不锁手动输入框。
+      window.__lunacPetAgentChat(prompt, {
+        silentThinking: true, source: 'touch', internalUser: true, touchZone: label
+      });
     } catch (e) {}
   }
 

@@ -394,6 +394,12 @@ export class PetWindowController {
   private closing = false;
   /** Last visibility this controller pushed; hidden → shown triggers a rebind. */
   private shown = false;
+  /**
+   * 块 ①：桌宠对话框是否已处于「可聚焦且已获焦」态。只有 false 时才允许再调用
+   * `setFocusable` / `focus()` / `webContents.focus()` —— 重复触发会迫使 Win32
+   * 再次 `SetWindowPos`，打断 Windows TSF/IME 挂载，形成输入法快速循环切换。
+   */
+  private chatFocusable = false;
   /** Debounce window for the re-show rebind; one value, never repeated. */
   static readonly REBIND_DEBOUNCE_MS = 320;
 
@@ -409,7 +415,18 @@ export class PetWindowController {
   }
 
   get isOpen(): boolean {
-    return this.window !== null && !this.window.isDestroyed();
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return false;
+    }
+    if (!this.shown) {
+      return false;
+    }
+    // 块 ②：真实可见性优先；最小窗口桩没有 `isVisible` 时只看 `shown`。
+    if (typeof window.isVisible === "function") {
+      return window.isVisible();
+    }
+    return true;
   }
 
   get currentConfig(): PetWindowConfig {
@@ -513,9 +530,10 @@ export class PetWindowController {
       if (loadUrl && this.pendingLoadUrl !== loadUrl) {
         this.loadInto(this.window, loadUrl);
       }
-      if (this.config.visible !== false) {
-        this.applyVisibility(this.window, true);
-      }
+      // 块 ②：复用已有窗口时无条件真的显示出来（`applyVisibility` 内部会
+      // `window.show()` 并置 `shown = true`），不再被残留的 `visible: false` 拦住，
+      // 否则「打开」等于什么都没发生，隐藏后再也唤不出。
+      this.applyVisibility(this.window, true);
       return this.window;
     }
     const bounds = positionPetWindow(this.config, this.workArea);
@@ -562,6 +580,7 @@ export class PetWindowController {
   close(): void {
     this.cancelRebind();
     this.closing = true;
+    this.chatFocusable = false;
     if (this.renderGoneResetTimer !== null) {
       clearTimeout(this.renderGoneResetTimer);
       this.renderGoneResetTimer = null;
@@ -803,6 +822,7 @@ export class PetWindowController {
   /** Leaves chatbar mode and restores the configured click-through behaviour. */
   closeChat(): void {
     this.chatOpen = false;
+    this.chatFocusable = false;
     const window = this.window;
     if (window && !window.isDestroyed()) {
       this.applyInteraction(window);
@@ -859,18 +879,32 @@ export class PetWindowController {
       const window = this.window;
       if (window && !window.isDestroyed()) {
         this.chatOpen = true;
-        try {
-          window.setFocusable?.(true);
-          window.setIgnoreMouseEvents(false, { forward: true });
-          window.focus?.();
-          window.webContents?.focus?.();
-        } catch {
-          // 最小窗口桩缺焦点接口时忽略，绝不影响消息转发。
+        // 块 ①：已经可聚焦且已获焦时直接 return —— 重复 `setFocusable` / `focus()`
+        // 会再次触发 Win32 `SetWindowPos`，打断 TSF/IME 重新挂载，输入法就快速
+        // 循环切换。只有真的没获焦才走一遍焦点链。
+        const alreadyFocused =
+          this.chatFocusable &&
+          Boolean((window as { isFocused?: () => boolean }).isFocused?.());
+        if (!alreadyFocused) {
+          try {
+            window.setFocusable?.(true);
+            window.setIgnoreMouseEvents(false, { forward: true });
+            window.focus?.();
+            window.webContents?.focus?.();
+            this.chatFocusable = true;
+          } catch {
+            // 最小窗口桩缺焦点接口时忽略，绝不影响消息转发。
+          }
         }
       }
       if (type === "chat-open") {
         this.onHostAction?.({ type });
       }
+      return;
+    }
+    // 块 ①：失焦时同步清掉可聚焦态，下一次获焦才重新走一遍焦点链。
+    if (type === "chat-blur") {
+      this.chatFocusable = false;
       return;
     }
     if (

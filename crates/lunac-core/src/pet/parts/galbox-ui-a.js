@@ -426,6 +426,37 @@
     if (token) headers.Authorization = 'Bearer ' + token;
     return headers;
   }
+  /// 块 ⑤：当前回合号 —— 唯一来源是 `chat-bridge-a.js` 的 `petTurnSeq`
+  /// （`window.__lunacPetCurrentTurnSeq`），拿不到时按 0 处理。
+  function galCurrentTurnSeq() {
+    try {
+      if (typeof window.__lunacPetCurrentTurnSeq === 'function') {
+        var seq = Number(window.__lunacPetCurrentTurnSeq());
+        if (isFinite(seq) && seq > 0) return seq;
+      }
+    } catch (e) {}
+    return 0;
+  }
+  /// 块 ⑤：立刻把 `galState.ttsSpeaking` 放掉，再异步补一刀 `POST /api/pet/voice/stop`
+  /// （失败静默忽略）停掉正在播放的 ZipVoice。超时 / 手动停止 / Esc 收起时由
+  /// `petChatAbortAndCleanup` 调用，保证旧语音绝不盖到下一轮。
+  function galStopVoice() {
+    galState.ttsSpeaking = false;
+    if (typeof galReleaseTts === 'function') galReleaseTts();
+    try {
+      fetch(petChatUrl('/api/pet/voice/stop'), {
+        method: 'POST',
+        headers: galAuthHeaders(),
+        body: '{}'
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  window.__lunacPetStopVoice = galStopVoice;
+  /// 块 ⑤：新回合启动（`petTurnSeq` 已递增）—— 旧回合残留的表情包自动收起，
+  /// 免得盖住新一轮的思考旋转 SVG / 新回复。
+  window.__lunacPetGalBeginTurn = function () {
+    stickerPopClearSticker();
+  };
   /// Slice H2：把一段话交给后端朗读（`/api/pet/voice/speak`）。后端按用户的
   /// 「朗读回复」开关决定要不要真出声 —— 关掉时直接 `{ ok: false }`，这里静默
   /// 忽略，绝不弹错。真的出声时拿回音频时长，转手喂给打字机
@@ -433,10 +464,14 @@
   // 单源去重：同一条发言即使同时经过 `say` 与 `say-done` 两条链路，也只播一次。
   var lastSpokenText = '';
   var lastSpokenAt = 0;
-  function galSpeakText(text) {
+  /// 块 ⑤：`turnSeq` 把这次朗读钉在发起时的回合上 —— 迟到的 `durationMs` 绝不
+  /// 串到新一轮的打字机里。缺省取当前回合号。
+  function galSpeakText(text, turnSeq) {
     // 先剥离表演标签：绝不把 `[motion:...]` / `[hotkey:...]` / `[param:...]` 念出来。
     var clean = petStripPerformanceTags(text);
     if (!clean) return;
+    var seq = Number(turnSeq);
+    if (!isFinite(seq) || seq <= 0) seq = galCurrentTurnSeq();
     var now = Date.now();
     if (clean === lastSpokenText && now - lastSpokenAt < 2500) return;
     lastSpokenText = clean;
@@ -448,6 +483,8 @@
         body: JSON.stringify({ text: clean })
       }).then(function (res) { return res && res.ok ? res.json() : null; })
         .then(function (data) {
+          // 请求回来时回合已经换了 ⇒ 这段语音属于旧回合，时长直接丢弃。
+          if (seq !== galCurrentTurnSeq()) return;
           if (!data || data.ok !== true) return;
           var ms = Number(data.durationMs);
           if (!(ms > 0)) return;
@@ -527,7 +564,11 @@
   stickerPop.setAttribute('data-state', 'hidden');
   stickerPop.title = '点击收起';
   document.body.appendChild(stickerPop);
-  var STICKER_TTL_MS = 6000;
+  // 块 ⑤：`#stickerPop` 不再写死 6 秒独立倒计时 —— 表情包改由 `galReconcileHide()`
+  // 的 6 把锁托管。这个常量只为兼容 `galbox-ui-b.js` 里既有的三参调用而保留：
+  // 它是 `stickerPopSticker(url, alt, turnSeq)` 第三参位上的**中性值 0**（0 表示
+  // 「取当前回合」），不再是毫秒数，也不驱动任何定时器。
+  var STICKER_TTL_MS = 0;
   var STICKER_SPIN_SVG = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg>';
   var stickerTimer = 0;
   function stickerPopClearTimer() {
@@ -556,8 +597,15 @@
   }
   /// `sticker` 态：URL 白名单复用 `bubbleUrlAllowed`（https / 本机 loopback /
   /// lunac-asset）；外链图 `referrerPolicy = 'no-referrer'`，加载失败静默收起。
-  function stickerPopSticker(url, alt, ttlMs) {
+  /// 块 ⑤：不再启动任何独立倒计时 —— 展示后立刻交给统一隐藏状态机
+  /// `galReconcileHide()`：语音还在播（`ttsSpeaking`）或文字还在打（`typing` /
+  /// `streaming`）时表情包常驻，等锁全部释放再与 `#galBox` 同步淡出。
+  /// `turnSeq` 与当前回合不符（迟到的旧回合贴纸）直接丢弃。
+  function stickerPopSticker(url, alt, turnSeq) {
     if (!bubbleUrlAllowed(url)) return false;
+    var seq = Number(turnSeq);
+    if (!isFinite(seq) || seq <= 0) seq = galCurrentTurnSeq();
+    if (seq !== galCurrentTurnSeq()) return false;
     stickerPopClearTimer();
     stickerPopClearBody();
     var img = document.createElement('img');
@@ -568,13 +616,10 @@
     img.onerror = function () { stickerPopHide(); };
     img.src = String(url);
     stickerPop.appendChild(img);
+    stickerPop.classList.remove('gal-fade');
     stickerPop.setAttribute('data-state', 'sticker');
-    var ms = Number(ttlMs);
-    if (!isFinite(ms) || ms <= 0) ms = STICKER_TTL_MS;
-    stickerTimer = setTimeout(function () {
-      stickerTimer = 0;
-      if (stickerPopState() === 'sticker') stickerPopHide();
-    }, ms);
+    // 6 把锁任意一把还握着 ⇒ 定时器不会真的跑完；全释放后与 `#galBox` 一起淡出。
+    galReconcileHide();
     return true;
   }
   /// 只收「表情包」态，不动正在转的思考 SVG。

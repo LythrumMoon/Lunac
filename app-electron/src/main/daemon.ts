@@ -113,6 +113,14 @@ export function healthUrl(handshake: DaemonHandshake, path = "/health"): string 
 export class DaemonProcess {
   private child: ChildProcessWithoutNullStreams | null = null;
   private current: DaemonHandshake | null = null;
+  /**
+   * `true` = 本次退出是我们自己要求的（`stop()` / 热更换壳 / 异常拉起前的清理），
+   * 不是崩溃。`start()` 拉起新进程时复位为 `false`。
+   */
+  private stopping = false;
+  private unexpectedExitHandler:
+    | ((code: number | null, signal: NodeJS.Signals | null) => void)
+    | null = null;
 
   constructor(
     private executable: string,
@@ -129,6 +137,16 @@ export class DaemonProcess {
     return this.executable;
   }
 
+  /**
+   * 注册「握手成功后的运行期异常退出」回调（崩溃自愈用）。主动停机
+   * （`stop()` / `stopGracefully()`）与握手失败都不会触发。
+   */
+  setUnexpectedExitHandler(
+    handler: ((code: number | null, signal: NodeJS.Signals | null) => void) | null,
+  ): void {
+    this.unexpectedExitHandler = handler;
+  }
+
   start(timeoutMs = 10_000): Promise<DaemonHandshake> {
     if (this.current) {
       return Promise.resolve(this.current);
@@ -142,6 +160,7 @@ export class DaemonProcess {
       const child = this.spawnImpl(this.executable, ["--port", "0"], {
         env: { ...this.env, LUNAC_APP_EXE: process.execPath },
       });
+      this.stopping = false;
       this.child = child;
       let settled = false;
       let buffer = "";
@@ -184,9 +203,24 @@ export class DaemonProcess {
         }
       });
       child.on("error", (error) => finish(error));
-      child.on("exit", (code) => {
+      child.on("exit", (code, signal) => {
         if (!settled) {
           finish(new Error(`lunac-daemon exited before handshake (code ${code ?? "null"})`));
+          return;
+        }
+        // 握手成功后的运行期退出：退出的是当前活跃进程时立即清空句柄与握手，
+        // 绝不留过期死端口；被动退出（崩溃）才通知自愈回调。
+        const wasActive = this.child === child;
+        if (wasActive) {
+          this.child = null;
+          this.current = null;
+        }
+        if (wasActive && !this.stopping) {
+          try {
+            this.unexpectedExitHandler?.(code, signal);
+          } catch {
+            // 自愈回调本身出错不应影响进程收尾。
+          }
         }
       });
     });
@@ -213,6 +247,8 @@ export class DaemonProcess {
   stopGracefully(graceMs = 1_500, options: StopDaemonOptions = {}): Promise<void> {
     const child = this.child;
     const handshake = this.current;
+    // 主动停机：退出事件不得触发崩溃自愈。
+    this.stopping = true;
     this.child = null;
     this.current = null;
     if (!child) {

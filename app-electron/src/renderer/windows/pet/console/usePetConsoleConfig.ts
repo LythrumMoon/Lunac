@@ -55,10 +55,6 @@ export function usePetConsoleConfig(
    * alone instead of opening empty.
    */
   const syncPetWindow = (next: PetConfigState) => {
-    const hasLook = Boolean((next.model ?? "").trim() || (next.image ?? "").trim());
-    if (!hasLook) {
-      return;
-    }
     const bridge = petBridge();
     if (!bridge) {
       return;
@@ -69,6 +65,20 @@ export function usePetConsoleConfig(
       if (closed) {
         closed.catch(() => undefined);
       }
+      return;
+    }
+    // 块 ②：用户显式打开桌宠 —— 只发一次 `openPetWindow`（主进程侧已保证
+    // `visible: true`），不再并发 `updatePetWindow` 与异步配置回读竞态；也不被
+    // 尚未水合完的 `hasLook` 拦下。
+    if (next.visible === true) {
+      const open = bridge.openPetWindow?.({ ...next, visible: true });
+      if (open) {
+        open.catch(() => undefined);
+      }
+      return;
+    }
+    const hasLook = Boolean((next.model ?? "").trim() || (next.image ?? "").trim());
+    if (!hasLook) {
       return;
     }
     const open = bridge.openPetWindow?.(next);

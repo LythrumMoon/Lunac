@@ -222,9 +222,10 @@ export function ensurePetWindowForConsole(): boolean {
 export function openPetWindow(rawConfig?: unknown): boolean {
   const controller = getPetController();
   const config = sanitizePetConfig(rawConfig);
-  if (Object.keys(config).length > 0) {
-    controller.updateConfig(config);
-  }
+  // 块 ②：无论是否传入 `rawConfig`，都无条件合并 `visible: true` —— 打开桌宠
+  // 永远意味着「显示」，绝不能被 daemon / 内存里残留的旧 `visible: false` 拦住
+  // （否则隐藏后再次唤出只会建窗不 show，看起来就是唤不出）。
+  controller.updateConfig({ ...config, visible: true });
   // Batch 13：区分「新建窗口」与「重新显示已存在的隐藏窗口」。
   // 新建窗口只靠 `did-finish-load` + 页面 `ready` 握手推一次配置 —— 刚创建时
   // 再补一发 `rebindAfterShow()` 会打断首次 `applyModel`（双次重挂 → 黑色剪影）。

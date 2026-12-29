@@ -54,12 +54,79 @@ export async function runSmoke(root: string): Promise<void> {
 }
 
 // --- Critical path: daemon handshake + on-demand audio engine ---------------
+// 崩溃自愈：滑动窗口内最多自动重启 3 次（60s），避免崩溃风暴。
+const DAEMON_RESTART_WINDOW_MS = 60_000;
+const DAEMON_RESTART_MAX_PER_WINDOW = 3;
+/** 第 1 / 2 / 3 次重试的温和退避（之后沿用最后一次）。 */
+const DAEMON_RESTART_BACKOFF_MS = [800, 2_000, 4_000] as const;
+
 export function startCoreRuntime(root: string, executable: string): void {
   // D3: 保留 env 引用 —— 音频引擎按需拉起后要把握手写回这份对象，热更 / 重启
   // 新拉起的 daemon 才能直接带上 `LUNAC_AUDIO_ENGINE_*`。
   const daemonEnvironment = daemonEnv(root, executable, app.getAppPath());
   bootState.daemonEnvRef = daemonEnvironment;
   bootState.daemon = new DaemonProcess(executable, daemonEnvironment);
+  // 崩溃自愈状态：`daemonRestarts` 记录最近自动拉起的时刻（滑动窗口），
+  // `daemonRestarting` 防止并发重入（同一次崩溃只拉起一次）。
+  const daemonRestarts: number[] = [];
+  let daemonRestarting = false;
+  const canAutoRestart = (): boolean =>
+    !bootState.quitting && !bootState.hotUpdateRestarting && !isSmoke;
+  const scheduleDaemonRestart = (trigger: string): void => {
+    if (!canAutoRestart() || daemonRestarting) {
+      return;
+    }
+    const now = Date.now();
+    while (
+      daemonRestarts.length > 0 &&
+      now - (daemonRestarts[0] ?? now) > DAEMON_RESTART_WINDOW_MS
+    ) {
+      daemonRestarts.shift();
+    }
+    if (daemonRestarts.length >= DAEMON_RESTART_MAX_PER_WINDOW) {
+      console.error(
+        `[daemon] ${trigger}：${DAEMON_RESTART_WINDOW_MS / 1000} 秒内已自动拉起 ${DAEMON_RESTART_MAX_PER_WINDOW} 次，放弃重试`,
+      );
+      return;
+    }
+    const attempt = daemonRestarts.length + 1;
+    daemonRestarts.push(now);
+    const delay =
+      DAEMON_RESTART_BACKOFF_MS[Math.min(attempt - 1, DAEMON_RESTART_BACKOFF_MS.length - 1)] ?? 800;
+    daemonRestarting = true;
+    console.warn(`[daemon] ${trigger}，${delay}ms 后第 ${attempt} 次自动拉起`);
+    const timer = setTimeout(() => {
+      const daemon = bootState.daemon;
+      if (!daemon || !canAutoRestart()) {
+        daemonRestarting = false;
+        return;
+      }
+      void daemon
+        .start()
+        .then((handshake) => {
+          daemonRestarting = false;
+          console.log(
+            `[daemon] 自动拉起成功 pid=${handshake.pid} port=${handshake.port} attempt=${attempt}`,
+          );
+          // 新进程是全新 port + token：广播给所有已打开的窗口，让 Launcher /
+          // Chat / Pet / Music / Tuning / Settings 无感切到新端口。
+          broadcastDaemonHandshake(daemon.handshake ?? handshake);
+          rebindAudioEngine();
+        })
+        .catch((error: unknown) => {
+          daemonRestarting = false;
+          console.error(`[daemon] 第 ${attempt} 次自动拉起失败：`, error);
+          // 拉起失败不会有 exit 事件，靠限流窗口自己再排一次。
+          scheduleDaemonRestart("自动拉起失败");
+        });
+    }, delay);
+    timer.unref?.();
+  };
+  // 握手成功后的运行期退出（崩溃 / 被外部杀死）才自愈；主动停机与热更换壳
+  // 已由 `DaemonProcess.stopping` 排除。
+  bootState.daemon.setUnexpectedExitHandler((code, signal) => {
+    scheduleDaemonRestart(`daemon 意外退出（code=${code ?? "null"} signal=${signal ?? "null"}）`);
+  });
   // Fire the daemon handshake and keep going: the renderer waits on it over IPC
   // (`lunac:daemon`), it must not gate the tray or the global hotkey.
   const daemonStartedAt = Date.now();

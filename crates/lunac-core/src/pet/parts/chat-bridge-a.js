@@ -245,13 +245,29 @@ document.addEventListener('mousedown', function (ev) {
 
 // ── 对话栏（CMD-035 Item 1）：输入 → 宿主事件队列 → Dart 的 `_sendPetChat` ──
 var chatRecording = false;
+// 块 ①：`#chatIn` 的 `focus` 会被 Chromium 反复重派（原生取焦 + `input.focus()`
+// + 宿主回灌），这里做 400ms 防重入 + 「窗口已获焦且光标就在输入框里」短路，
+// 否则 `chat-focus` 会自激成死循环把宿主刷爆。
+var lastChatFocusPostAt = 0;
+function postChatFocus(force) {
+  var now = Date.now();
+  if (now - lastChatFocusPostAt < 400) return false;
+  var input = $('chatIn');
+  try {
+    if (!force && document.hasFocus() && input && document.activeElement === input) return false;
+  } catch (e) {}
+  lastChatFocusPostAt = now;
+  post({ type: 'chat-focus' });
+  return true;
+}
 function openChatBar() {
   var bar = $('chatbar');
   if (!bar) return;
   bar.classList.add('on');
   bubbleLayout();
   // 切片 S2：先让 Electron 宿主拿回真实 Win32 焦点，中文输入法才贴在输入框下方。
-  post({ type: 'chat-focus' });
+  // 块 ①：这是用户显式开栏，放行一次（不受 `hasFocus` 短路影响，仍受 400ms 节流约束）。
+  postChatFocus(true);
   try { $('chatIn').focus(); } catch (e) {}
 }
 function closeChatBar() {
@@ -286,7 +302,8 @@ function sendChatLine() {
   if (!text) return;
   input.value = '';
   post({ type: 'pet-chat', text: text });
-  setChatBusy(true);
+  // 块 ④：这里不再提前写死 `setChatBusy(true)` —— 忙碌态只由仲裁器在真正发起
+  // 手动回合（`petChatStart` 的 manual 分支）里统一管理。
 }
 (function wireChatBar() {
   if (IS_CONSOLE) return;
@@ -294,19 +311,26 @@ function sendChatLine() {
   if (!input) return;
   input.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatLine(); }
-    if (ev.key === 'Escape') { ev.preventDefault(); closeChatBar(); }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      // 块 ④：Esc 收起同样走统一断连清理，别把这一轮晾在后端槽位里。
+      if (petChatActive) petChatAbortAndCleanup('escape');
+      closeChatBar();
+    }
   });
   // 切片 S2：点进 / 聚焦输入框就向宿主要一次真实窗口焦点，修复中文 IME 候选框跳左上角。
+  // 块 ①：两处都改走 `postChatFocus()`，重复派发会被节流 / `hasFocus` 短路吃掉。
   input.addEventListener('mousedown', function () {
-    post({ type: 'chat-focus' });
+    postChatFocus(false);
   });
   input.addEventListener('focus', function () {
-    post({ type: 'chat-focus' });
+    postChatFocus(false);
   });
   // Slice P1：输入栏右侧重复的 `×` 已移除，关闭统一由 `#galBox` 右上角单枚 `×` 接管。
   $('chatStop').addEventListener('click', function () {
     post({ type: 'pet-chat-stop' });
-    setChatBusy(false);
+    // 块 ④：手动停止 = 断连清理（关 WS / 清看门狗 / 补发 stop / 停语音 / 释放槽位）。
+    petChatAbortAndCleanup('manual-stop');
     bubbleShow('已停止。', '');
     bubbleTimer = setTimeout(function () { bubbleClear(0); }, 4000);
   });
@@ -329,21 +353,105 @@ function sendChatLine() {
 // 负责把 `pet-chat` 转成这里的 `__lunacPetAgentChat(text)`，回复用 `say-delta`
 // / `say-done` 回到同一条气泡，不再依赖已移除的 Dart 通道。
 var petChatSocket = null;
-var petChatSeq = 0;
+// 块 ④：单一仲裁状态（`idle` / `manual` / `proactive` / `touch`）与全局单调递增
+// 回合令牌 `petTurnSeq`（同 `galbox-ui-a.js` 通过 `window.__lunacPetNextTurnSeq` /
+// `window.__lunacPetCurrentTurnSeq` 共享，音频与表情包靠它对齐同一回合）。
+var petChatSource = 'idle';
+var petTurnSeq = 0;
 var petChatStreamed = false;
-var petChatTimeout = null;
-// 对话槽位是否正在跑一轮（主动搭话据此判断要不要退回事件自带文案）。
+// 块 ④：三层看门狗 —— 首字 30s / 流式静默 25s / 单轮总上限 90s。
+var petChatFirstTimer = null;
+var petChatIdleTimer = null;
+var petChatTotalTimer = null;
+var PET_CHAT_FIRST_MS = 30000;
+var PET_CHAT_IDLE_MS = 25000;
+var PET_CHAT_TOTAL_MS = 90000;
+// 对话槽位是否正在跑一轮（主动搭话 / 触摸据此判断要不要让步）。
 var petChatActive = false;
-// 切片 W3：本轮是否「静默思考」（主进程主动反应）—— 静默时既不在 `#galBox` 里写
+// 切片 W3：本轮是否「静默思考」（主动反应 / 触摸）—— 静默时既不在 `#galBox` 里写
 // 「思考中…」，也不在 `#stickerPop` 里弹旋转 SVG。
 var petChatSilentThinking = false;
 // 还在等本轮第一个回复帧：旧「思考中」状态的唯一判定源（不再依赖 `#galBox` 的类名）。
 var petChatThinking = false;
 
-/// Slice S3：一轮对话的首字超时统一在这里掐灭 —— 只在仍属于当前这一轮时动手，
-/// 换轮 / 手动停止后旧定时器即使漏跑也不会污染新一轮的气泡。
+/// 块 ⑤：递增回合令牌（唯一递增入口）。递增即作废所有旧回合的迟到回调，并顺手
+/// 通知 UI 收起上一回合残留的表情包（避免盖住新一轮的思考态）。
+function petNextTurnSeq() {
+  petTurnSeq += 1;
+  try {
+    if (typeof window.__lunacPetGalBeginTurn === 'function') window.__lunacPetGalBeginTurn(petTurnSeq);
+  } catch (e) {}
+  return petTurnSeq;
+}
+window.__lunacPetCurrentTurnSeq = function () { return petTurnSeq; };
+window.__lunacPetNextTurnSeq = petNextTurnSeq;
+
+/// 块 ⑤：立刻停掉正在播放的 ZipVoice（实现在 `galbox-ui-a.js`）。
+function petStopVoice() {
+  try {
+    if (typeof window.__lunacPetStopVoice === 'function') window.__lunacPetStopVoice();
+  } catch (e) {}
+}
+
+/// 块 ④：三把看门狗统一掐灭 —— 换轮 / 手动停止后旧定时器即使漏跑也不会污染新一轮。
 function petChatClearTimeout() {
-  if (petChatTimeout) { clearTimeout(petChatTimeout); petChatTimeout = null; }
+  if (petChatFirstTimer) { clearTimeout(petChatFirstTimer); petChatFirstTimer = null; }
+  if (petChatIdleTimer) { clearTimeout(petChatIdleTimer); petChatIdleTimer = null; }
+  if (petChatTotalTimer) { clearTimeout(petChatTotalTimer); petChatTotalTimer = null; }
+}
+/// 块 ④ 看门狗 1 + 3：发车先挂「首字 30s」与「单轮总上限 90s」两把。
+function petChatArmWatchdogs(seq) {
+  petChatClearTimeout();
+  petChatFirstTimer = setTimeout(function () {
+    petChatFirstTimer = null;
+    if (seq !== petTurnSeq) return;
+    petChatAbortAndCleanup('first-byte-timeout', '思考超时，请稍后重试');
+  }, PET_CHAT_FIRST_MS);
+  petChatTotalTimer = setTimeout(function () {
+    petChatTotalTimer = null;
+    if (seq !== petTurnSeq) return;
+    petChatAbortAndCleanup('total-timeout', '本轮回复超时，已自动收尾');
+  }, PET_CHAT_TOTAL_MS);
+}
+/// 块 ④ 看门狗 2：流式静默 25s —— 每收到一帧业务数据刷新一次，到点自动收尾。
+function petChatArmIdleWatchdog(seq) {
+  if (petChatIdleTimer) { clearTimeout(petChatIdleTimer); petChatIdleTimer = null; }
+  petChatIdleTimer = setTimeout(function () {
+    petChatIdleTimer = null;
+    if (seq !== petTurnSeq) return;
+    petChatAbortAndCleanup('stream-idle-timeout', '回复中断，已自动收尾');
+  }, PET_CHAT_IDLE_MS);
+}
+/// 块 ④：超时 / 手动停止 / Esc 收起统一走这里的断连清理 —— 递增回合令牌作废一切
+/// 迟到回调 → 关 WS → 清三把看门狗 → 补发 `POST /api/agent/pet/stop`（防止后端
+/// TLS 重试挂在槽位里污染下一轮历史）→ 停播当前语音 → 强制释放仲裁状态。
+function petChatAbortAndCleanup(reason, notice) {
+  // 手动回合必须给个交代；静默回合（主动 / 触摸）只要没吐过字就绝不弹任何占位。
+  var wasManual = petChatSource === 'manual';
+  var streamed = petChatStreamed;
+  petNextTurnSeq();
+  petChatDrop();
+  petChatClearTimeout();
+  petChatActive = false;
+  petChatThinking = false;
+  petChatStreamed = false;
+  petChatSilentThinking = false;
+  petChatSource = 'idle';
+  setChatBusy(false);
+  petStopVoice();
+  try {
+    fetch(petChatUrl('/api/agent/pet/stop'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: String(reason || 'abort') })
+    }).catch(function () {});
+  } catch (e) {}
+  // 终结帧：流式吐到一半被打断时必须有收尾，否则 `#galBox` 的 streaming 锁会一直
+  // 挂着；手动回合的首字超时也得把「思考中」收掉。走 `say-error` 而不是 `say-done`
+  // —— 后者会把残句朗读出来并写进会话历史，被打断的这一轮不该留痕。
+  if (wasManual || streamed) {
+    bubbleOn({ type: 'say-error', text: String(notice || '已停止。') });
+  }
 }
 /// Slice S3：当前激活的桌宠人格 ID（`galPersonaId` 在 `initLunacPetV3` 的闭包里，
 /// 这里通过导出到 `window` 的钩子取；取不到就不送，交给后端按 `personas.json` 兜底）。
@@ -380,6 +488,7 @@ function petChatDone() {
   petChatClearTimeout();
   petChatActive = false;
   petChatThinking = false;
+  petChatSource = 'idle';
   setChatBusy(false);
   bubbleOn({ type: 'say-done' });
   petChatDrop();
@@ -388,6 +497,7 @@ function petChatFail(text) {
   petChatClearTimeout();
   petChatActive = false;
   petChatThinking = false;
+  petChatSource = 'idle';
   setChatBusy(false);
   bubbleOn({ type: 'say-error', text: text || '对话服务暂时不可用' });
   petChatDrop();
@@ -395,9 +505,11 @@ function petChatFail(text) {
 function petChatFrame(frame) {
   if (!frame || typeof frame !== 'object') return;
   var type = String(frame.type || '');
-  // Slice S3：收到本轮任意一帧就说明服务端还在回话，首字超时立刻撤掉。
+  // 块 ④：收到本轮任意一帧就说明服务端还在回话 —— 撤掉「首字 30s」看门狗（总上限
+  // 90s 绝不动），同时启动 / 刷新「流式静默 25s」看门狗。
   if (type === 'stream_event' || type === 'assistant' || type === 'result' || type === 'error') {
-    petChatClearTimeout();
+    if (petChatFirstTimer) { clearTimeout(petChatFirstTimer); petChatFirstTimer = null; }
+    if (type !== 'result' && type !== 'error') petChatArmIdleWatchdog(petTurnSeq);
   }
   if (type === 'stream_event') {
     var inner = frame.event || {};
@@ -428,24 +540,55 @@ function petChatFrame(frame) {
   }
   if (type === 'error') petChatFail('本轮回复出错了，请稍后再试');
 }
+/// 块 ④：本轮来源仲裁 —— `manual`（用户亲手发起，最高优先级）/ `proactive`（主动
+/// 反应）/ `touch`（触摸反应，最低优先级）。缺省按手动处理。
+function petChatResolveSource(opts) {
+  var src = opts && typeof opts.source === 'string' ? String(opts.source) : '';
+  if (src === 'touch' || src === 'proactive' || src === 'manual') return src;
+  if (opts && opts.silentThinking === true) return 'proactive';
+  return 'manual';
+}
+function petChatBarOpen() {
+  var bar = $('chatbar');
+  return !!(bar && bar.classList && bar.classList.contains('on'));
+}
+function petChatDraft() {
+  var input = $('chatIn');
+  if (!input) return '';
+  return String(input.value || '').trim();
+}
 function petChatStart(text, opts) {
   var prompt = String(text == null ? '' : text).trim();
-  if (!prompt) return;
-  petChatSeq += 1;
+  if (!prompt) return false;
+  var source = petChatResolveSource(opts);
+  // 块 ④ 仲裁：低优先级只在完全空闲时才允许开口，绝不和手动输入抢槽位。
+  if (source === 'proactive') {
+    if (petChatActive || petChatSource !== 'idle') return false;
+    // 输入栏开着且已经打了草稿 ⇒ 用户明显正在写自己的问题，静默让路。
+    if (petChatBarOpen() && petChatDraft()) return false;
+  } else if (source === 'touch') {
+    if (petChatActive || petChatSource !== 'idle') return false;
+    if (petChatBarOpen()) return false;
+  }
+  var manual = source === 'manual';
+  // 一切新回合都从递增回合令牌开始（块 ⑤：旧回合的语音时长 / 贴纸据此作废）。
+  var seq = petNextTurnSeq();
   petChatActive = true;
   petChatThinking = true;
-  petChatSilentThinking = !!(opts && opts.silentThinking === true);
-  var seq = petChatSeq;
+  petChatSource = source;
+  // 主动反应 / 触摸强制静默思考：不弹「思考中…」、不弹旋转 SVG、不锁输入框。
+  petChatSilentThinking = !manual;
   petChatDrop();
   petChatStreamed = false;
-  setChatBusy(true);
+  if (manual) {
+    // 手动最高优先级：立刻中止旧语音（旧 WS 已在上面关掉，后端由 `preempt` 原子停）。
+    petStopVoice();
+    // 块 ④：只有手动对话才允许锁输入框。
+    setChatBusy(true);
+  }
   bubbleShow('思考中…', 'thinking');
-  // Slice S3：45 秒还没等到任何回音就判超时，杜绝「思考中…」无限空转。
-  petChatClearTimeout();
-  petChatTimeout = setTimeout(function () {
-    if (seq !== petChatSeq) return;
-    petChatFail('思考超时，请稍后重试');
-  }, 45000);
+  // 块 ④：三层看门狗一次挂齐（首字 30s + 总上限 90s；流式静默 25s 收到首帧才起）。
+  petChatArmWatchdogs(seq);
   var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   var ws;
   try {
@@ -467,6 +610,8 @@ function petChatStart(text, opts) {
     // Slice S3：带上当前激活的人格 ID，后端据此注入对应人格设定。
     var personaId = petChatPersonaId();
     if (personaId) body.personaId = personaId;
+    // 块 ④：手动对话让后端原子停掉旧回合，绝不和新一轮抢槽位。
+    if (manual) body.preempt = true;
     fetch(petChatUrl('/api/agent/pet/resume'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -475,33 +620,39 @@ function petChatStart(text, opts) {
       if (!res.ok) throw new Error('agent');
       return res.json().catch(function () { return {}; });
     }).then(function (data) {
-      if (seq !== petChatSeq) return;
+      if (seq !== petTurnSeq) return;
       // HTTP 200 也可能是 `{ ok:false, error }`：不能吞掉，否则一直挂在「思考中…」。
       if (data && data.ok === false) {
         petChatFail(data.error || '对话服务暂时不可用');
       }
     }).catch(function () {
-      if (seq === petChatSeq) petChatFail('没能连上对话服务，请稍后再试');
+      if (seq === petTurnSeq) petChatFail('没能连上对话服务，请稍后再试');
     });
   }
   ws.onopen = sendPrompt;
-  ws.onerror = function () { if (seq === petChatSeq) petChatFail('没能连上对话服务，请稍后再试'); };
+  ws.onerror = function () { if (seq === petTurnSeq) petChatFail('没能连上对话服务，请稍后再试'); };
   ws.onclose = function () {
     // Slice S3：断线不再静默收摊 —— 没吐过正文就报错，吐过正文就正常收尾，
     // 绝不留着「思考中…」挂在页面上。
-    if (seq !== petChatSeq || petChatSocket !== ws) return;
+    if (seq !== petTurnSeq || petChatSocket !== ws) return;
     petChatSocket = null;
     var thinking = petChatThinking;
     if (!petChatStreamed) {
       // 切片 W3：静默思考（主动反应）断线时也不许弹错误占位。
       if (thinking && !petChatSilentThinking) petChatFail('连接已断开，请重试');
-      else { petChatActive = false; petChatThinking = false; setChatBusy(false); }
+      else {
+        petChatClearTimeout();
+        petChatActive = false;
+        petChatThinking = false;
+        petChatSource = 'idle';
+        setChatBusy(false);
+      }
       return;
     }
     petChatDone();
   };
   ws.onmessage = function (ev) {
-    if (seq !== petChatSeq) return;
+    if (seq !== petTurnSeq) return;
     var frame = ev.data;
     if (typeof frame === 'string') {
       try { frame = JSON.parse(frame); } catch (e) { return; }
@@ -510,29 +661,26 @@ function petChatStart(text, opts) {
   };
 }
 function petChatStop() {
-  petChatSeq += 1;
-  petChatActive = false;
-  petChatThinking = false;
-  petChatClearTimeout();
-  petChatDrop();
-  setChatBusy(false);
-  bubbleOn({ type: 'say-done' });
-  fetch(petChatUrl('/api/agent/pet/stop'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}'
-  }).catch(function () {});
+  // 块 ④：手动停止统一走断连清理（关 WS / 清看门狗 / 补发 stop / 停语音 / 释放槽位）。
+  petChatAbortAndCleanup('stop');
 }
 window.__lunacPetAgentChat = petChatStart;
 window.__lunacPetAgentStop = petChatStop;
 /// 主进程主动搭话入口：对话槽位忙时返回 `false`，由宿主退回事件自带的整句文案。
-window.__lunacPetProactiveChat = function (text) {
+window.__lunacPetProactiveChat = function (text, opts) {
   var prompt = String(text == null ? '' : text).trim();
   if (!prompt) return false;
-  if (petChatActive) return false;
+  if (petChatActive || petChatSource !== 'idle') return false;
+  // 块 ④：主动反应恒为 `proactive` + 静默思考，绝不锁手动输入框。
+  var o = {};
+  if (opts && typeof opts === 'object') {
+    for (var k in opts) { if (Object.prototype.hasOwnProperty.call(opts, k)) o[k] = opts[k]; }
+  }
+  o.silentThinking = true;
+  o.source = 'proactive';
   // 走与用户对话同一条入口（若已被 `initLunacPetV3` 包装，也会记下本轮状态）。
-  if (typeof window.__lunacPetAgentChat === 'function') window.__lunacPetAgentChat(prompt, arguments[1]);
-  else petChatStart(prompt);
+  if (typeof window.__lunacPetAgentChat === 'function') window.__lunacPetAgentChat(prompt, o);
+  else petChatStart(prompt, o);
   return true;
 };
 

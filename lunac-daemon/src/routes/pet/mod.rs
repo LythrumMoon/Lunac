@@ -462,6 +462,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "voice/download/resume") => voice_download_resume(),
         ("POST", "voice/import-zip") => voice_import_zip(root, body),
         ("POST", "voice/speak") => voice_speak(root, body),
+        // 块 ⑤：立刻闭麦（掐掉正在播的朗读 + 让还在合成的那一句放弃出声）。
+        ("POST", "voice/stop") => voice_stop(),
         // Slice S1a：真看屏 ROI WinRT OCR 采集（失败静默回空摘录）。
         ("POST", "context/capture") => context_capture(root, body),
         ("GET", "persona") => {

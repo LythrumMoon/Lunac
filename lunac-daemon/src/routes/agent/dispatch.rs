@@ -179,6 +179,18 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             }
         }
         ("POST", "resume") => {
+            // 块 ④：`preempt: true` ⇒ **原子抢占**。先按「停止」的同一套同步逻辑把上一回合
+            // 掐掉（换代次 + 清空事件队列 + 杀子进程），再拉起新进程发新 prompt ——
+            // 这样新连接上的 WebSocket 绝不会收到上一轮残留的 `stream_event` /
+            // `assistant` / `result` 帧。缺省 `false` ⇒ 原有行为一字不变。
+            let preempt = body_json(body)
+                .ok()
+                .and_then(|value| value.get("preempt").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if preempt {
+                agent::stop_slot(&slot);
+                update_session_status(root, &slot, "completed");
+            }
             if !agent::running_slot(&slot) {
                 if let Err(error) = agent::start_slot(root, &slot) {
                     return Response::error("500 Internal Server Error", error);

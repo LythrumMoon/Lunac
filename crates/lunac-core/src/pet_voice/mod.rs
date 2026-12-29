@@ -259,6 +259,7 @@ pub fn save(root: &Path, config: &PetVoiceConfig) -> Result<(), String> {
 // ══════════════════════════════════════════════════════════════════
 
 
+mod control;
 mod download;
 mod runtime;
 mod synth;
@@ -266,6 +267,7 @@ mod synth;
 #[cfg(test)]
 mod tests;
 
+pub use control::stop_speaking;
 pub use download::*;
 pub use runtime::*;
 pub use synth::*;

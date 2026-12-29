@@ -29,6 +29,16 @@ pub(super) fn voice_speak(root: &Path, body: &[u8]) -> Response {
     )
 }
 
+/// `POST /api/pet/voice/stop` — 立刻闭麦（块 ⑤）。
+///
+/// 掐掉当前正在播放的桌宠语音（rodio 播放句柄 `stop()` + 外部语音子进程 kill），
+/// 并推进播放代际号，让还在合成的那一句在出声前自愿放弃。幂等、非阻塞：没在播时
+/// 就是一次空操作，调用方（被打断的桌宠 / 新一轮发言）不必先问状态。
+pub(super) fn voice_stop() -> Response {
+    pet_voice::stop_speaking();
+    Response::ok(json!({ "ok": true }))
+}
+
 /// `POST /api/pet/voice/service` — start / stop / preview for the GPT-SoVITS
 /// speech service. ZipVoice / Edge 没有常驻服务，试听直接合成。
 ///
