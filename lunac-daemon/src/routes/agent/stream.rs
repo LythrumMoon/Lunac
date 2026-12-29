@@ -27,6 +27,7 @@ pub fn serve_ws(
     loop {
         while let Some(line) = agent::poll_slot(&slot) {
             observe_agent_event(root, &slot, &line);
+            super::pet_bootstrap::observe_pet_turn_frame(root, &slot, &line);
             stream.write_all(&crate::ws::text_frame(&line))?;
         }
         match crate::ws::read_client_frame(&mut stream) {
@@ -167,7 +168,20 @@ pub(super) fn send(root: &Path, slot: &str, body: &[u8], approval: bool) -> Resp
         }
     }
     match agent::send_slot(slot, &line) {
-        Ok(()) => Response::ok(json!({ "ok": true, "slot": slot })),
+        Ok(()) => {
+            // Wave 2：`pet` 槽手动对话回合登记 —— 主动看屏 / 触摸在这里就被
+            // 归类为非手动，绝不进入自举提炼的轮次计数器。
+            if !approval && slot == agent::SLOT_PET {
+                let raw_prompt = user_prompt_from_request(&value).unwrap_or_default();
+                let source_text = if raw_prompt.trim().is_empty() {
+                    line.as_str()
+                } else {
+                    raw_prompt.as_str()
+                };
+                super::pet_bootstrap::note_pet_turn_request(root, slot, &value, source_text);
+            }
+            Response::ok(json!({ "ok": true, "slot": slot }))
+        }
         Err(error) => Response::error("409 Conflict", error),
     }
 }

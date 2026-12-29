@@ -1,4 +1,5 @@
 use super::*;
+use event_ring::{classify_output, BackoffState, EventRing, PetEvent, PetOutputKind};
 
 // ── 事件驱动的主动反应（CMD-062 Item 1）────────────────────────────
 //
@@ -18,6 +19,92 @@ pub(crate) const PROACTIVE_TYPING_BURST_MS: u64 = 3 * 1000;
 /// 前台窗口切换的去抖窗口（Alt-Tab 连按不会每次都触发）。
 pub(crate) const PROACTIVE_SWITCH_DEBOUNCE_MS: u64 = 8 * 1000;
 
+// ── 非问答式事件流（Wave 2 · W2-3）──────────────────────────────────
+/// 原始事件的本地环形队列（定长 30 条 / 5 分钟窗，纯内存 0 LLM 消耗）。
+static PET_EVENT_RING: Mutex<EventRing> = Mutex::new(EventRing::new());
+/// 门控放行后待随下一次 `pet-proactive` 发出去的 `[DELTA]` 文本。
+static PET_PENDING_DELTA: Mutex<Option<String>> = Mutex::new(None);
+/// `[SKIP]` 退避状态机（2m → 4m → 8m 封顶）。
+static PET_SKIP_BACKOFF: Mutex<Option<BackoffState>> = Mutex::new(None);
+/// 退避截止时刻（毫秒）：之前不主动打扰。
+static PET_SKIP_UNTIL_MS: Mutex<u64> = Mutex::new(0);
+
+/// 当前 `[SKIP]` 退避时长（毫秒）；0 = 没有退避。
+pub fn pet_skip_backoff_ms() -> u64 {
+    PET_SKIP_BACKOFF
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(BackoffState::current_ms))
+        .unwrap_or(0)
+}
+
+/// 记一次 `[SKIP]` / `PERFORM_ONLY`：拉长退避并设置「别打扰」截止时刻。
+pub fn note_pet_silence() -> u64 {
+    let mut backoff = 0u64;
+    if let Ok(mut slot) = PET_SKIP_BACKOFF.lock() {
+        let state = slot.get_or_insert_with(BackoffState::default);
+        backoff = state.note_skip();
+    }
+    if let Ok(mut until) = PET_SKIP_UNTIL_MS.lock() {
+        *until = now_millis().saturating_add(backoff);
+    }
+    backoff
+}
+
+/// 桌宠模型输出的分类入口：`[SKIP]` / `PERFORM_ONLY` 视为一等静默（拉长退避）。
+pub fn note_pet_output(text: &str) -> PetOutputKind {
+    let kind = classify_output(text);
+    if matches!(kind, PetOutputKind::Skip | PetOutputKind::PerformOnly) {
+        note_pet_silence();
+    }
+    kind
+}
+
+/// 用户手动发话：`[SKIP]` 退避链复位（下一次该开口就开口）。
+pub fn note_pet_user_message() {
+    if let Ok(mut slot) = PET_SKIP_BACKOFF.lock() {
+        slot.get_or_insert_with(BackoffState::default).reset();
+    }
+    if let Ok(mut until) = PET_SKIP_UNTIL_MS.lock() {
+        *until = 0;
+    }
+}
+
+/// 当前是否还处在 `[SKIP]` 退避期内。
+fn skip_backoff_active(now: u64) -> bool {
+    PET_SKIP_UNTIL_MS
+        .lock()
+        .map(|until| now < *until)
+        .unwrap_or(false)
+}
+
+/// 把环形队列折叠成差分快照：放行 ⇒ 存下 `[DELTA]` 并返回 `true`；
+/// 无实质变化 ⇒ 本地合并丢弃、不发任何请求。
+fn stash_pending_delta() -> bool {
+    let Ok(mut ring) = PET_EVENT_RING.lock() else {
+        return false;
+    };
+    match ring.gate() {
+        Some((_reason, delta)) => {
+            if let Ok(mut slot) = PET_PENDING_DELTA.lock() {
+                *slot = Some(delta);
+            }
+            true
+        }
+        None => {
+            ring.coalesce();
+            false
+        }
+    }
+}
+
+/// 往环形队列里放一条事件（纯内存，不会触发任何模型调用）。
+fn record_pet_event(event: PetEvent) {
+    if let Ok(mut ring) = PET_EVENT_RING.lock() {
+        ring.push(event);
+    }
+}
+
 /// 用户上次跟我说话（或点了「主动反应」）—— 退避据此判断「有人理我吗」。
 pub fn mark_proactive_interaction() {
     if let Ok(mut slot) = PROACTIVE_LAST_INTERACTION.lock() {
@@ -27,6 +114,8 @@ pub fn mark_proactive_interaction() {
     if let Ok(mut slot) = PROACTIVE_COOLDOWN_MS.lock() {
         *slot = PROACTIVE_BASE_COOLDOWN_MS;
     }
+    // 用户手动发话 ⇒ `[SKIP]` 退避链复位（2m → 4m → 8m 重新起算）。
+    note_pet_user_message();
 }
 
 pub(crate) fn proactive_cooldown_ms() -> u64 {
@@ -135,16 +224,30 @@ pub(crate) fn foreground_app() -> (String, String) {
 ///
 /// 在窗口线程里调用（抓屏是 GDI 调用，且有 DPI/会话前提）。返回值只是日志用。
 pub(crate) fn fire_proactive(reason: &str) {
-    mark_proactive_interaction();
+    // 这里**不**走 `mark_proactive_interaction`：那是「用户说话」的复位入口，
+    // 会把 `[SKIP]` 退避链一起清零 —— 主动开口只该刷新冷却与互动时刻。
+    if let Ok(mut slot) = PROACTIVE_LAST_INTERACTION.lock() {
+        *slot = now_millis();
+    }
     grow_proactive_cooldown();
     let root = exe_root();
     let shot = capture_screen_silent(&root)
         .ok()
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default();
+    let mut message = proactive_prompt(reason);
+    // 门控放行的 `[DELTA]` 差分快照随本次开口一起送达（≤ 200 字）。
+    if let Some(delta) = PET_PENDING_DELTA
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        message.push_str("\n\n");
+        message.push_str(&delta);
+    }
     push_event(json!({
         "type": "pet-proactive",
-        "message": proactive_prompt(reason),
+        "message": message,
         "path": shot,
     }));
 }
@@ -197,15 +300,19 @@ pub(crate) fn proactive_worker() {
         let now = now_millis();
         let idle = system_idle_ms();
         let cooldown = proactive_cooldown_ms();
-        let cooled = now.saturating_sub(last_fire_at) >= cooldown;
+        // `[SKIP]` 退避期内一律不打扰（2m → 4m → 8m）。
+        let cooled = now.saturating_sub(last_fire_at) >= cooldown && !skip_backoff_active(now);
 
         // 「刚回来」：空闲跨过 15 分钟门槛，并且这一轮只报一次。
         if idle >= PROACTIVE_IDLE_RETURN_MS {
             if !announced_idle {
                 announced_idle = true;
                 if cooled {
-                    last_fire_at = now;
-                    notify_window(WM_PET_PROACTIVE_TICK, 1);
+                    record_pet_event(PetEvent::idle_threshold(now, idle));
+                    if stash_pending_delta() {
+                        last_fire_at = now;
+                        notify_window(WM_PET_PROACTIVE_TICK, 1);
+                    }
                 }
             }
             continue;
@@ -236,7 +343,13 @@ pub(crate) fn proactive_worker() {
             continue;
         }
         last_switch_at = now;
+        // 入本地环（纯内存、0 LLM 消耗）；是否有实质变化交给显著度门控。
+        record_pet_event(PetEvent::app_switch(now, &process, &title));
         if !cooled {
+            continue;
+        }
+        // 显著度门控：无实质变化 ⇒ 本地合并丢弃，不发请求。
+        if !stash_pending_delta() {
             continue;
         }
         last_fire_at = now;

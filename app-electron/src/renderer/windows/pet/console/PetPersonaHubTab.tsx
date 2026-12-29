@@ -7,6 +7,7 @@ import { PET_HUB_SUBTABS, PET_THINKING_EFFORTS } from "./types";
 import { PencilIcon } from "./ui";
 import { PetHistoryPanel } from "../PetHistoryPanel";
 import { PetPersonaSuggestions } from "../PetPersonaSuggestions";
+import { PetMemoryEvolutionTree } from "./PetMemoryEvolutionTree";
 import type { PetConsoleCtx } from "./usePetConsoleCtx";
 
 export function PetPersonaHubTab({ ctx }: { ctx: PetConsoleCtx }) {
@@ -140,40 +141,23 @@ export function PetPersonaHubTab({ ctx }: { ctx: PetConsoleCtx }) {
                 </div>
               ) : null}
               {hubTab === "memory" ? (
-                <div className="lunac-pet-hub__pane" data-testid="pet-hub-memory">
-                  <div className="lunac-pet-note">
-                    长期记忆按桌宠人格独立保存；清空对话记录不会影响此处的长期记忆。
-                  </div>
-                  <textarea
-                    className="lunac-pet-persona-modal__textarea"
-                    aria-label="桌宠长期记忆"
-                    rows={10}
-                    value={petMemory}
-                    disabled={petMemoryLoading || !personaId}
-                    placeholder={petMemoryLoading ? "正在读取长期记忆…" : "写下要长期记住的事…"}
-                    onChange={(event) => setPetMemory(event.target.value)}
+                <div
+                  className="lunac-pet-hub__pane lunac-pet-hub__pane--fill"
+                  data-testid="pet-hub-memory"
+                >
+                  <PetMemoryEvolutionTree
+                    personaId={personaId}
+                    personaName={activePersona?.name}
+                    memory={petMemory}
+                    memoryLoading={petMemoryLoading}
+                    memorySaving={petMemorySaving}
+                    personas={mergedPersonas}
+                    onMemoryChange={setPetMemory}
+                    onSaveMemory={savePetMemory}
+                    onClearMemory={clearPetMemory}
+                    onAdopted={reloadPetPersonas}
+                    onNotice={flash}
                   />
-                  <div className="lunac-pet-toolbar">
-                    <button
-                      type="button"
-                      className="lunac-pet-btn lunac-pet-btn--primary"
-                      disabled={!personaId || petMemoryLoading || petMemorySaving}
-                      onClick={savePetMemory}
-                    >
-                      {petMemorySaving ? "保存中…" : "保存记忆"}
-                    </button>
-                    <button
-                      type="button"
-                      className="lunac-pet-btn lunac-pet-btn--danger"
-                      disabled={!personaId || petMemoryLoading || petMemorySaving}
-                      onClick={clearPetMemory}
-                    >
-                      清空记忆
-                    </button>
-                    {petMemoryLoading ? (
-                      <span className="lunac-pet-note">加载中…</span>
-                    ) : null}
-                  </div>
                 </div>
               ) : null}
               {hubTab === "evolve" ? (

@@ -33,6 +33,7 @@ mod auto_evolve;
 mod dispatch;
 mod history;
 mod pet;
+mod pet_bootstrap;
 mod session_ops;
 mod slots;
 mod state;

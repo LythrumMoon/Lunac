@@ -71,6 +71,17 @@ function bubbleUrlAllowed(raw) {
   // 本机 daemon 静态资源：只放行 loopback。
   return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(url);
 }
+/// 波次 2：外网贴纸图片统一走本机代理 `GET /api/pet/sticker/fetch?url=...` ——
+/// daemon 侧做 DNS / 内网地址校验（防 SSRF）+ Magic Bytes 白名单（SVG / HTML / 脚本
+/// 一律拒）。本机 loopback 与 `lunac-asset://` 原样直连：同源、可信、零额外开销。
+function bubbleImageSrc(raw) {
+  var url = String(raw == null ? '' : raw).trim();
+  if (!url) return '';
+  if (/^lunac-asset:\/\//i.test(url)) return url;
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(url)) return url;
+  if (!/^https?:\/\//i.test(url)) return url;
+  return petChatUrl('/api/pet/sticker/fetch?url=' + encodeURIComponent(url));
+}
 /// 解析一段正文里的 `![alt](url)`：返回 `{ text, media }`，`text` 是把贴纸标记
 /// 剥掉之后的纯文字（气泡正文），`media` 是要渲染的图。纯函数，便于单测。
 function bubbleSplitMedia(source) {
@@ -111,7 +122,8 @@ function bubbleAppendImage(box, url, alt) {
     if (img.parentNode === box) box.removeChild(img);
     fallback();
   };
-  img.src = url;
+  // 波次 2：外网图经本机代理取（Magic Bytes / SSRF 校验），本机资源直连。
+  img.src = bubbleImageSrc(url);
   box.appendChild(img);
 }
 /// 把正文与贴纸一次性渲染进气泡（`say-media` 与 `say-done` 共用）。
@@ -435,6 +447,7 @@ function petChatAbortAndCleanup(reason, notice) {
   petChatActive = false;
   petChatThinking = false;
   petChatStreamed = false;
+  petStreamReset();
   petChatSilentThinking = false;
   petChatSource = 'idle';
   setChatBusy(false);
@@ -484,12 +497,137 @@ function petChatSay(text) {
   var value = String(text == null ? '' : text);
   if (value) bubbleOn({ type: 'say-delta', text: value });
 }
+// ── 波次 2：跨分片防截断流式缓冲 + `[SKIP]` 静默轮 ──────────────────────────
+// 模型吐出来的 `[motion:xxx]` / `[hotkey:xxx]` / `[param:...]` / `[SKIP]` /
+// `![alt](url)` 都可能被 SSE 切成两半（`[SK` + `IP]`）：直接往外发会在 `#galBox`
+// 里闪一下半截标签再被剥掉。这里把「以 `[` 开头、还没闭合」的片段整段扣住，等闭合
+// （图片语法还要等到 `(url)` 的右括号）再当成一个整体外发。扣住的尾巴超过 160
+// 字符 ⇒ 认定它就是普通中括号文本，原样吐出，绝不吞掉正文。
+var PET_STREAM_HOLD_MAX = 160;
+var petStreamBuf = '';
+var petStreamHeld = '';
+var petStreamSkipCand = false;
+var petStreamEmitted = false;
+
+/// 每轮开始 / 收尾 / 中断都从这里复位（唯一入口，绝不残留上一轮的尾巴）。
+function petStreamReset() {
+  petStreamBuf = '';
+  petStreamHeld = '';
+  petStreamSkipCand = false;
+  petStreamEmitted = false;
+}
+/// 真正的外发口：一段已经确认干净的正文走这里（`say-delta`）。
+function petStreamEmitRaw(text) {
+  if (!text) return;
+  petChatSay(text);
+}
+/// 外发前的闸门：只要有正文进来，前面暂存的 `[SKIP]` 就「不是整轮」了，必须补发。
+function petStreamEmit(text) {
+  if (!text) return;
+  if (petStreamSkipCand && /\S/.test(text)) {
+    var held = petStreamHeld;
+    petStreamHeld = '';
+    petStreamSkipCand = false;
+    petStreamEmitRaw(held);
+  }
+  if (/\S/.test(text)) petStreamEmitted = true;
+  petStreamEmitRaw(text);
+}
+/// 一段中括号文本是不是 `[SKIP]`（忽略大小写与内部空白）。
+function petStreamIsSkip(piece) {
+  return /^\[\s*skip\s*\]$/i.test(String(piece == null ? '' : piece));
+}
+/// 从 `buf`（以 `[` 或 `![` 开头）切出第一个完整单元；`null` = 还没闭合。
+/// `end` 是单元结尾（不含）下标。
+function petStreamUnit(buf) {
+  var image = buf.charAt(0) === '!';
+  var close = buf.indexOf(']');
+  if (close < 0) return null;
+  var end = close + 1;
+  if (!image) return { end: end };
+  var next = buf.charAt(end);
+  if (next === '') return null;            // 还没到：可能是 `(`，也可能不是
+  if (next !== '(') return { end: end };   // 普通 `![文字]`，按中括号文本放行
+  var paren = buf.indexOf(')', end + 1);
+  if (paren < 0) return null;
+  return { end: paren + 1 };
+}
+/// 把缓冲里「能确定」的部分推出去，剩下的继续扣着。`force` = 本轮收尾，不再等。
+function petStreamPump(force) {
+  while (petStreamBuf) {
+    var open = petStreamBuf.indexOf('[');
+    if (open < 0) {
+      var plain = petStreamBuf;
+      petStreamBuf = '';
+      // 尾部孤立的 `!` 就是图片语法的开头（`!` + `[alt](url)`）：一起扣住，别先吐出去。
+      if (!force && plain.charAt(plain.length - 1) === '!') {
+        petStreamBuf = '!';
+        plain = plain.slice(0, plain.length - 1);
+      }
+      petStreamEmit(plain);
+      return;
+    }
+    // `!` 紧贴在 `[` 前面 ⇒ 图片语法：`!` 与 `[alt](url)` 必须一起扣、一起发。
+    var start = open;
+    if (open > 0 && petStreamBuf.charAt(open - 1) === '!') start = open - 1;
+    if (start > 0) {
+      var head = petStreamBuf.slice(0, start);
+      petStreamBuf = petStreamBuf.slice(start);
+      petStreamEmit(head);
+      continue;
+    }
+    var unit = petStreamUnit(petStreamBuf);
+    if (!unit) {
+      // 还没闭合：收尾了 / 扣超过 160 字符 ⇒ 原样吐出，绝不吞正文。
+      if (force || petStreamBuf.length > PET_STREAM_HOLD_MAX) {
+        var rest = petStreamBuf;
+        petStreamBuf = '';
+        petStreamEmit(rest);
+      }
+      return;
+    }
+    var piece = petStreamBuf.slice(0, unit.end);
+    petStreamBuf = petStreamBuf.slice(unit.end);
+    // 整轮只有 `[SKIP]` ⇒ 先扣着等收尾定论（中途再来正文就补发）。
+    if (!petStreamEmitted && petStreamIsSkip(piece)) {
+      petStreamSkipCand = true;
+      petStreamHeld += piece;
+      continue;
+    }
+    petStreamEmit(piece);
+  }
+}
+/// 喂一个流式分片进来（`stream_event` 的 `text_delta` / 整段 `assistant` / `result`）。
+function petStreamFeed(text) {
+  var chunk = String(text == null ? '' : text);
+  if (!chunk) return;
+  petStreamBuf += chunk;
+  petStreamPump(false);
+}
+/// 本轮收尾：把还扣着的尾巴原样吐掉，再判定「整轮是不是只有 `[SKIP]`」。
+/// 返回 true ⇒ 静默轮（调用方必须一声不响地收摊）。
+function petStreamFinish() {
+  petStreamPump(true);
+  var skip = petStreamSkipCand && !petStreamEmitted;
+  if (!skip && petStreamHeld) petStreamEmitRaw(petStreamHeld);
+  petStreamHeld = '';
+  petStreamSkipCand = false;
+  return !!skip;
+}
+
 function petChatDone() {
   petChatClearTimeout();
   petChatActive = false;
   petChatThinking = false;
   petChatSource = 'idle';
   setChatBusy(false);
+  // 波次 2：先把流式缓冲收干（未闭合的尾巴原样吐出），再判定 `[SKIP]` 静默轮。
+  var skipped = petStreamFinish();
+  if (skipped && typeof window.__lunacPetGalSkipTurn === 'function') {
+    // 与 `turnSeq` 严格对齐：只有当前回合才允许静默收尾，迟到的旧回合一律丢弃。
+    window.__lunacPetGalSkipTurn(petTurnSeq);
+  }
+  petStreamReset();
   bubbleOn({ type: 'say-done' });
   petChatDrop();
 }
@@ -499,6 +637,7 @@ function petChatFail(text) {
   petChatThinking = false;
   petChatSource = 'idle';
   setChatBusy(false);
+  petStreamReset();
   bubbleOn({ type: 'say-error', text: text || '对话服务暂时不可用' });
   petChatDrop();
 }
@@ -517,7 +656,7 @@ function petChatFrame(frame) {
       var delta = inner.delta || {};
       if (delta.type === 'text_delta' && delta.text) {
         petChatStreamed = true;
-        petChatSay(delta.text);
+        petStreamFeed(delta.text);
       }
     }
     return;
@@ -530,11 +669,11 @@ function petChatFrame(frame) {
     for (var i = 0; i < blocks.length; i++) {
       if (blocks[i] && blocks[i].type === 'text') whole += String(blocks[i].text || '');
     }
-    if (whole) { petChatStreamed = true; petChatSay(whole); }
+    if (whole) { petChatStreamed = true; petStreamFeed(whole); }
     return;
   }
   if (type === 'result') {
-    if (!petChatStreamed && frame.result) petChatSay(frame.result);
+    if (!petChatStreamed && frame.result) petStreamFeed(frame.result);
     petChatDone();
     return;
   }
@@ -580,6 +719,7 @@ function petChatStart(text, opts) {
   petChatSilentThinking = !manual;
   petChatDrop();
   petChatStreamed = false;
+  petStreamReset();
   if (manual) {
     // 手动最高优先级：立刻中止旧语音（旧 WS 已在上面关掉，后端由 `preempt` 原子停）。
     petStopVoice();
@@ -771,7 +911,11 @@ function petHandleMessage(payload) {
   // Slice Z2：朗读开始 / 结束也要喂给 `#galBox`（语速同步 + 朗读期间不自动隐藏）。
   // `tts-done` 不提前 `return`，后面的合嘴逻辑仍要照常跑。
   if (m.type === 'tts-start') { bubbleOn(m); return; }
-  if (m.type === 'tts-done') { bubbleOn(m); }
+  if (m.type === 'tts-done') {
+    bubbleOn(m);
+    // 波次 2：首句先行合成的接力 —— 第一句播完才送后半段（后端是「新语音顶掉旧语音」）。
+    if (typeof window.__lunacPetGalTtsDone === 'function') window.__lunacPetGalTtsDone();
+  }
   // 切片 2 第二层（静态兜底）：宿主鼠标钩子命中「桌宠矩形内 Alt + 右键」后按窗口内
   // 局部坐标派发本条消息；缺坐标时居中打开。`forceOpen` 保证只打开、不误关。
   if (m.type === 'open-radial') {

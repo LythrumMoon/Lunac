@@ -1,3 +1,55 @@
+// ── 波次 2：朗读文本清洗 `ttsSanitize()` ──────────────────────────
+// 朗读只该念「人话」：Markdown 符号 / 代码块 / URL / 图片语法 / 括号旁白念出来都是
+// 噪音，全在这一道清掉。表演标签（`[motion:...]` / `[hotkey:...]` / `[param:...]`）
+// 照旧先剥离 —— 它们的解析与触发仍由 `petExtractAndRunPerformance()` 负责，本函数
+// 只保证一个字都不念。纯函数，便于单测。
+function ttsSanitize(text) {
+  var s = petStripPerformanceTags(text);
+  if (!s) return '';
+  // 整轮只有 `[SKIP]` ⇒ 一个字都不念。
+  if (/^\[\s*skip\s*\]$/i.test(s.trim())) return '';
+  // 围栏代码块整段不要（里面的 `#` / `*` / 缩进更是噪音）。
+  s = s.replace(/```[\s\S]*?```/g, ' ');
+  s = s.replace(/~~~[\s\S]*?~~~/g, ' ');
+  // 图片语法 `![alt](url)`：alt 与 URL 都不念。
+  s = s.replace(/!\[[^\]\n]*\]\([^)\n]*\)/g, ' ');
+  // 链接 `[文字](url)`：只留文字。
+  s = s.replace(/\[([^\]\n]*)\]\([^)\n]*\)/g, '$1');
+  // 裸 URL。
+  s = s.replace(/https?:\/\/[^\s，。！？；、）】》"'<>]+/gi, ' ');
+  s = s.replace(/\bwww\.[^\s，。！？；、）】》"'<>]+/gi, ' ');
+  // 括号旁白：全角 / 半角都丢。
+  s = s.replace(/（[^（）]*）/g, ' ');
+  s = s.replace(/\([^()]*\)/g, ' ');
+  // Markdown 行内符号：反引号 / 星号（含 `**` 加粗）。
+  s = s.replace(/`+/g, '');
+  s = s.replace(/\*+/g, '');
+  // 行首语法：标题井号 / 引用 / 列表符。
+  s = s.replace(/^[ \t]*#{1,6}[ \t]*/gm, '');
+  s = s.replace(/^[ \t]*>[ \t]*/gm, '');
+  s = s.replace(/^[ \t]*[-+][ \t]+/gm, '');
+  return s
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+/// 首句切分（波次 2）：以第一个 `。` / `！` / `？` / 换行为界。返回
+/// `[首句, 余下]` 或 `[整段]`：首句先送合成，首音延迟最短。
+function ttsSplitFirstSentence(text) {
+  var s = String(text == null ? '' : text);
+  for (var i = 0; i < s.length; i++) {
+    var ch = s.charAt(i);
+    if (ch !== '。' && ch !== '！' && ch !== '？' && ch !== '!' && ch !== '?' && ch !== '\n') continue;
+    var head = s.slice(0, i + 1).trim();
+    var tail = s.slice(i + 1).trim();
+    if (!head) continue;
+    return tail ? [head, tail] : [head];
+  }
+  var all = s.trim();
+  return all ? [all] : [];
+}
+
 // ── Batch R3: 桌宠 5 大创意交互原型（纯线性 SVG、零 Emoji、失焦低功耗） ──
 (function initLunacPetV3() {
   if (IS_CONSOLE) return;
@@ -464,23 +516,18 @@
   // 单源去重：同一条发言即使同时经过 `say` 与 `say-done` 两条链路，也只播一次。
   var lastSpokenText = '';
   var lastSpokenAt = 0;
-  /// 块 ⑤：`turnSeq` 把这次朗读钉在发起时的回合上 —— 迟到的 `durationMs` 绝不
-  /// 串到新一轮的打字机里。缺省取当前回合号。
-  function galSpeakText(text, turnSeq) {
-    // 先剥离表演标签：绝不把 `[motion:...]` / `[hotkey:...]` / `[param:...]` 念出来。
-    var clean = petStripPerformanceTags(text);
-    if (!clean) return;
-    var seq = Number(turnSeq);
-    if (!isFinite(seq) || seq <= 0) seq = galCurrentTurnSeq();
-    var now = Date.now();
-    if (clean === lastSpokenText && now - lastSpokenAt < 2500) return;
-    lastSpokenText = clean;
-    lastSpokenAt = now;
+  // 波次 2：首句先行合成的接力队 —— 后端是「新语音顶掉旧语音」，所以后半段必须
+  // 等前一句播完（`tts-done` 或兜底定时器）再送，绝不并发抢麦。
+  var ttsTailParts = [];
+  var ttsTailTimer = 0;
+  /// 把一段话交给后端朗读。`first` = 本轮首句（只有它同步打字机语速）。
+  function galSpeakPost(part, seq, first) {
+    if (!part) return;
     try {
       fetch(petChatUrl('/api/pet/voice/speak'), {
         method: 'POST',
         headers: galAuthHeaders(),
-        body: JSON.stringify({ text: clean })
+        body: JSON.stringify({ text: part })
       }).then(function (res) { return res && res.ok ? res.json() : null; })
         .then(function (data) {
           // 请求回来时回合已经换了 ⇒ 这段语音属于旧回合，时长直接丢弃。
@@ -488,11 +535,55 @@
           if (!data || data.ok !== true) return;
           var ms = Number(data.durationMs);
           if (!(ms > 0)) return;
-          if (typeof window.__lunacPetSyncVoiceDuration === 'function') {
+          if (first && typeof window.__lunacPetSyncVoiceDuration === 'function') {
             window.__lunacPetSyncVoiceDuration(ms);
           }
+          if (first && ttsTailParts.length) galArmTtsTail(seq, ms);
         }).catch(function () {});
     } catch (e) {}
+  }
+  /// 后半段的兜底定时器：估算时长 + 1.2s 还等不到 `tts-done` 就自己发。
+  function galArmTtsTail(seq, durationMs) {
+    if (ttsTailTimer) { clearTimeout(ttsTailTimer); ttsTailTimer = 0; }
+    var ms = Number(durationMs);
+    if (!isFinite(ms) || ms <= 0) ms = 2800;
+    var wait = Math.max(1500, Math.min(60000, Math.round(ms + 1200)));
+    ttsTailTimer = setTimeout(function () {
+      ttsTailTimer = 0;
+      galSpeakTail(seq);
+    }, wait);
+  }
+  /// 送下一段（`tts-done` 与兜底定时器共用；只有一个能赢，赢了就清空队列）。
+  function galSpeakTail(seq) {
+    if (ttsTailTimer) { clearTimeout(ttsTailTimer); ttsTailTimer = 0; }
+    var next = ttsTailParts.shift();
+    if (!next) return;
+    var turn = Number(seq);
+    if (!isFinite(turn) || turn <= 0) turn = galCurrentTurnSeq();
+    if (turn !== galCurrentTurnSeq()) { ttsTailParts = []; return; }
+    galSpeakPost(next, turn, false);
+    if (ttsTailParts.length) galArmTtsTail(turn, 0);
+  }
+  // 宿主收到 `tts-done`（一句播完）时由 `chat-bridge-a.js` 回调这里。
+  window.__lunacPetGalTtsDone = function () { galSpeakTail(galCurrentTurnSeq()); };
+  /// 块 ⑤：`turnSeq` 把这次朗读钉在发起时的回合上 —— 迟到的 `durationMs` 绝不
+  /// 串到新一轮的打字机里。缺省取当前回合号。
+  function galSpeakText(text, turnSeq) {
+    // 波次 2：先清洗（表演标签 / Markdown / 代码块 / URL / 图片语法 / 括号旁白）。
+    var clean = ttsSanitize(text);
+    if (!clean) return;
+    var seq = Number(turnSeq);
+    if (!isFinite(seq) || seq <= 0) seq = galCurrentTurnSeq();
+    var now = Date.now();
+    if (clean === lastSpokenText && now - lastSpokenAt < 2500) return;
+    lastSpokenText = clean;
+    lastSpokenAt = now;
+    // 波次 2：首句先行触发合成，降低首音延迟（余下的等第一句播完再送）。
+    var parts = ttsSplitFirstSentence(clean);
+    if (!parts.length) return;
+    if (ttsTailTimer) { clearTimeout(ttsTailTimer); ttsTailTimer = 0; }
+    ttsTailParts = parts.slice(1);
+    galSpeakPost(parts[0], seq, true);
   }
   /// `#galName` 回读 `/api/pet/personas`：显示当前人格名，拉不到就保留「桌宠」。
   function galLoadPersona() {
@@ -614,7 +705,8 @@
     img.loading = 'eager';
     try { img.referrerPolicy = 'no-referrer'; } catch (e) {}
     img.onerror = function () { stickerPopHide(); };
-    img.src = String(url);
+    // 波次 2：外网贴纸走本机代理（Magic Bytes / SSRF 校验），本机资源直连。
+    img.src = bubbleImageSrc(url);
     stickerPop.appendChild(img);
     stickerPop.classList.remove('gal-fade');
     stickerPop.setAttribute('data-state', 'sticker');
@@ -673,6 +765,24 @@
     galState.round.user = '';
     galState.round.answer = '';
   }
+  /// 波次 2：`[SKIP]` 静默轮 —— 模型只回一个 `[SKIP]` 时一声不响地收摊：
+  /// 不写正文、不弹 `#stickerPop`、不留可见历史。`turnSeq` 不符（迟到的旧回合）
+  /// 直接返回 false，续不动新一轮的界面。
+  window.__lunacPetGalSkipTurn = function (turnSeq) {
+    var seq = Number(turnSeq);
+    if (isFinite(seq) && seq > 0 && seq !== galCurrentTurnSeq()) return false;
+    galState.streaming = false;
+    galState.silentThinking = false;
+    galState.round.answer = '';
+    galState.round.user = '';
+    galState.round.source = '';
+    ttsTailParts = [];
+    if (ttsTailTimer) { clearTimeout(ttsTailTimer); ttsTailTimer = 0; }
+    stickerPopThinking(false);
+    galClose();
+    stickerPopHide();
+    return true;
+  };
   /// Slice Z2：标点微停顿系数（句末 1.8x，句中 1.4x），给 Galgame 一点呼吸感。
   function galTypePause(ch) {
     if (!ch) return 1;

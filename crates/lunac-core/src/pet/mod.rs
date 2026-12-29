@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 mod bridge;
 mod config;
 mod console;
+pub mod event_ring;
 mod hotkeys;
 mod import;
 mod models;

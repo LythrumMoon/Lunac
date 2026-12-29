@@ -21,6 +21,7 @@ import { PetMotionTab } from "./console/PetMotionTab";
 import { PetProactiveTab } from "./console/PetProactiveTab";
 import { PetVoiceTab } from "./console/PetVoiceTab";
 import { PetPersonaHubTab } from "./console/PetPersonaHubTab";
+import { PetPersonaTabBadge } from "./console/PetMemoryEvolutionTree";
 import { TopTransformPanel } from "./console/ui";
 import { usePetConsoleCtx } from "./console/usePetConsoleCtx";
 import { PET_CONSOLE_TABS, loadPetPickerEntries } from "./console/types";
@@ -68,6 +69,7 @@ export function PetConsole(props: PetConsoleProps) {
             onClick={() => setTab(item.id)}
           >
             {item.label}
+            {item.id === "persona" ? <PetPersonaTabBadge personaId={personaId} /> : null}
           </button>
         ))}
       </nav>

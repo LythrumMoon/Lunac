@@ -656,12 +656,23 @@ pub(super) fn persona_suggestions_adopt(root: &Path, body: &[u8]) -> Response {
         return Response::ok(json!({ "ok": false, "error": "建议不存在或已被处理" }));
     };
     let entry = items[position].clone();
-    let persona_id = entry
-        .get("personaId")
+    // Wave 2：可选 `targetPersonaId`（兼容 `target_persona_id`）—— 传了就把润色后
+    // 的建议追加到指定目标人格；未传保持原逻辑（追加到条目绑定的当前激活人格）。
+    let target_persona_id = payload
+        .get("targetPersonaId")
+        .or_else(|| payload.get("target_persona_id"))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let persona_id = target_persona_id.unwrap_or_else(|| {
+        entry
+            .get("personaId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    });
     let suggestion = payload
         .get("editedText")
         .and_then(Value::as_str)
@@ -757,5 +768,116 @@ pub(super) fn persona_suggestions_delete(root: &Path, body: &[u8]) -> Response {
             "suggestions": items,
         })),
         Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-pet-adopt-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persona_suggestions_adopt_writes_target_persona_id() {
+        let root = temp_root("target");
+        let personas_path = root.join("config").join("pet").join("personas.json");
+        std::fs::create_dir_all(personas_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &personas_path,
+            serde_json::to_string_pretty(&json!({
+                "personas": [
+                    { "id": "gentle", "name": "温柔", "prompt": "温柔提示词", "builtin": true },
+                    { "id": "sharp", "name": "毒舌", "prompt": "毒舌提示词", "builtin": true }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let added = persona_suggestions_add(
+            &root,
+            json!({
+                "personaId": "gentle",
+                "suggestion": "少说教，多倾听",
+                "reason": "用户吐槽",
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&added.body).unwrap();
+        let id = value["suggestions"][0]["id"].as_str().unwrap().to_string();
+
+        // 传 targetPersonaId：追加到 sharp 而不是条目绑定的 gentle。
+        let adopted = persona_suggestions_adopt(
+            &root,
+            json!({
+                "id": id,
+                "editedText": "回复时少一点说教",
+                "targetPersonaId": "sharp",
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&adopted.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["personaId"], "sharp");
+        assert_eq!(value["prompt"], "毒舌提示词\n回复时少一点说教");
+
+        let store: Value =
+            serde_json::from_str(&std::fs::read_to_string(&personas_path).unwrap()).unwrap();
+        let personas = store["personas"].as_array().unwrap();
+        let gentle = personas.iter().find(|p| p["id"] == "gentle").unwrap();
+        let sharp = personas.iter().find(|p| p["id"] == "sharp").unwrap();
+        assert_eq!(gentle["prompt"], "温柔提示词");
+        assert_eq!(sharp["prompt"], "毒舌提示词\n回复时少一点说教");
+        // 待审池里该条被移除。
+        assert!(load_persona_suggestions(&root).is_empty());
+    }
+
+    #[test]
+    fn persona_suggestions_adopt_accepts_snake_case_target_persona_id() {
+        let root = temp_root("snake");
+        let personas_path = root.join("config").join("pet").join("personas.json");
+        std::fs::create_dir_all(personas_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &personas_path,
+            serde_json::to_string_pretty(&json!({
+                "personas": [
+                    { "id": "gentle", "prompt": "原提示词" },
+                    { "id": "sharp", "prompt": "" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let added = persona_suggestions_add(
+            &root,
+            json!({ "personaId": "gentle", "suggestion": "多给具体建议" })
+                .to_string()
+                .as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&added.body).unwrap();
+        let id = value["suggestions"][0]["id"].as_str().unwrap().to_string();
+        let adopted = persona_suggestions_adopt(
+            &root,
+            json!({ "id": id, "target_persona_id": "sharp" })
+                .to_string()
+                .as_bytes(),
+        );
+        let value: Value = serde_json::from_str(&adopted.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["personaId"], "sharp");
+        assert_eq!(value["prompt"], "多给具体建议");
     }
 }

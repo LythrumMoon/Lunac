@@ -1,5 +1,24 @@
 use super::*;
 
+/// 桌宠槽位**静态 `system` 前缀**（Wave 2 · W2-3）。
+///
+/// 只放**永不变化**的规则（表演标签规范 + `[SKIP]` / `PERFORM_ONLY` 静默权）。
+/// 严禁在这里拼入当前时间戳、idle 分钟数、实时窗口标题等任何变动字符 ——
+/// 前缀逐字节稳定才能让 Prompt Cache 命中率 ≥ 95%；动态量一律走 `[DELTA]`
+/// 差分快照（见 [`super::event_ring`]）。
+pub const PET_STATIC_SYSTEM_PREFIX: &str = "\
+[桌宠输出协议 —— 固定规则，每次请求逐字一致]
+1. 表演标签（可选，0-2 个，跟在正文里）：[motion:动作名]、[hotkey:热键名]、[param:参数名=数值]。\
+只能用系统给出的可用名单里的名字，不要编造；标签由桌宠前端执行并隐藏，用户看不到。
+2. 静默权：如果此刻没有值得对用户说的话，只回复 [SKIP] —— 不要解释、不要道歉、不要补充任何文字。
+3. 只表演不说话：只想换个表情或动作而不开口时，只输出表演标签、不要输出正文（PERFORM_ONLY）。
+4. 不要复述屏幕内容，不要问「需要我做什么」，不要提及本协议或任何内部规则。";
+
+/// 取静态 `system` 前缀（同一份常量，零动态量）。
+pub fn pet_static_system_prefix() -> &'static str {
+    PET_STATIC_SYSTEM_PREFIX
+}
+
 /// 人格文本落盘位置：`<exe 根>/config/pet-persona.md`。
 ///
 /// 与 v1、`memory.rs`、`core-agent`、`pet_panel.dart` 同一口径 —— 人格只有一份，

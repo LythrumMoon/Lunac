@@ -395,6 +395,7 @@ fn status(root: &Path) -> Response {
 // 各路由实现按域拆到下面三个子模块，对外仍走 `routes::pet::*`。
 mod config_routes;
 mod proactive_routes;
+mod sticker_proxy;
 mod voice_routes;
 
 #[cfg(test)]
@@ -402,6 +403,7 @@ mod tests;
 
 use config_routes::*;
 use proactive_routes::*;
+use sticker_proxy::*;
 use voice_routes::*;
 
 pub use proactive_routes::hydrate_proactive_from_disk;
@@ -466,6 +468,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "voice/stop") => voice_stop(),
         // Slice S1a：真看屏 ROI WinRT OCR 采集（失败静默回空摘录）。
         ("POST", "context/capture") => context_capture(root, body),
+        // Wave 2：外网表情包安全代理（SSRF IP 黑名单 + 逐跳重验 + Magic Bytes）。
+        ("GET", "sticker/fetch") => sticker_fetch(target),
         ("GET", "persona") => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))

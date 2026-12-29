@@ -302,6 +302,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                     break;
                 };
                 observe_agent_event(root, &slot, &line);
+                super::pet_bootstrap::observe_pet_turn_frame(root, &slot, &line);
                 events.push(serde_json::from_str::<Value>(&line).unwrap_or_else(|_| json!({ "raw": line })));
             }
             Response::ok(json!({ "ok": true, "slot": slot, "events": events }))

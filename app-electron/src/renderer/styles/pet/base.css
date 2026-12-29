@@ -328,6 +328,24 @@
   background: var(--lunac-pet-accent);
 }
 
+/* 「人格与对话」页签上的待审自举建议数字角标。 */
+.lunac-pet-tabs__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  margin-left: 5px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: rgba(var(--lunac-pet-accent-rgb), 0.2);
+  color: var(--lunac-pet-accent-strong);
+  font-size: 10px;
+  line-height: 1;
+  vertical-align: middle;
+}
+
 .lunac-pet-content {
   display: flex;
   flex-direction: column;
