@@ -6,7 +6,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { PetWindowController, adaptPetBrowserWindow, resolvePetHostPath } from "../petWindow";
 import { clipboardStagingDir } from "../clipboardStaging";
-import { type ChatPrefillPayload } from "../prefill";
 import { windowKinds } from "./crashBridge";
 import {
   PetLiveState,
@@ -19,7 +18,6 @@ import {
 import { sanitizePetConfig } from "./petConfig";
 import { startPetProactiveDrain } from "./petProactive";
 import { resolveRoot } from "./rootPath";
-import { deliverPrefillTo } from "./prefillBridge";
 import { bootState } from "./state";
 
 
@@ -222,7 +220,7 @@ export async function postPetConfig(patch: Record<string, unknown>): Promise<voi
 
 /**
  * Pet V5：截取主屏并落盘成 `cache/media/clipboard/pet-screen-<ts>.png`。
- * 这张 PNG 的绝对路径会随 `lunac:chat-prefill` 一起送进 AI 插件输入框。
+ * 这张 PNG 的绝对路径直接交给桌宠显示页（`slot="pet"`）做看屏回复。
  */
 async function capturePetScreen(): Promise<string | null> {
   try {
@@ -245,22 +243,24 @@ async function capturePetScreen(): Promise<string | null> {
   }
 }
 
-/** 轮盘 / 桌宠「看屏幕」：截屏 → 打开 AI 插件 → 预填截图路径与提示词 → 桌宠旁白确认。 */
+/**
+ * 轮盘 / 桌宠「看屏幕」：截屏落盘 → 直接交给桌宠自己的显示页（`slot="pet"` 链路）
+ * 结合截图与当前桌宠人格回复。不再拉起 AI 插件，也不再写聊天预填。
+ */
 async function runPetLookScreen(): Promise<void> {
   const shot = await capturePetScreen();
-  bootState.pool?.open("chat");
-  if (shot) {
-    const payload: ChatPrefillPayload = {
-      text: "请结合这张当前屏幕截图，帮我看看屏幕上正在处理的内容并给出建议",
-      files: [shot],
-    };
-    bootState.pendingChatPrefill = deliverPrefillTo("chat", "lunac:chat-prefill", payload)
-      ? null
-      : payload;
-    bootState.petController?.dispatch({ type: "say", text: "截屏好了，已经在 AI 助手里了。" });
+  const controller = bootState.petController;
+  if (!shot) {
+    controller?.dispatch({ type: "say", text: "这次没截到屏幕，稍后再试一次。" });
     return;
   }
-  bootState.petController?.dispatch({ type: "say", text: "这次没截到屏幕，稍后再试一次。" });
+  if (!controller) {
+    return;
+  }
+  const sent = await controller.lookScreen(shot);
+  if (!sent) {
+    controller.dispatch({ type: "say", text: "看屏幕暂时用不了，稍后再试一次。" });
+  }
 }
 
 /** Native dark context menu for the transparent pet window. */

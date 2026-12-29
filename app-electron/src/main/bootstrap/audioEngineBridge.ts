@@ -33,6 +33,13 @@ export function broadcastDaemonHandshake(handshake: DaemonHandshake | null): voi
       // 刚销毁的窗口不应打断握手广播。
     }
   }
+  // 任务 2：桌宠窗的页面不订阅 `lunac:daemon-changed`，这里同步热推新端口与 token，
+  // 不重载页面（Live2D 模型保持原样）。
+  try {
+    bootState.petController?.updateDaemonHandshake(handshake);
+  } catch {
+    // 桌宠窗正在销毁：同样不能打断握手广播。
+  }
 }
 
 /**

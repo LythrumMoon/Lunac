@@ -231,23 +231,75 @@ fn recognize_winrt(_image: &Path, _lang: &str) -> Result<Vec<String>, String> {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::path::Path;
+    use std::sync::{mpsc, OnceLock};
 
     use windows::core::HSTRING;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::BitmapDecoder;
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::{FileAccessMode, StorageFile};
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-    /// WinRT 激活要求调用线程初始化 COM 套间；这里用 MTA 最省事，结束时成对 RoUninitialize。
+    /// 交给常驻 WinRT 线程的一次识别任务。
+    struct OcrJob {
+        path: String,
+        bcp47: String,
+        reply: mpsc::Sender<Result<Vec<String>, String>>,
+    }
+
+    /// 常驻 WinRT MTA 线程的发送端：进程生命周期内只拉起一次。
+    static OCR_WORKER: OnceLock<mpsc::Sender<OcrJob>> = OnceLock::new();
+
+    /// WinRT 激活要求调用线程初始化 COM 套间；所有识别都放到常驻 MTA 线程里跑。
+    ///
+    /// 为什么不能「每次调用自己 RoInitialize + RoUninitialize」：最后一个 MTA 线程
+    /// 调用 `RoUninitialize` 会让 Windows 卸载整个进程的 MTA 套间并销毁 COM
+    /// ActivationFactory；但 `windows-rs` 的进程级静态 `FactoryCache` 仍缓存着旧的
+    /// 裸工厂指针，下次 `Language::CreateLanguage` 解引用悬空 vtable 指针 →
+    /// `0xC0000005` 访问违例，整个进程闪退。常驻线程只初始化、永不反初始化，
+    /// 进程 MTA 引用计数恒 ≥ 1，同时也不与请求线程的 STA/MTA 状态冲突。
     pub fn recognize(image: &Path, bcp47: &str) -> Result<Vec<String>, String> {
         let path = super::plain_windows_path(image);
-        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        let result = run(&path, bcp47);
-        if initialized {
-            unsafe { RoUninitialize() };
+        let worker = OCR_WORKER.get_or_init(spawn_worker);
+        let (reply, reply_rx) = mpsc::channel();
+        let job = OcrJob {
+            path,
+            bcp47: bcp47.to_string(),
+            reply,
+        };
+        if worker.send(job).is_err() {
+            return Err(
+                "本地 OCR 线程不可用，请重试；或改用云端识别（lang 传 \"vision\"）".to_string(),
+            );
         }
-        result
+        reply_rx.recv().unwrap_or_else(|_| {
+            Err("本地 OCR 线程没有返回结果，请重试；或改用云端识别（lang 传 \"vision\"）"
+                .to_string())
+        })
+    }
+
+    /// 拉起具名常驻线程：入口只初始化一次 MTA，**永不**调用 `RoUninitialize`。
+    fn spawn_worker() -> mpsc::Sender<OcrJob> {
+        let (tx, rx) = mpsc::channel::<OcrJob>();
+        let spawned = std::thread::Builder::new()
+            .name("lunac-winrt-ocr".to_string())
+            .spawn(move || {
+                let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+                if !initialized {
+                    eprintln!("[lunac-ocr] WinRT MTA 初始化失败，本地识别可能不可用");
+                }
+                // 这里故意不配对 RoUninitialize：常驻线程活到进程结束，
+                // 保证 MTA 套间与其上的 ActivationFactory 始终有效。
+                while let Ok(job) = rx.recv() {
+                    let result = run(&job.path, &job.bcp47);
+                    let _ = job.reply.send(result);
+                }
+            });
+        if let Err(error) = spawned {
+            // 线程没起来：rx 已随闭包被丢弃，后续 send 必失败，识别侧会返回人话错误。
+            eprintln!("[lunac-ocr] 拉起 WinRT 线程失败: {error}");
+        }
+        tx
     }
 
     fn run(path: &str, bcp47: &str) -> Result<Vec<String>, String> {

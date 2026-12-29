@@ -473,8 +473,10 @@ function ttsSplitFirstSentence(text) {
   /// 带 `Authorization: Bearer` 的请求头（daemon 的回环接口一律要令牌）。
   function galAuthHeaders() {
     var headers = { 'Content-Type': 'application/json' };
-    var token = '';
-    try { token = uiSkinToken(); } catch (e) {}
+    var token = String(window.__lunacDaemonToken || '');
+    if (!token) {
+      try { token = uiSkinToken(); } catch (e) {}
+    }
     if (token) headers.Authorization = 'Bearer ' + token;
     return headers;
   }

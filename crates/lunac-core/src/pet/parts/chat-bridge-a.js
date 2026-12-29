@@ -292,12 +292,22 @@ function closeChatBar() {
   // Electron 宿主据此恢复「鼠标穿透」；其它宿主忽略这条即可。
   post({ type: 'chat-close' });
 }
-/// 一轮回复进行中：停止键可用、输入框锁住（避免叠着问）。
+/// 右侧二合一按钮：空闲 = 发送箭头（极简线性 SVG） / 回复中 = 停止方块。
+var CHAT_SEND_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
+var CHAT_STOP_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>';
+/// 一轮回复进行中：按钮切成停止方块并锁住输入框（避免叠着问）；空闲时切回发送箭头。
 function setChatBusy(busy) {
-  var stop = $('chatStop');
-  if (stop) stop.disabled = !busy;
+  var on = !!busy;
+  var action = $('chatStop');
+  if (action) {
+    action.disabled = false;
+    action.setAttribute('data-mode', on ? 'stop' : 'send');
+    action.title = on ? '停止' : '发送';
+    action.setAttribute('aria-label', on ? '停止' : '发送');
+    action.innerHTML = on ? CHAT_STOP_SVG : CHAT_SEND_SVG;
+  }
   var bar = $('chatbar');
-  if (bar) bar.classList.toggle('busy', !!busy);
+  if (bar) bar.classList.toggle('busy', on);
 }
 function setMicState(on) {
   var mic = $('chatMic');
@@ -321,7 +331,12 @@ function sendChatLine() {
   if (IS_CONSOLE) return;
   var input = $('chatIn');
   if (!input) return;
+  // 中文输入法选词兜底：composition 期间的回车一律交给 IME，绝不误发送。
+  var chatComposing = false;
+  input.addEventListener('compositionstart', function () { chatComposing = true; });
+  input.addEventListener('compositionend', function () { chatComposing = false; });
   input.addEventListener('keydown', function (ev) {
+    if (ev.isComposing || ev.keyCode === 229 || chatComposing) return;
     if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatLine(); }
     if (ev.key === 'Escape') {
       ev.preventDefault();
@@ -339,13 +354,18 @@ function sendChatLine() {
     postChatFocus(false);
   });
   // Slice P1：输入栏右侧重复的 `×` 已移除，关闭统一由 `#galBox` 右上角单枚 `×` 接管。
+  // 右侧发送 / 停止二合一按钮：按当前 data-mode 分流（空闲发送 / 回复中立即中止）。
   $('chatStop').addEventListener('click', function () {
-    post({ type: 'pet-chat-stop' });
-    // 块 ④：手动停止 = 断连清理（关 WS / 清看门狗 / 补发 stop / 停语音 / 释放槽位）。
-    petChatAbortAndCleanup('manual-stop');
-    bubbleShow('已停止。', '');
-    bubbleTimer = setTimeout(function () { bubbleClear(0); }, 4000);
+    var btn = $('chatStop');
+    if (btn && btn.getAttribute('data-mode') === 'stop') {
+      post({ type: 'pet-chat-stop' });
+      // 块 ④：手动停止 = 断连清理（关 WS / 清看门狗 / 补发 stop / 停语音 / 释放槽位）。
+      petChatAbortAndCleanup('user-stop');
+      return;
+    }
+    sendChatLine();
   });
+  setChatBusy(false);
   // 麦克风：按下开始录、再按一次结束（点按式，避免穿透态下「按住」被窗口动画吃掉）。
   var mic = $('chatMic');
   mic.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
@@ -477,16 +497,96 @@ function petChatPersonaId() {
   return '';
 }
 
+/// 可变运行态：daemon 崩溃重启后由宿主通过 `window.__lunacPetUpdateDaemon(port, token)`
+/// 热更新端口与令牌 —— 页面不重载、Live2D 模型状态不丢。
+window.__lunacDaemonPort = window.__lunacDaemonPort || 0;
+window.__lunacDaemonToken = window.__lunacDaemonToken || '';
 function petChatToken() {
+  var runtime = String(window.__lunacDaemonToken || '').trim();
+  if (runtime) return runtime;
   var qs = window.__LUNAC_TOKEN_QS__ || '';
   var hit = /[?&]token=([^&]*)/.exec(qs);
-  return hit ? decodeURIComponent(hit[1]) : '';
+  if (hit) return decodeURIComponent(hit[1]);
+  try {
+    var pageHit = /[?&]token=([^&#]*)/.exec(location.search || '');
+    if (pageHit) return decodeURIComponent(pageHit[1]);
+  } catch (e) {}
+  return '';
+}
+/// 当前 daemon 源站：没热更新过时返回空串（沿用页面同源地址）。
+function petApiBase() {
+  var port = Number(window.__lunacDaemonPort);
+  if (!isFinite(port) || port <= 0 || port > 65535) return '';
+  return 'http://127.0.0.1:' + Math.floor(port);
 }
 function petChatUrl(path) {
+  var p = String(path == null ? '' : path);
+  var base = petApiBase();
+  var url = (base && p.charAt(0) === '/') ? base + p : p;
   var token = petChatToken();
-  if (!token) return path;
-  return path + (path.indexOf('?') < 0 ? '?' : '&') + 'token=' + encodeURIComponent(token);
+  if (token) url += (url.indexOf('?') < 0 ? '?' : '&') + 'token=' + encodeURIComponent(token);
+  return url;
 }
+function petChatWsUrl(path) {
+  var p = String(path == null ? '' : path);
+  if (p.charAt(0) !== '/') p = '/' + p;
+  var base = petApiBase();
+  var origin = base
+    ? base.replace(/^http/i, 'ws')
+    : ((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host);
+  var url = origin + p;
+  var token = petChatToken();
+  if (token) url += (url.indexOf('?') < 0 ? '?' : '&') + 'token=' + encodeURIComponent(token);
+  return url;
+}
+/// 对外：热更新 daemon 端口与回环令牌（无需重载页面 / Live2D 模型）。
+window.__lunacPetUpdateDaemon = function (port, token) {
+  var p = Number(port);
+  if (isFinite(p) && p > 0 && p <= 65535) window.__lunacDaemonPort = Math.floor(p);
+  if (token !== undefined) window.__lunacDaemonToken = String(token == null ? '' : token);
+  // 旧端口的 WebSocket 已经作废：若还有回合挂在半空，静默收尾并释放输入框，
+  // 保证用户下一次发送立刻走新端口。
+  if (petChatSocket || petChatActive) {
+    petNextTurnSeq();
+    petChatDrop();
+    petChatClearTimeout();
+    petChatActive = false;
+    petChatThinking = false;
+    petChatStreamed = false;
+    petStreamReset();
+    petChatSilentThinking = false;
+    petChatSource = 'idle';
+    setChatBusy(false);
+    petStopVoice();
+    bubbleOn({ type: 'say-error', text: '连接已更新，请重新发送' });
+  }
+  try {
+    if (typeof window.__lunacPetReloadUiSkin === 'function') window.__lunacPetReloadUiSkin();
+  } catch (e) {}
+  return {
+    port: Number(window.__lunacDaemonPort) || 0,
+    token: String(window.__lunacDaemonToken || ''),
+    base: petApiBase()
+  };
+};
+/// 对外：看屏幕直连桌宠自身 `slot="pet"` —— 带截图路径走 `/api/agent/pet/resume`，
+/// 以当前人格手动优先看屏回复（preempt 原子顶掉旧回合），绝不跳去 AI 插件。
+window.__lunacPetLookScreen = function (screenshotPath) {
+  var shot = String(screenshotPath == null ? '' : screenshotPath).trim();
+  if (!shot) return false;
+  var opts = {
+    source: 'manual',
+    preempt: true,
+    attachments: [shot],
+    screenshotPath: shot,
+    lookScreen: true
+  };
+  var prompt = '看看我的屏幕，用你当前的人格说说你看到了什么。';
+  if (typeof window.__lunacPetAgentChat === 'function') {
+    return window.__lunacPetAgentChat(prompt, opts) !== false;
+  }
+  return petChatStart(prompt, opts) !== false;
+};
 function petChatDrop() {
   var ws = petChatSocket;
   petChatSocket = null;
@@ -700,6 +800,22 @@ function petChatStart(text, opts) {
   var prompt = String(text == null ? '' : text).trim();
   if (!prompt) return false;
   var source = petChatResolveSource(opts);
+  var startOpts = (opts && typeof opts === 'object') ? opts : {};
+  // 结构化附件（看屏幕截图等）：统一收成绝对路径字符串数组随请求发给 daemon。
+  var attachments = [];
+  if (Array.isArray(startOpts.attachments)) {
+    for (var ai = 0; ai < startOpts.attachments.length; ai++) {
+      var attachItem = startOpts.attachments[ai];
+      var attachPath = typeof attachItem === 'string'
+        ? attachItem.trim()
+        : String((attachItem && (attachItem.path || attachItem.file || attachItem.url || attachItem.source)) || '').trim();
+      if (attachPath) attachments.push(attachPath);
+    }
+  }
+  if (startOpts.screenshotPath) {
+    var shotPath = String(startOpts.screenshotPath).trim();
+    if (shotPath && attachments.indexOf(shotPath) < 0) attachments.push(shotPath);
+  }
   // 块 ④ 仲裁：低优先级只在完全空闲时才允许开口，绝不和手动输入抢槽位。
   if (source === 'proactive') {
     if (petChatActive || petChatSource !== 'idle') return false;
@@ -729,10 +845,9 @@ function petChatStart(text, opts) {
   bubbleShow('思考中…', 'thinking');
   // 块 ④：三层看门狗一次挂齐（首字 30s + 总上限 90s；流式静默 25s 收到首帧才起）。
   petChatArmWatchdogs(seq);
-  var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   var ws;
   try {
-    ws = new WebSocket(proto + '//' + location.host + petChatUrl('/ws/agent/pet'));
+    ws = new WebSocket(petChatWsUrl('/ws/agent/pet'));
   } catch (e) {
     petChatFail('没能连上对话服务，请稍后再试');
     return;
@@ -746,6 +861,12 @@ function petChatStart(text, opts) {
     // 主聊天的模型配置一个字节都不动。
     var effort = (cfg && cfg.petThinkingEffort) || '';
     var body = { prompt: prompt };
+    if (source) body.source = source;
+    if (attachments.length) body.attachments = attachments.slice();
+    if (startOpts.lookScreen === true) {
+      body.screenshotPath = attachments[0] || '';
+      body.slot = 'pet';
+    }
     if (effort) body.thinkingEffort = String(effort);
     // Slice S3：带上当前激活的人格 ID，后端据此注入对应人格设定。
     var personaId = petChatPersonaId();
@@ -799,6 +920,7 @@ function petChatStart(text, opts) {
     }
     petChatFrame(frame);
   };
+  return true;
 }
 function petChatStop() {
   // 块 ④：手动停止统一走断连清理（关 WS / 清看门狗 / 补发 stop / 停语音 / 释放槽位）。

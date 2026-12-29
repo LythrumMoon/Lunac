@@ -400,6 +400,13 @@ export class PetWindowController {
    * 再次 `SetWindowPos`，打断 Windows TSF/IME 挂载，形成输入法快速循环切换。
    */
   private chatFocusable = false;
+  /**
+   * 任务 3：桌宠窗当前真实落下去的可聚焦态（初始值 = `petWindowOptions` 里的
+   * `focusable: clickThrough !== true`）。`setFocusable` 每次调用都会让 Windows
+   * 重走一次 `SetWindowPos` 并打断 TSF/IME 挂载，中文输入法来回切换时「回弹」
+   * 就是这么来的。缓存最近一次的值，只有真的变化才调。
+   */
+  private currentFocusable = false;
   /** Debounce window for the re-show rebind; one value, never repeated. */
   static readonly REBIND_DEBOUNCE_MS = 320;
 
@@ -538,6 +545,8 @@ export class PetWindowController {
     }
     const bounds = positionPetWindow(this.config, this.workArea);
     const window = this.createWindow(petWindowOptions(this.config, this.preload, bounds));
+    // 任务 3：新窗按 `petWindowOptions` 里的初始 `focusable` 置位缓存。
+    this.currentFocusable = this.config.clickThrough !== true;
     // Batch A：`close()` 会把 `closing` 置 true 防止崩溃监护去重载正在销毁的窗；
     // 重新 `open()` 时必须把这两个一次性状态复位，否则新窗口崩溃后永远不会重载。
     this.closing = false;
@@ -554,6 +563,8 @@ export class PetWindowController {
       // 可能晚于新窗创建到达，不能把新窗的引用抹成 null。
       if (this.window === window) {
         this.window = null;
+        // 任务 3：窗口没了，缓存的会话可聚焦态一并复位。
+        this.currentFocusable = false;
       }
       this.onClosed?.();
     });
@@ -581,6 +592,8 @@ export class PetWindowController {
     this.cancelRebind();
     this.closing = true;
     this.chatFocusable = false;
+    // 任务 3：窗口销毁后重新创建走 `petWindowOptions` 的初始值，缓存同步复位。
+    this.currentFocusable = false;
     if (this.renderGoneResetTimer !== null) {
       clearTimeout(this.renderGoneResetTimer);
       this.renderGoneResetTimer = null;
@@ -602,6 +615,33 @@ export class PetWindowController {
     } else {
       this.open();
     }
+  }
+
+  /**
+   * 任务 2：daemon 热更新（新 port + token）时就地刷新桌宠页 —— 调页面的
+   * `window.__lunacPetUpdateDaemon(port, token)` 热切端口 / 令牌，**不重载页面**，
+   * Live2D 模型保持现有网格与状态不闪。同时记住新握手与新的 host URL，
+   * 后续崩溃重建 / 鼠标钩子路由都直接走新端口。
+   */
+  updateDaemonHandshake(handshake: { port: number; token: string }): void {
+    if (!handshake || !(handshake.port > 0) || !handshake.token) {
+      return;
+    }
+    const url = `http://127.0.0.1:${handshake.port}/api/pet/host.html?token=${encodeURIComponent(
+      handshake.token,
+    )}`;
+    // 记下新端口的 host URL：`reloadAfterRenderGone` 重建、`petDaemonTarget` 路由都读它。
+    this.lastLoadUrl = url;
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return;
+    }
+    const token = JSON.stringify(handshake.token).replace(/</g, "\\u003c");
+    const code =
+      `(function(){try{if(typeof window.__lunacPetUpdateDaemon!=="function"){return false;}` +
+      `window.__lunacPetUpdateDaemon(${Number(handshake.port)},${token});return true;}` +
+      `catch(e){return false;}})()`;
+    this.runScript(window, code);
   }
 
   updateConfig(patch: PetWindowConfig): PetWindowConfig {
@@ -887,7 +927,9 @@ export class PetWindowController {
           Boolean((window as { isFocused?: () => boolean }).isFocused?.());
         if (!alreadyFocused) {
           try {
-            window.setFocusable?.(true);
+            // 任务 3：走缓存版 `setWindowFocusable` —— 已经可聚焦就不再调
+            // `setFocusable(true)`，否则中英文输入法切换时 TSF 被反复重挂（回弹）。
+            this.setWindowFocusable(window, true);
             window.setIgnoreMouseEvents(false, { forward: true });
             window.focus?.();
             window.webContents?.focus?.();
@@ -905,6 +947,12 @@ export class PetWindowController {
     // 块 ①：失焦时同步清掉可聚焦态，下一次获焦才重新走一遍焦点链。
     if (type === "chat-blur") {
       this.chatFocusable = false;
+      const window = this.window;
+      // 任务 3：对话栏已经收起时才把窗口收回不可聚焦；仍在输入态时保留焦点能力，
+      // 否则「收焦点 → 再点输入框 → 重新 setFocusable(true)」正是 IME 回弹本身。
+      if (!this.chatOpen && window && !window.isDestroyed()) {
+        this.setWindowFocusable(window, false);
+      }
       return;
     }
     if (
@@ -1241,6 +1289,38 @@ export class PetWindowController {
   }
 
   /**
+   * 任务 1：桌宠「看屏幕」—— 直接交给桌宠自己的显示页，走它的 `slot="pet"`
+   * 对话链路结合截图与当前桌宠人格回复，**不再拉起 AI 插件**。
+   * 页面提供 `window.__lunacPetLookScreen(path)` 时优先用它；老页面没有该函数
+   * 就退回桌宠自己的对话槽 `agentChat`，把截图路径带进 prompt。
+   */
+  async lookScreen(imagePath: string): Promise<boolean> {
+    const window = this.window;
+    const target = imagePath.trim();
+    if (!target || !window || window.isDestroyed()) {
+      return false;
+    }
+    if (typeof window.executeJavaScript === "function") {
+      const payload = JSON.stringify(target).replace(/</g, "\\u003c");
+      const code =
+        `(function(){try{if(typeof window.__lunacPetLookScreen!=="function"){return false;}` +
+        `window.__lunacPetLookScreen(${payload});return true;}catch(e){return false;}})()`;
+      try {
+        const result = await Promise.resolve(window.executeJavaScript(code));
+        if (result === true) {
+          return true;
+        }
+      } catch {
+        // 页面还在加载：退到桌宠自己的对话槽，仍走 `slot="pet"`。
+      }
+    }
+    return this.agentChat(
+      `请结合这张当前屏幕截图（本地文件：${target}）看看屏幕上正在处理的内容，` +
+        `用你现在的桌宠人格直接给我建议。`,
+    );
+  }
+
+  /**
    * 切片 B：主进程主动搭话 —— 只有页面里的对话槽位空闲才发起，忙时返回 false
    * 让调用方平滑退回事件自带的文案。老页面 / 最小窗口桩回退到普通 `agentChat`。
    */
@@ -1320,15 +1400,24 @@ export class PetWindowController {
     window.setIgnoreMouseEvents(ignore, { forward: true });
     // 切片 B：穿透态呼出的环形菜单 / 对话必须能稳定接收点击与焦点，
     // 关闭后且仍处于穿透态再把它收回不可聚焦。
-    if (typeof window.setFocusable === "function") {
-      try {
-        window.setFocusable(interactive || !clickThrough);
-      } catch {
-        // 最小窗口桩没有可聚焦能力：忽略即可。
-      }
-    }
+    // 任务 3：统一走缓存版，`chat-close`（`closeChat` → 这里）在穿透态下就是
+    // `setWindowFocusable(window, false)`，重复调用不再打断 IME。
+    this.setWindowFocusable(window, interactive || !clickThrough);
     // 切片 2：穿透态 / 可见性的唯一判定都汇到这里，钩子跟着它按需启停。
     this.syncMouseHook(window);
+  }
+
+  /** 任务 3：仅当可聚焦态真的变化才调 `setFocusable`，避免 Win32 TSF/IME 回弹。 */
+  private setWindowFocusable(window: PetWindowLike, next: boolean): void {
+    if (this.currentFocusable === next) {
+      return;
+    }
+    this.currentFocusable = next;
+    try {
+      window.setFocusable?.(next);
+    } catch {
+      // 最小窗口桩没有可聚焦能力：忽略即可。
+    }
   }
 
   // ── 切片 2：穿透态 Alt+右键 全局鼠标钩子（按需启停、零闲置占用）──

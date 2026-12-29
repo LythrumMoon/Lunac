@@ -280,6 +280,8 @@
       galCancelType();
       galState.streaming = false;
       galState.silentThinking = false;
+      // 报错必须立即掐掉思考旋转 SVG，绝不让转圈卡死在屏幕上。
+      stickerPopThinking(false);
       galOpen();
       galPaint(String(m.text == null ? '出错了' : m.text), 'err');
       galState.round.answer = '';
