@@ -3,6 +3,7 @@ import { app, BrowserWindow, type IpcMain } from "electron";
 import {
   delay as defaultDelay,
   hasPendingAppAsarStaging,
+  hasPendingAudioStaging,
   hasPendingDaemonStaging,
   spawnDetachedAppAsarSwapper,
   type HotUpdateStatus,
@@ -173,6 +174,9 @@ export class HotUpdateRestartController {
         (status.renderer.reloadRequired || status.renderer.pendingVersion !== null);
       const hasDaemon =
         hasPendingDaemonStaging(root) || status?.daemon.stagingReady === true;
+      // D4：音频引擎只在 `.staging` 真的存在时才算「待替换」，否则完全不碰
+      // `resources\lunac-audio.exe`（不打断正在播放的音乐 / 不切声卡）。
+      const hasAudio = hasPendingAudioStaging(root);
       const hasAsar = hasPendingAppAsarStaging(root);
       const pendingParts: string[] = [];
       if (hasRenderer) {
@@ -180,6 +184,9 @@ export class HotUpdateRestartController {
       }
       if (hasDaemon) {
         pendingParts.push("daemon");
+      }
+      if (hasAudio) {
+        pendingParts.push("audio");
       }
       if (hasAsar) {
         pendingParts.push("app.asar");
@@ -268,15 +275,19 @@ export class HotUpdateRestartController {
 
   /**
    * `before-quit` 兜底：用户手动退出时若还有待替换的 `app.asar` /
-   * `lunac-daemon.exe` staging，静默拉起脱离脚本（`relaunch: false`）在旧进程
-   * 全退后完成替换，不重新拉起应用。
+   * `lunac-daemon.exe` / `lunac-audio.exe` staging，静默拉起脱离脚本
+   * （`relaunch: false`）在旧进程全退后完成替换，不重新拉起应用。
    */
   cleanupPendingStagingOnQuit(): void {
     if (this.swapSpawned || this.options.isSmoke) {
       return;
     }
     const root = this.options.resolveRoot();
-    if (hasPendingAppAsarStaging(root) || hasPendingDaemonStaging(root)) {
+    if (
+      hasPendingAppAsarStaging(root) ||
+      hasPendingDaemonStaging(root) ||
+      hasPendingAudioStaging(root)
+    ) {
       this.spawnSwap(false);
     }
   }

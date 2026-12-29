@@ -27,13 +27,11 @@ pub const DEFAULT_IDLE_THRESHOLD_MS: u64 = 8_000;
 pub const DEFAULT_MIN_INTERVAL_MS: u64 = 250;
 
 /// 归一化矩形（`0.0..=1.0`，左上角为原点）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NormalizedRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
+///
+/// 架构解耦切片 D1：结构体本体搬到了 `lunac-pet`（桌宠主动事件也要用它，
+/// 而桌宠 crate 不许反向依赖宿主），这里改成纯再导出。字段 / derive 逐字未变，
+/// 所以 `lunac_core::screen_diff::NormalizedRect` 这个路径对外完全不变。
+pub use lunac_pet::NormalizedRect;
 
 /// 两帧灰度的差分结果。
 #[derive(Clone, Copy, Debug, PartialEq)]

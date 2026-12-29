@@ -24,8 +24,9 @@ pub mod tools_misc;
 pub mod tuning;
 pub mod workspace;
 
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Once, RwLock};
 
 use serde_json::{json, Value};
 
@@ -91,10 +92,16 @@ pub fn data_root() -> PathBuf {
 pub fn prepare(root: &Path) {
     static PREPARE: Once = Once::new();
     PREPARE.call_once(|| {
+        // D2：音频引擎地址可从环境变量回灌（宿主直接拉起 `lunac-audio.exe` 时用）。
+        audio_engine_seed_from_env();
         // Batch 14：上次进程崩溃 / 被强杀可能把 Windows 默认播放设备留在
         // VB-Cable 上。只要不是用户主动开着的全局模式，启动就把默认设备恢复
         // 回原来的物理扬声器（否则用户「开机没声音」）。
-        lunac_core::global_audio::recover_default_output_on_startup(root);
+        // D2：外部音频引擎接管时，这一步归 `lunac-audio.exe` 的启动线程，
+        // daemon 不再插手（否则 daemon 重启会把子进程刚切好的默认输出拽回来）。
+        if !audio_engine_is_external() {
+            lunac_core::global_audio::recover_default_output_on_startup(root);
+        }
         // R3：崩溃账本与分级日志都锚定 daemon 的数据根（测试用临时目录，
         // 正式运行是安装根），并尽早装 panic / 原生崩溃钩子。
         lunac_core::crash::set_root(root);
@@ -171,6 +178,231 @@ pub fn plugin_scope_for_path(path: &str) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// D2：独立音频引擎透明反代（`lunac-audio.exe`）
+// ---------------------------------------------------------------------------
+//
+// 音频域（`/api/music/*`、`/api/tuning/*`）在 D2 之后归独立子进程。
+// daemon 只做两件事：
+//   1. `POST /api/internal/audio-bridge` 登记 / 清除子进程地址（端口 + token）；
+//   2. 已登记时把这两族路由原样反代过去，未登记时无缝回落到本地实现
+//      （L1 `smoke-runtime.mjs` 单测 daemon、以及降级场景保持 100% 向后兼容）。
+
+/// 外部音频引擎地址：(端口, Bearer token)。`None` = 走本地实现。
+static AUDIO_ENGINE_ENDPOINT: RwLock<Option<(u16, String)>> = RwLock::new(None);
+
+/// 启动期从 `LUNAC_AUDIO_ENGINE_PORT` + `LUNAC_AUDIO_ENGINE_TOKEN` 回灌地址。
+fn audio_engine_seed_from_env() {
+    let Some(port) = std::env::var("LUNAC_AUDIO_ENGINE_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port != 0)
+    else {
+        return;
+    };
+    let token = std::env::var("LUNAC_AUDIO_ENGINE_TOKEN").unwrap_or_default();
+    if let Ok(mut slot) = AUDIO_ENGINE_ENDPOINT.write() {
+        *slot = Some((port, token));
+    }
+}
+
+/// 全局 DSP 的所有权是否在外部音频引擎手里。
+///
+/// `LUNAC_AUDIO_ENGINE_EXTERNAL=1` 显式声明，或者已经配置了引擎端口（环境变量 /
+/// `/api/internal/audio-bridge`）都算 —— 此时 daemon 绝不再自己拉起或还原全局桥，
+/// 否则两个进程会抢同一张 CABLE 虚拟声卡。
+pub fn audio_engine_is_external() -> bool {
+    let flagged = std::env::var("LUNAC_AUDIO_ENGINE_EXTERNAL")
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "1" || value == "true"
+        })
+        .unwrap_or(false);
+    if flagged {
+        return true;
+    }
+    if let Ok(slot) = AUDIO_ENGINE_ENDPOINT.read() {
+        if slot.is_some() {
+            return true;
+        }
+    }
+    std::env::var("LUNAC_AUDIO_ENGINE_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
+}
+
+/// `POST /api/internal/audio-bridge`：`{"port":<u16>,"token":"<hex>"}` 登记地址，
+/// `{"port":0}` 清除（回落到本地实现）。
+fn audio_bridge_update(body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let port = value.get("port").and_then(Value::as_u64).unwrap_or(0);
+    if port == 0 {
+        if let Ok(mut slot) = AUDIO_ENGINE_ENDPOINT.write() {
+            *slot = None;
+        }
+        return Response::ok(json!({ "ok": true, "port": 0 }));
+    }
+    if port > u64::from(u16::MAX) {
+        return Response::error("400 Bad Request", "port out of range");
+    }
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Ok(mut slot) = AUDIO_ENGINE_ENDPOINT.write() {
+        *slot = Some((port as u16, token));
+    }
+    Response::ok(json!({ "ok": true, "port": port }))
+}
+
+/// 已登记引擎地址时透明反代；返回 `None` = 没登记，调用方走本地实现。
+///
+/// 已登记但连不上返回 502（**不** 回落本地）：回落会和子进程抢声卡。
+fn proxy_to_audio_engine(method: &str, target: &str, body: &[u8]) -> Option<Response> {
+    let (port, token) = match AUDIO_ENGINE_ENDPOINT.read() {
+        Ok(slot) => match slot.as_ref() {
+            Some((port, token)) => (*port, token.clone()),
+            None => return None,
+        },
+        Err(_) => return None,
+    };
+    Some(match forward_loopback_http(port, &token, method, target, body) {
+        Ok(response) => response,
+        Err(error) => Response::error(
+            "502 Bad Gateway",
+            format!("audio engine 127.0.0.1:{port}: {error}"),
+        ),
+    })
+}
+
+/// 极简同步 loopback HTTP 客户端（纯 `std::net::TcpStream`，零额外 crate）。
+fn forward_loopback_http(
+    port: u16,
+    token: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<Response, String> {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|error| format!("connect: {error}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut head =
+        format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if !token.is_empty() {
+        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if !body.is_empty() {
+        // 音频域路由的请求体都是 JSON；上游按 `body_json` 解析，不看 content-type。
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|error| format!("write head: {error}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|error| format!("write body: {error}"))?;
+    }
+    stream.flush().map_err(|error| format!("flush: {error}"))?;
+    let mut raw = Vec::new();
+    // `Connection: close` ⇒ 读到 EOF 就是完整响应。
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("read response: {error}"))?;
+    parse_http_response(&raw)
+}
+
+/// 把上游原始响应拆成状态码 / Content-Type / 原始二进制响应体。
+fn parse_http_response(raw: &[u8]) -> Result<Response, String> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n".as_slice())
+        .ok_or("malformed HTTP response from audio engine")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let body = raw[split + 4..].to_vec();
+    let mut lines = head.lines();
+    let code = lines
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(502);
+    let mut content_type = "application/json";
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-type") {
+            content_type = static_content_type(value.trim());
+        }
+    }
+    Ok(Response::bytes(canonical_status(code), content_type, body))
+}
+
+/// 状态码 → `&'static str`（`Response::status` 是静态字符串，只枚举用得到的码）。
+fn canonical_status(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        201 => "201 Created",
+        202 => "202 Accepted",
+        204 => "204 No Content",
+        206 => "206 Partial Content",
+        301 => "301 Moved Permanently",
+        302 => "302 Found",
+        304 => "304 Not Modified",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        408 => "408 Request Timeout",
+        409 => "409 Conflict",
+        413 => "413 Payload Too Large",
+        415 => "415 Unsupported Media Type",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
+        500 => "500 Internal Server Error",
+        501 => "501 Not Implemented",
+        502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        504 => "504 Gateway Timeout",
+        _ => "500 Internal Server Error",
+    }
+}
+
+/// Content-Type 收敛到静态表（`Response::content_type` 同样要求 `&'static str`）。
+fn static_content_type(value: &str) -> &'static str {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.starts_with("application/json") || lower.contains("json") {
+        "application/json"
+    } else if lower.starts_with("application/octet-stream") {
+        "application/octet-stream"
+    } else if lower.starts_with("text/plain") {
+        "text/plain"
+    } else if lower.starts_with("text/html") {
+        "text/html"
+    } else if lower.starts_with("audio/") {
+        "audio/mpeg"
+    } else if lower.starts_with("image/png") {
+        "image/png"
+    } else if lower.starts_with("image/jpeg") {
+        "image/jpeg"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Response {
     let path = path_only(target);
     let scope = plugin_scope_for_path(path);
@@ -212,13 +444,26 @@ fn dispatch_scoped(
     if let Some(rest) = path.strip_prefix("/api/pet/") {
         return pet::dispatch(root, method, rest, target, body);
     }
+    // D2：音频子进程地址登记 / 清除（鉴权由连接层统一拦过）。
+    if path == "/api/internal/audio-bridge" {
+        if method != "POST" {
+            return Response::error("405 Method Not Allowed", "method_not_allowed");
+        }
+        return audio_bridge_update(body);
+    }
     if let Some(rest) = path.strip_prefix("/api/music/") {
+        if let Some(response) = proxy_to_audio_engine(method, target, body) {
+            return response;
+        }
         return music::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/proxy/") {
         return proxy::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/tuning/") {
+        if let Some(response) = proxy_to_audio_engine(method, target, body) {
+            return response;
+        }
         return tuning::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/tools/") {

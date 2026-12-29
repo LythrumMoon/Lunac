@@ -9,7 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const FILE_DESCRIPTION: &str = "Lunac Daemon Service";
+// 任务管理器「名称」列显示的就是 `FileDescription`（D2：中文产品名）。
+// `.rc` 以 UTF-8 写盘 + windres 传 `-c 65001`，`Translation` 用 `0x409, 1200`
+// （1200 = Unicode 存储），中文按 UTF-16 进 PE，绝不乱码。
+const FILE_DESCRIPTION: &str = "Lunac 核心后端";
 const PRODUCT_NAME: &str = "Lunac";
 const INTERNAL_NAME: &str = "lunac-daemon";
 const ORIGINAL_FILENAME: &str = "lunac-daemon.exe";
@@ -52,6 +55,9 @@ fn main() {
         .arg("--output")
         .arg(&res_path)
         .arg("--output-format=coff")
+        // UTF-8 输入代码页：`FILE_DESCRIPTION` 是中文，按系统 ANSI 代码页解码会乱码。
+        .arg("-c")
+        .arg("65001")
         .status();
     match status {
         Ok(status) if status.success() => {

@@ -1,0 +1,26 @@
+[package]
+name = "lunac-audio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Dedicated loopback audio engine subprocess for Lunac: music playback + global DSP bridge, with parent-handle crash self-heal."
+
+[dependencies]
+lunac_core = { path = "../lunac-core" }
+tuning-engine = { path = "../../tuning-engine" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+url = "2"
+getrandom = "0.2"
+# 与 `lunac-daemon` 同一个全局分配器（本地 MinGW 静态编译，不新增下载量级）。
+mimalloc = { version = "0.1", default-features = false }
+
+# 与 `lunac-daemon` / `core-agent` 保持一致的 Release 瘦身档位。
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+# 注意 **不要打开 `strip`**：`lto` + `strip = true` 产出的无符号二进制会被 Windows Defender
+# 判为 `Trojan:Win32/Bearfoos.A!ml`（文件级 ML 误报，构建完成即被隔离）。详见
+# `lunac-daemon/Cargo.toml` 同名配置段与 docs/todo.md §3-25。
+strip = "none"

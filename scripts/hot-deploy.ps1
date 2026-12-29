@@ -28,6 +28,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $rendererSource = Join-Path $repoRoot "app-electron\dist\renderer"
 $rendererIndex = Join-Path $rendererSource "index.html"
 $daemonSource = Join-Path $repoRoot "lunac-daemon\target\release\lunac-daemon.exe"
+# D4: 音频引擎产物与 daemon 共用同一份 CARGO_TARGET_DIR（lunac-daemon\target）。
+$audioSource = Join-Path $repoRoot "lunac-daemon\target\release\lunac-audio.exe"
 
 $pushRenderer = -not $DaemonOnly
 $pushDaemon = -not $RendererOnly
@@ -109,6 +111,7 @@ if ($pushDaemon) {
   $newestRust = Get-ChildItem -Path (
     (Join-Path $repoRoot "lunac-daemon\src"),
     (Join-Path $repoRoot "crates"),
+    (Join-Path $repoRoot "crates\lunac-pet\src"),
     (Join-Path $repoRoot "core-agent\src")
   ) -Recurse -File -Include *.rs,Cargo.toml,*.html,*.js,*.css,*.json -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch "\\target\\" } |
@@ -127,6 +130,60 @@ if ($pushDaemon) {
     if ($buildCode -ne 0) {
       Write-Host "[hot-deploy] 后端增量重编失败 (exit=$buildCode)，中止推送" -ForegroundColor Red
       exit $buildCode
+    }
+  }
+
+  # D4: 音频引擎（lunac-audio.exe）单独做新鲜度判定与增量重编。只改 lunac-daemon、
+  # crates\lunac-pet 等非音频源码时绝不重编音频引擎，也就不重推（不断歌、不切声卡）。
+  $audioFreshnessFiles = New-Object System.Collections.ArrayList
+  foreach ($audioSrcDir in @(
+      (Join-Path $repoRoot "crates\lunac-audio\src"),
+      (Join-Path $repoRoot "tuning-engine\src")
+    )) {
+    if (-not (Test-Path -LiteralPath $audioSrcDir -PathType Container)) { continue }
+    $audioSrcFiles = Get-ChildItem -Path $audioSrcDir -Recurse -File -Include *.rs,Cargo.toml,*.json -ErrorAction SilentlyContinue |
+      Where-Object { $_.FullName -notmatch "\\target\\" }
+    foreach ($audioSrcFile in @($audioSrcFiles)) {
+      if ($audioSrcFile) { [void]$audioFreshnessFiles.Add($audioSrcFile) }
+    }
+  }
+  $lunacCoreSrcDir = Join-Path $repoRoot "crates\lunac-core\src"
+  if (Test-Path -LiteralPath $lunacCoreSrcDir -PathType Container) {
+    $musicFiles = Get-ChildItem -Path $lunacCoreSrcDir -File -Filter "music*.rs" -ErrorAction SilentlyContinue
+    foreach ($musicFile in @($musicFiles)) {
+      if ($musicFile) { [void]$audioFreshnessFiles.Add($musicFile) }
+    }
+    foreach ($audioCoreName in @("tuning.rs", "global_audio.rs")) {
+      $audioCorePath = Join-Path $lunacCoreSrcDir $audioCoreName
+      if (Test-Path -LiteralPath $audioCorePath -PathType Leaf) {
+        [void]$audioFreshnessFiles.Add((Get-Item -LiteralPath $audioCorePath))
+      }
+    }
+  }
+  $newestAudioSource = $audioFreshnessFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+
+  $needAudioBuild = $false
+  if (-not (Test-Path -LiteralPath $audioSource -PathType Leaf)) {
+    $needAudioBuild = $true
+  } elseif ($newestAudioSource -and $newestAudioSource.LastWriteTimeUtc -gt (Get-Item -LiteralPath $audioSource).LastWriteTimeUtc) {
+    $relAudioSource = $newestAudioSource.FullName.Substring($repoRoot.Length).TrimStart('\', '/')
+    $audioSrcStamp = $newestAudioSource.LastWriteTimeUtc.ToString("yyyy-MM-dd HH:mm:ss'Z'")
+    Write-Host "[hot-deploy] 警告：检测到音频引擎源码比现存 lunac-audio.exe 更新 ($relAudioSource @ $audioSrcStamp)，正在增量重编..." -ForegroundColor Yellow
+    $needAudioBuild = $true
+  }
+
+  if ($needAudioBuild) {
+    $audioManifest = Join-Path $repoRoot "crates\lunac-audio\Cargo.toml"
+    if (-not (Test-Path -LiteralPath $audioManifest -PathType Leaf)) {
+      Write-Host "[hot-deploy] 缺少音频引擎清单：$audioManifest，跳过音频引擎重编" -ForegroundColor Yellow
+    } else {
+      $env:PATH = "D:\cc\toolchains\mingw64\bin;$env:PATH"
+      $env:CARGO_TARGET_DIR = Join-Path $repoRoot "lunac-daemon\target"
+      cargo build --manifest-path $audioManifest --release -j 1
+      $audioBuildCode = $LASTEXITCODE
+      if ($audioBuildCode -ne 0) {
+        Write-Host "[hot-deploy] 音频引擎增量重编失败 (exit=$audioBuildCode)，本次跳过音频引擎推送（后端照常）" -ForegroundColor Yellow
+      }
     }
   }
 }
@@ -163,7 +220,8 @@ $script:IgnoredArtifactSuffixes = @(
 $script:TrackedSourcePrefixes = @(
   "app-electron/src/renderer/", "app-electron/index.html",
   "app-electron/src/main/", "app-electron/src/preload/",
-  "app-electron/src/shared/", "lunac-daemon/", "crates/"
+  "app-electron/src/shared/", "lunac-daemon/", "crates/",
+  "tuning-engine/", "core-agent/"
 )
 
 function Test-IgnoredArtifactPath {
@@ -304,6 +362,42 @@ if ($pushDaemon) {
   Move-Item -LiteralPath $infoTmp -Destination $infoPath -Force
 
   $summary.Add("后端 -> $staging ($([math]::Round($byte.Length / 1MB, 2)) MB, sha256=$($hash.Substring(0, 12)))")
+
+  # D4: 音频引擎暂存。只有「安装目录里还没有 lunac-audio.exe」或「产物比已安装的新」
+  # 才写出 .staging；否则完全不落盘，主进程因此永远不会替换正在用的音频引擎。
+  if (-not (Test-Path -LiteralPath $audioSource -PathType Leaf)) {
+    Write-Host "[hot-deploy] 未找到音频引擎产物：$audioSource，跳过音频引擎暂存" -ForegroundColor Yellow
+  } else {
+    $audioStaging = Join-Path $daemonTargetDir "lunac-audio.exe.staging"
+    $audioInstalled = Join-Path $daemonTargetDir "lunac-audio.exe"
+    $audioSourceItem = Get-Item -LiteralPath $audioSource
+    $audioShouldStage = $false
+    if (-not (Test-Path -LiteralPath $audioInstalled -PathType Leaf)) {
+      # 首次落盘：安装目录还没有音频引擎，直接给主进程一份待替换的 .staging。
+      $audioShouldStage = $true
+    } elseif ($audioSourceItem.LastWriteTimeUtc -gt (Get-Item -LiteralPath $audioInstalled).LastWriteTimeUtc) {
+      $audioShouldStage = $true
+    }
+    if ($audioShouldStage) {
+      Copy-FileAtomic -From $audioSource -To $audioStaging
+
+      $audioByte = Get-Item -LiteralPath $audioStaging
+      $audioHash = (Get-FileHash -LiteralPath $audioStaging -Algorithm SHA256).Hash.ToLowerInvariant()
+      $audioInfo = [ordered]@{
+        version = "v$stamp"
+        sha256  = $audioHash
+        size    = $audioByte.Length
+        builtAt = (Get-Date).ToString("o")
+      } | ConvertTo-Json
+      $audioInfoPath = "$audioStaging.json"
+      $audioInfoTmp = "$audioInfoPath.tmp"
+      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+      [System.IO.File]::WriteAllText($audioInfoTmp, $audioInfo + "`n", $utf8NoBom)
+      Move-Item -LiteralPath $audioInfoTmp -Destination $audioInfoPath -Force
+
+      $summary.Add("音频引擎 -> $audioStaging ($([math]::Round($audioByte.Length / 1MB, 2)) MB, sha256=$($audioHash.Substring(0, 12)))")
+    }
+  }
 }
 
 # 主壳暂存：把 fresh 的 app-electron\dist 与已安装 app.asar 里的其余内容重打包成

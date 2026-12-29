@@ -34,6 +34,44 @@ export function resolveDaemon(
 }
 
 /**
+ * D3: 独立音频引擎 `lunac-audio.exe` 的查找顺序（与 `daemonCandidates` 对称）。
+ *
+ * 安装态首选 `resources/lunac-audio.exe`（如 `D:\Lunac\resources\lunac-audio.exe`），
+ * 开发态落回 `lunac-daemon/target/{release,debug}`，最后兜底无扩展名的类 Unix 产物。
+ */
+export function audioEngineCandidates(
+  root: string,
+  appPath: string,
+  resourcesPath: string,
+): string[] {
+  return [
+    path.join(resourcesPath, "lunac-audio.exe"),
+    path.join(root, "lunac-audio.exe"),
+    path.resolve(appPath, "../lunac-daemon/target/release/lunac-audio.exe"),
+    path.resolve(appPath, "../lunac-daemon/target/debug/lunac-audio.exe"),
+    path.join(resourcesPath, "lunac-audio"),
+  ];
+}
+
+/**
+ * D3: 解析音频引擎可执行文件。与 `resolveDaemon` 不同，找不到时返回 `null`
+ * 而不是猜一个不存在的路径：旧安装盘在首次热更新落盘前必须能静默降级回
+ * `lunac-daemon` 内置音频，绝不因为缺文件把启动打崩。
+ */
+export function resolveAudioEngine(
+  root: string,
+  appPath: string,
+  resourcesPath: string,
+  configured = process.env.LUNAC_AUDIO_EXE,
+): string | null {
+  if (configured && isFile(configured)) {
+    return configured;
+  }
+  const candidates = audioEngineCandidates(root, appPath, resourcesPath);
+  return candidates.find(isFile) ?? null;
+}
+
+/**
  * The Rust daemon imports WebView2Loader.dll on Windows. A plain `cargo build`
  * leaves that DLL in the Flutter engine build directory, so prepend it for a
  * development run. Packaged builds ship the DLL next to the exe.

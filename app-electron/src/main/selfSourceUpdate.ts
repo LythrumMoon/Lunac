@@ -64,7 +64,9 @@ export function defaultCoreSourceDir(lunacRoot: string): string {
 export function hasPendingRestartStaging(lunacRoot: string): boolean {
   return (
     isFileSafe(path.join(lunacRoot, "resources", "app.asar.staging")) ||
-    isFileSafe(path.join(lunacRoot, "resources", "lunac-daemon.exe.staging"))
+    isFileSafe(path.join(lunacRoot, "resources", "lunac-daemon.exe.staging")) ||
+    // D4: 音频引擎的待替换产物同样算「有待生效的热更新」。
+    isFileSafe(path.join(lunacRoot, "resources", "lunac-audio.exe.staging"))
   );
 }
 
@@ -473,7 +475,22 @@ const MAIN_PREFIXES = ["app-electron/src/main/", "app-electron/src/preload/"];
 /** 渲染层与主进程共用，两边都要重编。 */
 const SHARED_PREFIXES = ["app-electron/src/shared/"];
 /** 后端（Rust daemon）。 */
-const DAEMON_PREFIXES = ["lunac-daemon/", "crates/"];
+const DAEMON_PREFIXES = ["lunac-daemon/", "crates/", "tuning-engine/", "core-agent/"];
+
+/**
+ * D4：音频引擎（`lunac-audio.exe`）的输入前缀。
+ *
+ * 音频引擎是独立进程，热更新它必须重启音频链（断歌 / 重切声卡）。因此只有当变更
+ * 真的落在这些前缀下时才重编 + 重推音频引擎；只改 `lunac-daemon/`、
+ * `crates/lunac-pet/`、`core-agent/` 等非音频源码时一律不碰它。
+ */
+export const AUDIO_PREFIXES = [
+  "crates/lunac-audio/",
+  "tuning-engine/",
+  "crates/lunac-core/src/music",
+  "crates/lunac-core/src/tuning",
+  "crates/lunac-core/src/global_audio",
+];
 
 function normalizeRepoPath(raw: string): string {
   const trimmed = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
@@ -528,6 +545,26 @@ export function classifySelfUpdateTiers(changedPaths: readonly string[]): SelfUp
 
 export function tiersAreEmpty(tiers: SelfUpdateTiers): boolean {
   return !tiers.renderer && !tiers.daemon && !tiers.main;
+}
+
+/**
+ * D4：变更文件里是否含音频引擎源码（命中 `AUDIO_PREFIXES`）。
+ *
+ * 与 `classifySelfUpdateTiers` 同口径过滤构建 / 测试 / 运行态垃圾，但不改变
+ * `SelfUpdateTiers` 的三层结构：音频引擎始终属于后端层，这里只回答「要不要重编
+ * `lunac-audio.exe`」。
+ */
+export function audioTierChanged(changedPaths: readonly string[]): boolean {
+  for (const raw of changedPaths) {
+    const candidate = normalizeRepoPath(raw);
+    if (!candidate || isIgnoredArtifactPath(candidate)) {
+      continue;
+    }
+    if (matchesPrefix(candidate, AUDIO_PREFIXES)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1379,6 +1416,28 @@ export async function runSelfHotUpdate(
       if (failure) {
         return failed(failure);
       }
+    }
+  }
+
+  // D4：音频引擎分层 —— 只有命中 AUDIO_PREFIXES 才重编 `lunac-audio.exe`（与 daemon
+  // 共用 `CARGO_TARGET_DIR`）；落盘的 `resources/lunac-audio.exe.staging` + `.staging.json`
+  // 由随后的 `scripts/hot-deploy.ps1` 写出（它只在新产物比已安装的新、或安装目录还
+  // 没有 lunac-audio.exe 时才写 staging）。非音频改动因此完全不碰音频引擎。
+  if (audioTierChanged(snapshot.changedFiles)) {
+    const audioManifest = path.join(resolvedDir, "crates", "lunac-audio", "Cargo.toml");
+    if (isFileSafe(audioManifest)) {
+      const failure = await step(
+        "building-daemon",
+        "cargo",
+        ["build", "--manifest-path", audioManifest, "--release", "-j", "1"],
+        path.join(resolvedDir, "crates", "lunac-audio"),
+      );
+      if (failure) {
+        return failed(failure);
+      }
+    } else {
+      pushLine(`skip audio build (missing ${audioManifest})`);
+      report({ logTail: [...logTail] });
     }
   }
 

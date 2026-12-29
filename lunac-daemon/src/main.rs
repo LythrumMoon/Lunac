@@ -219,6 +219,15 @@ fn run() -> Result<(), String> {
     // 等待期间每 100ms 看一次 shutdown，退出仍然是立即的。
     let audio_shutdown = shutdown.clone();
     thread::spawn(move || {
+        // D2（架构解耦）：音频域已拆成独立子进程 `lunac-audio.exe` 时，全局 DSP 的
+        // 启动 / 还原完全归它 —— daemon 若再插手，两个进程会抢同一张虚拟声卡。
+        // 所有权判定：`LUNAC_AUDIO_ENGINE_EXTERNAL=1` 或已配置 `LUNAC_AUDIO_ENGINE_PORT`。
+        if routes::audio_engine_is_external() {
+            eprintln!(
+                "[lunac-daemon] external audio engine owns global DSP; skipping auto-takeover"
+            );
+            return;
+        }
         let tuning_raw = lunac_core::tuning::get_json(&audio_root);
         // `get_json` 的响应形态是 `{ok, error, data}`，DSP 开关在 `data.enabled`
         // （对应 `config/tuning/tuning.json` 顶层的 `enabled` 字段）。旧实现找的是
@@ -320,7 +329,13 @@ fn run() -> Result<(), String> {
     // 声音了（桥没了、默认设备还指着虚拟声卡）。
     // Batch 14 + 17：优雅退出时停桥并把 Windows 默认播放设备切回原始物理扬声器，
     // 但保留磁盘上的 audio_mode，以便下次启动且 DSP 开启时自动重新接管。
-    if HANDOVER_ON_EXIT.load(Ordering::SeqCst) {
+    if routes::audio_engine_is_external() {
+        // D2：全局音频桥的收尾（停桥 / 还原默认输出）归 `lunac-audio.exe`，
+        // daemon 不碰 Windows 默认播放设备，避免两个进程互相覆盖。
+        eprintln!(
+            "[lunac-daemon] external audio engine owns global DSP; skipping shutdown restore"
+        );
+    } else if HANDOVER_ON_EXIT.load(Ordering::SeqCst) {
         // G1：热更新 / 重启换壳交接 —— 只停桥释放设备句柄，默认输出留在 CABLE 上。
         lunac_core::global_audio::shutdown_for_handover(&root);
     } else {

@@ -1,0 +1,23 @@
+[package]
+name = "lunac-pet"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "桌宠逻辑的独立子 crate（主动搭话引擎 + 语音输入），静态合入 lunac-core，零运行时开销"
+
+[lib]
+name = "lunac_pet"
+path = "src/lib.rs"
+
+[dependencies]
+# 主动搭话引擎的状态载荷 / JSON 载荷（与 lunac-core 同一版本线，本机已缓存）。
+serde_json = "1"
+
+# 语音输入走 Windows 内置离线识别 `Windows.Media.SpeechRecognition`；
+# 与 lunac-core 的 `windows = "0.61"` 同一版本，feature 并集后是同一个 crate 实例，
+# 不新增下载量级。只开这两个 feature：识别本身 + 初始化 MTA 套间（RoInitialize）。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Media_SpeechRecognition",
+    "Win32_System_WinRT",
+] }

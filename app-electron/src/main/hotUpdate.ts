@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -541,6 +542,205 @@ export function hasPendingDaemonStaging(lunacRoot: string): boolean {
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* D4: 音频引擎（lunac-audio.exe）：staging / 首次无缝落盘 / 优雅替换            */
+/* -------------------------------------------------------------------------- */
+
+export const RESOURCE_AUDIO_STAGING = "lunac-audio.exe.staging";
+export const RESOURCE_AUDIO_TARGET = "lunac-audio.exe";
+export const RESOURCE_AUDIO_STAGING_META = "lunac-audio.exe.staging.json";
+
+/** `<lunacRoot>\resources\lunac-audio.exe.staging`. */
+export function resourceAudioStagingPath(lunacRoot: string): string {
+  return path.join(lunacRoot, "resources", RESOURCE_AUDIO_STAGING);
+}
+
+/** `<lunacRoot>\resources\lunac-audio.exe`. */
+export function resourceAudioTargetPath(lunacRoot: string): string {
+  return path.join(lunacRoot, "resources", RESOURCE_AUDIO_TARGET);
+}
+
+/** True only when `resources\lunac-audio.exe.staging` is a real > 1 MB file. */
+export function hasPendingAudioStaging(lunacRoot: string): boolean {
+  try {
+    const stat = fs.statSync(resourceAudioStagingPath(lunacRoot));
+    return stat.isFile() && stat.size > MIN_DAEMON_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+export interface AudioStagingInfo {
+  version: string | null;
+  sha256: string | null;
+  /** `size` is written by `scripts/hot-deploy.ps1`; older builds omit it. */
+  size: number | null;
+  builtAt: string | null;
+}
+
+/**
+ * `lunac-audio.exe.staging.json` is optional metadata written by
+ * `scripts/hot-deploy.ps1`. Missing / corrupt metadata never blocks the swap.
+ */
+export function readAudioStagingInfo(stagingExe: string): AudioStagingInfo | null {
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(daemonStagingInfoPath(stagingExe), "utf8"),
+    ) as unknown;
+    if (typeof raw !== "object" || raw === null) {
+      return null;
+    }
+    const record = raw as Record<string, unknown>;
+    const size =
+      typeof record.size === "number" && Number.isFinite(record.size)
+        ? Math.trunc(record.size)
+        : null;
+    return {
+      version: typeof record.version === "string" ? record.version : null,
+      sha256: typeof record.sha256 === "string" ? record.sha256 : null,
+      size,
+      builtAt: typeof record.builtAt === "string" ? record.builtAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sha256OfFile(file: string): string | null {
+  try {
+    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+export type PromoteAudioReason = "missing" | "too-small" | "meta-mismatch" | "rename-failed";
+
+export interface PromoteAudioResult {
+  ok: boolean;
+  /** True when `<resources>\lunac-audio.exe` did not exist before (first landing). */
+  firstLanding: boolean;
+  /** True when a failed upgrade put the previous binary back in place. */
+  rolledBack: boolean;
+  reason?: PromoteAudioReason;
+  detail?: string;
+}
+
+export interface PromoteAudioOptions {
+  /** Defaults to `<lunacRoot>\resources\lunac-audio.exe.staging`. */
+  stagingExe?: string;
+  /** Defaults to `<lunacRoot>\resources\lunac-audio.exe`. */
+  targetExe?: string;
+  /** Defaults to `<targetExe>.old`. */
+  oldExe?: string;
+  minBytes?: number;
+  log?: (message: string) => void;
+}
+
+/**
+ * D4：把 `resources\lunac-audio.exe.staging` 落到 `resources\lunac-audio.exe`。
+ *
+ * 首次落盘：旧版装机目录（例如 `D:\Lunac`）根本没有 `lunac-audio.exe`，此时只要
+ * `.staging` 通过校验（大小 + `.staging.json` 里的 sha256 / size），就直接原子
+ * 重命名过去，不先造 `.old` 备份 —— 一次热更新 + 立即重启即可无痛装入音频引擎。
+ * 后续升级：目标已存在时先备份 `.old` 再移入，失败自动把 `.old` 回滚回来。
+ */
+export async function promoteStagedAudio(
+  lunacRoot: string,
+  options: PromoteAudioOptions = {},
+): Promise<PromoteAudioResult> {
+  const stagingExe = options.stagingExe ?? resourceAudioStagingPath(lunacRoot);
+  const targetExe = options.targetExe ?? resourceAudioTargetPath(lunacRoot);
+  const oldExe = options.oldExe ?? `${targetExe}.old`;
+  const minBytes = options.minBytes ?? MIN_DAEMON_BYTES;
+  const log = options.log ?? (() => undefined);
+
+  const staged = validateStagedDaemon(stagingExe, minBytes);
+  if (!staged.ok) {
+    const reason: PromoteAudioReason = staged.status === "too-small" ? "too-small" : "missing";
+    log(`audio swap refused: ${stagingExe} is ${staged.status} (${staged.size} bytes)`);
+    return { ok: false, firstLanding: false, rolledBack: false, reason, detail: stagingExe };
+  }
+
+  // 元数据校验：sha256 / size 与实际文件不符说明是半写产物，宁可不动也不落坏文件。
+  const info = readAudioStagingInfo(stagingExe);
+  if (info) {
+    if (info.sha256 !== null) {
+      const actual = sha256OfFile(stagingExe);
+      if (actual === null || actual.toLowerCase() !== info.sha256.toLowerCase()) {
+        log(`audio swap refused: sha256 mismatch for ${stagingExe}`);
+        return {
+          ok: false,
+          firstLanding: false,
+          rolledBack: false,
+          reason: "meta-mismatch",
+          detail: stagingExe,
+        };
+      }
+    }
+    if (info.size !== null && info.size !== staged.size) {
+      log(`audio swap refused: size ${staged.size} does not match metadata ${info.size}`);
+      return {
+        ok: false,
+        firstLanding: false,
+        rolledBack: false,
+        reason: "meta-mismatch",
+        detail: stagingExe,
+      };
+    }
+  }
+
+  if (!fs.existsSync(targetExe)) {
+    try {
+      await renameWithRetry(stagingExe, targetExe);
+      log(`audio engine landed for the first time: ${stagingExe} -> ${targetExe}`);
+      return { ok: true, firstLanding: true, rolledBack: false };
+    } catch (error) {
+      return {
+        ok: false,
+        firstLanding: true,
+        rolledBack: false,
+        reason: "rename-failed",
+        detail: describeError(error),
+      };
+    }
+  }
+
+  removeIfExists(oldExe);
+  try {
+    await renameWithRetry(targetExe, oldExe);
+  } catch (error) {
+    return {
+      ok: false,
+      firstLanding: false,
+      rolledBack: false,
+      reason: "rename-failed",
+      detail: describeError(error),
+    };
+  }
+
+  try {
+    await renameWithRetry(stagingExe, targetExe);
+  } catch (error) {
+    let rolledBack = false;
+    try {
+      await renameWithRetry(oldExe, targetExe);
+      rolledBack = true;
+    } catch {
+      // 回滚也失败：如实上报，下一次重启的换壳脚本会再试。
+    }
+    return {
+      ok: false,
+      firstLanding: false,
+      rolledBack,
+      reason: "rename-failed",
+      detail: describeError(error),
+    };
+  }
+  log(`upgraded audio engine: ${stagingExe} -> ${targetExe} (previous kept as ${oldExe})`);
+  return { ok: true, firstLanding: false, rolledBack: false };
+}
+
 export interface AppAsarSwapScriptOptions {
   /** 已安装的 Lunac 根目录（其下应有 `resources\app.asar.staging`）。 */
   lunacRoot: string;
@@ -573,9 +773,12 @@ function asciiPowerShellString(value: string): string {
  * Build the PowerShell 5.1 swap script. The output is 100% pure ASCII on
  * purpose: a BOM-less .ps1 is decoded as GBK/ANSI by PowerShell 5.1, so any
  * non-ASCII character (even a comment) breaks parsing. Steps:
- * wait for the old pid and every Lunac / lunac-daemon process under the root
- * -> settle 400ms -> retry-replace `app.asar` and `lunac-daemon.exe` from their
- * `.staging` files (backup `.old`, rollback on failure) -> optionally start
+ * wait for the old pid and every Lunac / lunac-daemon / lunac-audio process under
+ * the root -> settle 400ms -> retry-replace `app.asar`, `lunac-daemon.exe` and
+ * `lunac-audio.exe` from their `.staging` files (backup `.old`, rollback on
+ * failure; a `.staging` that does not exist leaves its target untouched, which
+ * is what makes the first landing of `lunac-audio.exe` work without a backup)
+ * -> optionally start
  * the exe again -> self-delete.
  */
 export function buildAppAsarSwapScript(options: AppAsarSwapScriptOptions): string {
@@ -611,7 +814,7 @@ export function buildAppAsarSwapScript(options: AppAsarSwapScriptOptions): strin
     `  foreach ($proc in $procs) {`,
     `    $name = ""`,
     `    try { $name = [string]$proc.ProcessName } catch { $name = "" }`,
-    `    if ($name -ieq "Lunac" -or $name -ieq "lunac-daemon") {`,
+    `    if ($name -ieq "Lunac" -or $name -ieq "lunac-daemon" -or $name -ieq "lunac-audio") {`,
     `      $pathText = ""`,
     `      try { $pathText = [string]$proc.Path } catch { $pathText = "" }`,
     `      if ($pathText.Length -gt 0) {`,
@@ -685,7 +888,15 @@ export function buildAppAsarSwapScript(options: AppAsarSwapScriptOptions): strin
     `  $daemonBackup = Join-Path $resources "lunac-daemon.exe.old"`,
     `  $daemonMeta = Join-Path $resources "${RESOURCE_DAEMON_STAGING_META}"`,
     `  $daemonDone = Invoke-AtomicReplace $daemonStaging $daemonTarget $daemonBackup $daemonMeta`,
-    `  Write-SwapLog ("asar=" + $asarDone + " daemon=" + $daemonDone)`,
+    `  $audioStaging = Join-Path $resources "${RESOURCE_AUDIO_STAGING}"`,
+    `  $audioTarget = Join-Path $resources "${RESOURCE_AUDIO_TARGET}"`,
+    `  $audioBackup = Join-Path $resources "lunac-audio.exe.old"`,
+    `  $audioMeta = Join-Path $resources "${RESOURCE_AUDIO_STAGING_META}"`,
+    `  $audioDone = $false`,
+    `  if (Test-Path -LiteralPath $audioStaging -PathType Leaf) {`,
+    `    $audioDone = Invoke-AtomicReplace $audioStaging $audioTarget $audioBackup $audioMeta`,
+    `  }`,
+    `  Write-SwapLog ("asar=" + $asarDone + " daemon=" + $daemonDone + " audio=" + $audioDone)`,
     `} catch {`,
     `  Write-SwapLog ("swap error: " + $_.Exception.Message)`,
     `} finally {`,

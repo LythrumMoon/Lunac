@@ -18,6 +18,7 @@ import path from "node:path";
 
 import { CrashReporter, type CrashPayload } from "./crashes";
 import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
+import { AudioEngineProcess, type AudioEngineHandshake } from "./audioEngine";
 import {
   HotUpdateCoordinator,
   probeDaemonBusy,
@@ -35,6 +36,7 @@ import {
   daemonEnv,
   ensureDataLayout,
   readPendingExtensions,
+  resolveAudioEngine,
   resolveDaemon,
 } from "./paths";
 import { ChatWindowExpansion } from "./windowExpansion";
@@ -207,6 +209,21 @@ function deferBootWork(label: string, work: () => void | Promise<void>): void {
   timer.unref?.();
 }
 let daemon: DaemonProcess | null = null;
+/**
+ * D3: 传给 `lunac-daemon` 的环境变量对象。刻意保留引用 —— 音频引擎按需拉起后
+ * 要把握手写回这里，热更 / 重启时新拉起的 daemon 才能直接带上
+ * `LUNAC_AUDIO_ENGINE_EXTERNAL / _PORT / _TOKEN`（不断音）。
+ */
+let daemonEnvRef: NodeJS.ProcessEnv | null = null;
+/** D3: 独立音频引擎（按需启停，空闲 30s 自动退出，0 闲置占用）。 */
+let audioEngine: AudioEngineProcess | null = null;
+/** D3: 并发闸门 —— 多个入口同时开窗只拉起一次。 */
+let audioEngineStarting: Promise<AudioEngineHandshake | null> | null = null;
+/**
+ * D3: 热更新 / 重启换壳进行中。为真时音频引擎优雅退出用 `{ handover: true }`：
+ * 不把 Windows 默认输出还原回扬声器，新实例毫秒级接管，不闪切。
+ */
+let hotUpdateRestarting = false;
 let pool: WindowPool | null = null;
 let tray: Tray | null = null;
 /** The combo the OS currently has bound ("" = registration failed / none). */
@@ -652,7 +669,15 @@ const hotUpdateRestart = new HotUpdateRestartController({
     hotUpdate?.checkNow();
   },
   // G1：热更新 / 重启换壳用 `{ handover: true }` 平滑交接（默认输出留在 CABLE）。
-  stopDaemon: (options) => daemon?.stop(options),
+  stopDaemon: async (options) => {
+    const handover = Boolean(options?.handover);
+    if (handover) {
+      hotUpdateRestarting = true;
+    }
+    // D3: 换壳重启时音频引擎同样走 handover（不还原物理扬声器，零闪烁）。
+    await stopAudioEngineGracefully(handover);
+    await daemon?.stop(options);
+  },
   interruptSessions: () => interruptActiveSessions(600),
   restoreSystemProxyAndPauseMusic: () => {
     pauseMusicPlaybackNow();
@@ -788,6 +813,17 @@ const WINDOW_KINDS = new Set([
 function isWindowKind(value: string): value is WindowKind {
   return WINDOW_KINDS.has(value) || value.startsWith("plugin:");
 }
+
+/**
+ * D3: 打开这些窗口即视为「用户在用音乐 / 调音」，按需拉起音频引擎
+ * （`lunac-audio.exe` 缺失时 `ensureAudioEngine()` 静默回退到 daemon 内置音频）。
+ */
+const AUDIO_ENGINE_WINDOW_KINDS = new Set([
+  "plugin:music",
+  "plugin:tuning",
+  "music",
+  "music-queue",
+]);
 
 /**
  * 模块 5：跨窗口一次性预填载荷。Launcher 与 Chat / Toolbox 是各自独立的
@@ -1104,6 +1140,173 @@ function broadcastDaemonHandshake(handshake: DaemonHandshake | null): void {
   }
 }
 
+/**
+ * D3: 把音频引擎握手写进 daemon 的 env。`LUNAC_AUDIO_ENGINE_EXTERNAL=1` 告诉
+ * daemon「声卡由外部 `lunac-audio.exe` 接管」；传 `null` 清掉（引擎已退出）。
+ */
+function applyAudioEngineEnv(handshake: AudioEngineHandshake | null): void {
+  const env = daemonEnvRef;
+  if (!env) {
+    return;
+  }
+  if (handshake && handshake.port > 0 && handshake.token) {
+    env.LUNAC_AUDIO_ENGINE_EXTERNAL = "1";
+    env.LUNAC_AUDIO_ENGINE_PORT = String(handshake.port);
+    env.LUNAC_AUDIO_ENGINE_TOKEN = handshake.token;
+    return;
+  }
+  delete env.LUNAC_AUDIO_ENGINE_EXTERNAL;
+  delete env.LUNAC_AUDIO_ENGINE_PORT;
+  delete env.LUNAC_AUDIO_ENGINE_TOKEN;
+}
+
+/**
+ * D3: `POST /api/internal/audio-bridge` —— 把音频引擎握手交给当前 daemon；
+ * 传 `null` 时发 `{ port: 0, token: "" }` 清除桥接。短超时 / 永不抛错。
+ */
+async function postAudioBridge(handshake: AudioEngineHandshake | null): Promise<boolean> {
+  const target = daemon?.handshake;
+  if (!target) {
+    return false;
+  }
+  const payload =
+    handshake && handshake.port > 0 && handshake.token
+      ? { port: handshake.port, token: handshake.token }
+      : { port: 0, token: "" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 800);
+  timer.unref?.();
+  try {
+    const response = await fetch(`http://127.0.0.1:${target.port}/api/internal/audio-bridge`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${target.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** D3: 音频引擎退出（空闲自杀 / 崩溃 / 关闭）后的收尾。幂等。 */
+function clearAudioBridge(): void {
+  applyAudioEngineEnv(null);
+  void postAudioBridge(null);
+}
+
+/** D3: daemon（重）启动后重新绑定音频引擎：env 与桥接各补一次，绝不重启引擎。 */
+function rebindAudioEngine(): void {
+  const handshake = audioEngine?.handshake ?? null;
+  applyAudioEngineEnv(handshake);
+  if (handshake) {
+    void postAudioBridge(handshake);
+  }
+}
+
+/**
+ * D3: 幂等按需拉起 `lunac-audio.exe`。
+ * - 找不到可执行文件（未编译 / 旧安装盘首次热更新尚未落盘）直接返回 `null`，
+ *   静默回退到 `lunac-daemon` 内置音频，绝不报错打断启动。
+ * - 已在运行直接返回现有握手，不重复拉起。
+ */
+async function ensureAudioEngine(): Promise<AudioEngineHandshake | null> {
+  if (audioEngine?.isRunning && audioEngine.handshake) {
+    return audioEngine.handshake;
+  }
+  if (audioEngineStarting) {
+    return audioEngineStarting;
+  }
+  let executable: string | null = null;
+  try {
+    executable = resolveAudioEngine(resolveRoot(), app.getAppPath(), process.resourcesPath);
+  } catch {
+    executable = null;
+  }
+  if (!executable) {
+    return null;
+  }
+  const controller = new AudioEngineProcess(executable, { onExit: clearAudioBridge });
+  audioEngine = controller;
+  const starting = controller
+    .start()
+    .then(async (handshake) => {
+      console.log(`[audio] engine ready port=${handshake.port} pid=${handshake.pid}`);
+      applyAudioEngineEnv(handshake);
+      await postAudioBridge(handshake);
+      // 空闲看门狗：连续两次 idle（>= 30s）自动优雅退出，0 闲置占用。
+      controller.startIdleWatcher();
+      return handshake;
+    })
+    .catch((error: unknown) => {
+      console.warn("lunac-audio failed to start:", error);
+      if (audioEngine === controller) {
+        audioEngine = null;
+      }
+      applyAudioEngineEnv(null);
+      return null;
+    })
+    .finally(() => {
+      audioEngineStarting = null;
+    });
+  audioEngineStarting = starting;
+  return starting;
+}
+
+/** D3: 退出 / 换壳收尾 —— 优雅停掉音频引擎（`handover` 时零闪烁）。 */
+async function stopAudioEngineGracefully(handover: boolean): Promise<void> {
+  const engine = audioEngine;
+  if (!engine?.isRunning) {
+    return;
+  }
+  await engine.stopGraceful({ handover });
+}
+
+/**
+ * D3: 启动期是否该拉起音频引擎：`config/tuning/tuning.json` 的 `enabled === true`
+ * （全局调音开着）且 `config/tuning/global_audio.json` 的 `audioMode === "global"`
+ * （已配置全局音频模式）两者兼备才拉；否则启动阶段一个进程都不多花。
+ * 读不到 / 读坏了都按「不拉」处理。
+ */
+function audioEngineWantedOnBoot(root: string): boolean {
+  let dspEnabled = false;
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(root, "config", "tuning", "tuning.json"), "utf8").replace(/^\uFEFF/, ""),
+    );
+    const record =
+      parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+    const nested =
+      record.data && typeof record.data === "object"
+        ? (record.data as Record<string, unknown>).enabled
+        : undefined;
+    dspEnabled = (record.enabled ?? nested) === true;
+  } catch {
+    return false;
+  }
+  if (!dspEnabled) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(
+      fs
+        .readFileSync(path.join(root, "config", "tuning", "global_audio.json"), "utf8")
+        .replace(/^\uFEFF/, ""),
+    );
+    const record =
+      parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+    const mode = record.audioMode ?? record.audio_mode;
+    return typeof mode === "string" && mode.trim().toLowerCase() === "global";
+  } catch {
+    return false;
+  }
+}
+
 /** 自举自更新快照广播（阶段 / 日志尾巴 / 结果）。 */
 function broadcastSelfUpdateStatus(snapshot: SelfUpdateSnapshot): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -1308,8 +1511,10 @@ async function restartAfterSelfUpdate(receipt: SelfUpdateRunReceipt): Promise<bo
     dryRun: isSmoke,
     onBeforeExit: () => {
       quitting = true;
+      hotUpdateRestarting = true;
       // 自更新后换壳重启：平滑交接，不把默认输出切回扬声器。
       daemon?.stop({ handover: true });
+      void stopAudioEngineGracefully(true);
     },
   });
 }
@@ -2528,7 +2733,11 @@ async function bootstrap(): Promise<void> {
   }
 
   const executable = resolveDaemon(root, app.getAppPath(), process.resourcesPath);
-  daemon = new DaemonProcess(executable, daemonEnv(root, executable, app.getAppPath()));
+  // D3: 保留 env 引用 —— 音频引擎按需拉起后要把握手写回这份对象，热更 / 重启
+  // 新拉起的 daemon 才能直接带上 `LUNAC_AUDIO_ENGINE_*`。
+  const daemonEnvironment = daemonEnv(root, executable, app.getAppPath());
+  daemonEnvRef = daemonEnvironment;
+  daemon = new DaemonProcess(executable, daemonEnvironment);
   // Fire the daemon handshake and keep going: the renderer waits on it over IPC
   // (`lunac:daemon`), it must not gate the tray or the global hotkey.
   const daemonStartedAt = Date.now();
@@ -2539,12 +2748,21 @@ async function bootstrap(): Promise<void> {
       // 启动路径同样要广播：首屏窗口可能在 `start()` 返回前就挂载完并拿了
       // `null` 握手（冷启动 / 登录自启最常见），不广播就会一直空到下次重启。
       broadcastDaemonHandshake(daemon?.handshake ?? handshake);
+      // D3: 新 daemon 握手完成后再补发一次音频桥接（不断音）。
+      rebindAudioEngine();
       return handshake;
     })
     .catch((error: unknown) => {
       console.error("lunac-daemon failed to start:", error);
       return null;
     });
+  // D3: 启动期按需检测 —— 只有全局调音开着且已配置全局音频模式才拉起音频引擎，
+  // 否则启动阶段不启动 `lunac-audio.exe`（0 额外内存）。
+  if (audioEngineWantedOnBoot(root)) {
+    deferBootWork("audio-engine", async () => {
+      await ensureAudioEngine();
+    });
+  }
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
 
   // Batch 3：全局统一下载中心（浏览器 / 桌宠 / 插件窗口全部接管）。
@@ -2581,6 +2799,9 @@ async function bootstrap(): Promise<void> {
         // 新后端落在全新随机 port + token 上：必须立刻广播，否则常驻窗口
         // （隐藏池里的 Launcher）还拿着旧握手，搜索全挂。
         broadcastDaemonHandshake(daemon.handshake);
+        // D3: 热更只换后端，绝不重启音频引擎 —— 补发一次桥接即接回，歌不断、
+        // 扬声器不闪切。
+        rebindAudioEngine();
       }
       return result;
     },
@@ -2930,6 +3151,10 @@ async function bootstrap(): Promise<void> {
         return false;
       }
       if (action === "open") {
+        if (AUDIO_ENGINE_WINDOW_KINDS.has(kind)) {
+          // D3: 音乐 / 调音插件按需拉起音频引擎（缺文件则静默回退）。
+          void ensureAudioEngine();
+        }
         // "pet" is the transparent Live2D display window, "pet-console" is its
         // settings window; only the former bypasses the pooled renderer.
         if (kind === "pet") {
@@ -2950,6 +3175,10 @@ async function bootstrap(): Promise<void> {
         // 落盘成 `interrupted`，这里不再重复触发。
         // 音乐窗口的从属队列窗隐藏同样已经在 `onHidden` 里做完了。
       } else if (action === "toggle") {
+        // 只在「即将显示」时拉起：收起窗口不该听起来像又要开音乐。
+        if (AUDIO_ENGINE_WINDOW_KINDS.has(kind) && !pool.get(kind)?.isVisible()) {
+          void ensureAudioEngine();
+        }
         if (kind === "pet") {
           if (petController?.isOpen) {
             hidePetByUser();
@@ -3549,6 +3778,9 @@ app.on("before-quit", () => {
   // VB-Cable; hand it back to the original physical speaker before the daemon
   // stops, or the machine ends up with no sound at all.
   restoreGlobalAudioNow();
+  // D3: 独立音频引擎收尾 —— 常规退出还原默认声卡；热更新换壳走 handover 零闪烁。
+  // 放在 `will-quit` 停 daemon 之前，引擎还能自己把设备交还/接管。
+  void stopAudioEngineGracefully(hotUpdateRestarting);
   // Batch C（BE-1）：退出前停掉代理并还原系统代理设置（先备份快照再恢复），
   // 短超时 / 不抛错 / 不等待结果，daemon 在 `will-quit` 的 `stop()` 之前会收到它。
   restoreSystemProxyNow();

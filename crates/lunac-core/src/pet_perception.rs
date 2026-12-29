@@ -360,9 +360,17 @@ struct Runtime {
 
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| Runtime {
-        engine: Mutex::new(PerceptionEngine::new()),
-        pending_glance: Mutex::new(None),
+    RUNTIME.get_or_init(|| {
+        // 架构解耦切片 D1：桌宠主动搭话的勿扰闸门不再反查本模块（否则
+        // `lunac-pet` 会反向依赖宿主），改成我们把探针注入给它。
+        // `register_dnd_probe` 幂等（只认第一次），而探针只读本模块的情感快照，
+        // 两侧没有任何循环调用。未注册前探针不生效 ⇒ 恒 `false`，
+        // 与感知引擎默认勿扰度 `0.0` 同口径。
+        lunac_pet::proactive::register_dnd_probe(|| affect_snapshot().dnd >= 0.9);
+        Runtime {
+            engine: Mutex::new(PerceptionEngine::new()),
+            pending_glance: Mutex::new(None),
+        }
     })
 }
 

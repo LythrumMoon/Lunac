@@ -32,6 +32,10 @@ win:
     # a stale agent.exe would silently win the fallback lookup and run old code.
     - from: ../lunac-daemon/target/release/lunac-daemon.exe
       to: lunac-daemon.exe
+    # D3/D4: 独立音频引擎 `lunac-audio.exe`（与 lunac-daemon.exe 同一份
+    # `CARGO_TARGET_DIR` 产物），安装后落盘为 `<安装目录>\resources\lunac-audio.exe`。
+    - from: ../lunac-daemon/target/release/lunac-audio.exe
+      to: lunac-audio.exe
     - from: ../lunac-daemon/target/release/WebView2Loader.dll
       to: WebView2Loader.dll
     - from: ../crates/lunac-core/src/pet/host.html
