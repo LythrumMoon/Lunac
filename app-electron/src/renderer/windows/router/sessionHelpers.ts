@@ -18,7 +18,7 @@ export const BENCHMARK_SESSION_ID = "benchmark";
 
 /**
  * Lowest unused parallel chat slot. Slots already bound to a session or still
- * streaming are skipped, so `新建对话` never reuses `chat0` while it is running.
+ * streaming are skipped, so `�½��Ի�` never reuses `chat0` while it is running.
  */
 export function allocateNextChatSlot(usedSlots: Iterable<string | null | undefined>): string {
   const taken = new Set<string>();
@@ -56,7 +56,7 @@ export function upsertSessionMeta(
     return [
       {
         id: patch.id,
-        title: patch.title?.trim() || "新会话",
+        title: patch.title?.trim() || "�»Ự",
         slot: `chat${current.length}`,
         status: patch.status ?? "running",
         activity: patch.activity ?? "idle",
@@ -93,9 +93,9 @@ export function upsertSessionMeta(
  *
  * A finished turn stays in the daemon's slot registry for a moment while the
  * process tears down, so a poll landing right after `result` / `turn_end` used
- * to re-add the session and leave the composer stuck on `运行中` with the red
- * 停止 button. Any session whose turn ended within `graceMs` is therefore
- * dropped from the live set — a genuinely new turn clears that stamp, so the
+ * to re-add the session and leave the composer stuck on `������` with the red
+ * ֹͣ button. Any session whose turn ended within `graceMs` is therefore
+ * dropped from the live set �� a genuinely new turn clears that stamp, so the
  * only thing ignored is teardown noise.
  */
 export function mergeLiveRunningIds(
@@ -119,7 +119,7 @@ export function mergeLiveRunningIds(
  * renderer's own save used to overwrite a finished row with a stale `running`.
  * A persisted `running` therefore only counts while this window really has the
  * session in `runningSessionIds`; otherwise the sidebar listed a finished
- * conversation as `运行中` until the next turn rewrote the row.
+ * conversation as `������` until the next turn rewrote the row.
  */
 export function sessionStatusFromHistory(
   rawStatus: unknown,
@@ -144,7 +144,7 @@ export function sessionsFromHistoryList(
 ): ChatSessionMeta[] {
   return raw.map((item, idx) => ({
     id: String(item.id ?? `session-${idx}`),
-    title: String(item.title ?? "未命名会话"),
+    title: String(item.title ?? "δ�����Ự"),
     // The daemon stores the slot it actually ran on; the index is only a
     // fallback for rows written before `slot` existed.
     slot: typeof item.slot === "string" && item.slot ? item.slot : `chat${idx}`,
@@ -266,10 +266,10 @@ export function parsePersonas(raw: unknown): {
   };
 }
 
-/** 内核档位偏好的 localStorage 键（只是界面偏好，AI 配置仍然不落这里）。 */
+/** �ں˵�λƫ�õ� localStorage ����ֻ�ǽ���ƫ�ã�AI ������Ȼ��������� */
 export const CORE_MODE_STORAGE_KEY = "lunac.chat.coreMode";
 
-/** 读取持久化的内核档位偏好；读不到或值不合法时回落到 `auto`。 */
+/** ��ȡ�־û����ں˵�λƫ�ã���������ֵ���Ϸ�ʱ���䵽 `auto`�� */
 export function readCoreModePref(): CoreMode {
   try {
     const raw =
@@ -291,3 +291,40 @@ export function writeCoreModePref(mode: CoreMode): void {
     // A renderer without storage keeps the in-memory preference.
   }
 }
+
+/**
+ * Live session patch pushed from the socket into the history sidebar.
+ * Lifted verbatim from `WindowRouter.tsx` together with `SessionSync` so the
+ * chat host hooks under `router/` can share one declaration.
+ */
+export interface SessionSyncPatch {
+  title?: string;
+  status?: ChatSessionMeta["status"];
+  workspace?: string;
+  activity?: ChatSessionMeta["activity"];
+  modifiedFiles?: string[];
+  messageCount?: number;
+}
+
+export type SessionSync = (
+  sessionId: string,
+  patch: SessionSyncPatch,
+  reason: "turn" | "event",
+) => void;
+
+/**
+ * Transcript warm-up after launch.
+ *
+ * `restoreSessionTurns` is one HTTP round-trip per conversation. Firing one per
+ * history row at once flooded the daemon (and its SQLite reader) on accounts
+ * with dozens of sessions, so the warm-up runs in a couple of lanes with a gap
+ * between requests. Both numbers are small on purpose: the visible session is
+ * still restored immediately, ahead of this queue.
+ */
+export const RESTORE_LANES = 2;
+export const RESTORE_STAGGER_MS = 120;
+/**
+ * Grace window after a turn's terminal frame during which the daemon's slot
+ * poll may not resurrect the session as running (process teardown lag).
+ */
+export const RECENTLY_ENDED_MS = 4000;

@@ -1,0 +1,681 @@
+/* Wave A1: run-row output, in-stream thinking, compact todo bar, approval facts.
+   Kept in its own stylesheet because tokens.css carries legacy non-UTF-8 bytes. */
+
+:root {
+  /* Semantic command path: file / folder tokens inside a command line. */
+  --lunac-path-yellow: #e5c07b;
+  /* Semantic code path: inline code + preview-openable paths in the answer. */
+  --lunac-code-blue: #61afef;
+}
+
+.lunac-action-row[data-kind="run"] .lunac-action-row__raw {
+  max-height: 320px;
+}
+
+.lunac-action-row__output[data-error="true"] {
+  border-color: rgba(224, 108, 108, 0.42);
+  color: var(--lunac-danger);
+}
+
+.lunac-action-row__status {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+}
+
+.lunac-action-row__status[data-error="true"] {
+  color: var(--lunac-danger);
+}
+
+/* Live reasoning block: one row while the model thinks, fold for the text. */
+.lunac-turn-thinking {
+  margin: 0 0 8px;
+}
+
+.lunac-turn-thinking__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-turn-thinking__head:disabled {
+  cursor: default;
+}
+
+.lunac-turn-thinking__pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lunac-accent);
+  animation: lunac-thinking-pulse 1.4s var(--lunac-ease-out) infinite;
+}
+
+.lunac-turn-thinking[data-completed="true"] .lunac-turn-thinking__pulse {
+  animation: none;
+  opacity: 0.45;
+}
+
+.lunac-turn-thinking__title {
+  flex: none;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+}
+
+/* 修复 2.2-B：思考进行中实时秒数，位于呼吸灯与内核胶囊之间。 */
+.lunac-turn-thinking__elapsed {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-turn-thinking__preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.8;
+}
+
+.lunac-turn-thinking__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-turn-thinking[data-open="true"] .lunac-turn-thinking__chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-turn-thinking__body {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow: auto;
+  border-left: 2px solid var(--lunac-border);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@keyframes lunac-thinking-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Wave 5.2 timeline: atomic steps strictly ordered by `seq`.          */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 8px;
+}
+
+.lunac-chat-timeline__step {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__thinking {
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__thinking-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__thinking-head:disabled {
+  cursor: default;
+}
+
+.lunac-chat-timeline__thinking-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lunac-accent);
+}
+
+.lunac-chat-timeline__thinking[data-running="true"] .lunac-chat-timeline__thinking-dot {
+  animation: lunac-thinking-pulse 1.4s var(--lunac-ease-out) infinite;
+}
+
+.lunac-chat-timeline__thinking-title {
+  flex: none;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__thinking-chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-timeline__thinking[data-open="true"] .lunac-chat-timeline__thinking-chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-chat-timeline__thinking-body {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow: auto;
+  border-left: 2px solid var(--lunac-border);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Mid-turn narration: light, muted, clearly not the final answer bubble. */
+.lunac-chat-step-note {
+  margin: 1px 0 1px 2px;
+  padding-left: 10px;
+  border-left: 2px solid var(--lunac-divider);
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-chat-timeline__action {
+  width: 100%;
+  min-width: 0;
+}
+
+.lunac-chat-timeline__file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__file:hover {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-timeline__file-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-chat-timeline__file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-chat-timeline__file-add {
+  flex: none;
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__file-del {
+  flex: none;
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wave A E3.5: three-layer timeline (summary / intent group / row).   */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-timeline {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__summary {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  row-gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 3px 9px 3px 8px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__summary-head:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.06);
+}
+
+.lunac-chat-timeline__summary-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lunac-text-muted);
+}
+
+.lunac-chat-timeline__summary[data-running="true"] .lunac-chat-timeline__summary-dot {
+  background: var(--lunac-accent);
+  animation: lunac-thinking-pulse 1.4s var(--lunac-ease-out) infinite;
+}
+
+.lunac-chat-timeline__summary-status {
+  flex: none;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__summary[data-state="paused"] .lunac-chat-timeline__summary-status {
+  color: var(--lunac-warning);
+}
+
+.lunac-chat-timeline__summary[data-state="stopped"] .lunac-chat-timeline__summary-status,
+.lunac-chat-timeline__summary[data-state="exited"] .lunac-chat-timeline__summary-status {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-chat-timeline__summary[data-state="error"] .lunac-chat-timeline__summary-status {
+  color: var(--lunac-danger);
+}
+
+.lunac-chat-timeline__summary-duration {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-chat-timeline__summary-chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-timeline__summary[data-open="true"] .lunac-chat-timeline__summary-chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-chat-timeline__summary-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 4px 0 0;
+  min-width: 0;
+}
+
+.lunac-chat-timeline__group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__group-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 0 6px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__group-head:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.05);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-chat-timeline__group-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__group-fail {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(var(--lunac-danger-rgb), 0.12);
+  color: var(--lunac-danger);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__group-chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-timeline__group[data-open="true"] .lunac-chat-timeline__group-chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-chat-timeline__group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  margin: 2px 0 2px;
+  padding-left: 10px;
+  border-left: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-chat-timeline__line {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__line-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__line-head:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.06);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-timeline__line-dot {
+  width: 4px;
+  height: 4px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lunac-text-muted);
+}
+
+.lunac-chat-timeline__line[data-status="running"] .lunac-chat-timeline__line-dot {
+  background: var(--lunac-accent);
+}
+
+.lunac-chat-timeline__line[data-status="error"] .lunac-chat-timeline__line-dot {
+  background: var(--lunac-danger);
+}
+
+.lunac-chat-timeline__line-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+}
+
+.lunac-chat-timeline__line-state {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-chat-timeline__line-state[data-error="true"] {
+  color: var(--lunac-danger);
+}
+
+.lunac-chat-timeline__line-chevron {
+  flex: none;
+  opacity: 0.5;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-timeline__line[data-open="true"] .lunac-chat-timeline__line-chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-chat-timeline__line-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 2px 0 4px 10px;
+}
+
+.lunac-chat-timeline__raw {
+  margin: 0;
+  padding: 7px 9px;
+  max-width: 100%;
+  max-height: 220px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.lunac-chat-timeline__output[data-error="true"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.4);
+  color: var(--lunac-danger);
+}
+
+.lunac-chat-timeline__jump {
+  align-self: flex-start;
+  padding: 2px 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__jump:hover {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* Antigravity work summary: one foldable header over the action rows. */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-work {
+  margin: 2px 0 8px;
+}
+
+.lunac-chat-work__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 8px 0 7px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-work__head:hover {
+  border-color: var(--lunac-border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lunac-chat-work__dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lunac-text-muted);
+}
+
+.lunac-chat-work[data-running="true"] .lunac-chat-work__dot {
+  background: var(--lunac-accent);
+  animation: lunac-thinking-pulse 1.4s var(--lunac-ease-out) infinite;
+}
+
+.lunac-chat-work__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-work__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-work[data-open="true"] .lunac-chat-work__chevron {
+  transform: rotate(180deg);
+}
+
+/* The stacked summary lines inside the fold stay dim and compact. */
+.lunac-chat-work .lunac-action-stream {
+  margin: 2px 0 0;
+}
+
+.lunac-chat-work .lunac-action-row__summary {
+  height: 22px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  opacity: 0.88;
+}
+
+.lunac-chat-work .lunac-action-row__text {
+  font-feature-settings: "tnum";
+}
+
+/* Command snippet: dim monochrome body, semantic yellow for its paths. */
+.lunac-chat-action__cmd {
+  flex-basis: 100%;
+  margin: 2px 0 4px 20px;
+  padding: 7px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-chat-action__cmd .lunac-path {
+  color: var(--lunac-path-yellow);
+}
+
+/* Answer output: inline code and preview-openable paths read as code blue. */
+.lunac-md__path,
+.lunac-md__code {
+  color: var(--lunac-code-blue);
+}
+

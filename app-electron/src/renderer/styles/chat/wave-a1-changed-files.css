@@ -1,0 +1,623 @@
+/* ------------------------------------------------------------------ */
+/* Changed files: `宸叉洿鏀? N 涓枃浠?` heading plus one row per file.      */
+/* ------------------------------------------------------------------ */
+
+/* 淇 2.1-A锛氬渾瑙掕竟妗嗙嫭绔嬫洿鏀规枃浠跺崱鐗囷紱
+   淇 2.1-A锛氳繃绋嬪唴澶氭枃浠舵姌鍙犵殑绱у噾瀛愬崱鐗囷紱
+   淇 2.1-B锛氶瑙堝尯 Review 鏍囩椤点€?                                            */
+
+.lunac-chat-files {
+  margin: 6px 0 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: var(--lunac-surface);
+  overflow: hidden;
+}
+
+.lunac-chat-files__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 4px;
+}
+
+.lunac-chat-files__head {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-files__head:hover {
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-files__title {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-chat-files__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-files[data-open="false"] .lunac-chat-files__chevron {
+  transform: rotate(-90deg);
+}
+
+.lunac-chat-files__review {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-chat-files__review:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-files__list {
+  margin: 0;
+  padding: 2px 0 4px;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+  list-style: none;
+}
+
+.lunac-chat-files__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-files__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-files__icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-chat-files__name {
+  flex: none;
+  max-width: 55%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-chat-files__parent {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-chat-files__stat {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-files__add {
+  flex: none;
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-files__del {
+  flex: none;
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 杩囩▼鍐呭鏂囦欢鎶樺彔锛氬悓娆惧崟琛岀揣鍑戝瓙鍗＄墖銆? */
+.lunac-chat-files-compact {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 4px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-white-rgb), 0.02);
+  overflow: hidden;
+}
+
+.lunac-chat-files-compact__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-files-compact__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-files-compact__more {
+  width: 100%;
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-files-compact__more:hover {
+  color: var(--lunac-text);
+}
+
+/* Review 鏍囩椤碉細杞绛涢€夎兌鍥? + 鍐呰仈 Unified Diff銆? */
+.lunac-review-tab {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  background: var(--lunac-surface);
+}
+
+.lunac-review-tab__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-review-tab__filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-review-tab__filter:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.7);
+  background: rgba(var(--lunac-accent-rgb), 0.2);
+}
+
+.lunac-review-tab__filter-label {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-review-tab__filter-clear {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-review-tab__scope {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-review-tab__empty,
+.lunac-review-tab__notice {
+  padding: 12px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-review-tab__list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 6px 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.lunac-review-tab__item + .lunac-review-tab__item {
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-review-tab__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+}
+
+.lunac-review-tab__toggle {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-review-tab__toggle:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-review-tab__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-review-tab__toggle[aria-expanded="true"] .lunac-review-tab__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-review-tab__name {
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-review-tab__parent {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-review-tab__stat {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-review-tab__add {
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-review-tab__del {
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-review-tab__open {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-review-tab__open:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-review-tab__diff {
+  margin: 0 12px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-sunken);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+  overflow: hidden;
+}
+
+.lunac-review-tab__line {
+  display: flex;
+  gap: 6px;
+  padding: 0 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-review-tab__line--add {
+  background: rgba(var(--lunac-success-rgb), 0.12);
+  color: var(--lunac-success);
+}
+
+.lunac-review-tab__line--del {
+  background: rgba(var(--lunac-danger-rgb), 0.12);
+  color: var(--lunac-danger);
+}
+
+.lunac-review-tab__sign {
+  flex: none;
+  width: 10px;
+  opacity: 0.75;
+}
+
+.lunac-review-tab__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-review-tab__fold {
+  padding: 0 8px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-style: italic;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Answer toolbar: icon copy / fork, then numbers-only stat pills.     */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-turn__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* Two blank lines of breathing room under the final answer. */
+  margin-top: 2.6em;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-chat-turn__tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-chat-turn__tool:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-turn__stat {
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Compact collapsible task bar docked above the composer. */
+.lunac-todo-bar {
+  margin: 0 0 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.lunac-todo-bar__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 9px;
+}
+
+.lunac-todo-bar__mark {
+  flex: none;
+  display: inline-flex;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-todo-bar__toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-todo-bar__current {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.lunac-todo-bar__count {
+  flex: none;
+  margin-left: auto;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-todo-bar__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-todo-bar[data-open="true"] .lunac-todo-bar__chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-todo-bar__dismiss {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-todo-bar__dismiss:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--lunac-text);
+}
+
+.lunac-todo-bar__list {
+  margin: 0;
+  padding: 2px 10px 8px 9px;
+  max-height: 180px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.lunac-todo-bar__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 3px 0;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.lunac-todo-bar__item[data-status="in_progress"] {
+  color: var(--lunac-text);
+}
+
+.lunac-todo-bar__item[data-status="completed"] .lunac-todo-bar__text {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+
+.lunac-todo-bar__icon {
+  flex: none;
+  display: inline-flex;
+  margin-top: 1px;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-todo-bar__item[data-status="completed"] .lunac-todo-bar__icon {
+  color: var(--lunac-success);
+}
+
+.lunac-todo-bar__item[data-status="in_progress"] .lunac-todo-bar__icon {
+  color: var(--lunac-accent);
+}
+
+.lunac-todo-bar__text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* Approval card facts: dangerous warning, key-value details, full command. */
+.lunac-approval__danger {
+  margin: 0 0 6px;
+  color: var(--lunac-danger);
+  font-size: 11.5px;
+}
+
+.lunac-approval__details {
+  margin: 0 0 6px;
+  display: grid;
+  gap: 2px;
+  font-size: 11.5px;
+}
+
+.lunac-approval__detail {
+  display: flex;
+  gap: 8px;
+}
+
+.lunac-approval__detail dt {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-approval__detail dd {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text);
+}
+

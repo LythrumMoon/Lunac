@@ -1,0 +1,827 @@
+/* Wave 5.1 P-UI-CTX-1: 35% / 30% / 35% dual usage slot above the composer. */
+.lunac-input-card__dualslot {
+  position: relative;
+  display: grid;
+  grid-template-columns: 35% 30% 35%;
+  align-items: center;
+  min-height: 20px;
+  padding: 0 2px;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-input-card__slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 18px;
+}
+
+.lunac-input-card__slot--left {
+  justify-self: stretch;
+  padding-right: 8px;
+}
+
+.lunac-input-card__slot--middle {
+  justify-self: stretch;
+  pointer-events: none;
+}
+
+.lunac-input-card__slot--right {
+  justify-self: stretch;
+  justify-content: flex-end;
+  padding-left: 8px;
+}
+
+.lunac-input-card__slot-label {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-track {
+  flex: 1 1 auto;
+  min-width: 24px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--lunac-divider);
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--lunac-accent);
+  transition: width var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-percent {
+  flex: none;
+  flex-shrink: 0;
+  min-width: 26px;
+  color: var(--lunac-text-dim);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-count {
+  flex: none;
+  flex-shrink: 0;
+  color: var(--lunac-text-muted);
+  white-space: nowrap;
+}
+
+.lunac-input-card__slot--right .lunac-input-card__usage-count {
+  color: var(--lunac-text-dim);
+}
+
+/* Batch 5 / UI-2：可点击胶囊常驻在底栏两端，不再有覆盖文字的浮层。 */
+.lunac-input-card__usage-capsule {
+  flex: none;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 9.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* 面板打开 / 胶囊聚焦时边界走主题 accent。 */
+.lunac-input-card__usage-capsule[data-active="true"],
+.lunac-input-card__usage-capsule:focus-visible {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+  outline: none;
+}
+
+.lunac-input-card__usage-capsule:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+/* Batch 5 / UI-2：左端胶囊是「用量」面板入口 —— 承担它取代的旧标签「本轮消耗」
+   的语义，所以用标签字重，让底栏一眼能认出这是用量摘要的标题位。 */
+.lunac-input-card__usage-capsule--left {
+  font-weight: 600;
+}
+
+/* Batch 5 / UI-2：右端胶囊是「上下文」跳转入口（不开面板，只切预览区分页），
+   常驻一条轻 accent 边，提示它是可点的跳转而不是静态标签。 */
+.lunac-input-card__usage-capsule--right {
+  border-color: rgba(var(--lunac-accent-rgb), 0.28);
+}
+
+/* Batch 5 / UI-2：左侧胶囊旁的缓存命中率摘要。 */
+.lunac-input-card__usage-cache {
+  flex: none;
+  flex-shrink: 0;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.lunac-input-card__usage-popover-entry {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 5px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lunac-input-card__usage-popover-entry:hover,
+.lunac-input-card__usage-popover-entry:focus-visible {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  outline: none;
+}
+
+.lunac-input-card__usage-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  width: 238px;
+  padding: 9px 11px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 28px var(--lunac-scrim);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-input-card__usage-popover-title {
+  margin: 0 0 6px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-input-card__usage-popover-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 12px;
+}
+
+/* 鏈疆鎬绘秷鑰?: the one SUM row above the per-field grid, so the popover's total
+   and the left bar's number are visibly the same quantity. */
+.lunac-input-card__usage-popover-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding-bottom: 5px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-input-card__usage-popover-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-input-card__usage-popover-label {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-input-card__usage-popover-value {
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Wave 5.1 P-UI-CTX-1: OpenCode-style 涓婁笅鏂? tab. */
+.lunac-context-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  background: var(--lunac-surface);
+}
+
+.lunac-context-tab__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lunac-context-tab__title {
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-context-tab__subtitle {
+  margin-top: 3px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-context-tab__views {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-context-tab__view {
+  height: 22px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-context-tab__view:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-context-tab__view[data-active="true"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-context-tab__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 18px;
+  padding: 8px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-context-tab__metric {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 5px 0;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  font-size: 11px;
+}
+
+.lunac-context-tab__metric-label {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-context-tab__metric-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-context-tab__composition,
+.lunac-context-tab__turns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-context-tab__section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-context-tab__section-meta {
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.lunac-context-tab__stack {
+  display: flex;
+  height: 9px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--lunac-divider);
+}
+
+.lunac-context-tab__stack-seg {
+  height: 100%;
+  min-width: 0;
+  transition: width var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-context-tab__stack-seg[data-kind="system"],
+.lunac-context-tab__legend-dot[data-kind="system"] {
+  background: var(--lunac-accent);
+}
+
+.lunac-context-tab__stack-seg[data-kind="tools"],
+.lunac-context-tab__legend-dot[data-kind="tools"] {
+  background: var(--lunac-info);
+}
+
+.lunac-context-tab__stack-seg[data-kind="history"],
+.lunac-context-tab__legend-dot[data-kind="history"] {
+  background: var(--lunac-success);
+}
+
+.lunac-context-tab__stack-seg[data-kind="outputs"],
+.lunac-context-tab__legend-dot[data-kind="outputs"] {
+  background: var(--lunac-warning);
+}
+
+.lunac-context-tab__legend {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
+}
+
+.lunac-context-tab__legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-context-tab__legend-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.lunac-context-tab__legend-value {
+  margin-left: auto;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-context-tab__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-context-tab__action {
+  height: 26px;
+  padding: 0 11px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-context-tab__action:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-context-tab__action--primary {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-accent);
+}
+
+.lunac-context-tab__note {
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-context-tab__turn {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  font-size: 11px;
+}
+
+.lunac-context-tab__turn-role {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-context-tab__turn-text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-context-tab__turn-meta {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-context-tab__empty {
+  padding: 6px 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-context-tab__raw {
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-context-tab__raw summary {
+  color: var(--lunac-text);
+  cursor: pointer;
+}
+
+.lunac-context-tab__raw pre {
+  max-height: 320px;
+  margin: 8px 0 0;
+  overflow-y: auto;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* ------------------------------------------------------------------ */
+/* M9: 骞惰瀛愪唬鐞? Worktree 鐩戞帶涓庡啿绐佹秷瑙ｉ潰鏉裤€?                        */
+/* ------------------------------------------------------------------ */
+
+.lunac-worktree-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  background: var(--lunac-surface);
+}
+
+.lunac-worktree-panel__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lunac-worktree-panel__title {
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-worktree-panel__subtitle {
+  margin-top: 3px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-worktree-panel__refresh {
+  height: 24px;
+  flex: none;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-worktree-panel__refresh:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-worktree-panel__refresh:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.lunac-worktree-panel__metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lunac-worktree-panel__metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-worktree-panel__metric-value {
+  color: var(--lunac-text);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.lunac-worktree-panel__metric-label {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-panel__error {
+  padding: 7px 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-danger-rgb), 0.35);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-danger-rgb), 0.08);
+  color: var(--lunac-danger);
+  font-size: 11px;
+}
+
+.lunac-worktree-panel__empty {
+  padding: 18px 12px;
+  border: var(--lunac-border-width) dashed var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.lunac-worktree-panel__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-worktree-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-worktree-card[data-status="conflict"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.4);
+}
+
+.lunac-worktree-card__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-worktree-card__role {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-card__mode {
+  flex: none;
+  padding: 1px 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+}
+
+.lunac-worktree-card__mode[data-mode="worktree"] {
+  border-color: rgba(var(--lunac-info-rgb), 0.35);
+  color: var(--lunac-info);
+}
+
+.lunac-worktree-card__status {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.lunac-worktree-card__status[data-status="running"] {
+  background: rgba(var(--lunac-info-rgb), 0.14);
+  color: var(--lunac-info);
+}
+
+.lunac-worktree-card__status[data-status="pending"] {
+  background: rgba(var(--lunac-warning-rgb), 0.14);
+  color: var(--lunac-warning);
+}
+
+.lunac-worktree-card__status[data-status="merged"] {
+  background: rgba(var(--lunac-success-rgb), 0.14);
+  color: var(--lunac-success);
+}
+
+.lunac-worktree-card__status[data-status="conflict"] {
+  background: rgba(var(--lunac-danger-rgb), 0.14);
+  color: var(--lunac-danger);
+}
+
+.lunac-worktree-card__status[data-status="readonly"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text-muted);
+}
+
+.lunac-worktree-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-worktree-card__id {
+  min-width: 0;
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-card__path {
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 8px;
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface);
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-card__note {
+  color: var(--lunac-warning);
+  font-size: 10.5px;
+}
+
+.lunac-worktree-card__conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-worktree-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-danger-rgb), 0.35);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-danger-rgb), 0.07);
+}
+
+.lunac-worktree-conflict__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-worktree-conflict__path {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-conflict__reason {
+  margin-left: auto;
+  flex: none;
+  color: var(--lunac-danger);
+  font-size: 10px;
+}
+
+.lunac-worktree-conflict__summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.lunac-worktree-conflict__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lunac-worktree-conflict__action {
+  height: 24px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-worktree-conflict__action:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-worktree-conflict__action:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.lunac-worktree-conflict__action--primary {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-accent);
+}
+
+/* Count badge on the 骞惰 action button while worktrees / conflicts are live. */
+.lunac-preview-panel__action-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--lunac-danger);
+  color: var(--lunac-surface);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
