@@ -24,6 +24,10 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
     // 启动期（此刻还没开任何流）取一次配置快照；之后循环里只按版本号读内存快照。
     let snapshot = refresh_runtime_snapshot(root);
     let mic_config = snapshot.mic.clone();
+    // 游戏语音双模式（`isolated` / `mixer`）+ 混音总音量：跟配置快照一起走，
+    // epoch 一变就在循环里刷新（改模式不必重启麦道线程）。
+    let mut game_voice_mode = normalize_game_voice_mode(&mic_config.game_voice_mode);
+    let mut mixer_master_volume = mic_config.mixer_master_volume;
 
     let (input_device, _input_name) = match resolve_mic_input_device(&host, &mic_config.input_device)
     {
@@ -160,6 +164,8 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
                     voiceprint = next.voiceprint.clone();
                     gate.set_mode(voiceprint.config.mode);
                     gate.set_threshold(voiceprint.config.threshold);
+                    game_voice_mode = normalize_game_voice_mode(&next.mic.game_voice_mode);
+                    mixer_master_volume = next.mic.mixer_master_volume;
                 }
             }
         }
@@ -215,7 +221,11 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
         } else {
             PcmStageHook::None
         };
-        let mix_gain = lock_runtime().mix_gain_db;
+        // 实时混音分支：每块 PCM 先把当前生效的模式 / 总音量同步进运行时。
+        //   · `isolated` ⇒ `mix_soundboard_into` 直接 no-op：音效板 / 音乐绝不进入
+        //     虚拟麦输出流（只剩本地监听），队友绝对听不到；
+        //   · `mixer` ⇒ 按 `clip_gain × mixer_master_volume` 混入并软限幅。
+        let mix_gain = apply_game_voice_mode(&game_voice_mode, mixer_master_volume);
         let (in_db, out_db) = process_mic_pcm(root, &mut chunk, &mut dsp, &mut fx, mix_gain, hook);
         in_level = smooth_level(in_level, in_db);
         out_level = smooth_level(out_level, out_db);

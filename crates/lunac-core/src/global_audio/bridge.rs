@@ -45,6 +45,10 @@ impl Telemetry {
 pub(super) struct Bridge {
     pub(super) stop: Arc<AtomicBool>,
     pub(super) running: Arc<AtomicBool>,
+    /// 请求桥线程重连（切换缓冲策略时置位）。
+    pub(super) restart: Arc<AtomicBool>,
+    /// DAC 直通开关（运行期可热切换，桥线程每次重连读取最新值）。
+    pub(super) dac_direct: Arc<AtomicBool>,
     pub(super) error: Arc<Mutex<Option<String>>>,
     pub(super) selected_output: Option<String>,
     pub(super) telemetry: Arc<Telemetry>,
@@ -119,6 +123,8 @@ pub(super) struct BridgeSpec {
     pub(super) buffer_profile: String,
     /// 虚拟声卡是多声道版（CABLE In 16ch）：采集端优先协商 8ch（7.1）。
     pub(super) prefer_multichannel: bool,
+    /// DAC 直通：输出流优先低抖动定长小包（不支持则自动回退默认缓冲）。
+    pub(super) dac_direct: Arc<AtomicBool>,
 }
 
 /// 把两条流真正建起来（必须在**桥线程内**调用：cpal 的 Stream 不能跨线程搬）。
@@ -242,8 +248,10 @@ pub(super) fn start_bridge(
             )?;
             (stream, false)
         };
-    let want_output_fixed = input_fixed
-        && low_latency
+    // DAC 直通：无论当前缓冲档位，输出流都优先低抖动定长小包；不支持则回退
+    // 默认缓冲（绝不因 DAC 拒绝定长缓冲而启动失败）。低延迟档保持原判定。
+    let dac_direct = spec.dac_direct.load(Ordering::Relaxed);
+    let want_output_fixed = (dac_direct || (input_fixed && low_latency))
         && buffer_size_supported(&output_config, out_packet_frames);
     let output_stream = if want_output_fixed {
         match build_output_stream(

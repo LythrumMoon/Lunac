@@ -50,6 +50,19 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
                 .or_else(|| output_devices.first())
                 .map(|device| device.name.clone())
         });
+    // 麦克风 & 蓝牙 HFP 风险检测：默认录音设备读取失败只当作未知，绝不阻塞 / 报错。
+    let default_capture_device = default_capture_device_name();
+    let mut mic_risk_warning = risk_warning_for_capture(default_capture_device.as_deref());
+    let bluetooth_hfp_risk = detects_bluetooth_hfp(
+        default_capture_device.as_deref(),
+        selected_output.as_deref(),
+    );
+    if bluetooth_hfp_risk && mic_risk_warning.is_none() {
+        mic_risk_warning = Some(
+            "检测到蓝牙耳机，游戏开麦可能触发 HFP 免提降质；建议在「麦克风与声效」启用纯净隔离或指定独立麦克风"
+                .to_string(),
+        );
+    }
     GlobalAudioStatus {
         mode: normalize_mode(&cfg.audio_mode),
         vbcable_installed: installed,
@@ -66,7 +79,147 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
         output_sample_rate: snapshot.telemetry.output_sample_rate,
         input_channels: snapshot.telemetry.input_channels,
         output_channels: snapshot.telemetry.output_channels,
+        anti_ducking: cfg.anti_ducking,
+        dac_direct: cfg.dac_direct,
+        default_capture_device,
+        mic_risk_warning,
+        bluetooth_hfp_risk,
     }
+}
+
+/// 读取当前系统默认录音设备的友好名；任何失败都返回 `None`。
+fn default_capture_device_name() -> Option<String> {
+    let host = cpal::default_host();
+    let device = host.default_input_device()?;
+    let name = device
+        .description()
+        .map(|description| description.name().to_string())
+        .unwrap_or_default();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 默认录音设备落在虚拟声卡（CABLE Output）上时的风险提示。
+fn risk_warning_for_capture(capture: Option<&str>) -> Option<String> {
+    let lower = capture.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("cable") || lower.contains("vb-audio") {
+        Some(
+            "当前系统默认麦克风为 CABLE Output，游戏开麦会串入系统声，请在系统声音中将物理麦克风设为默认录音设备"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// 默认录音 / 物理输出是否涉及蓝牙耳机或 Hands-Free（HFP）端点。
+fn detects_bluetooth_hfp(capture: Option<&str>, physical_output: Option<&str>) -> bool {
+    const CAPTURE_KEYWORDS: [&str; 3] = ["hands-free", "headset", "hfp"];
+    const OUTPUT_KEYWORDS: [&str; 11] = [
+        "hands-free",
+        "headset",
+        "xm4",
+        "xm5",
+        "enco",
+        "airpods",
+        "freebuds",
+        "buds",
+        "b900",
+        "ze3000",
+        "bluetooth",
+    ];
+    let capture_lower = capture.unwrap_or("").to_ascii_lowercase();
+    if CAPTURE_KEYWORDS
+        .iter()
+        .any(|keyword| capture_lower.contains(keyword))
+    {
+        return true;
+    }
+    let output_lower = physical_output.unwrap_or("").to_ascii_lowercase();
+    OUTPUT_KEYWORDS
+        .iter()
+        .any(|keyword| output_lower.contains(keyword))
+}
+
+/// Windows 防通信压低：把 `UserDuckingPreference` 写成 3（不执行任何操作）。
+///
+/// 等价于「声音设置 → 通信 → 不执行任何操作」，防止游戏开麦时 Windows 把其它
+/// 声音自动压低 80%。`enabled == false` 时还原 Windows 默认值 1（压低 80%）。
+/// 只跑无窗口 `reg.exe`，失败返回错误由调用方记录日志，绝不崩溃。
+#[cfg(windows)]
+pub fn apply_windows_anti_ducking(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let value = if enabled { "3" } else { "1" };
+    let output = std::process::Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Multimedia\Audio",
+            "/v",
+            "UserDuckingPreference",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            value,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("调用 reg.exe 失败：{e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "reg.exe 写入 UserDuckingPreference 失败（{}）：{}",
+            output.status,
+            message.trim()
+        ))
+    }
+}
+
+/// 非 Windows：没有该注册表项，空实现。
+#[cfg(not(windows))]
+pub fn apply_windows_anti_ducking(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// 更新防通信压低 / DAC 直通开关：立即落盘并即时生效。
+///
+/// · `anti_ducking` 变化时立刻调用 `apply_windows_anti_ducking`（失败只记日志）；
+/// · `dac_direct` 变化且桥正在跑时，请求桥线程重连（输出流按新缓冲策略重建）。
+pub fn apply_audio_options(
+    root: &Path,
+    anti_ducking: Option<bool>,
+    dac_direct: Option<bool>,
+) -> Result<GlobalAudioStatus, GlobalAudioError> {
+    let mut cfg = load_config(root);
+    if let Some(value) = anti_ducking {
+        cfg.anti_ducking = value;
+        if let Err(error) = apply_windows_anti_ducking(value) {
+            eprintln!("[global-audio] apply anti-ducking failed: {error}");
+        }
+    }
+    let dac_changed = dac_direct.is_some_and(|value| value != cfg.dac_direct);
+    if let Some(value) = dac_direct {
+        cfg.dac_direct = value;
+    }
+    save_config(root, &cfg).map_err(|e| GlobalAudioError::new("PERSIST_FAILED", e))?;
+    if dac_changed {
+        if let Ok(guard) = BRIDGE.lock() {
+            if let Some(bridge) = guard.as_ref() {
+                bridge.dac_direct.store(cfg.dac_direct, Ordering::SeqCst);
+                if bridge.running.load(Ordering::SeqCst) {
+                    bridge.restart.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    Ok(status(root))
 }
 
 /// 切到 `internal` / `global`，可选同时切换抖动缓冲档位。
@@ -150,6 +303,13 @@ pub fn set_mode(
     stop_bridge();
 
     let cfg = load_config(root);
+    // 防游戏开麦通信压低：启动全局桥时按配置自动应用一次（失败仅记日志）。
+    if cfg.anti_ducking {
+        if let Err(error) = apply_windows_anti_ducking(true) {
+            eprintln!("[global-audio] apply anti-ducking failed: {error}");
+        }
+    }
+    let dac_direct = Arc::new(AtomicBool::new(cfg.dac_direct));
     let profile = requested_profile.unwrap_or_else(|| cfg.buffer_profile.clone());
     let cable_16ch = is_vbcable_16ch(&cable_playback_name);
     let stop = Arc::new(AtomicBool::new(false));
@@ -170,6 +330,7 @@ pub fn set_mode(
         },
         buffer_profile: profile.clone(),
         prefer_multichannel: cable_16ch || is_vbcable_16ch(&cable.name),
+        dac_direct: dac_direct.clone(),
     };
     // Batch 20：持久化精确的 endpoint ID（而不是泛化的友好名）。同名/改名场景下
     // 名字会变，ID 不会；`status()` 会把 ID 映回友好名给 UI，`find_output` 也是
@@ -282,6 +443,8 @@ pub fn set_mode(
         *guard = Some(Bridge {
             stop,
             running,
+            restart: restart.clone(),
+            dac_direct,
             error,
             selected_output,
             telemetry,

@@ -88,3 +88,17 @@ pub(super) fn soundboard_delete(root: &Path, sub: &str, target: &str, body: &[u8
         Err(error) => Response::error("400 Bad Request", error),
     }
 }
+
+/// `GET /api/tuning/mic/sessions`：活跃音源快照（类音量合成器视图）。
+pub(super) fn mic_sessions(root: &Path) -> Response {
+    Response::ok(core_mic::list_audio_sessions(root))
+}
+
+/// `POST /api/tuning/soundboard/update`：按 `id` 实时更新片段的
+/// `gainDb` / `sendToMic` / `monitorLocal`（正在播放的片段立刻生效）。
+pub(super) fn soundboard_update(root: &Path, body: &[u8]) -> Response {
+    match body_json(body) {
+        Ok(value) => value_or_bad_request(core_mic::update_soundboard_clip(root, &value)),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}

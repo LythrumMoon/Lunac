@@ -211,6 +211,9 @@ struct PresetSpec {
     ild_max_db: f64,
     reflection_scale: f64,
     spread: f64,
+    /// 近耳高频空气感补偿量（dB，约 4 kHz 以上的一阶高架提升），
+    /// 用来抵消远耳头影低通与 0.84 湿干混合造成的整体偏暗。
+    air_db: f64,
 }
 
 const BUILTIN_PRESETS: [PresetSpec; 3] = [
@@ -223,6 +226,7 @@ const BUILTIN_PRESETS: [PresetSpec; 3] = [
         ild_max_db: 9.0,
         reflection_scale: 0.20,
         spread: 0.25,
+        air_db: 1.4,
     },
     PresetSpec {
         id: "cinema_71",
@@ -233,6 +237,7 @@ const BUILTIN_PRESETS: [PresetSpec; 3] = [
         ild_max_db: 13.0,
         reflection_scale: 0.55,
         spread: 0.55,
+        air_db: 1.6,
     },
     PresetSpec {
         id: "wide_stage",
@@ -243,6 +248,7 @@ const BUILTIN_PRESETS: [PresetSpec; 3] = [
         ild_max_db: 16.0,
         reflection_scale: 0.72,
         spread: 0.8,
+        air_db: 1.8,
     },
 ];
 
@@ -326,9 +332,10 @@ fn synth_pair(azimuth_deg: f64, sample_rate: f64, spec: &PresetSpec) -> HrirPair
     add_delayed(&mut left, left_delay, left_gain);
     add_delayed(&mut right, right_delay, right_gain);
 
-    // 远耳头影低通：仅作用于直达声；cutoff 随 lateral 从 6800 Hz 平滑过渡到 2400 Hz。
+    // 远耳头影低通：仅作用于直达声；cutoff 随 lateral 从 7200 Hz 平滑过渡到 3000 Hz。
+    // 下限放宽到 3000 Hz，避免近场立体声（±30°）被过度衰减而发闷。
     if lateral > 0.05 {
-        let cutoff = 6_800.0 - 4_400.0 * lateral;
+        let cutoff = 7_200.0 - 4_200.0 * lateral;
         let alpha = 1.0 - (-2.0 * std::f64::consts::PI * cutoff / sr).exp();
         if azimuth < -0.5 {
             one_pole_lowpass(&mut right, alpha);
@@ -366,6 +373,22 @@ fn synth_pair(azimuth_deg: f64, sample_rate: f64, spec: &PresetSpec) -> HrirPair
         right[index] += refl_r[index];
     }
 
+    // 高频空气感补偿：在反射并入之后、归一化之前，给**近耳**脉冲施加一个
+    // 温和的一阶高架提升（~4 kHz 以上补回 spec.air_db），抵消远耳头影滚降与
+    // 湿干混合带来的高频偏暗，让人声与乐器保持通透。正前方 / 正后方左右对称，
+    // 双耳同等补偿。
+    if spec.air_db > 0.0 {
+        let air_alpha = shelf_alpha(4_000.0, sr);
+        if azimuth < -0.5 {
+            add_high_shelf(&mut left, air_alpha, spec.air_db);
+        } else if azimuth > 0.5 {
+            add_high_shelf(&mut right, air_alpha, spec.air_db);
+        } else {
+            add_high_shelf(&mut left, air_alpha, spec.air_db);
+            add_high_shelf(&mut right, air_alpha, spec.air_db);
+        }
+    }
+
     let mut pair = HrirPair::new(left, right);
     pair.normalize_pair();
     pair
@@ -392,6 +415,29 @@ fn one_pole_lowpass(coeffs: &mut [f64], alpha: f64) {
     for v in coeffs.iter_mut() {
         y += alpha * (*v - y);
         *v = y;
+    }
+}
+
+/// 一阶低通的平滑系数（与 `one_pole_lowpass` 同一口径）。
+fn shelf_alpha(cutoff_hz: f64, sample_rate: f64) -> f64 {
+    let sr = sample_rate.max(8_000.0);
+    (1.0 - (-2.0 * std::f64::consts::PI * cutoff_hz.max(1.0) / sr).exp()).clamp(0.0, 1.0)
+}
+
+/// 一阶高架提升：低频增益保持 1.0，`cutoff_hz` 以上平滑抬升 `gain_db` dB。
+///
+/// 用「原信号 + (增益-1) × 一阶高通分量」实现；高通分量 = x - lowpass(x)，
+/// 脉冲响应尾部按低通时间常数指数衰减，不会拖长 HRIR。
+fn add_high_shelf(coeffs: &mut [f64], alpha: f64, gain_db: f64) {
+    if gain_db <= 0.0 || !gain_db.is_finite() {
+        return;
+    }
+    let gain = 10.0_f64.powf(gain_db / 20.0) - 1.0;
+    let mut lp = 0.0;
+    for v in coeffs.iter_mut() {
+        let x = *v;
+        lp += alpha * (x - lp);
+        *v = x + gain * (x - lp);
     }
 }
 
@@ -950,5 +996,42 @@ mod tests {
         cfg.wet_dry = 1.0;
         let virtualizer = SpatialVirtualizer::new(&cfg, 48_000.0).unwrap();
         assert_eq!(virtualizer.speakers.len(), 8);
+    }
+
+    #[test]
+    fn stereo_spatial_preserves_high_frequency_air() {
+        let sr = 48_000.0_f64;
+        let rms_at = |freq: f64| -> f64 {
+            let mut cfg = config("studio_near");
+            cfg.wet_dry = 0.85;
+            let mut virtualizer =
+                SpatialVirtualizer::new(&cfg, sr).expect("studio_near 应能构造");
+            let total = 24_000usize;
+            let warmup = 4_800usize;
+            let mut sum = 0.0_f64;
+            let mut count = 0.0_f64;
+            for i in 0..total {
+                let t = i as f64 / sr;
+                // L/R 正交相位（左右声道去相关），避免单声道同相馈入 ±30° 两个
+                // 扬声器时 ITD 造成的梳状陷波干扰频响测量。
+                let phase = 2.0 * std::f64::consts::PI * freq * t;
+                let left = 0.5 * phase.sin();
+                let right = 0.5 * (phase + std::f64::consts::FRAC_PI_2).sin();
+                let (out_l, out_r) = virtualizer.process_stereo(left, right);
+                if i >= warmup {
+                    sum += out_l * out_l + out_r * out_r;
+                    count += 1.0;
+                }
+            }
+            (sum / count.max(1.0)).sqrt()
+        };
+        let low = rms_at(1_000.0);
+        let high = rms_at(6_000.0);
+        assert!(low > 0.0, "1 kHz 干声 RMS 不应为零");
+        let ratio_db = 20.0 * (high / low).log10();
+        assert!(
+            ratio_db >= -1.8,
+            "开启空间音效后 6 kHz 相对 1 kHz 衰减过大（发闷）：{ratio_db:.2} dB"
+        );
     }
 }

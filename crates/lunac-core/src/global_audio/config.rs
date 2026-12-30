@@ -21,6 +21,20 @@ pub(super) struct GlobalAudioConfig {
     )]
     pub(super) selected_output_name: Option<String>,
     pub(super) buffer_profile: String,
+    /// 防游戏开麦时 Windows 通信自动压低 80% 音量（默认开启）。
+    #[serde(rename = "antiDucking", default = "default_anti_ducking")]
+    pub(super) anti_ducking: bool,
+    /// DAC 直通优化：优先低抖动定长小包 + 原生采样率 F32 直传（默认关闭）。
+    #[serde(rename = "dacDirect", default = "default_dac_direct")]
+    pub(super) dac_direct: bool,
+}
+
+fn default_anti_ducking() -> bool {
+    true
+}
+
+fn default_dac_direct() -> bool {
+    false
 }
 
 impl Default for GlobalAudioConfig {
@@ -30,6 +44,8 @@ impl Default for GlobalAudioConfig {
             selected_output: None,
             selected_output_name: None,
             buffer_profile: PROFILE_STANDARD.to_string(),
+            anti_ducking: default_anti_ducking(),
+            dac_direct: default_dac_direct(),
         }
     }
 }

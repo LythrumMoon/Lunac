@@ -16,6 +16,7 @@ import type {
   BufferProfile,
   FrPredictionPoint,
   GlobalAudioStatus,
+  GlobalModeOptions,
   TuningApi,
   TuningCondBlock,
   TuningCopy,
@@ -110,6 +111,13 @@ export function normalizeGlobalAudioStatus(raw: unknown): GlobalAudioStatus {
     outputSampleRate: optionalNumber(status.outputSampleRate ?? status.output_sample_rate),
     inputChannels: optionalNumber(status.inputChannels ?? status.input_channels),
     outputChannels: optionalNumber(status.outputChannels ?? status.output_channels),
+    antiDucking: asBoolean(status.antiDucking ?? status.anti_ducking, false),
+    dacDirect: asBoolean(status.dacDirect ?? status.dac_direct, false),
+    defaultCaptureDevice: asNullableText(
+      status.defaultCaptureDevice ?? status.default_capture_device,
+    ),
+    micRiskWarning: asNullableText(status.micRiskWarning ?? status.mic_risk_warning),
+    bluetoothHfpRisk: asBoolean(status.bluetoothHfpRisk ?? status.bluetooth_hfp_risk, false),
   };
 }
 
@@ -782,6 +790,7 @@ export const globalAudioApi = {
     mode: AudioRoutingMode,
     outputDevice?: string,
     bufferProfile?: BufferProfile,
+    options?: GlobalModeOptions,
   ): Promise<GlobalAudioStatus> {
     const body: RecordValue = { mode };
     if (typeof outputDevice === "string" && outputDevice) {
@@ -789,6 +798,13 @@ export const globalAudioApi = {
     }
     if (bufferProfile) {
       body.bufferProfile = bufferProfile;
+    }
+    // 路由防护开关（防开麦降音质 / DAC 直通）逐字段透传，未指定就不发。
+    if (options && typeof options.antiDucking === "boolean") {
+      body.antiDucking = options.antiDucking;
+    }
+    if (options && typeof options.dacDirect === "boolean") {
+      body.dacDirect = options.dacDirect;
     }
     return normalizeGlobalAudioStatus(
       await daemonPostJson<RecordValue>("/api/tuning/global/mode", body),

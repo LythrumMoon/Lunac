@@ -125,12 +125,14 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
 
         // ── A2 麦克风链 + 音效板 ──────────────────────────────────────
         ("GET", "mic") if sub == "status" => Response::ok(core_mic::mic_status(root)),
+        ("GET", "mic") if sub == "sessions" => mic_sessions(root),
         ("POST", "mic") if sub == "config" => mic_config_route(root, body),
         ("GET", "soundboard") if sub == "clips" => Response::ok(core_mic::soundboard_clips(root)),
         ("POST", "soundboard") if sub == "clips" => match body_json(body) {
             Ok(value) => value_or_bad_request(core_mic::add_soundboard_clip(root, &value)),
             Err(error) => Response::error("400 Bad Request", error),
         },
+        ("POST", "soundboard") if sub == "update" => soundboard_update(root, body),
         ("DELETE", "soundboard") if sub == "clips" || sub.starts_with("clips/") => {
             soundboard_delete(root, sub, target, body)
         }

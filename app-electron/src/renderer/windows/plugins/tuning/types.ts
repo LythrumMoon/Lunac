@@ -46,6 +46,45 @@ export interface GlobalAudioStatus {
   outputSampleRate?: number;
   inputChannels?: number;
   outputChannels?: number;
+  /** 防开麦降音质：关掉 Windows 通信自动压低其它音量。 */
+  antiDucking?: boolean;
+  /** DAC 直通：低抖动原生采样率直传 USB DAC。 */
+  dacDirect?: boolean;
+  /** 当前系统默认采集设备（用于识别 `CABLE Output` 被误设默认麦）。 */
+  defaultCaptureDevice?: string | null;
+  /** 采集链路风险提示（`CABLE Output` 误设默认麦 / 蓝牙 HFP 降质）。 */
+  micRiskWarning?: string | null;
+  /** 蓝牙耳机当前落在免手持（HFP）降质通道。 */
+  bluetoothHfpRisk?: boolean;
+}
+
+/** 随 `POST /api/tuning/global/mode` 一起透传的路由防护开关。 */
+export interface GlobalModeOptions {
+  antiDucking?: boolean;
+  dacDirect?: boolean;
+}
+
+/** 游戏语音混音模式：纯净隔离（默认）/ 音源混音（音量合成器）。 */
+export type GameVoiceMode = "isolated" | "mixer";
+
+export const GAME_VOICE_MODES: ReadonlyArray<{ id: GameVoiceMode; label: string }> = [
+  { id: "isolated", label: "纯净隔离" },
+  { id: "mixer", label: "音源混音" },
+];
+
+/** 音源混音总音量（百分比）允许范围。 */
+export const MIXER_MASTER_MIN = 0;
+export const MIXER_MASTER_MAX = 150;
+
+/** 音效板单条音源增益（dB）允许范围。 */
+export const SOUNDBOARD_GAIN_MIN = -24;
+export const SOUNDBOARD_GAIN_MAX = 12;
+
+/** 把 daemon 回来的 `gameVoiceMode`（可能是 snake_case）归一成两种模式之一。 */
+export function normalizeGameVoiceMode(value: unknown): GameVoiceMode {
+  return typeof value === "string" && value.trim().toLowerCase() === "mixer"
+    ? "mixer"
+    : "isolated";
 }
 
 /** One row of the headphone-FR prediction (`POST /api/tuning/fr-predict`). */
@@ -247,6 +286,7 @@ export interface TuningApi {
     mode: AudioRoutingMode,
     outputDevice?: string,
     bufferProfile?: BufferProfile,
+    options?: GlobalModeOptions,
   ) => Promise<GlobalAudioStatus>;
   /** Predict the headphone FR + EQ synergy curve from imported FR text. */
   predictFrCurve?: (

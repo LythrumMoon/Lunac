@@ -13,7 +13,7 @@
  * pure-browser RBJ fallback when the daemon is offline.
  */
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useTuningApi } from "../../api/tuningClient";
 import { FilePickerModal } from "../chat/FilePickerModal";
 import { MicVoiceprintPane } from "./MicVoiceprintPane";
@@ -25,7 +25,7 @@ import { LiveMeter } from "./tuning/LiveMeter";
 import { ResponseGraph } from "./tuning/ResponseGraph";
 import { type TuningWindowProps } from "./tuning/contract";
 import { formatDownloadSpeed, formatEngineFormat, formatMegabytes, isVirtualOutputName, readGlobalChannels } from "./tuning/model";
-import { type BufferProfile } from "./tuning/types";
+import { type BufferProfile, type GameVoiceMode } from "./tuning/types";
 
 import { useTuningConsole } from "./tuning/useTuningConsole";
 import { useGlobalRouting } from "./tuning/useGlobalRouting";
@@ -70,6 +70,8 @@ export function TuningWindow(props: TuningWindowProps) {
     windowActiveRef: tune.windowActiveRef,
   });
   const ctxBase = { ...tune, ...routing };
+  // 游戏语音混音模式在左侧麦克风面板里改，右侧音源合成器要立刻跟着变。
+  const [gameVoiceMode, setGameVoiceMode] = useState<GameVoiceMode>("isolated");
   const {
     activeStudioApi,
     applyEapoImport,
@@ -226,10 +228,12 @@ export function TuningWindow(props: TuningWindowProps) {
             <MicVoiceprintPane
               api={activeStudioApi}
               onPauseGlobalOutput={selectInternal}
+              gameVoiceMode={gameVoiceMode}
+              onGameVoiceModeChange={setGameVoiceMode}
             />
           </div>
           <div className="lunac-tuning__bento-cell">
-            <SoundboardVoiceFxPane api={activeStudioApi} />
+            <SoundboardVoiceFxPane api={activeStudioApi} gameVoiceMode={gameVoiceMode} />
           </div>
         </div>
       ) : null}

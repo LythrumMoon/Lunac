@@ -49,6 +49,8 @@ pub(super) fn global_mode(root: &Path, body: &[u8]) -> Response {
         .filter(|output| !output.trim().is_empty());
     let buffer_profile = string_at(&value, &["bufferProfile", "buffer_profile"])
         .filter(|profile| !profile.trim().is_empty());
+    let anti_ducking = bool_at(&value, &["antiDucking", "anti_ducking"]);
+    let dac_direct = bool_at(&value, &["dacDirect", "dac_direct"]);
     if global {
         if let Some(reason) = core_mic::global_activation_conflict(root) {
             return Response::json(
@@ -64,12 +66,18 @@ pub(super) fn global_mode(root: &Path, body: &[u8]) -> Response {
             );
         }
     }
-    match core_global::set_mode(
+    let outcome = match core_global::set_mode(
         root,
         global,
         output.as_deref(),
         buffer_profile.as_deref(),
     ) {
+        Ok(_status) if anti_ducking.is_some() || dac_direct.is_some() => {
+            core_global::apply_audio_options(root, anti_ducking, dac_direct)
+        }
+        other => other,
+    };
+    match outcome {
         Ok(status) => match serde_json::to_value(status) {
             Ok(mut value) => {
                 value["ok"] = json!(true);

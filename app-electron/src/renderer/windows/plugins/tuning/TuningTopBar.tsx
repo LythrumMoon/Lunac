@@ -25,6 +25,8 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
     statusLabel,
     subTab,
     switchGlobalOutput,
+    toggleAntiDucking,
+    toggleDacDirect,
   } = ctx;
 
   // 16ch 虚拟声卡的录制端（CABLE Output）在 Windows 里默认可能还是 2 声道，
@@ -141,6 +143,54 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
             {cableHint}
           </span>
         ) : null}
+        {globalStatus?.micRiskWarning ? (
+          <span
+            className="lunac-tuning__mode-hint"
+            data-testid="tuning-mic-risk-hint"
+            role="status"
+          >
+            {globalStatus.micRiskWarning}
+          </span>
+        ) : globalStatus?.bluetoothHfpRisk ? (
+          <span
+            className="lunac-tuning__mode-hint"
+            data-testid="tuning-mic-risk-hint"
+            role="status"
+          >
+            蓝牙耳机当前落在免手持通话通道，音质会明显下降；改用独立麦克风可保持 A2DP 高音质
+          </span>
+        ) : null}
+        <div
+          className="lunac-tuning__buffer-switch"
+          role="group"
+          aria-label="音频路由防护"
+          data-testid="tuning-routing-guards"
+        >
+          <button
+            type="button"
+            role="switch"
+            aria-label="防开麦降音质"
+            aria-checked={Boolean(globalStatus?.antiDucking)}
+            className="lunac-tuning__buffer-option"
+            data-active={globalStatus?.antiDucking ? "true" : "false"}
+            title="关掉 Windows 通信自动压低 80%，开麦时音乐与游戏声不再被系统压下去"
+            onClick={toggleAntiDucking}
+          >
+            防开麦降音质
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-label="DAC 直通"
+            aria-checked={Boolean(globalStatus?.dacDirect)}
+            className="lunac-tuning__buffer-option"
+            data-active={globalStatus?.dacDirect ? "true" : "false"}
+            title="低抖动原生采样率直传 USB DAC，绕开系统重采样"
+            onClick={toggleDacDirect}
+          >
+            DAC 直通
+          </button>
+        </div>
         {audioMode === "global" && physicalOutputs.length > 0 ? (
           <>
             <div

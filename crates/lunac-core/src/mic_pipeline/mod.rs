@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 // ── 子模块 ─────────────────────────────────────────────────────────
 
@@ -54,12 +54,15 @@ use telemetry::*;
 
 pub use mic_config::{
     detect_channel_conflict, filter_virtual_mic_outputs, global_activation_conflict,
-    is_global_reserved_virtual_output, load_mic, mic_status, set_mic_config, MicConfig,
-    MicConfigOutcome, VIRTUAL_OUTPUT_UNAVAILABLE_HINT,
+    is_global_reserved_virtual_output, load_mic, mic_status, normalize_game_voice_mode,
+    set_mic_config, MicConfig, MicConfigOutcome, DEFAULT_MIXER_MASTER_VOLUME,
+    GAME_VOICE_MODE_ISOLATED, GAME_VOICE_MODE_MIXER, ISOLATED_SAFE_HINT,
+    MAX_MIXER_MASTER_VOLUME, VIRTUAL_OUTPUT_UNAVAILABLE_HINT,
 };
 pub use soundboard::{
-    add_soundboard_clip, delete_soundboard_clip, mix_soundboard_into, play_soundboard_clip,
-    soundboard_clips, stop_soundboard, SoundboardClip,
+    add_soundboard_clip, delete_soundboard_clip, effective_mix_linear, mix_soundboard_into,
+    play_soundboard_clip, set_clip_mix_volume, soundboard_clips, stop_soundboard,
+    update_soundboard_clip, SoundboardClip,
 };
 pub use spatial::{load_spatial, set_spatial_config, spatial_presets};
 pub use voice_fx::{load_voice_fx, set_voice_fx_config, voice_fx_presets, VoiceFxConfig};
@@ -76,6 +79,158 @@ pub use voiceprint::{
 /// 就把音频引擎杀掉断麦。
 pub fn is_running() -> bool {
     telemetry().running.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+// ── 活跃音源快照（类「音量合成器」视图）────────────────────────────
+
+/// 常见「会发声 / 媒体类」应用的映像名（小写比较），用于轻量枚举发声会话。
+#[cfg(windows)]
+const MEDIA_APP_EXES: [&str; 20] = [
+    "spotify.exe",
+    "discord.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "opera.exe",
+    "brave.exe",
+    "qqmusic.exe",
+    "cloudmusic.exe",
+    "kugou.exe",
+    "kuwo.exe",
+    "foobar2000.exe",
+    "vlc.exe",
+    "obs64.exe",
+    "cs2.exe",
+    "valorant.exe",
+    "tslgame.exe",
+    "javaw.exe",
+    "genshinimpact.exe",
+    "wechat.exe",
+];
+
+/// 本机进程 `(pid, 映像名)`（手写 kernel32 FFI，与 `music_spotify::process_names`
+/// 同款：不新增 `windows` crate feature，一次 Toolhelp 快照 < 5 ms，不阻塞。
+/// 读不到就当空表 —— 前端只把它当状态视图用）。
+#[cfg(windows)]
+fn running_processes() -> Vec<(u32, String)> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct PROCESSENTRY32W {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ProcessID: u32,
+        th32DefaultHeapID: usize,
+        th32ModuleID: u32,
+        cntThreads: u32,
+        th32ParentProcessID: u32,
+        pcPriClassBase: i32,
+        dwFlags: u32,
+        szExeFile: [u16; MAX_PATH],
+    }
+
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    let mut list = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == 0 || snapshot == INVALID_HANDLE_VALUE {
+            return list;
+        }
+        // `dwSize` 必须在第一次调用前填好，否则 Process32FirstW 直接失败。
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(MAX_PATH);
+                list.push((
+                    entry.th32ProcessID,
+                    String::from_utf16_lossy(&entry.szExeFile[..len]),
+                ));
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    list
+}
+
+/// 当前正在运行的常见发声 / 媒体类应用（最多 24 条）。
+///
+/// 每条都带 `isolatedFromMic: true`：这些声音一律不会传进虚拟麦，前端据此明示
+/// 「已被隔离，队友听不到」。
+fn active_audio_apps() -> Vec<Value> {
+    #[cfg(windows)]
+    {
+        let mut apps = Vec::new();
+        for (pid, name) in running_processes() {
+            if pid == 0 {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if !MEDIA_APP_EXES.iter().any(|exe| lower == *exe) {
+                continue;
+            }
+            apps.push(json!({
+                "pid": pid,
+                "name": name,
+                "isolatedFromMic": true,
+                "isolated_from_mic": true,
+            }));
+            if apps.len() >= 24 {
+                break;
+            }
+        }
+        apps
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// `GET /api/tuning/mic/sessions`：当前可管理的音源快照。
+///
+/// 一次性给出「模式 + 混音总音量 + 音效板片段（含是否正在播）+ 本机发声应用」，
+/// 让界面能画出一张类音量合成器的状态视图，并明确标示哪些应用已被隔离、
+/// 绝不会把声音传给队友。
+pub fn list_audio_sessions(root: &Path) -> Value {
+    let config = load_mic(root);
+    let mode = normalize_game_voice_mode(&config.game_voice_mode);
+    let master = config.mixer_master_volume;
+    let clips = session_clips_value(root);
+    let apps = active_audio_apps();
+    let mut value = json!({
+        "ok": true,
+        "gameVoiceMode": mode.as_str(),
+        "game_voice_mode": mode.as_str(),
+        "mixerMasterVolume": master,
+        "mixer_master_volume": master,
+        "clips": clips,
+        "activeApps": apps,
+    });
+    value["active_apps"] = value["activeApps"].clone();
+    value["mixerActive"] = json!(mode == GAME_VOICE_MODE_MIXER);
+    value["mixer_active"] = json!(mode == GAME_VOICE_MODE_MIXER);
+    value["bluetoothSafeHint"] = json!(ISOLATED_SAFE_HINT);
+    value["hint"] = json!(ISOLATED_SAFE_HINT);
+    value
 }
 
 // ── 路径 / 通用 JSON 读写 ────────────────────────────────────────────

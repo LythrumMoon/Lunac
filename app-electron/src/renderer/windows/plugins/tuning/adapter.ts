@@ -45,8 +45,8 @@ export function globalBridgeApi(): Partial<TuningApi> | null {
   }
   return {
     getGlobalStatus: () => globalAudioApi.getGlobalStatus(),
-    setGlobalMode: (mode, outputDevice, bufferProfile) =>
-      globalAudioApi.setGlobalMode(mode, outputDevice, bufferProfile),
+    setGlobalMode: (mode, outputDevice, bufferProfile, options) =>
+      globalAudioApi.setGlobalMode(mode, outputDevice, bufferProfile, options),
     predictFrCurve: (frText, includePreamp, includeShelves) =>
       globalAudioApi.predictFrCurve(frText, includePreamp, includeShelves),
     startVbCableDownload: () => globalAudioApi.startVbCableDownload(),

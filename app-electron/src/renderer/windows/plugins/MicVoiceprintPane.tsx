@@ -9,7 +9,7 @@
  * level bar, a 0 -> 10 s net-speech progress bar and the quality score.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   audioStudioApi,
@@ -22,6 +22,13 @@ import {
   type VoiceprintStatus,
 } from "../../api/audioStudioClient";
 import { daemonGetJson } from "../../api/daemonBridge";
+import {
+  GAME_VOICE_MODES,
+  MIXER_MASTER_MAX,
+  MIXER_MASTER_MIN,
+  normalizeGameVoiceMode,
+  type GameVoiceMode,
+} from "./tuning/types";
 
 import "../../styles/audioStudio.shared.css";
 import "../../styles/audioStudio.voiceprint.css";
@@ -37,6 +44,10 @@ export interface MicVoiceprintPaneProps {
   /** Live status pushed by the parent (polling stays outside this pane). */
   micStatus?: MicStatus;
   voiceprintStatus?: VoiceprintStatus;
+  /** 父级托管的游戏语音混音模式（左右两块 UI 保持同步）；省略时自己读。 */
+  gameVoiceMode?: GameVoiceMode;
+  /** 切换模式后回调父级，让右侧音源合成器跟着变。 */
+  onGameVoiceModeChange?: (mode: GameVoiceMode) => void;
   /** Poll interval for the mic / voiceprint status, `0` disables polling. */
   pollIntervalMs?: number;
 }
@@ -129,6 +140,41 @@ function readTelemetry(raw: unknown): MicTelemetry {
       ? excluded.filter((item): item is string => typeof item === "string")
       : [],
   };
+}
+
+/** `POST /api/tuning/mic/config` 里还没进 `MicStatus` 的两个混音字段。 */
+type MicConfigPatch = Partial<MicStatus> & {
+  gameVoiceMode?: GameVoiceMode;
+  mixerMasterVolume?: number;
+};
+
+/** 从 daemon 的 `/api/tuning/mic/status` 原包里读出混音模式与总音量。 */
+function readGameVoiceConfig(raw: unknown): { mode?: GameVoiceMode; volume?: number } {
+  const root = readRecord(raw);
+  if (!root) {
+    return {};
+  }
+  const source = readRecord(root.status) ?? readRecord(root.mic) ?? root;
+  const modeRaw = source.gameVoiceMode ?? source.game_voice_mode;
+  const volumeRaw = source.mixerMasterVolume ?? source.mixer_master_volume;
+  const next: { mode?: GameVoiceMode; volume?: number } = {};
+  if (typeof modeRaw === "string" && modeRaw.trim()) {
+    next.mode = normalizeGameVoiceMode(modeRaw);
+  }
+  const volume =
+    typeof volumeRaw === "number"
+      ? volumeRaw
+      : typeof volumeRaw === "string" && volumeRaw.trim() !== ""
+        ? Number(volumeRaw)
+        : Number.NaN;
+  if (Number.isFinite(volume)) {
+    // daemon 以 0.0-1.5 的比例存 `mixerMasterVolume`，界面统一用 0-150%。
+    next.volume = Math.max(
+      MIXER_MASTER_MIN,
+      Math.min(MIXER_MASTER_MAX, Math.round(volume * 100)),
+    );
+  }
+  return next;
 }
 
 /** True when the global output already owns this virtual cable endpoint. */
@@ -241,6 +287,8 @@ export function MicVoiceprintPane({
   onPauseGlobalOutput,
   micStatus: micStatusProp,
   voiceprintStatus: voiceprintStatusProp,
+  gameVoiceMode: gameVoiceModeProp,
+  onGameVoiceModeChange,
   pollIntervalMs = 500,
 }: MicVoiceprintPaneProps) {
   const [micStatus, setMicStatus] = useState<MicStatus>(micStatusProp ?? EMPTY_MIC_STATUS);
@@ -253,6 +301,55 @@ export function MicVoiceprintPane({
   const [paused, setPaused] = useState(false);
   const [enrollOpen, setEnrollOpen] = useState(false);
   const [telemetry, setTelemetry] = useState<MicTelemetry>(EMPTY_TELEMETRY);
+  const [gameVoice, setGameVoice] = useState<{ mode: GameVoiceMode; volume: number }>({
+    mode: gameVoiceModeProp ?? "isolated",
+    // daemon 默认 `mixerMasterVolume = 0.8`，这里先在 80% 等着水合。
+    volume: 80,
+  });
+  const gameVoiceModeRef = useRef<GameVoiceMode>(gameVoice.mode);
+  gameVoiceModeRef.current = gameVoice.mode;
+  const gameVoiceNotifyRef = useRef(onGameVoiceModeChange);
+  gameVoiceNotifyRef.current = onGameVoiceModeChange;
+
+  useEffect(() => {
+    if (gameVoiceModeProp) {
+      setGameVoice((current) =>
+        current.mode === gameVoiceModeProp ? current : { ...current, mode: gameVoiceModeProp },
+      );
+    }
+  }, [gameVoiceModeProp]);
+
+  /** 把 daemon 回来的混音模式 / 总音量写回本地，并在模式变化时通知父级。 */
+  const syncGameVoiceFromRaw = useCallback((raw: unknown) => {
+    const next = readGameVoiceConfig(raw);
+    setGameVoice((current) => {
+      const mode = next.mode ?? current.mode;
+      const volume = next.volume ?? current.volume;
+      return mode === current.mode && volume === current.volume ? current : { mode, volume };
+    });
+    if (next.mode !== undefined && next.mode !== gameVoiceModeRef.current) {
+      gameVoiceNotifyRef.current?.(next.mode);
+    }
+  }, []);
+
+  // 父级已托管两份状态时不会进轮询，这里补一次混音模式的水合。
+  useEffect(() => {
+    if (!micStatusProp || !voiceprintStatusProp) {
+      return;
+    }
+    let active = true;
+    daemonGetJson<unknown>("/api/tuning/mic/status").then(
+      (raw) => {
+        if (active) {
+          syncGameVoiceFromRaw(raw);
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [micStatusProp, voiceprintStatusProp, syncGameVoiceFromRaw]);
 
   useEffect(() => {
     if (micStatusProp) {
@@ -336,6 +433,7 @@ export function MicVoiceprintPane({
         (raw) => {
           if (active) {
             setTelemetry(readTelemetry(raw));
+            syncGameVoiceFromRaw(raw);
           }
         },
         () => undefined,
@@ -347,7 +445,7 @@ export function MicVoiceprintPane({
       active = false;
       window.clearInterval(timer);
     };
-  }, [api, micStatusProp, voiceprintStatusProp, pollIntervalMs]);
+  }, [api, micStatusProp, voiceprintStatusProp, pollIntervalMs, syncGameVoiceFromRaw]);
 
   const applyMicPatch = useCallback(
     async (patch: Partial<MicStatus>) => {
@@ -358,6 +456,34 @@ export function MicVoiceprintPane({
         setError(null);
       } catch {
         setError("保存麦克风设置失败，请稍后重试。");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api],
+  );
+
+  /** 保存游戏语音混音模式 / 总音量（`POST /api/tuning/mic/config`）。 */
+  const applyGameVoice = useCallback(
+    async (patch: { gameVoiceMode?: GameVoiceMode; mixerMasterVolume?: number }) => {
+      setGameVoice((current) => ({
+        mode: patch.gameVoiceMode ?? current.mode,
+        volume: patch.mixerMasterVolume ?? current.volume,
+      }));
+      setBusy(true);
+      try {
+        const body: MicConfigPatch = { ...patch };
+        if (typeof patch.mixerMasterVolume === "number") {
+          // 界面 0-150% → daemon 比例 0.0-1.5。
+          body.mixerMasterVolume = patch.mixerMasterVolume / 100;
+        }
+        await api.setMicConfig(body);
+        setError(null);
+        if (patch.gameVoiceMode) {
+          gameVoiceNotifyRef.current?.(patch.gameVoiceMode);
+        }
+      } catch {
+        setError("保存游戏语音混音设置失败，请稍后重试。");
       } finally {
         setBusy(false);
       }
@@ -691,6 +817,84 @@ export function MicVoiceprintPane({
             }}
           />
         </div>
+      </div>
+
+      {/* 游戏语音双模式：纯净隔离 / 音源混音（音量合成器） */}
+      <div
+        className="lunac-audio-studio__card"
+        style={{ gap: 8, padding: "10px 12px", maxWidth: 420 }}
+        data-testid="tuning-game-voice-card"
+      >
+        <div className="lunac-audio-studio__card-head">
+          <span className="lunac-audio-studio__card-title">游戏语音混音模式</span>
+          <span
+            className="lunac-audio-studio__badge"
+            data-tone={gameVoice.mode === "isolated" ? "success" : "warning"}
+          >
+            {gameVoice.mode === "isolated" ? "纯净隔离" : "音源混音"}
+          </span>
+        </div>
+
+        <div
+          className="lunac-audio-studio__segmented"
+          role="radiogroup"
+          aria-label="游戏语音混音模式"
+          data-testid="tuning-game-voice-switch"
+        >
+          {GAME_VOICE_MODES.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              role="radio"
+              aria-checked={gameVoice.mode === option.id}
+              className="lunac-audio-studio__segment"
+              data-active={gameVoice.mode === option.id}
+              disabled={busy}
+              onClick={() => void applyGameVoice({ gameVoiceMode: option.id })}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+
+        <p className="lunac-audio-studio__hint">
+          {gameVoice.mode === "isolated"
+            ? "队友只听见你的声音，彻底隔绝游戏音效与系统音乐；蓝牙耳机建议配合独立麦克风保持 A2DP 高音质。"
+            : "仅把右侧音源合成器中勾选“送入语音”的音乐 / 音效混入游戏语音，其他游戏声依然隔离。"}
+        </p>
+
+        {gameVoice.mode === "mixer" ? (
+          <div className="lunac-audio-studio__field">
+            <div className="lunac-audio-studio__field-row">
+              <label className="lunac-audio-studio__field-label" htmlFor="lunac-mixer-master">
+                总混音音量
+              </label>
+              <span className="lunac-audio-studio__field-value">{`${gameVoice.volume}%`}</span>
+            </div>
+            <input
+              id="lunac-mixer-master"
+              className="lunac-audio-studio__range"
+              type="range"
+              min={MIXER_MASTER_MIN}
+              max={MIXER_MASTER_MAX}
+              step={1}
+              value={gameVoice.volume}
+              disabled={busy}
+              aria-label="总混音音量"
+              aria-valuetext={`${gameVoice.volume}%`}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value);
+                setGameVoice((current) => ({ ...current, volume: next }));
+              }}
+              onPointerUp={(event) => {
+                void applyGameVoice({ mixerMasterVolume: Number(event.currentTarget.value) });
+              }}
+              onKeyUp={(event) => {
+                void applyGameVoice({ mixerMasterVolume: Number(event.currentTarget.value) });
+              }}
+            />
+          </div>
+        ) : null}
       </div>
 
       <div

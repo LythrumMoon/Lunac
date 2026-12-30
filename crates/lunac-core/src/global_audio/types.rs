@@ -39,6 +39,21 @@ pub struct GlobalAudioStatus {
     /// 真实协商到的输出声道数。
     #[serde(default)]
     pub output_channels: u32,
+    /// 防游戏开麦时 Windows 通信自动压低 80% 音量。
+    #[serde(default)]
+    pub anti_ducking: bool,
+    /// DAC 直通优化开关。
+    #[serde(default)]
+    pub dac_direct: bool,
+    /// 当前系统默认录音设备友好名（探测失败时为 `None`）。
+    #[serde(default)]
+    pub default_capture_device: Option<String>,
+    /// 麦克风 / 蓝牙风险提示文案。
+    #[serde(default)]
+    pub mic_risk_warning: Option<String>,
+    /// 物理输出或默认录音涉及蓝牙耳机 / Hands-Free。
+    #[serde(default)]
+    pub bluetooth_hfp_risk: bool,
 }
 
 /// `set_global_mode` 的失败原因（`code` 直接进 HTTP 响应）。

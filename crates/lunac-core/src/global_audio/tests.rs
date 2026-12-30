@@ -112,6 +112,7 @@ fn selected_output_name_round_trips_and_stays_backward_compatible() {
         selected_output: Some("{0.0.1}.render".to_string()),
         selected_output_name: Some("Speakers (Realtek USB Audio)".to_string()),
         buffer_profile: PROFILE_STANDARD.to_string(),
+        ..GlobalAudioConfig::default()
     };
     let json = serde_json::to_value(&cfg).expect("serialize");
     assert_eq!(json["audioMode"], "global");

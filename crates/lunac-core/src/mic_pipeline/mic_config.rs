@@ -24,6 +24,49 @@ pub struct MicConfig {
     pub denoise_level: DenoiseLevel,
     pub noise_gate_db: f32,
     pub gain_db: f32,
+    /// 游戏内语音双模式：`"isolated"`（默认，纯净隔离：队友只听到人声）或
+    /// `"mixer"`（音量合成器式混音注入：把勾选并开启的音乐 / 音效按独立音量混进语音）。
+    #[serde(default = "default_game_voice_mode")]
+    pub game_voice_mode: String,
+    /// 混入语音的外部音频总音量（0.0–1.5，默认 0.8）。
+    #[serde(default = "default_mixer_master_volume")]
+    pub mixer_master_volume: f32,
+}
+
+/// 纯净隔离：队友听不到任何游戏 / 系统音效，虚拟麦里只有人声。
+pub const GAME_VOICE_MODE_ISOLATED: &str = "isolated";
+/// 可控混音注入：允许把音量合成器里勾选并开启的音源混进麦克风输出流。
+pub const GAME_VOICE_MODE_MIXER: &str = "mixer";
+/// `mixerMasterVolume` 上限（软件推子留一点余量，超过就软限幅）。
+pub const MAX_MIXER_MASTER_VOLUME: f32 = 1.5;
+/// `mixerMasterVolume` 默认值。
+pub const DEFAULT_MIXER_MASTER_VOLUME: f32 = 0.8;
+/// 纯净隔离模式下给前端的说明：屏蔽了 `CABLE In 16ch` 游戏音频回流。
+pub const ISOLATED_SAFE_HINT: &str =
+    "纯净隔离模式已屏蔽 CABLE In 16ch 游戏音频回流：游戏 / 系统音效不会传给队友，队友只听到你的人声。";
+
+fn default_game_voice_mode() -> String {
+    GAME_VOICE_MODE_ISOLATED.to_string()
+}
+
+fn default_mixer_master_volume() -> f32 {
+    DEFAULT_MIXER_MASTER_VOLUME
+}
+
+/// 大小写容错地把任意输入归一成合法模式：只认 `mixer`，其余（含未知值）一律 `isolated`。
+pub fn normalize_game_voice_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        GAME_VOICE_MODE_MIXER => GAME_VOICE_MODE_MIXER.to_string(),
+        _ => GAME_VOICE_MODE_ISOLATED.to_string(),
+    }
+}
+
+/// 把总音量夹进合法区间；非有限值回落到默认值。
+fn sanitize_mixer_master_volume(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return DEFAULT_MIXER_MASTER_VOLUME;
+    }
+    raw.clamp(0.0, MAX_MIXER_MASTER_VOLUME)
 }
 
 impl Default for MicConfig {
@@ -35,16 +78,24 @@ impl Default for MicConfig {
             denoise_level: DenoiseLevel::Off,
             noise_gate_db: -45.0,
             gain_db: 0.0,
+            game_voice_mode: default_game_voice_mode(),
+            mixer_master_volume: DEFAULT_MIXER_MASTER_VOLUME,
         }
     }
 }
 
 pub fn load_mic(root: &Path) -> MicConfig {
-    read_json(&mic_path(root)).unwrap_or_default()
+    let mut config: MicConfig = read_json(&mic_path(root)).unwrap_or_default();
+    // 老配置文件 / 手改文件可能带未知模式或越界音量：读出来就归一，下游全部拿到合法值。
+    config.game_voice_mode = normalize_game_voice_mode(&config.game_voice_mode);
+    config.mixer_master_volume = sanitize_mixer_master_volume(config.mixer_master_volume);
+    config
 }
 
 fn mic_value(config: &MicConfig) -> Value {
-    json!({
+    let mode = normalize_game_voice_mode(&config.game_voice_mode);
+    let master = sanitize_mixer_master_volume(config.mixer_master_volume);
+    let mut value = json!({
         "enabled": config.enabled,
         "inputDevice": config.input_device,
         "input_device": config.input_device,
@@ -56,7 +107,13 @@ fn mic_value(config: &MicConfig) -> Value {
         "noise_gate_db": config.noise_gate_db,
         "gainDb": config.gain_db,
         "gain_db": config.gain_db,
-    })
+    });
+    value["gameVoiceMode"] = json!(mode.as_str());
+    value["game_voice_mode"] = json!(mode.as_str());
+    value["mixerMasterVolume"] = json!(master);
+    value["mixer_master_volume"] = json!(master);
+    value["bluetoothSafeHint"] = json!(ISOLATED_SAFE_HINT);
+    value
 }
 
 struct DeviceSnapshot {
@@ -310,6 +367,11 @@ fn mic_status_value(root: &Path) -> Value {
     value["output_level_db"] = json!(telemetry.output_level_db);
     value["voiceprintSimilarity"] = json!(similarity);
     value["voiceprint_similarity"] = json!(similarity);
+    value["gameVoiceMode"] = value["config"]["gameVoiceMode"].clone();
+    value["game_voice_mode"] = value["config"]["game_voice_mode"].clone();
+    value["mixerMasterVolume"] = value["config"]["mixerMasterVolume"].clone();
+    value["mixer_master_volume"] = value["config"]["mixer_master_volume"].clone();
+    value["bluetoothSafeHint"] = json!(ISOLATED_SAFE_HINT);
     value["latencyMs"] = json!(latency_ms);
     value["latency_ms"] = json!(latency_ms);
     value["underrunCount"] = json!(telemetry.underruns);
@@ -388,6 +450,18 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
         }
         config.gain_db = gain;
     }
+    if let Some(raw) = get_str(body, &["gameVoiceMode", "game_voice_mode"]) {
+        // 未知模式不报错，按契约归一成 `isolated`（最安全的一档）。
+        config.game_voice_mode = normalize_game_voice_mode(&raw);
+    }
+    if let Some(volume) = get_f32(body, &["mixerMasterVolume", "mixer_master_volume"]) {
+        if !volume.is_finite() || !(0.0..=MAX_MIXER_MASTER_VOLUME).contains(&volume) {
+            return MicConfigOutcome::Invalid(format!(
+                "mixerMasterVolume 必须在 0.0–{MAX_MIXER_MASTER_VOLUME} 之间"
+            ));
+        }
+        config.mixer_master_volume = volume;
+    }
 
     if config.enabled {
         let global = global_audio::status(root);
@@ -413,6 +487,11 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
             status["noise_gate_db"] = json!(config.noise_gate_db);
             status["gainDb"] = json!(config.gain_db);
             status["gain_db"] = json!(config.gain_db);
+            status["gameVoiceMode"] = json!(config.game_voice_mode);
+            status["game_voice_mode"] = json!(config.game_voice_mode);
+            status["mixerMasterVolume"] = json!(config.mixer_master_volume);
+            status["mixer_master_volume"] = json!(config.mixer_master_volume);
+            status["bluetoothSafeHint"] = json!(ISOLATED_SAFE_HINT);
             status["ok"] = json!(false);
             status["channelConflict"] = json!(true);
             status["channel_conflict"] = json!(true);
@@ -429,4 +508,97 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
     bump_config_epoch();
     sync_mic_engine(root);
     MicConfigOutcome::Applied(mic_status_value(root))
+}
+
+#[cfg(test)]
+mod game_voice_mode_tests {
+    use super::*;
+
+    #[test]
+    fn mic_config_new_fields_are_backward_compatible() {
+        // 老配置（完全没有新字段）反序列化后必须拿到默认值。
+        let legacy: MicConfig =
+            serde_json::from_str(r#"{"enabled":true,"gainDb":1.5}"#).unwrap();
+        assert_eq!(legacy.game_voice_mode, "isolated");
+        assert!((legacy.mixer_master_volume - 0.8).abs() < 1e-6);
+        assert!(legacy.enabled);
+        assert!((legacy.gain_db - 1.5).abs() < 1e-6);
+
+        // camelCase 往返：写出去的名字和读回来的字段必须一一对应。
+        let round: MicConfig =
+            serde_json::from_str(r#"{"gameVoiceMode":"mixer","mixerMasterVolume":1.2}"#).unwrap();
+        assert_eq!(round.game_voice_mode, "mixer");
+        assert!((round.mixer_master_volume - 1.2).abs() < 1e-6);
+        let text = serde_json::to_string(&round).unwrap();
+        assert!(text.contains("\"gameVoiceMode\":\"mixer\""));
+        assert!(text.contains("\"mixerMasterVolume\":1.2"));
+    }
+
+    #[test]
+    fn game_voice_mode_normalizes_case_and_unknown() {
+        assert_eq!(normalize_game_voice_mode(" MIXER "), "mixer");
+        assert_eq!(normalize_game_voice_mode("Isolated"), "isolated");
+        assert_eq!(normalize_game_voice_mode("whatever"), "isolated");
+        assert_eq!(normalize_game_voice_mode(""), "isolated");
+    }
+
+    #[test]
+    fn mic_value_exposes_game_voice_fields_and_isolated_hint() {
+        let config = MicConfig {
+            game_voice_mode: "mixer".to_string(),
+            mixer_master_volume: 0.4,
+            ..MicConfig::default()
+        };
+        let value = mic_value(&config);
+        assert_eq!(value["gameVoiceMode"], "mixer");
+        assert_eq!(value["game_voice_mode"], "mixer");
+        assert!((value["mixerMasterVolume"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+        assert!((value["mixer_master_volume"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+        let hint = value["bluetoothSafeHint"].as_str().unwrap();
+        assert!(hint.contains("CABLE In 16ch"));
+        assert!(hint.contains("游戏"));
+    }
+
+    #[test]
+    fn set_mic_config_persists_game_voice_mode_and_master_volume() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-mic-voice-mode-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let outcome = set_mic_config(
+            &root,
+            &json!({ "enabled": false, "gameVoiceMode": "MIXER", "mixerMasterVolume": 0.35 }),
+        );
+        match outcome {
+            MicConfigOutcome::Applied(value) => {
+                assert_eq!(value["gameVoiceMode"], "mixer");
+                assert!((value["mixerMasterVolume"].as_f64().unwrap() - 0.35).abs() < 1e-6);
+                assert!(value["bluetoothSafeHint"].is_string());
+            }
+            MicConfigOutcome::ChannelConflict(_) => panic!("关闭态不应报通道冲突"),
+            MicConfigOutcome::Invalid(error) => panic!("保存失败：{error}"),
+        }
+        let saved = load_mic(&root);
+        assert_eq!(saved.game_voice_mode, "mixer");
+        assert!((saved.mixer_master_volume - 0.35).abs() < 1e-6);
+
+        // 越界总音量直接拒绝，不落盘。
+        match set_mic_config(&root, &json!({ "mixerMasterVolume": 9.0 })) {
+            MicConfigOutcome::Invalid(_) => {}
+            _ => panic!("越界 mixerMasterVolume 应该被拒绝"),
+        }
+        assert!((load_mic(&root).mixer_master_volume - 0.35).abs() < 1e-6);
+
+        // 未知模式归一成 isolated。
+        match set_mic_config(&root, &json!({ "gameVoiceMode": "turbo" })) {
+            MicConfigOutcome::Applied(value) => assert_eq!(value["gameVoiceMode"], "isolated"),
+            _ => panic!("未知模式应归一为 isolated 而不是报错"),
+        }
+        assert_eq!(load_mic(&root).game_voice_mode, "isolated");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

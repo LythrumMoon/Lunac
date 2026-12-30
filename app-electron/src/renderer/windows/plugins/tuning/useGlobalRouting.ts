@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { EMPTY_VBCABLE_PROGRESS, VBCABLE_POLL_MS, globalBridgeApi, hasGlobalBridge } from "./adapter";
-import { type AudioRoutingMode, type BufferProfile, type GlobalAudioStatus, type TuningApi, type TuningState, type VbCableDownloadProgress } from "./types";
+import { type AudioRoutingMode, type BufferProfile, type GlobalAudioStatus, type GlobalModeOptions, type TuningApi, type TuningState, type VbCableDownloadProgress } from "./types";
 
 export interface TuningRoutingParams {
   api: TuningApi | null | undefined;
@@ -177,7 +177,7 @@ export function useGlobalRouting({
       return;
     }
     client
-      .setGlobalMode("global", outputDevice ?? undefined, chosen)
+      .setGlobalMode("global", outputDevice ?? undefined, chosen, currentFlags())
       .then((next) => {
         setGlobalStatus(next);
         setAudioMode(next.mode);
@@ -186,6 +186,56 @@ export function useGlobalRouting({
         reprobeGlobalFormat();
       })
       .catch(() => {});
+  };
+
+  /** 当前已生效的全局防护开关，切设备 / 切缓冲档时跟着带回去。 */
+  const currentFlags = (): GlobalModeOptions => {
+    const flags: GlobalModeOptions = {};
+    if (typeof globalStatus?.antiDucking === "boolean") {
+      flags.antiDucking = globalStatus.antiDucking;
+    }
+    if (typeof globalStatus?.dacDirect === "boolean") {
+      flags.dacDirect = globalStatus.dacDirect;
+    }
+    return flags;
+  };
+
+  /**
+   * 路由防护开关：先乐观翻转，再把 patch 透传给
+   * `POST /api/tuning/global/mode`；失败就以 daemon 报回来的真实状态为准。
+   */
+  const postGlobalFlags = (patch: GlobalModeOptions) => {
+    const client = audioApiRef.current;
+    setGlobalStatus((current) => (current ? { ...current, ...patch } : current));
+    if (!client?.setGlobalMode) {
+      return;
+    }
+    client
+      .setGlobalMode(
+        audioModeRef.current,
+        globalStatus?.selectedOutput ?? undefined,
+        globalStatus?.bufferProfile,
+        { ...currentFlags(), ...patch },
+      )
+      .then((next) => {
+        setGlobalStatus(next);
+        setAudioMode(next.mode);
+        audioModeRef.current = next.mode;
+      })
+      .catch(() => {
+        client
+          .getGlobalStatus?.()
+          .then((status) => setGlobalStatus(status))
+          .catch(() => {});
+      });
+  };
+
+  const toggleAntiDucking = () => {
+    postGlobalFlags({ antiDucking: !globalStatus?.antiDucking });
+  };
+
+  const toggleDacDirect = () => {
+    postGlobalFlags({ dacDirect: !globalStatus?.dacDirect });
   };
 
   const stopDownloadPolling = () => {
@@ -329,6 +379,8 @@ export function useGlobalRouting({
     setVbcablePromptOpen,
     startDownload,
     switchGlobalOutput,
+    toggleAntiDucking,
+    toggleDacDirect,
     vbcablePromptOpen,
   };
 }

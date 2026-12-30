@@ -14,8 +14,18 @@ import {
   type VoiceFxConfig,
   type VoiceFxPreset,
 } from "../../api/audioStudioClient";
-import { loadDaemonPickerEntries } from "../../api/daemonBridge";
+import {
+  daemonGetJson,
+  daemonPostJson,
+  loadDaemonPickerEntries,
+} from "../../api/daemonBridge";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
+import {
+  SOUNDBOARD_GAIN_MAX,
+  SOUNDBOARD_GAIN_MIN,
+  normalizeGameVoiceMode,
+  type GameVoiceMode,
+} from "./tuning/types";
 
 import "../../styles/audioStudio.shared.css";
 import "../../styles/audioStudio.soundboard.css";
@@ -27,6 +37,8 @@ export interface SoundboardVoiceFxPaneProps {
   config?: VoiceFxConfig;
   /** Called with the authoritative config after every successful write. */
   onConfigChange?: (config: VoiceFxConfig) => void;
+  /** 父级托管的游戏语音混音模式；省略时自己从 daemon 读。 */
+  gameVoiceMode?: GameVoiceMode;
 }
 
 interface VoiceFxOption {
@@ -56,6 +68,34 @@ const EMPTY_FX_CONFIG: VoiceFxConfig = {
 
 function loadEntries(path: string): Promise<FilePickerListing> {
   return loadDaemonPickerEntries(path);
+}
+
+/** 单条音源的实时混音字段，对应 `POST /api/tuning/soundboard/update`。 */
+type ClipMixPatch = Partial<Pick<SoundboardClip, "gainDb" | "sendToMic" | "monitorLocal">>;
+
+/** 实时写入单条音源的增益 / 路由开关（音量合成器滑块拖动即生效）。 */
+async function postSoundboardUpdate(clipId: string, patch: ClipMixPatch): Promise<void> {
+  const body: Record<string, unknown> = { id: clipId, clipId };
+  if (typeof patch.gainDb === "number") {
+    body.gainDb = Math.max(SOUNDBOARD_GAIN_MIN, Math.min(SOUNDBOARD_GAIN_MAX, patch.gainDb));
+  }
+  if (typeof patch.sendToMic === "boolean") {
+    body.sendToMic = patch.sendToMic;
+  }
+  if (typeof patch.monitorLocal === "boolean") {
+    body.monitorLocal = patch.monitorLocal;
+  }
+  await daemonPostJson<Record<string, unknown>>("/api/tuning/soundboard/update", body);
+}
+
+/** 从 `/api/tuning/mic/status` 原包里读出当前的游戏语音混音模式。 */
+function readGameVoiceMode(raw: unknown): GameVoiceMode {
+  const root = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const nested = root?.status ?? root?.mic;
+  const source = nested !== null && typeof nested === "object"
+    ? (nested as Record<string, unknown>)
+    : root;
+  return normalizeGameVoiceMode(source?.gameVoiceMode ?? source?.game_voice_mode);
 }
 
 function percentOf(value: number, min: number, max: number): number {
@@ -174,6 +214,38 @@ const PAD_DELETE_STYLE: CSSProperties = {
   lineHeight: 1.2,
 };
 
+/** 音量合成器行：左名称 + 播放，中间实时滑块，右送入语音 / 本地监听。 */
+const MIXER_ROW_STYLE: CSSProperties = {
+  flexDirection: "row",
+  alignItems: "center",
+  flexWrap: "wrap",
+  gap: 8,
+  width: "100%",
+  minWidth: 0,
+  gridColumn: "1 / -1",
+};
+const MIXER_SOURCE_STYLE: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 6,
+  flex: "0 1 170px",
+  minWidth: 120,
+};
+const MIXER_FADER_STYLE: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 2,
+  flex: "1 1 180px",
+  minWidth: 140,
+};
+const MIXER_ROUTE_STYLE: CSSProperties = {
+  ...PAD_FOOT_STYLE,
+  alignItems: "center",
+  justifyContent: "flex-end",
+  flex: "1 1 auto",
+};
+const HOTKEY_INPUT_STYLE: CSSProperties = { ...PAD_INPUT_STYLE, width: 76 };
+
 /** Capsule preset pill in the compact grid; highlight reads the accent token. */
 function pillStyle(active: boolean): CSSProperties {
   return {
@@ -221,6 +293,7 @@ export function SoundboardVoiceFxPane({
   api = audioStudioApi,
   config: configProp,
   onConfigChange,
+  gameVoiceMode: gameVoiceModeProp,
 }: SoundboardVoiceFxPaneProps) {
   const [clips, setClips] = useState<SoundboardClip[]>([]);
   const [playingId, setPlayingId] = useState<string | null>(null);
@@ -232,12 +305,40 @@ export function SoundboardVoiceFxPane({
 
   const [presets, setPresets] = useState<VoiceFxOption[]>([...FALLBACK_FX_PRESETS]);
   const [fx, setFx] = useState<VoiceFxConfig>(configProp ?? EMPTY_FX_CONFIG);
+  const [gameVoiceMode, setGameVoiceMode] = useState<GameVoiceMode>(
+    gameVoiceModeProp ?? "isolated",
+  );
 
   useEffect(() => {
     if (configProp) {
       setFx(configProp);
     }
   }, [configProp]);
+
+  useEffect(() => {
+    if (gameVoiceModeProp) {
+      setGameVoiceMode(gameVoiceModeProp);
+    }
+  }, [gameVoiceModeProp]);
+
+  // 父级未托管模式时，自己从麦克风状态里读一次：孤立 / 混音决定顶部提示。
+  useEffect(() => {
+    if (gameVoiceModeProp) {
+      return;
+    }
+    let active = true;
+    daemonGetJson<unknown>("/api/tuning/mic/status").then(
+      (raw) => {
+        if (active) {
+          setGameVoiceMode(readGameVoiceMode(raw));
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [gameVoiceModeProp]);
 
   useEffect(() => {
     let active = true;
@@ -307,6 +408,23 @@ export function SoundboardVoiceFxPane({
     },
     [api],
   );
+
+  /** 音量合成器里的实时调节：先乐观更新，再打到 `soundboard/update`。 */
+  const applyClipMix = useCallback(async (clip: SoundboardClip, patch: ClipMixPatch) => {
+    const next = { ...clip, ...patch };
+    setClips((current) => current.map((item) => (item.id === clip.id ? next : item)));
+    setBusy(true);
+    try {
+      await postSoundboardUpdate(clip.id, patch);
+      setError(null);
+    } catch {
+      // 失败时以 daemon 的音效列表为准，避免界面留着没生效的值。
+      api.listSoundboardClips().then(setClips, () => undefined);
+      setError("音源混音设置未生效，请确认守护进程在线后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }, [api]);
 
   const handleAdd = useCallback(
     async (path: string) => {
@@ -415,7 +533,7 @@ export function SoundboardVoiceFxPane({
       style={BOARD_STYLE}
     >
       <header className="lunac-audio-studio__header" style={HEADER_STYLE}>
-        <h3 className="lunac-audio-studio__title">变声与音效板</h3>
+        <h3 className="lunac-audio-studio__title">变声与语音音源合成器</h3>
         <div className="lunac-audio-studio__header-actions">
           <button
             type="button"
@@ -435,6 +553,16 @@ export function SoundboardVoiceFxPane({
           </button>
         </div>
       </header>
+
+      {gameVoiceMode === "isolated" ? (
+        <p
+          className="lunac-audio-studio__hint"
+          data-testid="tuning-mixer-isolated-hint"
+          role="status"
+        >
+          当前为纯净隔离模式，音频仅本地播放，不会传入游戏语音；如需给队友放歌请切换左侧为“音源混音”。
+        </p>
+      ) : null}
 
       {error ? (
         <p className="lunac-audio-studio__error" role="alert">
@@ -608,11 +736,11 @@ export function SoundboardVoiceFxPane({
         </div>
       </div>
 
-      {/* 下半：音效板（2-3 列紧凑触发垫，一键试听 / 送入麦道） */}
+      {/* 下半：语音音源合成器（每条音源一行音量合成器控件） */}
       <div style={SECTION_STYLE}>
         <div className="lunac-audio-studio__section-head" style={SECTION_HEAD_STYLE}>
-          <span className="lunac-audio-studio__card-title">音效板</span>
-          <span className="lunac-audio-studio__card-meta">{clips.length} 个音效</span>
+          <span className="lunac-audio-studio__card-title">语音音源合成器</span>
+          <span className="lunac-audio-studio__card-meta">{clips.length} 个音源</span>
         </div>
 
         {loading ? (
@@ -621,7 +749,7 @@ export function SoundboardVoiceFxPane({
           </p>
         ) : clips.length === 0 ? (
           <p className="lunac-audio-studio__hint">
-            音效板还是空的：点「添加音效」导入 mp3 / wav / ogg。
+            音源合成器还是空的：点「添加音效」导入 mp3 / wav / ogg。
           </p>
         ) : (
           <div className="lunac-audio-studio__clip-grid">
@@ -632,103 +760,116 @@ export function SoundboardVoiceFxPane({
                   key={clip.id}
                   className="lunac-audio-studio__clip"
                   data-playing={playing}
+                  style={MIXER_ROW_STYLE}
                 >
-                  <button
-                    type="button"
-                    className="lunac-audio-studio__button lunac-audio-studio__button--icon"
-                    aria-label={playing ? `停止播放 ${clip.name}` : `播放 ${clip.name}`}
-                    aria-pressed={playing}
-                    disabled={busy}
-                    style={PAD_PLAY_STYLE}
-                    onClick={() => void handlePlay(clip)}
-                  >
-                    <span style={PAD_NAME_STYLE} title={clip.path}>
-                      {clip.name}
-                    </span>
-                    <span style={PAD_META_STYLE}>
-                      {playing ? "播放中" : formatSigned(clip.gainDb, " dB")}
-                    </span>
-                  </button>
+                  <div style={MIXER_SOURCE_STYLE}>
+                    <button
+                      type="button"
+                      className="lunac-audio-studio__button lunac-audio-studio__button--icon"
+                      aria-label={playing ? `停止播放 ${clip.name}` : `播放 ${clip.name}`}
+                      aria-pressed={playing}
+                      disabled={busy}
+                      style={PAD_PLAY_STYLE}
+                      onClick={() => void handlePlay(clip)}
+                    >
+                      <span style={PAD_NAME_STYLE} title={clip.path}>
+                        {clip.name}
+                      </span>
+                      <span style={PAD_META_STYLE}>{playing ? "播放中" : "点击播放"}</span>
+                    </button>
+                  </div>
 
-                  <input
-                    className="lunac-audio-studio__text"
-                    style={PAD_INPUT_STYLE}
-                    type="text"
-                    value={clip.hotkey}
-                    aria-label={`${clip.name} 快捷键`}
-                    placeholder="快捷键"
-                    disabled={busy}
-                    onChange={(event) => {
-                      const next = event.currentTarget.value;
-                      setClips((current) =>
-                        current.map((item) =>
-                          item.id === clip.id ? { ...item, hotkey: next } : item,
-                        ),
-                      );
-                    }}
-                    onBlur={(event) => {
-                      const next = event.currentTarget.value;
-                      if (next !== clip.hotkey) {
-                        void patchClip(clip, { hotkey: next });
-                      }
-                    }}
-                  />
+                  <div style={MIXER_FADER_STYLE}>
+                    <div style={SLIDER_HEAD_STYLE}>
+                      <label
+                        className="lunac-audio-studio__field-label"
+                        htmlFor={`lunac-clip-gain-${clip.id}`}
+                      >
+                        音量
+                      </label>
+                      <span className="lunac-audio-studio__field-value">
+                        {formatSigned(clip.gainDb, " dB")}
+                      </span>
+                    </div>
+                    <input
+                      id={`lunac-clip-gain-${clip.id}`}
+                      className="lunac-audio-studio__range"
+                      style={COMPACT_RANGE_STYLE}
+                      type="range"
+                      min={SOUNDBOARD_GAIN_MIN}
+                      max={SOUNDBOARD_GAIN_MAX}
+                      step={1}
+                      value={clip.gainDb}
+                      aria-label={`${clip.name} 音量`}
+                      aria-valuetext={formatSigned(clip.gainDb, " dB")}
+                      disabled={busy}
+                      onChange={(event) => {
+                        const next = Number(event.currentTarget.value);
+                        setClips((current) =>
+                          current.map((item) =>
+                            item.id === clip.id ? { ...item, gainDb: next } : item,
+                          ),
+                        );
+                      }}
+                      onPointerUp={(event) => {
+                        void applyClipMix(clip, { gainDb: Number(event.currentTarget.value) });
+                      }}
+                      onKeyUp={(event) => {
+                        void applyClipMix(clip, { gainDb: Number(event.currentTarget.value) });
+                      }}
+                    />
+                  </div>
 
-                  <input
-                    id={`lunac-clip-gain-${clip.id}`}
-                    className="lunac-audio-studio__range"
-                    style={COMPACT_RANGE_STYLE}
-                    type="range"
-                    min={-24}
-                    max={12}
-                    step={1}
-                    value={clip.gainDb}
-                    aria-label={`${clip.name} 音效增益`}
-                    aria-valuetext={formatSigned(clip.gainDb, " dB")}
-                    disabled={busy}
-                    onChange={(event) => {
-                      const next = Number(event.currentTarget.value);
-                      setClips((current) =>
-                        current.map((item) =>
-                          item.id === clip.id ? { ...item, gainDb: next } : item,
-                        ),
-                      );
-                    }}
-                    onPointerUp={(event) => {
-                      void patchClip(clip, { gainDb: Number(event.currentTarget.value) });
-                    }}
-                    onKeyUp={(event) => {
-                      void patchClip(clip, { gainDb: Number(event.currentTarget.value) });
-                    }}
-                  />
-
-                  <div style={PAD_FOOT_STYLE}>
+                  <div style={MIXER_ROUTE_STYLE}>
+                    <button
+                      type="button"
+                      className="lunac-audio-studio__chip"
+                      role="switch"
+                      aria-checked={clip.sendToMic}
+                      aria-label={`${clip.name} 送入语音`}
+                      title="送入语音：勾选后这条音源才会混进游戏语音"
+                      style={padChipStyle(clip.sendToMic)}
+                      disabled={busy}
+                      onClick={() => void applyClipMix(clip, { sendToMic: !clip.sendToMic })}
+                    >
+                      送入语音
+                    </button>
                     <button
                       type="button"
                       className="lunac-audio-studio__chip"
                       role="switch"
                       aria-checked={clip.monitorLocal}
                       aria-label={`${clip.name} 本地监听`}
-                      title="本地监听"
+                      title="本地监听：只在本机听到，不影响游戏语音"
                       style={padChipStyle(clip.monitorLocal)}
                       disabled={busy}
-                      onClick={() => void patchClip(clip, { monitorLocal: !clip.monitorLocal })}
+                      onClick={() => void applyClipMix(clip, { monitorLocal: !clip.monitorLocal })}
                     >
                       本地监听
                     </button>
-                    <button
-                      type="button"
-                      className="lunac-audio-studio__chip"
-                      role="switch"
-                      aria-checked={clip.sendToMic}
-                      aria-label={`${clip.name} 送入麦道`}
-                      title="送入麦道"
-                      style={padChipStyle(clip.sendToMic)}
+                    <input
+                      className="lunac-audio-studio__text"
+                      style={HOTKEY_INPUT_STYLE}
+                      type="text"
+                      value={clip.hotkey}
+                      aria-label={`${clip.name} 快捷键`}
+                      placeholder="快捷键"
                       disabled={busy}
-                      onClick={() => void patchClip(clip, { sendToMic: !clip.sendToMic })}
-                    >
-                      送入麦道
-                    </button>
+                      onChange={(event) => {
+                        const next = event.currentTarget.value;
+                        setClips((current) =>
+                          current.map((item) =>
+                            item.id === clip.id ? { ...item, hotkey: next } : item,
+                          ),
+                        );
+                      }}
+                      onBlur={(event) => {
+                        const next = event.currentTarget.value;
+                        if (next !== clip.hotkey) {
+                          void patchClip(clip, { hotkey: next });
+                        }
+                      }}
+                    />
                     <button
                       type="button"
                       className="lunac-audio-studio__button lunac-audio-studio__button--danger"
