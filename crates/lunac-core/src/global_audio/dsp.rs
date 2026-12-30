@@ -70,11 +70,19 @@ pub(super) struct DspState {
     pub(super) spatial_mtime: Option<SystemTime>,
     /// 上一次轮询 `spatial.json` 的时间。
     pub(super) spatial_checked_at: Option<Instant>,
+    /// 是否已经把 `spatial.json` 真正同步过一次（`mtime == None` 时也能区分
+    /// 「还没同步过」与「同步过了，文件确实不存在」）。
+    pub(super) spatial_initialized: bool,
     pub(super) channels: usize,
     pub(super) in_rate: u32,
     pub(super) out_channels: usize,
     pub(super) frame: Vec<f64>,
     pub(super) mapped: Vec<f32>,
+    /// 上一帧最终输出（热切换交叉淡化的锚点），长度 = `out_channels`，零分配复用。
+    pub(super) last_out: Vec<f32>,
+    /// 抗爆音交叉淡化剩余帧数 / 总帧数（0 表示稳态，热路径直接拷贝）。
+    pub(super) declick_remaining: usize,
+    pub(super) declick_total: usize,
     /// 每个采集回调复用同一块批次缓冲。
     ///
     /// 原来每次 `on_data` 都 `Vec::with_capacity(data.len())` —— 48kHz / 256 帧下
@@ -108,16 +116,28 @@ impl DspState {
             spatial: None,
             spatial_mtime: None,
             spatial_checked_at: None,
+            spatial_initialized: false,
             channels,
             in_rate,
             out_channels,
             frame: Vec::with_capacity(channels),
             mapped: vec![0.0; out_channels],
+            last_out: vec![0.0; out_channels],
+            declick_remaining: 0,
+            declick_total: 0,
             batch: Vec::new(),
             meter_frames: 0,
             fifo,
             max_samples,
         }
+    }
+
+    /// 触发一次约 `DECLICK_MS` 毫秒的半余弦交叉淡化：
+    /// 换链 / 换空间音效后的第一帧不再从「上一帧输出」硬跳到新值（阶跃 = 爆音）。
+    pub(super) fn trigger_declick(&mut self) {
+        let frames = (self.in_rate as usize * DECLICK_MS / 1000).clamp(64, 4096);
+        self.declick_total = frames;
+        self.declick_remaining = frames;
     }
 
     /// 版本号没变就是一次宽松原子读；变了才拿锁、读盘、重建链。
@@ -134,6 +154,12 @@ impl DspState {
     }
 
     pub(super) fn rebuild_chain(&mut self) {
+        self.rebuild_chain_inner();
+        // 链换了（开关 DSP / 切预设 / 切 DAC 直通）：用一次短交叉淡化抹平阶跃。
+        self.trigger_declick();
+    }
+
+    fn rebuild_chain_inner(&mut self) {
         self.rt = None;
         self.conv = None;
         let cfg = self.shared.snapshot();
@@ -168,6 +194,11 @@ impl DspState {
     }
 
     /// 按轮询间隔重读 `spatial.json`；mtime 没变就不重建双耳虚拟器。
+    ///
+    /// `force` 只用来跳过 `SPATIAL_POLL_INTERVAL` 节流（立刻 stat 一次 mtime），
+    /// **不**用来跳过 mtime 比较：`mtime` 没变且已经同步过就绝不重建
+    /// `SpatialVirtualizer`（8 个 1024-tap HRIR 卷积器的销毁 + 重分配 + 合成
+    /// 发生在实时采集回调里，一次卡顿就是一次欠载电流声）。
     pub(super) fn refresh_spatial(&mut self, force: bool) {
         if !force
             && self
@@ -181,20 +212,31 @@ impl DspState {
         let mtime = std::fs::metadata(path)
             .and_then(|meta| meta.modified())
             .ok();
-        if !force && mtime == self.spatial_mtime {
+        if self.spatial_initialized && mtime == self.spatial_mtime {
             return;
         }
         self.spatial_mtime = mtime;
+        self.spatial_initialized = true;
+        let had_spatial = self.spatial.is_some();
         self.spatial = None;
-        let Some(config) = load_spatial_config(&self.root) else {
-            return;
+        let config = load_spatial_config(&self.root);
+        let rebuilt = match config {
+            Some(config) if config.enabled => {
+                match SpatialVirtualizer::new(&config, self.in_rate as f64) {
+                    Ok(virtualizer) => {
+                        self.spatial = Some(virtualizer);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("[lunac-global] 空间音效没建起来，本次按直通跑（{e}）");
+                        false
+                    }
+                }
+            }
+            _ => false,
         };
-        if !config.enabled {
-            return;
-        }
-        match SpatialVirtualizer::new(&config, self.in_rate as f64) {
-            Ok(virtualizer) => self.spatial = Some(virtualizer),
-            Err(e) => eprintln!("[lunac-global] 空间音效没建起来，本次按直通跑（{e}）"),
+        if rebuilt || had_spatial {
+            self.trigger_declick();
         }
     }
 
@@ -259,10 +301,33 @@ impl DspState {
                 self.mapped.push(value as f32);
             }
         }
+        if self.declick_remaining > 0 {
+            // 换链瞬间：半余弦交叉淡化「上一帧输出 → 新链输出」，消除阶跃爆音。
+            let total = self.declick_total.max(1);
+            let progress = (total - self.declick_remaining) as f32 / total as f32;
+            let w = 0.5 - 0.5 * (std::f32::consts::PI * progress).cos();
+            for (channel, value) in self.mapped.iter_mut().enumerate() {
+                let previous = self.last_out.get(channel).copied().unwrap_or(0.0);
+                *value = previous * (1.0 - w) + *value * w;
+                if let Some(last) = self.last_out.get_mut(channel) {
+                    // 温热衰减：避免旧链残留的直流分量拖尾。
+                    *last = previous * DECLICK_DECAY;
+                }
+            }
+            self.declick_remaining -= 1;
+        } else if self.last_out.len() == self.mapped.len() {
+            // 稳态：零分配拷贝，供下一次切链当锚点。
+            self.last_out.copy_from_slice(&self.mapped);
+        }
         batch.extend_from_slice(&self.mapped);
         self.frame.clear();
     }
 }
+
+/// 热切换交叉淡化的时长（毫秒）。
+const DECLICK_MS: usize = 18;
+/// 交叉淡化期间锚点每帧的温和衰减系数。
+const DECLICK_DECAY: f32 = 0.995;
 
 // ── ITU-R BS.775 标准 7.1 / 5.1 → 2.0 恒功率下混 ─────────────────────
 //
@@ -483,7 +548,7 @@ pub(super) fn push_frames_frame_aligned(fifo: &RingBuffer, batch: &[f32], max_sa
 
 #[cfg(test)]
 mod tests {
-    use super::downmix_surround_to_stereo;
+    use super::*;
 
     const EPS: f32 = 1e-4;
 
@@ -562,5 +627,63 @@ mod tests {
         let (left, right) = downmix_surround_to_stereo(&skewed);
         assert!(left.abs() <= 1.0 + EPS, "left={left}");
         assert!((right - left * 0.5).abs() < EPS, "left={left} right={right}");
+    }
+
+    /// 换链瞬间不能出现阶跃：上一帧输出 0.8、新链输出 0.0 时，
+    /// 首帧跳变必须被半余弦交叉淡化抹平（< 0.05），并在 `declick_total` 帧内收敛到新值。
+    #[test]
+    fn declick_ramp_eliminates_step_discontinuity_on_chain_switch() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-declick-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
+        let shared = tuning::shared_handle(&root);
+        let mut state = DspState::new(root.clone(), shared, 2, 48_000, 2, fifo, 16);
+
+        // 上一帧稳定输出 0.8。
+        state.last_out.copy_from_slice(&[0.8, 0.8]);
+        state.trigger_declick();
+        let total = state.declick_total;
+        assert!((64..=4096).contains(&total), "total={total}");
+        assert_eq!(state.declick_remaining, total);
+
+        let mut batch: Vec<f32> = Vec::new();
+        let mut previous = 0.8f32;
+        let mut first_step = f32::MAX;
+        for index in 0..total {
+            batch.clear();
+            state.frame.clear();
+            // 新链输出 0.0（例如刚打开 DSP / 切了预设）。
+            state.frame.extend_from_slice(&[0.0, 0.0]);
+            state.flush_frame_into(&mut batch);
+            assert_eq!(batch.len(), 2, "index={index}");
+            let out = batch[0];
+            let step = (out - previous).abs();
+            if index == 0 {
+                first_step = step;
+            }
+            assert!(step < 0.05, "第 {index} 帧跳变过大：{previous} -> {out}");
+            assert!(out.is_finite(), "index={index} out={out}");
+            previous = out;
+        }
+        assert!(
+            first_step < 0.05,
+            "首帧仍存在阶跃爆音：first_step={first_step}"
+        );
+        assert_eq!(state.declick_remaining, 0, "淡化应在 declick_total 帧内结束");
+        assert!(
+            previous.abs() < 0.01,
+            "淡化结束后应收敛到新链输出 0.0：{previous}"
+        );
+
+        // 稳态：淡化结束后直接输出新链结果，并刷新锚点（热路径零分配）。
+        batch.clear();
+        state.frame.extend_from_slice(&[0.25, 0.25]);
+        state.flush_frame_into(&mut batch);
+        assert!((batch[0] - 0.25).abs() < EPS, "out={}", batch[0]);
+        assert!((state.last_out[0] - 0.25).abs() < EPS, "last_out={}", state.last_out[0]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

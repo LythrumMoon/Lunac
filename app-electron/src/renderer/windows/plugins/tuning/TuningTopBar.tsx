@@ -1,10 +1,15 @@
 /** 调音台视图分区（结构拆分自 TuningWindow.tsx）。 */
 
+import { useEffect, useState } from "react";
+
 import { TUNING_SUB_TABS } from "./adapter";
 import { friendlyDeviceName, readGlobalChannels } from "./model";
 import { BUFFER_PROFILES } from "./types";
 
 import type { TuningPaneContext } from "./context";
+
+/** 本次会话已点过「知道了」的提醒签名：只记会话内，不落盘，也不反复弹扰。 */
+let acknowledgedAlertSignature: string | null = null;
 
 export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
   const {
@@ -28,18 +33,53 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
     toggleAntiDucking,
     toggleDacDirect,
   } = ctx;
+  const [alertPopoverOpen, setAlertPopoverOpen] = useState(false);
 
   // 16ch 虚拟声卡的录制端（CABLE Output）在 Windows 里默认可能还是 2 声道，
-  // 这时 7.1 采集拿不到 8 声道，给一行轻量提示引导用户去系统里改。
+  // 这时 7.1 采集拿不到 8 声道，收进提醒卡片里引导用户去系统里改。
   const cableInputIs16ch = (globalStatus?.cableInputName ?? "")
     .toLowerCase()
     .includes("16ch");
-  const cableHint =
+  const cableChannelMismatch =
     audioMode === "global" &&
     cableInputIs16ch &&
-    readGlobalChannels(globalStatus).inputChannels === 2
-      ? "（录制端 CABLE Output 当前为 2ch，如需 7.1 请在 Windows 声音→录制中改为 8 通道）"
-      : null;
+    readGlobalChannels(globalStatus).inputChannels === 2;
+  const micRiskDetail =
+    globalStatus?.micRiskWarning ||
+    (globalStatus?.bluetoothHfpRisk
+      ? "蓝牙耳机当前落在免手持通话通道，音质会明显下降；改用独立麦克风可保持 A2DP 高音质"
+      : null);
+
+  // 顶栏只留紧凑角标：所有长文字诊断汇总成弹窗卡片里的逐条提醒。
+  const alerts: Array<{ id: string; title: string; detail: string }> = [];
+  if (micRiskDetail) {
+    alerts.push({ id: "mic-risk", title: "麦克风路由提醒", detail: micRiskDetail });
+  }
+  if (cableChannelMismatch) {
+    alerts.push({
+      id: "cable-2ch",
+      title: "7.1 录制声道提示",
+      detail:
+        "录制端 CABLE Output 当前为 2ch，如需原生 7.1 采集请在 Windows 声音 → 录制属性中改为 8 通道。",
+    });
+  }
+  const alertSignature = alerts
+    .map((alert) => `${alert.id}:${alert.detail}`)
+    .join("|");
+
+  // 出现新的提醒签名（本次会话没点过「知道了」）时自动弹出一次。
+  useEffect(() => {
+    if (!alertSignature) {
+      setAlertPopoverOpen(false);
+      return;
+    }
+    if (alertSignature !== acknowledgedAlertSignature) setAlertPopoverOpen(true);
+  }, [alertSignature]);
+
+  const acknowledgeAlerts = () => {
+    acknowledgedAlertSignature = alertSignature;
+    setAlertPopoverOpen(false);
+  };
 
   return (
     <>
@@ -135,31 +175,6 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
               } · 回采 ${friendlyDeviceName(globalStatus?.cableOutputName) || "CABLE Output"}`
             : "Lunac 播放器 · 内部 DSP"}
         </span>
-        {cableHint ? (
-          <span
-            className="lunac-tuning__mode-hint"
-            data-testid="tuning-cable-channel-hint"
-          >
-            {cableHint}
-          </span>
-        ) : null}
-        {globalStatus?.micRiskWarning ? (
-          <span
-            className="lunac-tuning__mode-hint"
-            data-testid="tuning-mic-risk-hint"
-            role="status"
-          >
-            {globalStatus.micRiskWarning}
-          </span>
-        ) : globalStatus?.bluetoothHfpRisk ? (
-          <span
-            className="lunac-tuning__mode-hint"
-            data-testid="tuning-mic-risk-hint"
-            role="status"
-          >
-            蓝牙耳机当前落在免手持通话通道，音质会明显下降；改用独立麦克风可保持 A2DP 高音质
-          </span>
-        ) : null}
         <div
           className="lunac-tuning__buffer-switch"
           role="group"
@@ -299,6 +314,59 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
               {`断流 ${globalStatus?.underrunCount ?? 0}`}
             </span>
           </>
+        ) : null}
+        {alerts.length > 0 ? (
+          <div className="lunac-tuning__alert-picker" data-testid="tuning-alert-picker">
+            <button
+              type="button"
+              className="lunac-tuning__alert-button"
+              aria-haspopup="dialog"
+              aria-expanded={alertPopoverOpen}
+              aria-label="路由提醒"
+              data-testid="tuning-alert-toggle"
+              onClick={() => setAlertPopoverOpen((open) => !open)}
+            >
+              <span>路由提醒</span>
+              <span className="lunac-tuning__alert-count" aria-hidden="true">
+                {alerts.length}
+              </span>
+            </button>
+            {alertPopoverOpen ? (
+              <div
+                className="lunac-tuning__alert-popover"
+                role="status"
+                aria-label="路由提醒"
+                data-testid="tuning-alert-popover"
+              >
+                <div className="lunac-tuning__alert-head">
+                  <span>路由提醒</span>
+                  <em>{`${alerts.length} 条`}</em>
+                </div>
+                <div className="lunac-tuning__alert-list">
+                  {alerts.map((alert) => (
+                    <div
+                      key={alert.id}
+                      className="lunac-tuning__alert-item"
+                      data-alert-id={alert.id}
+                    >
+                      <strong>{alert.title}</strong>
+                      <p>{alert.detail}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="lunac-tuning__alert-actions">
+                  <button
+                    type="button"
+                    className="lunac-tuning__alert-ack"
+                    data-testid="tuning-alert-ack"
+                    onClick={acknowledgeAlerts}
+                  >
+                    知道了
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
         ) : null}
       </div>
       </div>
