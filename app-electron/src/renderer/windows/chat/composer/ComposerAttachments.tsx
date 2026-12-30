@@ -2,7 +2,12 @@
  * 附件卡片、叠卡与图片灯箱：输入区附件条与对话流共用的呈现层。
  */
 
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   ATTACHMENT_THUMB_SIZE,
   attachmentLabel,
@@ -311,12 +316,48 @@ export interface ComposerImageLightboxProps {
   onClose: () => void;
 }
 
+/** Wheel zoom stops for the lightbox: never below a quarter, never above 8x. */
+const LIGHTBOX_ZOOM_MIN = 0.25;
+const LIGHTBOX_ZOOM_MAX = 8;
+
+function clampLightboxZoom(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 1;
+  }
+  return Math.min(LIGHTBOX_ZOOM_MAX, Math.max(LIGHTBOX_ZOOM_MIN, value));
+}
+
+/**
+ * `tx` / `ty` are pixel offsets from the centred base position. Zoom is a CSS
+ * transform on the image, so the untransformed layout (fit to the panel) never
+ * changes and the stage keeps clipping through its own `overflow: hidden`.
+ */
+interface LightboxView {
+  zoom: number;
+  tx: number;
+  ty: number;
+}
+
+const LIGHTBOX_RESET: LightboxView = { zoom: 1, tx: 0, ty: 0 };
+
 /**
  * Batch 1: the composer thumbnail used to be a dead image. It now opens the
  * same in-chat lightbox as the stream attachments; Esc or a backdrop click
- * closes it.
+ * closes it. The wheel zooms (0.25x - 8x) around the pointer, left drag pans
+ * once magnified, and a double click resets the view.
  */
 export function ComposerImageLightbox({ src, label, title, onClose }: ComposerImageLightboxProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const panRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    tx: number;
+    ty: number;
+  } | null>(null);
+  const [view, setView] = useState<LightboxView>(LIGHTBOX_RESET);
+  const [panning, setPanning] = useState(false);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -326,6 +367,105 @@ export function ComposerImageLightbox({ src, label, title, onClose }: ComposerIm
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
+
+  /** A different image starts unzoomed. */
+  useEffect(() => {
+    setView(LIGHTBOX_RESET);
+    setPanning(false);
+    panRef.current = null;
+  }, [src]);
+
+  /** Non-passive wheel so the dialog never scrolls the conversation behind it. */
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) {
+      return;
+    }
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+      if (!Number.isFinite(delta) || delta === 0) {
+        return;
+      }
+      const box = stage.getBoundingClientRect();
+      // Pointer offset from the stage centre, which is the transform origin.
+      const cursorX = event.clientX - (box.left + box.width / 2);
+      const cursorY = event.clientY - (box.top + box.height / 2);
+      setView((prev) => {
+        const zoom = clampLightboxZoom(prev.zoom * Math.exp(-delta * 0.0015));
+        if (zoom === prev.zoom) {
+          return prev;
+        }
+        if (zoom <= 1) {
+          // Back at (or below) 1x the image belongs in the middle again.
+          return { zoom, tx: 0, ty: 0 };
+        }
+        const ratio = zoom / prev.zoom;
+        return {
+          zoom,
+          tx: cursorX - ratio * (cursorX - prev.tx),
+          ty: cursorY - ratio * (cursorY - prev.ty),
+        };
+      });
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const pannable = view.zoom > 1;
+
+  const startPan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const stage = stageRef.current;
+    if (!stage || !pannable || event.button !== 0 || panRef.current) {
+      return;
+    }
+    event.preventDefault();
+    panRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      tx: view.tx,
+      ty: view.ty,
+    };
+    setPanning(true);
+    if (typeof stage.setPointerCapture === "function") {
+      try {
+        stage.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic pointers cannot always be captured; the drag still works.
+      }
+    }
+  };
+
+  const movePan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = panRef.current;
+    if (!start || start.pointerId !== event.pointerId) {
+      return;
+    }
+    setView((prev) => ({
+      ...prev,
+      tx: start.tx + (event.clientX - start.startX),
+      ty: start.ty + (event.clientY - start.startY),
+    }));
+  };
+
+  const endPan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const stage = stageRef.current;
+    const start = panRef.current;
+    if (!start || start.pointerId !== event.pointerId) {
+      return;
+    }
+    panRef.current = null;
+    setPanning(false);
+    if (stage && typeof stage.releasePointerCapture === "function") {
+      try {
+        stage.releasePointerCapture(event.pointerId);
+      } catch {
+        // The pointer was already released.
+      }
+    }
+  };
+
   return (
     <div
       className="lunac-chat-lightbox"
@@ -349,8 +489,37 @@ export function ComposerImageLightbox({ src, label, title, onClose }: ComposerIm
             ×
           </button>
         </header>
-        <div className="lunac-chat-lightbox__stage">
-          <img src={src} alt={label} />
+        <div
+          className="lunac-chat-lightbox__stage"
+          ref={stageRef}
+          style={{
+            // A fixed window keeps the magnified image clipped to the same
+            // frame instead of to the unzoomed image box: the stage grows with
+            // the panel (880px max, minus padding/border) and the viewport.
+            width: "min(852px, calc(100vw - 96px))",
+            height: "min(68vh, calc(100vh - 150px))",
+            ...(pannable || panning ? { cursor: "move" } : null),
+          }}
+          onPointerDown={startPan}
+          onPointerMove={movePan}
+          onPointerUp={endPan}
+          onPointerCancel={endPan}
+          onLostPointerCapture={() => {
+            panRef.current = null;
+            setPanning(false);
+          }}
+          onDoubleClick={() => setView(LIGHTBOX_RESET)}
+        >
+          <img
+            src={src}
+            alt={label}
+            draggable={false}
+            style={{
+              transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.zoom})`,
+              transformOrigin: "center center",
+              userSelect: "none",
+            }}
+          />
         </div>
         {title ? (
           <div className="lunac-chat-lightbox__path" title={title}>

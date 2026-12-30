@@ -22,7 +22,6 @@ import { allSlashWorkflows, runEcosystemWorkflowAction } from "./slashWorkflows"
 import {
   CommandChipIcon,
   SLASH_COMMANDS,
-  findSlashCommandTokens,
   findSlashPalette,
   matchSlashCommands,
   slashChipBehindCaret,
@@ -38,6 +37,8 @@ import {
 import { ComposerChips } from "./composer/ComposerChips";
 import { ModelPicker, PersonaPicker, RunModePicker } from "./composer/ComposerPickers";
 import { ComposerUsageBar } from "./composer/ComposerUsageBar";
+import { InlineCommandChip } from "./composer/InlineCommandChip";
+import { InlineCommentsChip } from "./composer/InlineCommentsChip";
 import { InlineReferenceChip } from "./composer/InlineReferenceChip";
 import {
   attachmentsFromFiles,
@@ -50,21 +51,26 @@ import {
 import { RUN_MODES, type ChatInputCardProps } from "./composer/composerProps";
 import {
   caretOffsetInEditor,
-  chipSpanBehindCaret,
+  inlineChipBehindCaret,
   insertPlainTextAtCaret,
   rememberComposerCaret,
   restoreCaretInEditor,
+  serializeEditorSelection,
   serializeInlineEditor,
 } from "./composer/inlineEditor";
 import { composeOutgoingMessage } from "./composer/outgoing";
 import {
+  INLINE_COMMAND_OPEN,
+  INLINE_REFERENCE_OPEN,
   inlineReferenceToken,
+  removeInlineCommand,
   replaceInlineReference,
-  splitInlineReferences,
+  splitInlineTokens,
   turnUsageTotal,
   type InputAttachment,
 } from "./composer/types";
 import {
+  add as addComment,
   clear as clearComments,
   composeCommentsPrompt,
   focus as focusComment,
@@ -104,7 +110,46 @@ export * from "./composer/ComposerChips";
 export * from "./composer/ComposerPickers";
 export * from "./composer/ComposerUsageBar";
 export * from "./composer/InlineReferenceChip";
+export * from "./composer/InlineCommandChip";
+export * from "./composer/InlineCommentsChip";
 export * from "./composer/attachments";
+
+/** 主对话 ↔ 侧对话无损复制用的剪贴板 MIME 与模块级镜像（防 OS 剥离自定义 MIME）。 */
+const COMPOSER_CLIPBOARD_MIME = "application/x-lunac-composer";
+const COMPOSER_CLIPBOARD_TTL_MS = 60_000;
+interface ComposerCopyBundle {
+  structuredValue: string;
+  plainText: string;
+  copiedComments: PreviewComment[];
+  at: number;
+}
+let lastCopiedBundle: ComposerCopyBundle | null = null;
+
+/** 解析自定义 MIME 里的 JSON 载荷（`{ v: 1, value, comments }`）。 */
+function parseComposerClipboardPayload(
+  raw: string,
+): { value: string; comments: PreviewComment[] } | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as { v?: unknown; value?: unknown; comments?: unknown };
+    if (!parsed || parsed.v !== 1 || typeof parsed.value !== "string") {
+      return null;
+    }
+    const comments = Array.isArray(parsed.comments)
+      ? parsed.comments.filter(
+          (item): item is PreviewComment =>
+            Boolean(item) &&
+            typeof (item as { id?: unknown }).id === "string" &&
+            typeof (item as { kind?: unknown }).kind === "string",
+        )
+      : [];
+    return { value: parsed.value, comments };
+  } catch {
+    return null;
+  }
+}
 export * from "./composer/composerProps";
 export * from "./composer/fileGlyphs";
 export * from "./composer/inlineEditor";
@@ -167,7 +212,6 @@ export function ChatInputCard({
   const [attachNotice, setAttachNotice] = useState("");
   /** Track C：预览工作区框选批注队列（图片 / 网页共用同一份）。 */
   const comments = useCommentQueue();
-  const [commentsOpen, setCommentsOpen] = useState(false);
   /** Batch 5：同类型多附件 → 按类别分组，组内 >1 渲染成叠卡。 */
   const attachmentGroups = useMemo(() => groupAttachmentsByCategory(attachments), [attachments]);
   const reveal = useCallback(
@@ -203,8 +247,6 @@ export function ChatInputCard({
     () => findSlashPalette(value, caretIndex ?? undefined),
     [value, caretIndex],
   );
-  /** 正文里已识别的 `/指令` 令牌：直接升级成同款图标胶囊芯片。 */
-  const valueCommands = useMemo(() => findSlashCommandTokens(value), [value]);
   /**
    * 2.5-A：正文区是 contentEditable 富文本，文字与代码蓝 `@` 芯片同行混排。
    * `[[ref]]…[[/ref]]` 令牌只活在 `value` 里，界面上永远看不到裸标记。
@@ -222,11 +264,16 @@ export function ChatInputCard({
   const pendingCaret = useRef<number | null>(null);
   const composing = useRef(false);
   const editorFocused = useRef(false);
-  const renderedSegments = useMemo(() => splitInlineReferences(rendered), [rendered]);
+  const renderedSegments = useMemo(() => splitInlineTokens(rendered), [rendered]);
   /** 每个正文段落在引用序号里的下标：只有 ref 段落有值，其余是 -1。 */
   const refOrdinals = useMemo(() => {
     let ordinal = 0;
     return renderedSegments.map((segment) => (segment.kind === "ref" ? ordinal++ : -1));
+  }, [renderedSegments]);
+  /** 每个正文段落在指令序号里的下标：只有 cmd 段落有值，其余是 -1。 */
+  const cmdOrdinals = useMemo(() => {
+    let ordinal = 0;
+    return renderedSegments.map((segment) => (segment.kind === "cmd" ? ordinal++ : -1));
   }, [renderedSegments]);
   const inlineRefCount = renderedSegments.filter(
     (segment) => segment.kind === "ref",
@@ -439,6 +486,14 @@ export function ChatInputCard({
    */
   const commitSlashCommand = (command: SlashCommand) => {
     const edit = slashCommandEdit(value, palette, command);
+    const start = palette?.start ?? value.length;
+    const end = Math.max(start, palette?.end ?? value.length);
+    const tail = value.slice(end);
+    // 光标落在替换后的令牌之后（指令胶囊之后），而不是整段正文末尾。
+    pendingCaret.current = Math.max(0, start + Math.max(0, edit.next.length - start - tail.length));
+    typedValue.current = edit.next;
+    setRendered(edit.next);
+    setEditorEpoch((epoch) => epoch + 1);
     onChange(edit.next);
     if (edit.kind === "panel") {
       if (edit.panel === "arena") {
@@ -459,6 +514,46 @@ export function ChatInputCard({
   const replaceRef = (index: number, replacement: string) => {
     onChange(replaceInlineReference(value, index, replacement));
     setEditingRef(null);
+  };
+
+  /** 把随复制迁移过来的批注按 id 去重后并入共享队列。 */
+  const mergeComments = (incoming: readonly PreviewComment[]) => {
+    if (incoming.length === 0) {
+      return;
+    }
+    const known = new Set(comments.map((comment) => comment.id));
+    for (const comment of incoming) {
+      if (!comment?.id || known.has(comment.id)) {
+        continue;
+      }
+      known.add(comment.id);
+      addComment({
+        id: comment.id,
+        kind: comment.kind,
+        sourcePathOrUrl: comment.sourcePathOrUrl,
+        normRect: comment.normRect,
+        cropImagePath: comment.cropImagePath,
+        domSummary: comment.domSummary,
+        text: comment.text,
+        createdAt: comment.createdAt,
+      });
+    }
+  };
+
+  /** 把结构化正文（含 `[[ref]]` / `[[cmd]]` 令牌）插到当前光标处并立即重建 DOM。 */
+  const insertStructuredValue = (text: string, incoming: readonly PreviewComment[]) => {
+    const editor = editorRef.current;
+    const offset = (editor ? caretOffsetInEditor(editor) : null) ?? value.length;
+    const at = Math.max(0, Math.min(value.length, offset));
+    if (text) {
+      const next = `${value.slice(0, at)}${text}${value.slice(at)}`;
+      typedValue.current = next;
+      pendingCaret.current = at + text.length;
+      onChange(next);
+      setRendered(next);
+      setEditorEpoch((epoch) => epoch + 1);
+    }
+    mergeComments(incoming);
   };
 
   /** 切片 3：运行中仍可把消息排进待发送队列，发送按钮因此常驻。 */
@@ -573,163 +668,9 @@ export function ChatInputCard({
         )}
       </div>
 
-      {comments.length > 0 ? (
-        <div
-          className="lunac-input-card__comments"
-          data-testid="composer-comments"
-          style={{
-            position: "relative",
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-            padding: "6px 10px 0",
-          }}
-        >
-          <button
-            type="button"
-            className="lunac-input-card__comment-capsule"
-            data-testid="composer-comments-toggle"
-            aria-expanded={commentsOpen}
-            onClick={() => setCommentsOpen((open) => !open)}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "6px",
-              padding: "3px 10px",
-              border: "1px solid rgba(var(--lunac-accent-rgb), 0.45)",
-              borderRadius: "999px",
-              background: commentsOpen
-                ? "rgba(var(--lunac-accent-rgb), 0.18)"
-                : "rgba(var(--lunac-accent-rgb), 0.1)",
-              color: "var(--lunac-text)",
-              fontSize: "11.5px",
-              lineHeight: 1.4,
-              cursor: "pointer",
-            }}
-          >
-            {`${comments.length} Comments`}
-          </button>
-          {commentsOpen ? (
-            <div
-              className="lunac-input-card__comment-panel"
-              role="dialog"
-              aria-label="待发送批注"
-              data-testid="composer-comments-panel"
-              style={{
-                position: "absolute",
-                left: "10px",
-                top: "calc(100% + 4px)",
-                zIndex: 30,
-                display: "flex",
-                flexDirection: "column",
-                gap: "6px",
-                width: "320px",
-                maxHeight: "280px",
-                overflowY: "auto",
-                padding: "6px",
-                border: "1px solid var(--lunac-border)",
-                borderRadius: "var(--lunac-radius-sm)",
-                background: "var(--lunac-surface-raised)",
-                boxShadow: "0 16px 32px -22px rgba(var(--lunac-accent-rgb), 0.9)",
-              }}
-            >
-              {comments.map((comment, index) => (
-                <div
-                  key={comment.id}
-                  data-testid={`composer-comment-${index + 1}`}
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: "8px",
-                    padding: "4px",
-                    border: "1px solid var(--lunac-border)",
-                    borderRadius: "var(--lunac-radius-sm)",
-                    background: "var(--lunac-surface)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    data-testid={`composer-comment-jump-${index + 1}`}
-                    aria-label={`跳转到批注 ${index + 1}`}
-                    onClick={() => {
-                      focusComment(comment.id);
-                      setCommentsOpen(false);
-                    }}
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: "8px",
-                      flex: "1 1 auto",
-                      minWidth: 0,
-                      padding: 0,
-                      border: "none",
-                      background: "transparent",
-                      color: "inherit",
-                      textAlign: "left",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <CommentThumb path={comment.cropImagePath} />
-                    <span
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "2px",
-                        minWidth: 0,
-                      }}
-                    >
-                      <span
-                        title={comment.sourcePathOrUrl}
-                        style={{
-                          overflow: "hidden",
-                          color: "var(--lunac-text-dim)",
-                          fontSize: "11px",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {`${index + 1}. ${commentSourceLabel(comment)}`}
-                      </span>
-                      <span
-                        style={{
-                          color: "var(--lunac-text)",
-                          fontSize: "12px",
-                          overflowWrap: "anywhere",
-                        }}
-                      >
-                        {comment.text || "（无正文）"}
-                      </span>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`composer-comment-remove-${index + 1}`}
-                    aria-label={`删除批注 ${index + 1}`}
-                    onClick={() => removeComment(comment.id)}
-                    style={{
-                      flex: "0 0 auto",
-                      padding: "2px 8px",
-                      border: "1px solid var(--lunac-border)",
-                      borderRadius: "999px",
-                      background: "transparent",
-                      color: "var(--lunac-text-dim)",
-                      fontSize: "11px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    删除
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
       <ComposerChips
         quotes={quotes}
         commands={commands}
-        valueCommands={valueCommands}
         value={value}
         onChange={onChange}
         onRemoveQuote={onRemoveQuote}
@@ -799,6 +740,76 @@ export function ChatInputCard({
         onMouseUp={rememberCaret}
         onSelect={rememberCaret}
         onKeyUp={rememberCaret}
+        onCopy={(event) => {
+          const editor = editorRef.current;
+          if (!editor) {
+            return;
+          }
+          const bundle = serializeEditorSelection(editor, comments);
+          const payload = JSON.stringify({
+            v: 1,
+            value: bundle.structuredValue,
+            comments: bundle.copiedComments,
+          });
+          lastCopiedBundle = {
+            structuredValue: bundle.structuredValue,
+            plainText: bundle.plainText,
+            copiedComments: bundle.copiedComments,
+            at: Date.now(),
+          };
+          if (event.clipboardData) {
+            event.clipboardData.setData("text/plain", bundle.plainText);
+            event.clipboardData.setData(COMPOSER_CLIPBOARD_MIME, payload);
+            event.preventDefault();
+          }
+        }}
+        onCut={(event) => {
+          const editor = editorRef.current;
+          if (!editor) {
+            return;
+          }
+          const selection = window.getSelection();
+          if (!selection || selection.rangeCount === 0) {
+            return;
+          }
+          const range = selection.getRangeAt(0);
+          if (range.collapsed || !editor.contains(range.commonAncestorContainer)) {
+            return;
+          }
+          const bundle = serializeEditorSelection(editor, comments);
+          const payload = JSON.stringify({
+            v: 1,
+            value: bundle.structuredValue,
+            comments: bundle.copiedComments,
+          });
+          lastCopiedBundle = {
+            structuredValue: bundle.structuredValue,
+            plainText: bundle.plainText,
+            copiedComments: bundle.copiedComments,
+            at: Date.now(),
+          };
+          if (event.clipboardData) {
+            event.clipboardData.setData("text/plain", bundle.plainText);
+            event.clipboardData.setData(COMPOSER_CLIPBOARD_MIME, payload);
+            event.preventDefault();
+          }
+          const beforeRange = document.createRange();
+          beforeRange.selectNodeContents(editor);
+          beforeRange.setEnd(range.startContainer, range.startOffset);
+          const startOffset = serializeInlineEditor(beforeRange.cloneContents()).length;
+          range.deleteContents();
+          const next = serializeInlineEditor(editor);
+          for (const comment of bundle.copiedComments) {
+            removeComment(comment.id);
+          }
+          pendingCaret.current = startOffset;
+          typedValue.current = next;
+          if (next !== value) {
+            onChange(next);
+          }
+          setRendered(next);
+          setEditorEpoch((epoch) => epoch + 1);
+        }}
         onPaste={(event) => {
           const files = filesFromClipboard(event.clipboardData);
           if (files.length > 0) {
@@ -807,8 +818,34 @@ export function ChatInputCard({
             ingestFiles(files);
             return;
           }
+          const data = event.clipboardData;
+          const parsed = parseComposerClipboardPayload(
+            data?.getData?.(COMPOSER_CLIPBOARD_MIME) ?? "",
+          );
+          const text = data?.getData?.("text/plain");
+          let structured: { value: string; comments: PreviewComment[] } | null = parsed;
+          if (!structured && typeof text === "string") {
+            const mirror = lastCopiedBundle;
+            if (
+              mirror &&
+              Date.now() - mirror.at <= COMPOSER_CLIPBOARD_TTL_MS &&
+              text === mirror.plainText
+            ) {
+              // Electron / OS 剪贴板可能剥离自定义 MIME：按纯文本比对模块级镜像。
+              structured = { value: mirror.structuredValue, comments: mirror.copiedComments };
+            } else if (
+              text.includes(INLINE_REFERENCE_OPEN) ||
+              text.includes(INLINE_COMMAND_OPEN)
+            ) {
+              structured = { value: text, comments: [] };
+            }
+          }
+          if (structured) {
+            event.preventDefault();
+            insertStructuredValue(structured.value, structured.comments);
+            return;
+          }
           // 纯文本一律按纯文本插入：外部富文本不许把样式带进正文。
-          const text = event.clipboardData?.getData?.("text/plain");
           if (typeof text !== "string") {
             return;
           }
@@ -821,30 +858,54 @@ export function ChatInputCard({
         onKeyDown={(event) => {
           if (event.key === "Backspace" && !event.shiftKey) {
             const editor = editorRef.current;
-            const span = editor ? chipSpanBehindCaret(editor) : null;
-            if (editor && span) {
-              // 光标紧贴芯片右侧：Backspace 整枚删掉引用，而不是半个节点。
-              event.preventDefault();
-              const current = serializeInlineEditor(editor);
-              pendingCaret.current = span.start;
-              onChange(`${current.slice(0, span.start)}${current.slice(span.end)}`);
-              return;
-            }
-            // 光标位于正文第 0 位：一次 Backspace 整块删掉最后一枚斜杠指令芯片。
-            const caretOffset = editor ? caretOffsetInEditor(editor) : null;
-            const chipTarget = editor
-              ? slashChipBehindCaret(value, commands, caretOffset, Boolean(onRemoveCommand))
-              : null;
-            if (chipTarget) {
-              event.preventDefault();
-              if (chipTarget.kind === "prop") {
-                onRemoveCommand?.(chipTarget.id);
-              } else {
-                pendingCaret.current = 0;
-                onChange(`${value.slice(0, chipTarget.start)}${value.slice(chipTarget.end)}`);
+            if (editor) {
+              const chip = inlineChipBehindCaret(editor);
+              if (chip?.kind === "comments") {
+                // 光标紧贴批注胶囊右侧：一次 Backspace 清空批注队列。
+                event.preventDefault();
+                clearComments();
+                return;
               }
+              if (chip) {
+                // 光标紧贴芯片右侧：Backspace 整枚删掉引用 / 指令，而不是半个节点。
+                event.preventDefault();
+                const current = serializeInlineEditor(editor);
+                pendingCaret.current = chip.start;
+                onChange(`${current.slice(0, chip.start)}${current.slice(chip.end)}`);
+                return;
+              }
+              // 光标位于正文第 0 位：一次 Backspace 整块删掉批注胶囊或最后一枚斜杠指令芯片。
+              const caretOffset = caretOffsetInEditor(editor);
+              if (caretOffset === 0 && comments.length > 0) {
+                event.preventDefault();
+                clearComments();
+                return;
+              }
+              const chipTarget = slashChipBehindCaret(
+                value,
+                commands,
+                caretOffset,
+                Boolean(onRemoveCommand),
+              );
+              if (chipTarget) {
+                event.preventDefault();
+                if (chipTarget.kind === "prop") {
+                  onRemoveCommand?.(chipTarget.id);
+                } else {
+                  pendingCaret.current = 0;
+                  onChange(`${value.slice(0, chipTarget.start)}${value.slice(chipTarget.end)}`);
+                }
+                return;
+              }
+            }
+          }
+          if (event.key === "Tab" && palette && slashMatches.length > 0) {
+            if (composing.current || event.nativeEvent.isComposing) {
               return;
             }
+            event.preventDefault();
+            commitSlashCommand(slashMatches[0]);
+            return;
           }
           if (event.key === "Enter") {
             // 输入法候选上屏中的回车是「确认候选」，不是发送。
@@ -868,10 +929,30 @@ export function ChatInputCard({
           }
         }}
       >
-        {renderedSegments.map((segment, index) =>
-          segment.kind === "text" ? (
-            <Fragment key={`text-${index}`}>{segment.text}</Fragment>
-          ) : (
+        {comments.length > 0 ? (
+          <InlineCommentsChip
+            comments={comments}
+            onJump={(id) => focusComment(id)}
+            onRemove={(id) => removeComment(id)}
+            onClear={() => clearComments()}
+            sourceLabel={commentSourceLabel}
+            renderThumb={(comment) => <CommentThumb path={comment.cropImagePath} />}
+          />
+        ) : null}
+        {renderedSegments.map((segment, index) => {
+          if (segment.kind === "text") {
+            return <Fragment key={`text-${index}`}>{segment.text}</Fragment>;
+          }
+          if (segment.kind === "cmd") {
+            return (
+              <InlineCommandChip
+                key={`cmd-${index}:${segment.command}`}
+                command={segment.command}
+                onDelete={() => onChange(removeInlineCommand(value, cmdOrdinals[index]))}
+              />
+            );
+          }
+          return (
             <InlineReferenceChip
               key={`ref-${index}:${segment.excerpt}`}
               excerpt={segment.excerpt}
@@ -889,8 +970,8 @@ export function ChatInputCard({
               }
               onClose={() => setEditingRef(null)}
             />
-          ),
-        )}
+          );
+        })}
       </div>
 
       {compactSide ? null : (

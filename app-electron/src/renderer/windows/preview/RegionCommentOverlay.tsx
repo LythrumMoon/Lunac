@@ -8,8 +8,10 @@
  * 都不会让已有批注框漂移；只有 DOM 覆层的像素几何在渲染时临时换算，并通过
  * `pixelRect` 回传给调用方（网页预览要用它调 `webview.capturePage(rect)`）。
  *
- * 样式全部写在组件内的 `style` 对象里并用 `--lunac-*` 变量，不引入十六进制
- * 色值，也不新增样式表；拖拽光标固定 `crosshair`（禁 grab / grabbing）。
+ * 颜色与对比描边写在组件内的 `style` 对象里，全部走 `--lunac-*` 变量与
+ * `color-mix`，不引入十六进制色值；几何与交互态基线（box-sizing、过渡、
+ * `:focus-visible`）落在 `styles/slices/05-chat-window-preview.css` 的
+ * `.lunac-region-comment*` 规则里。拖拽光标固定 `crosshair`（禁 grab / grabbing）。
  */
 
 import {
@@ -133,8 +135,10 @@ const OVERLAY_STYLE: CSSProperties = {
 
 const SELECTION_STYLE: CSSProperties = {
   position: "absolute",
-  border: "1px solid rgba(var(--lunac-accent-rgb), 0.9)",
-  background: "rgba(var(--lunac-accent-rgb), 0.14)",
+  border: "1.5px solid var(--lunac-accent)",
+  background:
+    "color-mix(in srgb, var(--lunac-accent) 18%, color-mix(in srgb, var(--lunac-bg, var(--lunac-background)) 22%, transparent))",
+  boxShadow: "0 0 0 1.5px var(--lunac-bg, var(--lunac-background)), inset 0 0 0 1px var(--lunac-bg, var(--lunac-background))",
   borderRadius: "2px",
   pointerEvents: "none",
 };
@@ -142,9 +146,11 @@ const SELECTION_STYLE: CSSProperties = {
 const MARKER_STYLE: CSSProperties = {
   position: "absolute",
   padding: 0,
-  border: "1px solid rgba(var(--lunac-accent-rgb), 0.75)",
+  border: "1.5px solid var(--lunac-accent)",
+  background:
+    "color-mix(in srgb, var(--lunac-accent) 18%, color-mix(in srgb, var(--lunac-bg, var(--lunac-background)) 22%, transparent))",
+  boxShadow: "0 0 0 1.5px var(--lunac-bg, var(--lunac-background)), inset 0 0 0 1px var(--lunac-bg, var(--lunac-background))",
   borderRadius: "2px",
-  background: "rgba(var(--lunac-accent-rgb), 0.1)",
   cursor: "pointer",
   appearance: "none",
 };
@@ -152,7 +158,7 @@ const MARKER_STYLE: CSSProperties = {
 const MARKER_FOCUSED_STYLE: CSSProperties = {
   borderColor: "var(--lunac-accent)",
   background: "rgba(var(--lunac-accent-rgb), 0.22)",
-  boxShadow: "0 0 0 2px rgba(var(--lunac-accent-rgb), 0.3)",
+  boxShadow: "0 0 0 1.5px var(--lunac-bg, var(--lunac-background)), 0 0 0 3.5px var(--lunac-accent)",
 };
 
 const BADGE_STYLE: CSSProperties = {
@@ -166,6 +172,7 @@ const BADGE_STYLE: CSSProperties = {
   height: `${BADGE_SIZE}px`,
   borderRadius: "0 0 4px 0",
   background: "var(--lunac-accent)",
+  boxShadow: "0 0 0 1.5px var(--lunac-bg, var(--lunac-background))",
   color: "var(--lunac-surface)",
   fontSize: "11px",
   fontWeight: 600,
@@ -184,7 +191,8 @@ const EDITOR_STYLE: CSSProperties = {
   border: "1px solid var(--lunac-border)",
   borderRadius: "var(--lunac-radius-sm)",
   background: "var(--lunac-surface-raised)",
-  boxShadow: "0 12px 28px -18px rgba(var(--lunac-accent-rgb), 0.9)",
+  boxShadow:
+    "0 0 0 1px var(--lunac-border), 0 12px 28px color-mix(in srgb, var(--lunac-bg, var(--lunac-background)) 75%, transparent)",
 };
 
 const TEXTAREA_STYLE: CSSProperties = {
@@ -249,8 +257,10 @@ const HINT_STYLE: CSSProperties = {
   zIndex: 7,
   padding: "2px 8px",
   borderRadius: "999px",
-  background: "rgba(var(--lunac-accent-rgb), 0.12)",
-  color: "var(--lunac-text-dim)",
+  background: "color-mix(in srgb, var(--lunac-bg, var(--lunac-background)) 86%, transparent)",
+  color: "var(--lunac-text)",
+  border: "1px solid var(--lunac-border)",
+  boxShadow: "0 2px 10px color-mix(in srgb, var(--lunac-bg, var(--lunac-background)) 65%, transparent)",
   fontSize: "11px",
   lineHeight: 1.4,
   pointerEvents: "none",

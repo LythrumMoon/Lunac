@@ -1244,6 +1244,32 @@
   font-size: 12px;
 }
 
+/* Region comment overlay (`RegionCommentOverlay.tsx`): the colour tokens live
+   in the component's inline style objects (they follow the accent and the
+   contrast ring), these rules carry the geometry / state baseline so the
+   class hooks are real selectors instead of bare names. */
+.lunac-region-comment {
+  box-sizing: border-box;
+  isolation: isolate;
+}
+
+.lunac-region-comment__marker {
+  box-sizing: border-box;
+  transition: box-shadow var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+/* Inline box-shadow already draws the contrast ring, so keyboard focus uses
+   outline -- the one channel the inline style does not touch. */
+.lunac-region-comment__marker:focus-visible {
+  outline: 2px solid var(--lunac-accent);
+  outline-offset: 2px;
+}
+
+.lunac-region-comment__editor {
+  box-sizing: border-box;
+}
+
 /* Native image viewer (ImagePreview): dark header + scrollable checkerboard
    canvas so transparent PNGs and SVGs read correctly against the theme. */
 .lunac-image-preview {
@@ -1360,6 +1386,13 @@
     );
   background-position: 0 0, 8px 8px;
   background-size: 16px 16px;
+}
+
+/* Auto margins instead of justify-content: center -- a flex child larger than
+   the scroller overflows past the start edge with `center`, so the top-left of
+   a zoomed image could never be scrolled into view (breaks drag panning). */
+.lunac-image-preview__stage {
+  margin: auto;
 }
 
 .lunac-image-preview__image {

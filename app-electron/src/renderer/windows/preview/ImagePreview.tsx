@@ -9,7 +9,14 @@
  * is missing (plain browser tab in dev).
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import { daemonPostJson } from "../../api/daemonBridge";
 import { RegionCommentOverlay } from "./RegionCommentOverlay";
@@ -186,6 +193,26 @@ function bridgeHost(): { readFilePreview?: ReadFilePreview } | undefined {
   return (window as unknown as { lunac?: { readFilePreview?: ReadFilePreview } }).lunac;
 }
 
+/** Typing a space into a field must keep working while pan mode is armed. */
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+/** Space still activates a focused control; never swallow that keypress. */
+function isActivatableTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    target.closest("button, a, summary, [role='button'], [role='link']") !== null
+  );
+}
+
 export interface ImagePreviewProps {
   path: string;
   className?: string;
@@ -210,6 +237,23 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
   const comments = useCommentQueue();
   const focusedCommentId = useFocusedCommentId();
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
+  /** Latest effective zoom, read inside the non-passive wheel listener. */
+  const zoomRef = useRef(1);
+  /** Image point under the cursor when a wheel zoom started. */
+  const anchorRef = useRef<{ clientX: number; clientY: number; fx: number; fy: number } | null>(
+    null,
+  );
+  const panRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const [panning, setPanning] = useState(false);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [scrollable, setScrollable] = useState(false);
   const [viewport, setViewport] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -306,6 +350,194 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
 
   const zoomIn = () => applyZoom(stepImageZoom(effectiveZoom, 1));
   const zoomOut = () => applyZoom(stepImageZoom(effectiveZoom, -1));
+
+  /** Latch the effective zoom for the native (non-React) wheel listener. */
+  useEffect(() => {
+    zoomRef.current = effectiveZoom;
+  }, [effectiveZoom]);
+
+  /** `scrollWidth > clientWidth || scrollHeight > clientHeight` drives the move cursor. */
+  useEffect(() => {
+    const element = canvasRef.current;
+    if (!element) {
+      return;
+    }
+    setScrollable(
+      element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight,
+    );
+  }, [effectiveZoom, natural, state.status, viewport.height, viewport.width]);
+
+  /**
+   * Wheel zoom: a non-passive listener so the page never scrolls instead of
+   * zooming. The growth is exponential, matching Photoshop's smooth ramp.
+   */
+  useEffect(() => {
+    const element = canvasRef.current;
+    if (!element || state.status !== "ready" || !natural) {
+      return;
+    }
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+      if (!Number.isFinite(delta) || delta === 0) {
+        return;
+      }
+      const current = zoomRef.current;
+      const next = clampImageZoom(current * Math.exp(-delta * 0.0015));
+      if (next === current) {
+        return;
+      }
+      const image = imageRef.current;
+      const box = image ? image.getBoundingClientRect() : null;
+      if (box && box.width > 0 && box.height > 0) {
+        // Remember which image point sits under the pointer; the scroll
+        // correction below keeps it pinned there.
+        anchorRef.current = {
+          clientX: event.clientX,
+          clientY: event.clientY,
+          fx: (event.clientX - box.left) / box.width,
+          fy: (event.clientY - box.top) / box.height,
+        };
+      }
+      applyZoom(next);
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [applyZoom, natural, state.status]);
+
+  /** Re-anchor the pointer after the zoomed layout lands. */
+  useEffect(() => {
+    const anchor = anchorRef.current;
+    if (!anchor) {
+      return;
+    }
+    anchorRef.current = null;
+    const element = canvasRef.current;
+    const image = imageRef.current;
+    if (!element || !image) {
+      return;
+    }
+    // Deliberately not cancelled on re-run: a faster wheel burst must not drop
+    // the correction of the previous step, or the anchor point drifts away.
+    requestAnimationFrame(() => {
+      const box = image.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) {
+        return;
+      }
+      const driftX = box.left + anchor.fx * box.width - anchor.clientX;
+      const driftY = box.top + anchor.fy * box.height - anchor.clientY;
+      if (driftX !== 0) {
+        element.scrollLeft += driftX;
+      }
+      if (driftY !== 0) {
+        element.scrollTop += driftY;
+      }
+    });
+  }, [effectiveZoom, fit]);
+
+  /** Space arms a temporary pan, so annotation stays reachable while zoomed. */
+  useEffect(() => {
+    if (state.status !== "ready") {
+      return;
+    }
+    const isSpace = (event: KeyboardEvent) => event.code === "Space" || event.key === " ";
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isSpace(event) || isEditableTarget(event.target)) {
+        return;
+      }
+      setSpaceHeld(true);
+      if (!isActivatableTarget(event.target)) {
+        event.preventDefault();
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (isSpace(event)) {
+        setSpaceHeld(false);
+      }
+    };
+    const onBlur = () => setSpaceHeld(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [state.status]);
+
+  /** Pan needs an overflowed canvas; a fitted image has nothing to drag. */
+  const canPan = state.status === "ready" && scrollable;
+
+  const panCursor =
+    panning || (canPan && (!commentMode || spaceHeld)) ? ("move" as const) : undefined;
+
+  const startPan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const element = canvasRef.current;
+    if (!element || !canPan || panRef.current) {
+      return;
+    }
+    const middle = event.button === 1;
+    const left = event.button === 0 && (spaceHeld || !commentMode);
+    if (!middle && !left) {
+      return;
+    }
+    event.preventDefault();
+    panRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      scrollLeft: element.scrollLeft,
+      scrollTop: element.scrollTop,
+    };
+    setPanning(true);
+    if (typeof element.setPointerCapture === "function") {
+      try {
+        element.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic pointers cannot always be captured; the drag still works.
+      }
+    }
+  };
+
+  const movePan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const element = canvasRef.current;
+    const start = panRef.current;
+    if (!element || !start || start.pointerId !== event.pointerId) {
+      return;
+    }
+    element.scrollLeft = start.scrollLeft - (event.clientX - start.startX);
+    element.scrollTop = start.scrollTop - (event.clientY - start.startY);
+  };
+
+  const endPan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const element = canvasRef.current;
+    const start = panRef.current;
+    if (!start || start.pointerId !== event.pointerId) {
+      return;
+    }
+    panRef.current = null;
+    setPanning(false);
+    if (element && typeof element.releasePointerCapture === "function") {
+      try {
+        element.releasePointerCapture(event.pointerId);
+      } catch {
+        // The pointer was already released.
+      }
+    }
+  };
+
+  /** Double click flips between 适应 and 100%, like every image viewer. */
+  const toggleFitOrActual = () => {
+    if (commentMode || state.status !== "ready") {
+      return;
+    }
+    if (fit) {
+      applyZoom(1);
+      return;
+    }
+    setFit(true);
+  };
 
   const reveal = () => {
     void daemonPostJson("/api/core/fs/reveal", { path }).catch(() => {});
@@ -436,6 +668,16 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
         className="lunac-image-preview__canvas"
         data-testid="image-preview-canvas"
         ref={canvasRef}
+        style={panCursor ? { cursor: panCursor } : undefined}
+        onPointerDown={startPan}
+        onPointerMove={movePan}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
+        onLostPointerCapture={() => {
+          panRef.current = null;
+          setPanning(false);
+        }}
+        onDoubleClick={toggleFitOrActual}
       >
         {state.status === "loading" ? (
           <div className="lunac-image-preview__state">正在载入图片</div>
@@ -468,6 +710,7 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
               className="lunac-image-preview__image"
               data-testid="image-preview-image"
               src={state.src}
+              ref={imageRef}
               alt={imageFileName(path)}
               draggable={false}
               style={
@@ -484,6 +727,7 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
             {commentMode ? (
               <RegionCommentOverlay
                 data-testid="image-comment-overlay"
+                style={spaceHeld ? { pointerEvents: "none" } : undefined}
                 markers={imageComments.map(({ comment, index }) => ({
                   id: comment.id,
                   index,

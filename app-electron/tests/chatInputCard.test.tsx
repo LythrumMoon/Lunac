@@ -564,7 +564,7 @@ describe("ChatInputCard", () => {
     rerender(<ChatInputCard value="/ne" onChange={onChange} />);
     const option = screen.getByRole("option", { name: /\/new/ });
     fireEvent.click(option);
-    expect(onChange).toHaveBeenCalledWith("/new ");
+    expect(onChange).toHaveBeenCalledWith("[[cmd]]/new[[/cmd]] ");
     expect(matchSlashCommands("/ne").map((command) => command.name)).toEqual(["/new"]);
     expect(matchSlashCommands("/ne extra")).toEqual([]);
   });
@@ -580,7 +580,7 @@ describe("ChatInputCard", () => {
     const { rerender } = render(<ChatInputCard value="hello /ne" onChange={onChange} />);
     fireEvent.click(screen.getByRole("option", { name: /\/new/ }));
     // The command replaces the token and keeps the surrounding text intact.
-    expect(onChange).toHaveBeenCalledWith("hello /new ");
+    expect(onChange).toHaveBeenCalledWith("hello [[cmd]]/new[[/cmd]] ");
 
     rerender(<ChatInputCard value="hello /" onChange={onChange} />);
     const names = screen.getAllByRole("option").map((option) => option.textContent ?? "");

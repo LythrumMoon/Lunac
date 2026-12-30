@@ -10,7 +10,8 @@ import type { CommandChip, QuoteChip } from "./types";
 export interface ComposerChipsProps {
   quotes: readonly QuoteChip[];
   commands: readonly CommandChip[];
-  valueCommands: readonly SlashCommandToken[];
+  /** 兼容旧调用方；ChatInputCard 已把斜杠指令内置成正文胶囊，不再传值。 */
+  valueCommands?: readonly SlashCommandToken[];
   value: string;
   onChange: (value: string) => void;
   onRemoveQuote?: (id: string) => void;
@@ -21,7 +22,7 @@ export interface ComposerChipsProps {
 export function ComposerChips({
   quotes,
   commands,
-  valueCommands,
+  valueCommands = [],
   value,
   onChange,
   onRemoveQuote,

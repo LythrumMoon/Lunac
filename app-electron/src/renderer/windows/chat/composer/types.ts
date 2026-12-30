@@ -163,14 +163,68 @@ export const INLINE_REFERENCE_OPEN = "[[ref]]";
 export const INLINE_REFERENCE_CLOSE = "[[/ref]]";
 const INLINE_REFERENCE_PATTERN = /\[\[ref\]\]([\s\S]*?)\[\[\/ref\]\]/g;
 
+/** Token wrapper for an inline slash-command capsule, e.g. `[[cmd]]/help[[/cmd]]`. */
+export const INLINE_COMMAND_OPEN = "[[cmd]]";
+export const INLINE_COMMAND_CLOSE = "[[/cmd]]";
+const INLINE_COMMAND_PATTERN = /\[\[cmd\]\]([\s\S]*?)\[\[\/cmd\]\]/g;
+const INLINE_TOKEN_PATTERN = /\[\[(ref|cmd)\]\]([\s\S]*?)\[\[\/\1\]\]/g;
+
 export function inlineReferenceToken(excerpt: string): string {
   const flat = excerpt.replace(/\s+/g, " ").trim().replace(/\[\[/g, "[ [");
   return `${INLINE_REFERENCE_OPEN}${flat}${INLINE_REFERENCE_CLOSE}`;
 }
 
+export function inlineCommandToken(command: string): string {
+  const flat = command.replace(/\s+/g, " ").trim().replace(/\[\[/g, "[ [");
+  return `${INLINE_COMMAND_OPEN}${flat}${INLINE_COMMAND_CLOSE}`;
+}
+
 export type InlineReferenceSegment =
   | { kind: "text"; text: string }
   | { kind: "ref"; excerpt: string };
+
+export type InlineTokenSegment =
+  | { kind: "text"; text: string }
+  | { kind: "ref"; excerpt: string }
+  | { kind: "cmd"; command: string };
+
+/**
+ * Split a message into plain text / inline reference / inline command segments,
+ * in document order. Text between tokens is never lost.
+ */
+export function splitInlineTokens(text: string): InlineTokenSegment[] {
+  const segments: InlineTokenSegment[] = [];
+  const pattern = new RegExp(INLINE_TOKEN_PATTERN.source, "g");
+  let cursor = 0;
+  let match: RegExpExecArray | null = null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > cursor) {
+      segments.push({ kind: "text", text: text.slice(cursor, match.index) });
+    }
+    const body = match[2].trim();
+    segments.push(
+      match[1] === "cmd" ? { kind: "cmd", command: body } : { kind: "ref", excerpt: body },
+    );
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: "text", text: text.slice(cursor) });
+  }
+  return segments;
+}
+
+/** Revert `[[cmd]]/help[[/cmd]]` tokens back to `/help`, leaving refs intact. */
+export function expandInlineCommands(text: string): string {
+  return text.replace(INLINE_COMMAND_PATTERN, (_token, command: string) => command.trim());
+}
+
+/** Clean plain text for external paste targets: tokens become their visible text. */
+export function inlineTokensToPlainText(text: string): string {
+  return expandInlineCommands(text).replace(
+    INLINE_REFERENCE_PATTERN,
+    (_token, excerpt: string) => excerpt.trim(),
+  );
+}
 
 /** Split a message into plain text and inline reference passages, in order. */
 export function splitInlineReferences(text: string): InlineReferenceSegment[] {
@@ -198,6 +252,13 @@ export function inlineReferencesOf(text: string): string[] {
     .map((segment) => segment.excerpt);
 }
 
+/** Every inline slash command in the value, in order. */
+export function inlineCommandsOf(text: string): string[] {
+  return splitInlineTokens(text)
+    .filter((segment): segment is { kind: "cmd"; command: string } => segment.kind === "cmd")
+    .map((segment) => segment.command);
+}
+
 /** Replace the nth inline reference token with plain text (or another token). */
 export function replaceInlineReference(text: string, index: number, replacement: string): string {
   const pattern = new RegExp(INLINE_REFERENCE_PATTERN.source, "g");
@@ -215,4 +276,23 @@ export function replaceInlineReference(text: string, index: number, replacement:
 /** Drop the nth inline reference token entirely. */
 export function removeInlineReference(text: string, index: number): string {
   return replaceInlineReference(text, index, "");
+}
+
+/** Replace the nth inline command token with plain text (or another token). */
+export function replaceInlineCommand(text: string, index: number, replacement: string): string {
+  const pattern = new RegExp(INLINE_COMMAND_PATTERN.source, "g");
+  let match: RegExpExecArray | null = null;
+  let current = 0;
+  while ((match = pattern.exec(text)) !== null) {
+    if (current === index) {
+      return `${text.slice(0, match.index)}${replacement}${text.slice(match.index + match[0].length)}`;
+    }
+    current += 1;
+  }
+  return text;
+}
+
+/** Drop the nth inline command token entirely. */
+export function removeInlineCommand(text: string, index: number): string {
+  return replaceInlineCommand(text, index, "");
 }

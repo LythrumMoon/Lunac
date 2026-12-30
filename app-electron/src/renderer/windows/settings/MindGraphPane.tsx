@@ -168,6 +168,11 @@ const CAT_GAP = 26;
 const ZOOM_MIN = 0.4;
 const ZOOM_MAX = 2.0;
 const ZOOM_STEP = 0.15;
+/** 拖拽调高把手允许的画布高度区间（px）。 */
+const CANVAS_MIN_HEIGHT = 280;
+const CANVAS_MAX_HEIGHT = 2400;
+/** 默认（未手动拖拽）时的画布最小高度：尽量铺满视口。 */
+const CANVAS_AUTO_MIN_HEIGHT = "max(420px, calc(100vh - 200px))";
 
 /** 建议归类：类型 / 目标路径里带明显特征就归到对应类，其余落到工具与对话类。 */
 export function proposalCategory(proposal: MindProposal): CategoryId {
@@ -468,6 +473,14 @@ export function MindGraphPane({
   const [draft, setDraft] = useState("");
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
+  /** 手动拖拽后的画布高度（px）；`null` = 自动铺满视口高度。 */
+  const [canvasHeight, setCanvasHeight] = useState<number | null>(null);
+  const [resizeHover, setResizeHover] = useState(false);
+  const [resizeDragging, setResizeDragging] = useState(false);
+  const canvasBodyRef = useRef<HTMLDivElement | null>(null);
+  const resizeRef = useRef<{ startY: number; startHeight: number; pointerId: number } | null>(
+    null,
+  );
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number; pointerId: number } | null>(
     null,
   );
@@ -693,10 +706,70 @@ export function MindGraphPane({
     setZoom(1);
   };
 
+  // ── 底部拖拽调高把手：向下拖扩大画布（外层滚动），向上拖缩小，双击回自动 ──
+  const clampCanvasHeight = (value: number) =>
+    Math.min(CANVAS_MAX_HEIGHT, Math.max(CANVAS_MIN_HEIGHT, Math.round(value)));
+
+  const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const measured = canvasBodyRef.current?.getBoundingClientRect().height ?? 0;
+    resizeRef.current = {
+      startY: event.clientY,
+      startHeight: measured > 0 ? measured : CANVAS_MIN_HEIGHT,
+      pointerId: event.pointerId,
+    };
+    setResizeDragging(true);
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // 指针捕获在部分环境不可用；拖拽仍靠 move / up 事件工作。
+    }
+  };
+
+  const onResizePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    setCanvasHeight(clampCanvasHeight(drag.startHeight + (event.clientY - drag.startY)));
+  };
+
+  const onResizePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    resizeRef.current = null;
+    setResizeDragging(false);
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // 同上。
+    }
+  };
+
+  const resetCanvasHeight = () => {
+    resizeRef.current = null;
+    setResizeDragging(false);
+    setCanvasHeight(null);
+  };
+
   const selectedStatus = selected ? statusOf(selected) : "pending";
 
   return (
-    <section className="lunac-settings-pane lunac-roadmap" aria-label="自我演进">
+    <section
+      className="lunac-settings-pane lunac-roadmap"
+      aria-label="自我演进"
+      style={
+        canvasHeight === null
+          ? undefined
+          : { flex: "0 0 auto", height: "auto", minHeight: "auto" }
+      }
+    >
       <header className="lunac-roadmap__bar">
         <div className="lunac-roadmap__bar-left">
           <span className="lunac-roadmap__title">自我演进</span>
@@ -833,10 +906,25 @@ export function MindGraphPane({
         </div>
       ) : null}
 
-      <div className="lunac-roadmap__body">
+      <div
+        className="lunac-roadmap__body"
+        data-testid="roadmap-body"
+        data-resized={canvasHeight === null ? "false" : "true"}
+        ref={canvasBodyRef}
+        style={
+          canvasHeight === null
+            ? { flex: "1 1 auto", minHeight: CANVAS_AUTO_MIN_HEIGHT }
+            : { flex: "0 0 auto", height: `${canvasHeight}px`, minHeight: 0 }
+        }
+      >
         <div
           className="lunac-roadmap__viewport"
           data-testid="roadmap-viewport"
+          style={
+            canvasHeight === null
+              ? { flex: "1 1 auto", minHeight: CANVAS_AUTO_MIN_HEIGHT }
+              : { flex: "1 1 auto", minHeight: 0, height: "auto" }
+          }
           onWheel={onWheel}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -1030,6 +1118,47 @@ export function MindGraphPane({
             </footer>
           </aside>
         ) : null}
+      </div>
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="拖拽调整画布高度"
+        data-testid="roadmap-resize-handle"
+        data-active={resizeHover || resizeDragging ? "true" : "false"}
+        title="拖拽调整画布高度，双击恢复自动铺满"
+        onPointerDown={onResizePointerDown}
+        onPointerMove={onResizePointerMove}
+        onPointerUp={onResizePointerUp}
+        onPointerCancel={onResizePointerUp}
+        onPointerEnter={() => setResizeHover(true)}
+        onPointerLeave={() => setResizeHover(false)}
+        onDoubleClick={resetCanvasHeight}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flex: "0 0 auto",
+          height: 12,
+          margin: "0 12px",
+          cursor: "ns-resize",
+          touchAction: "none",
+          userSelect: "none",
+          background: "transparent",
+        }}
+      >
+        <span
+          aria-hidden="true"
+          style={{
+            display: "block",
+            width: 48,
+            height: 3,
+            borderRadius: 999,
+            background:
+              resizeHover || resizeDragging
+                ? "var(--lunac-accent)"
+                : "var(--lunac-border-strong, var(--lunac-border))",
+          }}
+        />
       </div>
     </section>
   );

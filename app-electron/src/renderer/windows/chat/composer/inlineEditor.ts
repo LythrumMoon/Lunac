@@ -2,10 +2,13 @@
  * 内联编辑器底层工具：正文 DOM ↔ value 序列化、光标坐标与光标处插入。
  */
 
-import { inlineReferenceToken } from "./types";
+import { inlineTokensToPlainText, inlineCommandToken, inlineReferenceToken } from "./types";
 
 const INLINE_REF_ATTR = "data-inline-ref";
 const INLINE_REF_EXCERPT_ATTR = "data-ref-excerpt";
+const INLINE_CMD_ATTR = "data-inline-cmd";
+const INLINE_CMD_NAME_ATTR = "data-cmd-name";
+const INLINE_COMMENTS_ATTR = "data-inline-comments";
 
 interface InlineEditorSpan {
   node: Node;
@@ -16,9 +19,25 @@ interface InlineEditorSpan {
   text: string;
 }
 
+/** 一枚内联芯片是否是写进 `value` 的令牌芯片（引用 / 指令）。 */
+function inlineTokenChipText(element: HTMLElement): string | null {
+  if (element.hasAttribute(INLINE_REF_ATTR)) {
+    const excerpt = element.getAttribute(INLINE_REF_EXCERPT_ATTR);
+    return excerpt === null ? null : inlineReferenceToken(excerpt);
+  }
+  if (element.hasAttribute(INLINE_CMD_ATTR)) {
+    const command = element.getAttribute(INLINE_CMD_NAME_ATTR);
+    return command === null ? null : inlineCommandToken(command);
+  }
+  return null;
+}
+
 /**
  * 把正文编辑区按文档顺序拆成「文本 / 芯片 / 换行」片段，并同步算出每个片段
  * 在 `value` 里的偏移。浏览器拆开的多个文本节点自然首尾相接。
+ *
+ * 批注胶囊（`data-inline-comments`）只是界面上的附加芯片，不写进 `value`，
+ * 因此整枚跳过、不占偏移。
  */
 function inlineEditorSpans(root: Node): InlineEditorSpan[] {
   const spans: InlineEditorSpan[] = [];
@@ -37,10 +56,14 @@ function inlineEditorSpans(root: Node): InlineEditorSpan[] {
         continue;
       }
       const element = child as HTMLElement;
-      const excerpt = element.getAttribute(INLINE_REF_EXCERPT_ATTR);
-      if (element.hasAttribute(INLINE_REF_ATTR) && excerpt !== null) {
+      if (element.hasAttribute(INLINE_COMMENTS_ATTR)) {
+        // 批注胶囊不进正文：不占字数、不进发送内容。
+        continue;
+      }
+      const token = inlineTokenChipText(element);
+      if (token !== null) {
         // 芯片整体不可拆分；它内部悬浮的编辑小窗不参与序列化。
-        push(element, inlineReferenceToken(excerpt));
+        push(element, token);
         continue;
       }
       if (element.tagName === "BR") {
@@ -63,7 +86,7 @@ function inlineEditorSpans(root: Node): InlineEditorSpan[] {
   return spans;
 }
 
-/** 把正文编辑区的 DOM 还原成 `value`（芯片还原成 `[[ref]]…[[/ref]]` 令牌）。 */
+/** 把正文编辑区的 DOM 还原成 `value`（芯片还原成 `[[ref]]…[[/ref]]` / `[[cmd]]…[[/cmd]]`）。 */
 export function serializeInlineEditor(root: Node): string {
   return inlineEditorSpans(root)
     .map((span) => span.text)
@@ -85,7 +108,7 @@ export function caretOffsetInEditor(root: HTMLElement): number | null {
     container.nodeType === Node.ELEMENT_NODE
       ? (container as Element)
       : container.parentElement;
-  if (host?.closest(`[${INLINE_REF_ATTR}]`)) {
+  if (host?.closest(`[${INLINE_REF_ATTR}], [${INLINE_CMD_ATTR}]`)) {
     return null;
   }
   const probe = document.createRange();
@@ -176,7 +199,7 @@ export function insertPlainTextAtCaret(root: HTMLElement, text: string): boolean
     range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
       ? (range.commonAncestorContainer as Element)
       : range.commonAncestorContainer.parentElement;
-  if (host?.closest(`[${INLINE_REF_ATTR}]`)) {
+  if (host?.closest(`[${INLINE_REF_ATTR}], [${INLINE_CMD_ATTR}]`)) {
     return false;
   }
   range.deleteContents();
@@ -190,11 +213,8 @@ export function insertPlainTextAtCaret(root: HTMLElement, text: string): boolean
   return true;
 }
 
-/**
- * 光标紧贴一枚芯片右侧时返回它的令牌区间（`Backspace` 整枚删掉，
- * 而不是让浏览器吃掉半个不可编辑节点）。
- */
-export function chipSpanBehindCaret(root: HTMLElement): { start: number; end: number } | null {
+/** 光标紧贴的最近一枚内联芯片（引用 / 指令 / 批注）。 */
+function chipElementBehindCaret(root: HTMLElement): HTMLElement | null {
   const selection = window.getSelection();
   if (!selection || selection.rangeCount === 0) {
     return null;
@@ -214,7 +234,7 @@ export function chipSpanBehindCaret(root: HTMLElement): { start: number; end: nu
       prev = prev.previousSibling;
     }
     chip =
-      prev && prev.nodeType === Node.ELEMENT_NODE && (prev as HTMLElement).hasAttribute(INLINE_REF_ATTR)
+      prev && prev.nodeType === Node.ELEMENT_NODE && isInlineChipElement(prev as HTMLElement)
         ? (prev as HTMLElement)
         : null;
   } else if (container.nodeType === Node.ELEMENT_NODE && range.startOffset > 0) {
@@ -222,13 +242,126 @@ export function chipSpanBehindCaret(root: HTMLElement): { start: number; end: nu
     chip =
       before &&
       before.nodeType === Node.ELEMENT_NODE &&
-      (before as HTMLElement).hasAttribute(INLINE_REF_ATTR)
+      isInlineChipElement(before as HTMLElement)
         ? (before as HTMLElement)
         : null;
   }
+  return chip;
+}
+
+function isInlineChipElement(element: HTMLElement): boolean {
+  return (
+    element.hasAttribute(INLINE_REF_ATTR) ||
+    element.hasAttribute(INLINE_CMD_ATTR) ||
+    element.hasAttribute(INLINE_COMMENTS_ATTR)
+  );
+}
+
+/**
+ * 光标紧贴一枚芯片右侧时返回它的令牌区间（`Backspace` 整枚删掉，
+ * 而不是让浏览器吃掉半个不可编辑节点）。引用与指令芯片都还原成整枚令牌。
+ */
+export function chipSpanBehindCaret(root: HTMLElement): { start: number; end: number } | null {
+  const chip = chipElementBehindCaret(root);
   if (!chip) {
     return null;
   }
   const span = inlineEditorSpans(root).find((item) => item.node === chip);
   return span ? { start: span.start, end: span.end } : null;
+}
+
+/** 光标右侧紧贴的芯片类型：引用 / 指令令牌区间，或批注胶囊。 */
+export type InlineChipBehind =
+  | { kind: "ref" | "cmd"; start: number; end: number }
+  | { kind: "comments" };
+
+/**
+ * `Backspace` 判定：紧贴引用 / 指令芯片返回令牌区间；紧贴批注胶囊返回
+ * `{ kind: "comments" }`（由调用方清空批注队列）。
+ */
+export function inlineChipBehindCaret(root: HTMLElement): InlineChipBehind | null {
+  const chip = chipElementBehindCaret(root);
+  if (!chip) {
+    return null;
+  }
+  if (chip.hasAttribute(INLINE_COMMENTS_ATTR)) {
+    return { kind: "comments" };
+  }
+  const span = inlineEditorSpans(root).find((item) => item.node === chip);
+  if (!span) {
+    return null;
+  }
+  return {
+    kind: chip.hasAttribute(INLINE_CMD_ATTR) ? "cmd" : "ref",
+    start: span.start,
+    end: span.end,
+  };
+}
+
+/** 选区克隆出来的片段里是否包含批注胶囊。 */
+function fragmentHasCommentsChip(fragment: DocumentFragment): boolean {
+  try {
+    return fragment.querySelector(`[${INLINE_COMMENTS_ATTR}]`) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export interface EditorSelectionBundle<T> {
+  /** 保留 `[[ref]]` / `[[cmd]]` 令牌的结构化正文。 */
+  structuredValue: string;
+  /** 给外部应用的干净纯文本（不含芯片 `×`）。 */
+  plainText: string;
+  /** 随选区一起复制的批注（包含批注胶囊或全选 / 空选时带整条队列）。 */
+  copiedComments: T[];
+}
+
+/**
+ * 从当前 `window.getSelection()` 选区提取可跨输入框迁移的载荷：
+ * 结构化正文（保留令牌）+ 干净纯文本 + 随行批注列表。
+ *
+ * - 选区包含 `data-inline-comments` 胶囊 → 带上当前批注队列；
+ * - 全选（覆盖正文全部内容）或空选（光标无选区）→ 带上整条批注队列；
+ * - 选区落在编辑器外 → 退化成整段正文 + 全部批注。
+ */
+export function serializeEditorSelection<T>(
+  root: HTMLElement,
+  comments: readonly T[] = [],
+): EditorSelectionBundle<T> {
+  const whole = (): EditorSelectionBundle<T> => {
+    const structuredValue = serializeInlineEditor(root);
+    return {
+      structuredValue,
+      plainText: inlineTokensToPlainText(structuredValue),
+      copiedComments: [...comments],
+    };
+  };
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) {
+    return whole();
+  }
+  const range = selection.getRangeAt(0);
+  if (range.commonAncestorContainer !== root && !root.contains(range.commonAncestorContainer)) {
+    return whole();
+  }
+  if (range.collapsed) {
+    return whole();
+  }
+  const beforeRange = document.createRange();
+  beforeRange.selectNodeContents(root);
+  beforeRange.setEnd(range.startContainer, range.startOffset);
+  const afterRange = document.createRange();
+  afterRange.selectNodeContents(root);
+  afterRange.setStart(range.endContainer, range.endOffset);
+  const beforeText = serializeInlineEditor(beforeRange.cloneContents());
+  const afterText = serializeInlineEditor(afterRange.cloneContents());
+  const coversAll = beforeText.length === 0 && afterText.length === 0;
+  const fragment = range.cloneContents();
+  const structuredValue = serializeInlineEditor(fragment);
+  const copiedComments = coversAll || fragmentHasCommentsChip(fragment) ? [...comments] : [];
+  return {
+    structuredValue,
+    plainText: inlineTokensToPlainText(structuredValue),
+    copiedComments,
+  };
 }

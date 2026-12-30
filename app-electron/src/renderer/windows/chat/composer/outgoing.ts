@@ -4,6 +4,7 @@
 
 import {
   INLINE_REFERENCE_OPEN,
+  expandInlineCommands,
   inlineReferenceToken,
   splitInlineReferences,
   type CommandChip,
@@ -60,7 +61,9 @@ export function composeOutgoingMessage(
   }
   // Inline references travel at their caret position: the token wrapper stays in
   // the outgoing text so the user bubble can render the same inline capsule.
-  const body = value.trim();
+  // Inline commands are expanded back to `/help` first so the backend and the
+  // user bubble keep reading plain slash tokens.
+  const body = expandInlineCommands(value).trim();
   if (body) {
     parts.push(body);
   }

@@ -170,7 +170,16 @@ export function AiSettingsWindow({
             </button>
           ))}
         </nav>
-        <div className="lunac-settings-window__content" data-tab={tab}>
+        <div
+          className="lunac-settings-window__content"
+          data-tab={tab}
+          /* 「认知与演进」页让路线图画布撑满整个内容区高度（外层仍可滚动）。 */
+          style={
+            tab === "mind"
+              ? { display: "flex", flexDirection: "column", minHeight: 0 }
+              : undefined
+          }
+        >
           {extra[tab] ?? pane[tab]}
         </div>
       </div>

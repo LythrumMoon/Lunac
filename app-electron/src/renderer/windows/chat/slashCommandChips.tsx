@@ -13,6 +13,7 @@
 
 import type { ReactNode } from "react";
 import { allSlashWorkflows, type SlashWorkflow } from "./slashWorkflows";
+import { inlineCommandToken } from "./composer/types";
 
 export interface SlashCommand {
   name: string;
@@ -145,7 +146,9 @@ export function slashCommandEdit(
   if (workflow) {
     return { kind: "text", next: `${head}${workflow.template}${tail}` };
   }
-  return { kind: "text", next: `${head}${command.name}${gap}${tail}` };
+  // 普通斜杠指令落成内联胶囊令牌：不再同时写裸文本 `/help` 到正文里，
+  // 否则芯片栏与正文会各画一份（两重输出）。发送前由 outgoing 还原回 `/help`。
+  return { kind: "text", next: `${head}${inlineCommandToken(command.name)}${gap}${tail}` };
 }
 
 /* ------------------------------------------------------------------ */

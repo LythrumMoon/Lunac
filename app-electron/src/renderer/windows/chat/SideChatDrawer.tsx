@@ -13,7 +13,12 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { attachmentLabel, attachmentsFromFiles, ChatInputCard } from "./ChatInputCard";
+import {
+  attachmentLabel,
+  attachmentsFromFiles,
+  ChatInputCard,
+  quoteContextBlock,
+} from "./ChatInputCard";
 import type { InputAttachment, QuoteChip } from "./ChatInputCard";
 import { ChatStream } from "./ChatStream";
 import type { ChatTurn, ChatTurnAttachment } from "./ChatStream";
@@ -1083,8 +1088,8 @@ export function SideChatDrawer({
     };
   }, [sessionMenuOpen]);
 
-  const send = () => {
-    const text = input.trim();
+  const send = (composed?: string) => {
+    const text = (composed ?? input).trim();
     if (!text && attachments.length === 0 && quotes.length === 0) {
       return;
     }
@@ -1094,7 +1099,15 @@ export function SideChatDrawer({
       .filter(Boolean)
       .map((excerpt) => `> ${excerpt}`)
       .join("\n");
-    const body = quoted ? `${quoted}\n\n${text}`.trim() : text;
+    // ChatInputCard 已按主对话同款拼好指令 / 批注 / 引用上下文；侧对话沿用
+    // `> excerpt` 前缀语义，这里只把主对话格式的引用上下文块换成自己的前缀，
+    // 正文（含已还原成 `/指令` 的胶囊与批注消息块）原样保留。
+    const contextPrefix = quoteContextBlock(quotes).trimEnd();
+    let bodyText = text;
+    if (contextPrefix && bodyText.startsWith(contextPrefix)) {
+      bodyText = bodyText.slice(contextPrefix.length).replace(/^\n+/, "").trim();
+    }
+    const body = quoted ? `${quoted}\n\n${bodyText}`.trim() : bodyText;
     if (controller.send(body, onSend, attachments)) {
       setInput("");
       setAttachments([]);
@@ -1303,7 +1316,7 @@ export function SideChatDrawer({
           minLines={2}
           value={input}
           onChange={setInput}
-          onSend={() => send()}
+          onSend={(composed) => send(composed)}
           running={snapshot.busy}
           onStop={() => {
             onStop?.();
