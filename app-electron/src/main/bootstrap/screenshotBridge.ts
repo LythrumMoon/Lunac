@@ -1,7 +1,7 @@
 /**
  * Screenshot hotkey ledger, overlay controller and daemon window-rect helpers.
  */
-import { BrowserWindow, screen } from "electron";
+import { BrowserWindow, desktopCapturer, screen } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -115,7 +115,7 @@ async function fetchScreenshotWindowRects(options?: {
   excludeHwnds?: string[];
   excludePid?: number;
 }): Promise<
-  Array<{ x: number; y: number; w: number; h: number; title: string }>
+  Array<{ x: number; y: number; w: number; h: number; title: string; pid: number }>
 > {
   const handshake = bootState.daemon?.handshake;
   if (!handshake) {
@@ -143,7 +143,7 @@ async function fetchScreenshotWindowRects(options?: {
     }
     const payload = (await response.json()) as { windows?: unknown };
     const rows = Array.isArray(payload?.windows) ? payload.windows : [];
-    const rects: Array<{ x: number; y: number; w: number; h: number; title: string }> = [];
+    const rects: Array<{ x: number; y: number; w: number; h: number; title: string; pid: number }> = [];
     for (const row of rows) {
       const item = row as {
         x?: unknown;
@@ -151,6 +151,7 @@ async function fetchScreenshotWindowRects(options?: {
         w?: unknown;
         h?: unknown;
         title?: unknown;
+        pid?: unknown;
       };
       const x = Number(item?.x);
       const y = Number(item?.y);
@@ -159,7 +160,15 @@ async function fetchScreenshotWindowRects(options?: {
       if (!Number.isFinite(x) || !Number.isFinite(y) || !(w > 0) || !(h > 0)) {
         continue;
       }
-      rects.push({ x, y, w, h, title: typeof item?.title === "string" ? item.title : "" });
+      const pid = Number(item?.pid);
+      rects.push({
+        x,
+        y,
+        w,
+        h,
+        title: typeof item?.title === "string" ? item.title : "",
+        pid: Number.isFinite(pid) && pid > 0 ? Math.trunc(pid) : 0,
+      });
     }
     return rects;
   } catch {
@@ -168,10 +177,32 @@ async function fetchScreenshotWindowRects(options?: {
 }
 
 /**
- * 补充点 #1：Z-order 最前的可见前景窗口（物理像素）。
+ * Track B：本进程（Lunac）自己的「壳窗口」——透明桌宠窗 / 启动器。
+ *
+ * 这两类窗口不是用户真正在看的内容，抓屏时沿 Z-order 跳过它们；
+ * Lunac 的主对话 / 预览 / 工具箱窗口照常放行（用户确实在看它们时就该截它们）。
+ */
+function isOwnOverlayShell(pid: number, title: string): boolean {
+  if (pid !== process.pid) {
+    return false;
+  }
+  const label = title.trim();
+  if (!label) {
+    return true;
+  }
+  if (/桌宠|pet\s*window/i.test(label)) {
+    return true;
+  }
+  return /^(lunac\s*)?(launcher|启动器)$/i.test(label);
+}
+
+/**
+ * 补充点 #1 + Track B：Z-order 最前、真正被用户看到的前景窗口（物理像素）。
  *
  * `fetchScreenshotWindowRects()` 底层是 daemon 的 `DWMWA_EXTENDED_FRAME_BOUNDS`
- * 枚举，返回的数组已经按真实 Z-order 从最前排到最后 —— 第一项就是前景窗。
+ * 枚举，返回的数组已经按真实 Z-order 从最前排到最后。不再用 `exclude_pid`
+ * 把自身进程一刀切：先取完整 Z-order 列表，再跳过 Lunac 自己的透明桌宠窗 /
+ * 启动器，取用户真正在看的下一个普通应用窗口（主对话 / 预览窗照常截取）。
  * 无 daemon / 没有可见窗口 / 网络失败一律返回 `null`，调用方退回归一化兜底框。
  */
 export async function fetchForegroundWindowRect(): Promise<{
@@ -181,13 +212,65 @@ export async function fetchForegroundWindowRect(): Promise<{
   h: number;
   title: string;
 } | null> {
-  // 任务 1：排除本进程（桌宠窗 / 控制台 / 主进程全部窗口），只认用户真正在操作的外部应用。
-  const rects = await fetchScreenshotWindowRects({ excludePid: process.pid });
-  const top = rects[0];
-  if (!top || !(top.w > 0) || !(top.h > 0)) {
-    return null;
+  const rects = await fetchScreenshotWindowRects();
+  for (const rect of rects) {
+    if (!(rect.w > 0) || !(rect.h > 0)) {
+      continue;
+    }
+    if (isOwnOverlayShell(rect.pid, rect.title)) {
+      continue;
+    }
+    return { x: rect.x, y: rect.y, w: rect.w, h: rect.h, title: rect.title };
   }
-  return top;
+  return null;
+}
+
+/** Track B 兜底抓图默认长边（与 daemon 侧轻量截图同口径）。 */
+const FALLBACK_JPEG_MAX_LONG_SIDE = 1024;
+/** Track B 兜底抓图 JPEG 质量（~72）。 */
+const FALLBACK_JPEG_QUALITY = 72;
+
+/**
+ * Track B：Electron `desktopCapturer` 兜底抓图。
+ *
+ * daemon 的 GDI 抓屏失败 / 空帧时由 `petProactive.ts` 动态取用：抓主屏缩略图
+ * （长边 `<= maxLongSide`）并按 `quality 72` 编码，原子覆写到 `targetPath`
+ * （滚动复用同一文件，不堆积）。成功返回 `targetPath`，任何失败返回 `""`。
+ */
+export async function captureScreenFallbackJpeg(
+  targetPath: string,
+  maxLongSide = FALLBACK_JPEG_MAX_LONG_SIDE,
+): Promise<string> {
+  const target = String(targetPath ?? "").trim();
+  if (!target) {
+    return "";
+  }
+  const requested = Number(maxLongSide);
+  const side = Number.isFinite(requested) && requested > 0
+    ? Math.min(2048, Math.max(64, Math.round(requested)))
+    : FALLBACK_JPEG_MAX_LONG_SIDE;
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: side, height: side },
+    });
+    const primaryId = String(screen.getPrimaryDisplay().id);
+    const source = sources.find((item) => item.display_id === primaryId) ?? sources[0];
+    if (!source || source.thumbnail.isEmpty()) {
+      return "";
+    }
+    const jpeg = source.thumbnail.toJPEG(FALLBACK_JPEG_QUALITY);
+    if (!jpeg || jpeg.length === 0) {
+      return "";
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.tmp`;
+    fs.writeFileSync(tmp, jpeg);
+    fs.renameSync(tmp, target);
+    return target;
+  } catch {
+    return "";
+  }
 }
 
 /**

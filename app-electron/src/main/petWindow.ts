@@ -326,6 +326,18 @@ export interface PetWindowControllerOptions {
 /** Incremental (no model reload) updates pushed into the live pet page. */
 export type PetIncrementalKind = "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
 
+/**
+ * 桌宠对话槽（`slot == "pet"`）的透传选项。
+ *
+ * - `internal` / `silentThinking`：切片 W3 的内部主动看屏标记；
+ * - `imagePath`：Track B 轻量多模态截图的绝对路径（随请求带给支持看图的模型）。
+ */
+export interface PetChatOptions {
+  internal?: boolean;
+  silentThinking?: boolean;
+  imagePath?: string;
+}
+
 export interface PetHostAction {
   type:
     | "context-menu"
@@ -1261,18 +1273,30 @@ export class PetWindowController {
   /**
    * 切片 W3：把 `{ internal, silentThinking }` 透传给页面桥；两个标记都为 false
    * 时不传多余参数（老页面 / 最小窗口桩照旧只收一个 prompt）。
+   *
+   * Track B：`imagePath` 非空时与「看屏幕」(`__lunacPetLookScreen`) 完全同一套
+   * 附件口径一起透传（`attachments` + `screenshotPath` + `imagePath`），让支持
+   * 多模态的模型直接看见这张截图；纯文本模型后端会自动忽略或降级。
    */
-  private agentChatOptsArg(opts?: { internal?: boolean; silentThinking?: boolean }): string {
-    const flags: Record<string, boolean> = {};
+  private agentChatOptsArg(opts?: PetChatOptions): string {
+    const flags: Record<string, unknown> = {};
     if (opts?.internal === true) flags.internal = true;
     if (opts?.silentThinking === true) flags.silentThinking = true;
-    return Object.keys(flags).length ? "," + JSON.stringify(flags) : "";
+    const imagePath = typeof opts?.imagePath === "string" ? opts.imagePath.trim() : "";
+    if (imagePath) {
+      flags.imagePath = imagePath;
+      flags.attachments = [imagePath];
+      flags.screenshotPath = imagePath;
+    }
+    return Object.keys(flags).length
+      ? "," + JSON.stringify(flags).replace(/</g, "\\u003c")
+      : "";
   }
 
   /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */
   agentChat(
     text: string,
-    opts?: { internal?: boolean; silentThinking?: boolean },
+    opts?: PetChatOptions,
   ): boolean {
     const window = this.window;
     const trimmed = text.trim();
@@ -1326,7 +1350,7 @@ export class PetWindowController {
    */
   async agentChatIfIdle(
     text: string,
-    opts?: { internal?: boolean; silentThinking?: boolean },
+    opts?: PetChatOptions,
   ): Promise<boolean> {
     const window = this.window;
     const trimmed = text.trim();

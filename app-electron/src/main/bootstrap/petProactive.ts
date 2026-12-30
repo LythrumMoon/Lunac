@@ -2,6 +2,8 @@
  * Pet proactive reaction scheduler (ROI capture, OCR excerpt, drain loop).
  */
 import { app, BrowserWindow, screen } from "electron";
+import fs from "node:fs";
+import path from "node:path";
 import { type DaemonHandshake } from "../daemon";
 import { isPrivacyProtectedWindow } from "../collabOverlay";
 import { getCollabOverlay } from "./collabBridge";
@@ -149,6 +151,101 @@ function highlightProactiveWindowRect(
   }
 }
 
+/**
+ * Track C：daemon 侧的空洞壳文案（「空闲陪伴」「屏幕一直在变，要不要我陪你盯着？」
+ * 这一类），喂进提示词只会被模型照抄复读 —— 一律拦掉，绝不再当作内容喂给模型。
+ */
+const PROACTIVE_BOILERPLATE_PATTERNS: RegExp[] = [
+  /^\s*(?:空闲|陪伴|主动陪伴|空闲陪伴)\s*$/,
+  /屏幕一直在变/,
+  /陪你盯着/,
+  /要不要我陪你/,
+];
+
+/** Track C：空壳文案过滤，命中返回空串（调用方按「没有这条信息」处理）。 */
+function stripProactiveBoilerplate(raw: string): string {
+  const text = (raw || "").trim();
+  if (!text) {
+    return "";
+  }
+  if (PROACTIVE_BOILERPLATE_PATTERNS.some((pattern) => pattern.test(text))) {
+    return "";
+  }
+  return text;
+}
+
+/**
+ * Track C：允许顺带关心休息的事件类型（久坐 / 疲劳 / 深夜）。除此之外的任何
+ * 主动事件都严禁出现「别看屏幕了 / 歇一会儿 / 抬眼看看我」这类说教套话。
+ */
+const PROACTIVE_REST_ALLOWED_KINDS = new Set(["long_session", "fatigue", "late_night"]);
+
+/** Track C：去重黑名单只保留最近 4 条话题摘要。 */
+const RECENT_PROACTIVE_LIMIT = 4;
+
+interface RecentProactiveTopic {
+  windowTitle: string;
+  digest: string;
+}
+
+/** 模块级环形队列：最近刚聊过的主动话题（窗口标题 + 关键摘要）。 */
+const recentProactiveTopics: RecentProactiveTopic[] = [];
+
+/** Track C：压掉标签与空白，截断到 60 字，供提示词去重区块展示。 */
+function summarizeProactiveTopic(text: string): string {
+  return String(text || "")
+    .replace(/\[(?:motion|hotkey|param):[^\]]*\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60);
+}
+
+function pushRecentProactiveTopic(windowTitle: string, digest: string): void {
+  const cleanTitle = summarizeProactiveTopic(windowTitle);
+  const cleanDigest = summarizeProactiveTopic(digest);
+  if (!cleanTitle && !cleanDigest) {
+    return;
+  }
+  recentProactiveTopics.push({ windowTitle: cleanTitle, digest: cleanDigest });
+  while (recentProactiveTopics.length > RECENT_PROACTIVE_LIMIT) {
+    recentProactiveTopics.shift();
+  }
+}
+
+/** Track C：每次成功触发主动反应后记下本轮话题，防止同一画面被反复复读。 */
+function recordProactiveTrigger(windowTitle: string, digest: string): void {
+  pushRecentProactiveTopic(windowTitle, digest);
+}
+
+/**
+ * Track C：把桌宠刚说出口的主动回复记进去重黑名单（供后续接入调用）。
+ */
+export function recordProactiveReply(text: string): void {
+  const digest = summarizeProactiveTopic(text);
+  if (!digest) {
+    return;
+  }
+  const last = recentProactiveTopics[recentProactiveTopics.length - 1];
+  pushRecentProactiveTopic(last?.windowTitle || "", digest);
+}
+
+/** Track C：队列非空时生成的 `<recent_proactive_avoid>` 去重区块。 */
+function buildRecentProactiveAvoidBlock(): string {
+  if (recentProactiveTopics.length === 0) {
+    return "";
+  }
+  const rows = recentProactiveTopics.map((item, index) => {
+    const title = item.windowTitle ? `${item.windowTitle} | ` : "";
+    return `${index + 1}. ${title}${item.digest || "（仅有窗口标题）"}`;
+  });
+  return [
+    "<recent_proactive_avoid>",
+    ...rows,
+    "</recent_proactive_avoid>",
+    "以上是最近刚聊过的话题/句式，本轮严禁重复类似主题、句式或关注点，必须换一个全新角度切入画面细节，若无新内容则输出 [SKIP]。",
+  ].join("\n");
+}
+
 /** 切片 B：主动陪伴提示词的输入上下文。 */
 interface PetProactiveContext {
   kind: string;
@@ -159,12 +256,17 @@ interface PetProactiveContext {
   foregroundTitle: string;
   /** 任务 1：同一 ROI 由 daemon WinRT OCR 读到的真实文字（≤ 700 字，空串=没有可读文字）。 */
   ocrExcerpt?: string;
+  /** Track C：本轮附带的屏幕截图（daemon 轻量 JPEG 或主进程兜底补抓）。 */
+  imagePath?: string;
 }
 
 /**
- * 切片 B：把「实时看屏 + 情感陪伴」拼成一条简短提示交给桌宠专属 `pet` 槽位。
- * 隐私窗口绝不传任何可窥探内容，只让模型做一句轻柔关心。
- * 任务 1：所见即所说 —— 有真实 OCR 文本就只许基于它回应，严禁编造画面细节。
+ * Track C：并肩看屏搭子（Co-Spectator）提示词。
+ *
+ * 与旧版的根本差别：桌宠不再站在旁边「劝用户休息」，而是坐在用户身侧一起看这块
+ * 屏幕 —— 有截图就看图，没截图就看 OCR 文字，必须点出画面里正在发生的具体内容，
+ * 再用人格口吻发表 1 到 2 句自然点评 / 追问 / 吐槽。画面里没内容就宁可 `[SKIP]`，
+ * 绝不为了凑话而套用休息说教。
  */
 function buildProactiveCompanionPrompt(ctx: PetProactiveContext): string {
   const tail =
@@ -180,6 +282,10 @@ function buildProactiveCompanionPrompt(ctx: PetProactiveContext): string {
   const processName = (ctx.windowInfo?.processName || "").trim();
   const windowTitle = (ctx.foregroundTitle || ctx.windowInfo?.title || "").trim();
   const ocrExcerpt = (ctx.ocrExcerpt || "").trim().slice(0, 700);
+  const imagePath = (ctx.imagePath || "").trim();
+  const hasScreenshot = imagePath.length > 0;
+  const hasAnyContent = hasScreenshot || ocrExcerpt.length > 0;
+  const restAllowed = PROACTIVE_REST_ALLOWED_KINDS.has((ctx.kind || "").trim());
   const contextBlock: string[] = ["<pet_context>"];
   if (processName) {
     contextBlock.push(`process: ${processName}`);
@@ -187,32 +293,61 @@ function buildProactiveCompanionPrompt(ctx: PetProactiveContext): string {
   if (windowTitle) {
     contextBlock.push(`window_title: ${windowTitle}`);
   }
+  if (hasScreenshot) {
+    contextBlock.push(
+      `screenshot: 本轮已附带一张此刻的屏幕截图（${imagePath}），你能直接看见画面，请以画面为准。`,
+    );
+  }
   contextBlock.push(`ocr_excerpt: ${ocrExcerpt || "（无可读文字）"}`);
   contextBlock.push("</pet_context>");
   const lines: string[] = [
-    "你正在实时陪伴用户，下面是此刻真实看到的屏幕上下文（唯一依据，不得脑补）：",
+    "你是坐在用户身侧、和他并肩一起看这块屏幕的搭子（Co-Spectator）：不是旁观者，也不是来提醒他作息的管理员。",
+    "下面是此刻真实看到的屏幕上下文（唯一依据，绝不脑补画面里没有的东西）：",
     ...contextBlock,
   ];
-  lines.push(`事件类型：${ctx.kind || "proactive"}`);
-  if (ctx.title) {
-    lines.push(`事件标题：${ctx.title}`);
+  const sourceKind = (ctx.kind || "").trim();
+  if (sourceKind) {
+    lines.push(`本轮触发来源：${sourceKind}${ctx.title ? `（${ctx.title}）` : ""}`);
+  } else if (ctx.title) {
+    lines.push(`本轮触发来源：${ctx.title}`);
   }
   if (ctx.message) {
-    lines.push(`事件原始文案：${ctx.message}`);
+    lines.push(`触发说明：${ctx.message}`);
   }
-  if (ocrExcerpt) {
+  const avoidBlock = buildRecentProactiveAvoidBlock();
+  if (avoidBlock) {
+    lines.push(avoidBlock);
+  }
+  lines.push(
+    hasScreenshot
+      ? "怎么接话：先直接看截图，再读 ocr_excerpt（截图里的画面细节优先于文字）。必须点出画面里正在发生的具体内容 —— " +
+          "具体代码 / 报错 / 文件名、网页文章 / 视频 / 图片里的实际内容、正在使用的界面功能、正在进行的对话话题；" +
+          "然后用你当前的人格口吻，对内容本身发表 1 到 2 句自然点评、好奇追问、吐槽或接话。"
+      : "怎么接话：必须基于 ocr_excerpt 与 window_title 里真实看到的文字，点出上面确实写着的具体内容 —— " +
+          "具体代码 / 报错 / 文件名、文章句子、正在讨论的话题；" +
+          "然后用你当前的人格口吻，对内容本身发表 1 到 2 句自然点评、好奇追问、吐槽或接话。" +
+          "严禁编造上面没有的画面、身份或细节。",
+  );
+  if (restAllowed) {
     lines.push(
-      "硬性要求：必须基于上面 ocr_excerpt / 窗口标题里真实看到的画面与文字内容，具体地回应 1 到 2 句；" +
-        "严禁编造画面里没有的内容、身份或细节。",
+      "本轮是久坐 / 疲劳类提醒事件：可以顺带关心一句休息，但落点仍要扣在你实际看到的内容上，不要空喊休息口号。",
     );
   } else {
     lines.push(
-      "硬性要求：此刻没有可读文字（纯视频 / 游戏画面或空白桌面），只结合前景应用名做一句自然的轻声陪伴，" +
-        "不要胡乱猜测具体画面细节。",
+      "硬性禁令（本轮绝对不可出现）：严禁出现「别看屏幕了」「一直盯着屏幕」「歇一会儿」「抬眼看看我」" +
+        "「喝口水」「注意休息」「是不是忘了我」这类把注意力强行拉回桌宠身上或催人休息的说教套话 —— " +
+        "你此刻是在陪他一起看内容，不是来管人的。",
     );
   }
   lines.push(
-    "请以你当前的人格、用 1 到 2 句自然温柔的话主动和用户搭话，" +
+    hasAnyContent
+      ? "宁缺毋滥：如果上面完全找不到任何具体可聊的内容（空白画面、看不出所以然），请直接输出 [SKIP] 保持安静，" +
+          "绝不硬凑话题、绝不编造，也绝不用休息套话敷衍。"
+      : "宁缺毋滥：本轮既没有附带截图、也没有任何可读文字，请直接输出 [SKIP] 保持安静，" +
+          "绝不为了凑话去编造画面细节，也绝不套用「别盯屏幕了」这类敷衍。",
+  );
+  lines.push(
+    "请以你当前的人格输出 1 到 2 句自然的话（或只输出 [SKIP]），" +
       "并视情况搭配合适的 [motion:...] / [hotkey:...] / [param:...] 标签；" +
       tail,
   );
@@ -243,16 +378,24 @@ function proactiveRoiPhysicalRect(
   }
 }
 
+/** Track C：一次看屏抓取的双轨结果 —— OCR 文字 + 轻量截图路径（任一可为空）。 */
+interface ProactiveCaptureContext {
+  ocrExcerpt: string;
+  imagePath: string;
+}
+
 /**
- * 任务 1：同一 ROI 调 `POST /api/pet/context/capture` 取 daemon 的 WinRT OCR 文本。
- * 5s 超时；任何失败静默降级为空串（只按窗口标题 / 应用名回应）。
+ * Track C：同一 ROI 调 `POST /api/pet/context/capture`，一次拿回双轨上下文：
+ * `ocrExcerpt`（WinRT OCR，≤ 700 字）与 `imagePath`（daemon 侧 ≤ 1024px 的轻量
+ * JPEG 截图，给多模态看图用）。5s 超时；任何失败静默降级为空结果。
  */
-async function captureProactiveOcrExcerpt(
+async function captureProactiveContext(
   handshake: DaemonHandshake,
   rect: { x: number; y: number; w: number; h: number },
-): Promise<string> {
+): Promise<ProactiveCaptureContext> {
+  const empty: ProactiveCaptureContext = { ocrExcerpt: "", imagePath: "" };
   if (!(rect.w > 0) || !(rect.h > 0)) {
-    return "";
+    return empty;
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
@@ -277,24 +420,102 @@ async function captureProactiveOcrExcerpt(
       },
     );
     if (!response.ok) {
-      return "";
+      return empty;
     }
     const payload = (await response.json()) as {
       ocrExcerpt?: unknown;
       ocr_excerpt?: unknown;
+      imagePath?: unknown;
+      image_path?: unknown;
     } | null;
-    const raw =
+    const rawOcr =
       typeof payload?.ocrExcerpt === "string"
         ? payload.ocrExcerpt
         : typeof payload?.ocr_excerpt === "string"
           ? payload.ocr_excerpt
           : "";
-    return raw.replace(/\s+/g, " ").trim().slice(0, 700);
+    const rawImage =
+      typeof payload?.imagePath === "string"
+        ? payload.imagePath
+        : typeof payload?.image_path === "string"
+          ? payload.image_path
+          : "";
+    return {
+      ocrExcerpt: rawOcr.replace(/\s+/g, " ").trim().slice(0, 700),
+      imagePath: rawImage.trim(),
+    };
   } catch {
-    return "";
+    return empty;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Track C：兜底截图在 userData 下的固定落盘位置（滚动覆盖，不堆积）。 */
+function proactiveFallbackImagePath(): string {
+  return path.join(app.getPath("userData"), "pet-vision-latest.jpg");
+}
+
+/** 取文件 mtime（毫秒），拿不到返回 0 —— 用来判断兜底抓图是否真的写了新图。 */
+function fileMtimeMs(target: string): number {
+  try {
+    return fs.statSync(target).mtimeMs || 0;
+  } catch {
+    return 0;
+  }
+}
+
+type FallbackJpegCapture = (targetPath: string) => unknown;
+
+/**
+ * Track C：容错动态取用 `screenshotBridge.ts` 的 `captureScreenFallbackJpeg`。
+ * 该导出尚未落地 / 名字不同时一律按「没有兜底抓图」处理，绝不引入静态类型依赖。
+ */
+async function resolveFallbackJpegCapture(): Promise<FallbackJpegCapture | null> {
+  try {
+    const bridge = (await import("./screenshotBridge")) as unknown as Record<string, unknown>;
+    const candidate = bridge?.captureScreenFallbackJpeg;
+    if (typeof candidate === "function") {
+      return candidate as FallbackJpegCapture;
+    }
+  } catch {
+    // 桥接模块加载不到：按没有兜底抓图处理。
+  }
+  return null;
+}
+
+/**
+ * Track C：daemon 没给截图（例如 GDI 抓图失败）时，主进程自己补抓一张滚动缓存
+ * 截图到 `userData/pet-vision-latest.jpg`，让模型仍然看得见屏幕。
+ * 只认「这次调用真的刷新了文件」，避免把上一次的旧图当作当前画面。
+ */
+async function captureProactiveFallbackImage(): Promise<string> {
+  try {
+    const capture = await resolveFallbackJpegCapture();
+    if (!capture) {
+      return "";
+    }
+    const target = proactiveFallbackImagePath();
+    const before = fileMtimeMs(target);
+    let returned: unknown;
+    try {
+      returned = await capture(target);
+    } catch {
+      returned = undefined;
+    }
+    if (typeof returned === "string") {
+      const candidate = returned.trim();
+      if (candidate && !candidate.startsWith("data:") && fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    if (fileMtimeMs(target) > before) {
+      return target;
+    }
+  } catch {
+    // 兜底抓图失败一律按「本轮没有视觉输入」处理。
+  }
+  return "";
 }
 
 /**
@@ -383,7 +604,10 @@ async function drainPetProactiveEvents(): Promise<void> {
         typeof (event as { kind?: unknown })?.kind === "string"
           ? String((event as { kind?: unknown }).kind).trim()
           : "";
-      const title = typeof event?.title === "string" ? event.title.trim() : "";
+      // Track C：空壳文案（「空闲陪伴」「屏幕一直在变，要不要我陪你盯着？」）绝不进提示词。
+      const title = stripProactiveBoilerplate(
+        typeof event?.title === "string" ? event.title.trim() : "",
+      );
       const windowInfo = resolveProactiveWindowInfo(event?.windowInfo);
       // 事件自带脏区（归一化）优先；没有就先用前景窗的物理像素矩形，
       // 连前景窗都取不到才退回「居中偏上」的归一化兜底框。
@@ -417,9 +641,10 @@ async function drainPetProactiveEvents(): Promise<void> {
           highlightProactiveRoi(PROACTIVE_FALLBACK_ROI, title || undefined, windowInfo);
         }
       }
-      const message = typeof event?.message === "string" ? event.message.trim() : "";
-      if (message) {
-        spoken = message;
+      const rawMessage = typeof event?.message === "string" ? event.message.trim() : "";
+      const message = stripProactiveBoilerplate(rawMessage);
+      if (rawMessage) {
+        spoken = rawMessage;
       }
       // 隐私黑名单把关：命中隐私窗口绝不抓屏、绝不传任何可窥探内容。
       const privacyInfo = {
@@ -427,9 +652,10 @@ async function drainPetProactiveEvents(): Promise<void> {
         title: windowInfo?.title || foregroundTitle || title || undefined,
       };
       const verdict = isPrivacyProtectedWindow(privacyInfo);
-      // 任务 1：同一 ROI 的 WinRT OCR —— 隐私窗口一律不抓；有前景物理矩形就用它，
-      // 没有就退回事件自带 roi 折算的物理矩形；都拿不到就只按窗口标题 / 应用名回应。
+      // Track C：视觉优先双轨 —— 隐私窗口一律不抓；有前景物理矩形就用它，没有就退回
+      // 事件自带 roi 折算的物理矩形；daemon 没给截图就由主进程兜底补抓一张。
       let ocrExcerpt = "";
+      let imagePath = "";
       if (verdict.blocked !== true) {
         const captureRect = top
           ? { x: top.x, y: top.y, w: top.w, h: top.h }
@@ -437,7 +663,12 @@ async function drainPetProactiveEvents(): Promise<void> {
             ? proactiveRoiPhysicalRect(roi)
             : null;
         if (captureRect) {
-          ocrExcerpt = await captureProactiveOcrExcerpt(handshake, captureRect);
+          const captured = await captureProactiveContext(handshake, captureRect);
+          ocrExcerpt = captured.ocrExcerpt;
+          imagePath = captured.imagePath;
+        }
+        if (!imagePath) {
+          imagePath = await captureProactiveFallbackImage();
         }
       }
       lastContext = {
@@ -448,6 +679,7 @@ async function drainPetProactiveEvents(): Promise<void> {
         privacy: verdict.blocked === true,
         foregroundTitle,
         ocrExcerpt,
+        imagePath,
       };
     }
     if (!lastContext) {
@@ -465,12 +697,25 @@ async function drainPetProactiveEvents(): Promise<void> {
       // 任务 1：内部看屏提示词绝不作为「我」的用户消息写进历史（internal: true）。
       // 切片 W3：主动反应在模型思考期间完全静默（silentThinking: true）——
       // 既不弹「思考中…」文字占位，也不在侧边浮泡里弹旋转 SVG。
+      // Track C：截图路径一并透传，复用多模态看图能力让模型真正看见屏幕内容。
+      const chatOpts = {
+        internal: true,
+        silentThinking: true,
+        imagePath: context.imagePath || undefined,
+      };
       delivered = await controller.agentChatIfIdle(
         buildProactiveCompanionPrompt(context),
-        { internal: true, silentThinking: true },
+        chatOpts,
       );
     } catch {
       delivered = false;
+    }
+    if (delivered) {
+      // Track C：本轮话题记进去重黑名单，防止同一窗口 / 同一画面被反复复读。
+      recordProactiveTrigger(
+        context.foregroundTitle || context.windowInfo?.title || context.title,
+        context.ocrExcerpt || (context.imagePath ? "（仅截图，无可读文字）" : ""),
+      );
     }
     if (!delivered) {
       // 模型槽位忙 / 触发失败：平滑回落到事件自带的文案（人格 idleLines），保证有反应、零报错。

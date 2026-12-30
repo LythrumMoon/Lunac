@@ -465,3 +465,63 @@ pub(super) fn voice_import_zip(root: &Path, body: &[u8]) -> Response {
         Err(err) => Response::ok(json!({ "ok": false, "error": err })),
     }
 }
+
+// ── Track A：`GET /api/pet/events` 桌宠事件流（SSE）──────────────────
+//
+// 为什么不能直接走 `dispatch`：HTTP 层（`main.rs`）的响应是「整块缓冲 + 写完即关
+// 连接」，拿不到 `TcpStream`。所以长连接在 `handle_connection` 里就被接管（照
+// `/ws/events` 那条分支的写法），交给 `serve_events`；`dispatch` 里的
+// `("GET", "events")` 只做兜底（返回一帧，客户端自己重连）—— 两条路径共用同一
+// 套帧格式与订阅者，客户端（`chat-bridge-a.js`）无需区分。
+
+/// SSE 响应头：长连接、无 `Content-Length`、不缓存。
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\n\
+     Content-Type: text/event-stream\r\n\
+     Cache-Control: no-cache\r\n\
+     Connection: close\r\n\
+     Access-Control-Allow-Origin: *\r\n\
+     Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+     \r\n";
+
+/// 空闲心跳间隔：15 秒一条注释帧（: keep-alive）。
+const SSE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `GET /api/pet/events` 长连接：把 `send_page_message` 广播的页面消息
+/// （`tts-start` / `tts-done` / `mouth` …）逐条以 `data: <json>\n\n` 推给客户端。
+///
+/// 鉴权已由连接层（Bearer 头）完成。客户端断开后写入会失败（或心跳后检测到），
+/// 函数退出时 `Receiver` 被 drop；下一次广播就把这条订阅清出表。
+pub fn serve_events(mut stream: std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::Write as _;
+    stream.write_all(SSE_HEAD.as_bytes())?;
+    stream.flush()?;
+    let rx = lunac_core::pet::subscribe_page_messages();
+    loop {
+        match rx.recv_timeout(SSE_KEEPALIVE) {
+            Ok(text) => {
+                stream.write_all(format!("data: {text}\n\n").as_bytes())?;
+                stream.flush()?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                stream.write_all(b": keep-alive\n\n")?;
+                stream.flush()?;
+            }
+            // 服务端自己 drop 了发送端（不可能）—— 安静收尾。
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    stream.shutdown(std::net::Shutdown::Both).ok();
+    Ok(())
+}
+
+/// `GET /api/pet/events` 的缓冲兜底：订阅后等待第一条事件（或 15 秒心跳）并返回
+/// 一帧 SSE 文本。主路径（`serve_events`）不可用时客户端仍能拿到事件。
+pub(super) fn events_frame() -> Response {
+    let rx = lunac_core::pet::subscribe_page_messages();
+    let body = match rx.recv_timeout(SSE_KEEPALIVE) {
+        Ok(text) => format!("data: {text}\n\n"),
+        Err(_) => ": keep-alive\n\n".to_string(),
+    };
+    Response::bytes("200 OK", "text/event-stream", body.into_bytes())
+}
+

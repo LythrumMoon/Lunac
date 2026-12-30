@@ -252,15 +252,72 @@ pub fn poll_events() -> String {
     format!("[{}]", list.join(","))
 }
 
-/// 往桌宠 WebView 发一条消息（复用「模型调试」那条队列 + 窗口消息）。窗口没开返回 false。
+// ══════════════════════════════════════════════════════════════════
+//  页面消息订阅（Track A）：Electron 桌宠窗的事件流
+// ══════════════════════════════════════════════════════════════════
+//
+// 旧通道（`PET_DEBUG_OUT` + `PostMessage`）只有 Win32 + WebView2 的桌宠窗才消费：
+// Electron 模式下窗在 renderer 里，`PET_HWND` 恒为 0 —— `tts-start` / `tts-done` /
+// `mouth` 会被静默丢掉，气泡朗读指示与口型同步整条链路哑掉。
+//
+// 这里补一条进程内广播：`send_page_message` 无论窗口状态如何都向每个订阅者投一份，
+// daemon 的 `GET /api/pet/events`（SSE 长连接）是唯一消费者。同步 `mpsc` 通道 +
+// `Mutex` 即可，不需要 tokio（daemon 的 HTTP 层是逐连接标准线程）。
+
+/// 每个订阅者的队列深度：口型约 30ms 一条，128 条 ≈ 4 秒余量；发送方从不阻塞。
+const PAGE_SUBSCRIBER_QUEUE: usize = 128;
+
+/// 当前活着的订阅者（daemon 每条 SSE 连接一个）。
+static PAGE_SUBSCRIBERS: std::sync::OnceLock<Mutex<Vec<std::sync::mpsc::SyncSender<String>>>> =
+    std::sync::OnceLock::new();
+
+fn page_subscribers() -> &'static Mutex<Vec<std::sync::mpsc::SyncSender<String>>> {
+    PAGE_SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 订阅页面消息（`tts-start` / `tts-done` / `mouth` / … 的原始 JSON 字符串）。
+///
+/// 调用方 drop 掉返回的 [`std::sync::mpsc::Receiver`] 表示断开：下一次广播会把它从
+/// 订阅表里剔除（`TrySendError::Disconnected`）。
+pub fn subscribe_page_messages() -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(PAGE_SUBSCRIBER_QUEUE);
+    if let Ok(mut list) = page_subscribers().lock() {
+        list.push(tx);
+    }
+    rx
+}
+
+/// 当前订阅者数量（单测 / 诊断：确认断开的连接没有滞留在表里）。
+pub fn page_subscriber_count() -> usize {
+    page_subscribers().lock().map(|list| list.len()).unwrap_or(0)
+}
+
+/// 把一条消息投给所有订阅者，顺手剔除已经断开的（客户端关掉了 SSE 连接）。
+fn broadcast_page_message(text: &str) {
+    let mut list = match page_subscribers().lock() {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+    list.retain(|tx| match tx.try_send(text.to_string()) {
+        Ok(()) => true,
+        // 队列满 = 这条连接一时跟不上（比如口型帧洪峰）：丢这一帧保活，别把它踢下线。
+        Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+    });
+}
+
+/// 往桌宠 WebView 发一条消息：旧通道（`PET_HWND != 0` 时的队列 + 窗口消息）照旧，
+/// 同时无条件推给所有事件流订阅者。窗口没开返回 false。
 pub fn send_page_message(value: Value) -> bool {
+    let text = value.to_string();
     let open = PET_HWND.load(Ordering::SeqCst) != 0;
     if open {
         if let Ok(mut queue) = PET_DEBUG_OUT.lock() {
-            queue.push(value.to_string());
+            queue.push(text.clone());
         }
         notify_window(WM_PET_DEBUG, 0);
     }
+    broadcast_page_message(&text);
     open
 }
 
@@ -403,6 +460,54 @@ pub fn is_fullscreen_or_dnd() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 在 `wait` 预算内等指定 `type` 的页面消息到达订阅者。
+    fn wait_for(page_type: &str, rx: &std::sync::mpsc::Receiver<String>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Ok(text) = rx.recv_timeout(left) else {
+                break;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if value.get("type").and_then(Value::as_str) == Some(page_type) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Electron 桌宠窗没有 `PET_HWND`（窗在 renderer 里）：`send_page_message` 仍必须
+    /// 把 `tts-start` / `tts-done` / `mouth` 投给订阅者，否则语音事件到不了桌宠窗。
+    #[test]
+    fn page_message_broadcast_reaches_pet_voice_subscribers_without_a_window() {
+        let baseline = page_subscriber_count();
+        let rx = subscribe_page_messages();
+        assert_eq!(page_subscriber_count(), baseline + 1);
+        // `PET_HWND == 0` = Electron 模式；旧通道的返回值照旧是 false。
+        PET_HWND.store(0, Ordering::SeqCst);
+        assert!(!send_page_message(json!({ "type": "tts-start", "durationMs": 1200 })));
+        assert!(!tts_done(true, ""));
+        assert!(!set_mouth_open(0.5));
+        assert!(
+            wait_for("tts-start", &rx),
+            "tts-start 必须到达订阅者（PET_HWND == 0）"
+        );
+        assert!(wait_for("tts-done", &rx), "tts-done 必须到达订阅者");
+        assert!(wait_for("mouth", &rx), "mouth 必须到达订阅者");
+
+        // 客户端断开（drop receiver）后，下一次广播要把它清出订阅表。
+        drop(rx);
+        broadcast_page_message("{\"type\":\"tts-done\"}");
+        assert_eq!(page_subscriber_count(), baseline, "断开的订阅者必须被剔除");
     }
 }
 

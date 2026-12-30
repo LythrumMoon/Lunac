@@ -407,6 +407,9 @@ use sticker_proxy::*;
 use voice_routes::*;
 
 pub use proactive_routes::hydrate_proactive_from_disk;
+/// Track A：`GET /api/pet/events` 的 SSE 长连接入口（`main.rs` 在 `handle_connection`
+/// 里接管，照 `/ws/events` 那条分支）。
+pub use voice_routes::serve_events;
 
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
     if method == "GET" && rest == "host.html" {
@@ -457,6 +460,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "proactive/drain") => proactive_drain(root),
         ("POST", "proactive/visibility") => proactive_visibility(body),
         ("GET", "voice") => voice_get(root),
+        // Track A：桌宠事件流（SSE）。缓冲兜底帧；长连接走 `serve_events`。
+        ("GET", "events") => events_frame(),
         ("POST", "voice") => voice_post(root, body),
         ("POST", "voice/service") => voice_service(root, body),
         ("POST", "voice/download") => voice_download(root, body),

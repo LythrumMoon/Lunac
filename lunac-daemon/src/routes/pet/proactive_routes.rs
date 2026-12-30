@@ -447,6 +447,10 @@ const OCR_TOP_CROP_PERCENT: usize = 8;
 const OCR_TOP_CROP_MIN_HEIGHT: usize = 240;
 /// 送 WinRT OCR 前的长边像素上限（等比缩放，大幅降低识别耗时）。
 const OCR_MAX_LONG_SIDE: usize = 1600;
+/// Track B：送多模态模型的轻量截图长边上限（等比缩放，1024 足够看清画面）。
+const VISION_MAX_LONG_SIDE: usize = 1024;
+/// Track B：轻量 JPEG 编码质量（~72：看得清又不烧上下文）。
+const VISION_JPEG_QUALITY: i32 = 72;
 
 /// 当前 unix 毫秒（建议池条目的 id / createdAtMs 用）。
 pub(super) fn unix_millis() -> u64 {
@@ -681,6 +685,254 @@ pub(super) fn prepare_ocr_bmp(bytes: &[u8]) -> Vec<u8> {
     encode_bmp_32(dst_width, dst_height, &pixels)
 }
 
+// ── Track B：轻量多模态 JPEG 截图（`<root>/cache/pet-vision/latest.jpg`）──
+
+/// 滚动覆写的唯一截图路径（绝不堆积垃圾文件）。
+pub(super) fn vision_latest_path(root: &Path) -> PathBuf {
+    root.join("cache").join("pet-vision").join("latest.jpg")
+}
+
+/// 把抓到的 BMP 等比缩到长边 `<= VISION_MAX_LONG_SIDE`（看屏要看整屏，不裁顶部），
+/// 输出 top-down 24bpp BGR（行按 4 字节对齐），供 JPEG 编码器直接吃。
+fn prepare_vision_pixels(view: &BmpView<'_>) -> (usize, usize, Vec<u8>) {
+    let long_side = view.width.max(view.height);
+    let (dst_width, dst_height) = if long_side > VISION_MAX_LONG_SIDE {
+        let scale = VISION_MAX_LONG_SIDE as f64 / long_side as f64;
+        (
+            ((view.width as f64 * scale).round() as usize).max(1),
+            ((view.height as f64 * scale).round() as usize).max(1),
+        )
+    } else {
+        (view.width, view.height)
+    };
+    let stride = (dst_width * 3).div_ceil(4) * 4;
+    let mut pixels = vec![0u8; stride * dst_height];
+    for dy in 0..dst_height {
+        let sy0 = dy * view.height / dst_height;
+        let sy1 = ((dy + 1) * view.height / dst_height)
+            .max(sy0 + 1)
+            .min(view.height);
+        for dx in 0..dst_width {
+            let sx0 = dx * view.width / dst_width;
+            let sx1 = ((dx + 1) * view.width / dst_width)
+                .max(sx0 + 1)
+                .min(view.width);
+            let (mut blue, mut green, mut red, mut count) = (0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let pixel = bmp_pixel(view, sx, sy);
+                    blue += pixel[0] as u32;
+                    green += pixel[1] as u32;
+                    red += pixel[2] as u32;
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            let at = dy * stride + dx * 3;
+            pixels[at] = (blue / count) as u8;
+            pixels[at + 1] = (green / count) as u8;
+            pixels[at + 2] = (red / count) as u8;
+        }
+    }
+    (dst_width, dst_height, pixels)
+}
+
+/// 基线 JPEG 编码（质量 [`VISION_JPEG_QUALITY`]）。
+///
+/// `lunac-daemon` 没有直接依赖 `image` crate（独占文件之外不能动 `Cargo.toml`），
+/// 这里走系统自带的 GDI+ 编码器（JPEG 编码器 CLSID 固定 + 质量参数走
+/// `EncoderParameters`），只在 Windows 下可用；其它平台直接返回 `Err`，
+/// 调用方按「没有截图」降级。
+#[cfg(windows)]
+mod vision_jpeg {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct StartupInput {
+        version: u32,
+        debug_event_callback: Option<unsafe extern "system" fn(i32, *const u8) -> i32>,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    #[repr(C)]
+    struct EncoderParameter {
+        clsid: Guid,
+        number_of_values: u32,
+        value_type: u32,
+        value: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct EncoderParameters {
+        count: u32,
+        parameter: [EncoderParameter; 1],
+    }
+
+    #[allow(non_snake_case)]
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const StartupInput,
+            output: *mut c_void,
+        ) -> i32;
+        fn GdipCreateBitmapFromScan0(
+            width: i32,
+            height: i32,
+            stride: i32,
+            format: i32,
+            scan0: *const u8,
+            bitmap: *mut *mut c_void,
+        ) -> i32;
+        fn GdipSaveImageToFile(
+            image: *mut c_void,
+            filename: *const u16,
+            clsid_encoder: *const Guid,
+            encoder_params: *const EncoderParameters,
+        ) -> i32;
+        fn GdipDisposeImage(image: *mut c_void) -> i32;
+    }
+
+    /// `PixelFormat24bppRGB`（内存布局为 BGR）。
+    const PIXEL_FORMAT_24BPP_RGB: i32 = 0x0002_1808;
+    /// `EncoderParameterValueTypeLong`（GDI+ 枚举值为 4，1 是 Byte）。
+    const PARAM_TYPE_LONG: u32 = 4;
+    const JPEG_ENCODER: Guid = Guid {
+        data1: 0x557C_F401,
+        data2: 0x1A04,
+        data3: 0x11D3,
+        data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+    };
+    const QUALITY_PARAM: Guid = Guid {
+        data1: 0x1D5B_E4B5,
+        data2: 0xFA4A,
+        data3: 0x452D,
+        data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
+    };
+
+    static STARTED: OnceLock<bool> = OnceLock::new();
+
+    fn ensure_started() -> bool {
+        *STARTED.get_or_init(|| unsafe {
+            let input = StartupInput {
+                version: 1,
+                debug_event_callback: None,
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token: usize = 0;
+            GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == 0 && token != 0
+        })
+    }
+
+    pub(super) fn save_jpeg_bgr(
+        width: usize,
+        height: usize,
+        stride: usize,
+        pixels: &[u8],
+        quality: i32,
+        path: &Path,
+    ) -> Result<(), ()> {
+        if width == 0 || height == 0 || pixels.len() < stride * height || !ensure_started() {
+            return Err(());
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut quality_value = quality.clamp(1, 100) as u32;
+        let params = EncoderParameters {
+            count: 1,
+            parameter: [EncoderParameter {
+                clsid: QUALITY_PARAM,
+                number_of_values: 1,
+                value_type: PARAM_TYPE_LONG,
+                value: &mut quality_value as *mut u32 as *mut c_void,
+            }],
+        };
+        unsafe {
+            let mut bitmap: *mut c_void = std::ptr::null_mut();
+            if GdipCreateBitmapFromScan0(
+                width as i32,
+                height as i32,
+                stride as i32,
+                PIXEL_FORMAT_24BPP_RGB,
+                pixels.as_ptr(),
+                &mut bitmap,
+            ) != 0
+                || bitmap.is_null()
+            {
+                return Err(());
+            }
+            let status = GdipSaveImageToFile(bitmap, wide.as_ptr(), &JPEG_ENCODER, &params);
+            GdipDisposeImage(bitmap);
+            if status != 0 {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn encode_vision_jpeg(
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: &[u8],
+    path: &Path,
+) -> Result<(), ()> {
+    #[cfg(windows)]
+    {
+        vision_jpeg::save_jpeg_bgr(width, height, stride, pixels, VISION_JPEG_QUALITY, path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width, height, stride, pixels, path);
+        Err(())
+    }
+}
+
+/// 把抓到的 BMP 画面编码成轻量 JPEG 并**原子覆写**到
+/// `cache/pet-vision/latest.jpg`（先写临时文件再 rename，滚动复用同一文件）。
+/// 编码 / 落盘任何一步失败都返回空串，绝不影响 `ocrExcerpt`。
+pub(super) fn write_vision_jpeg(root: &Path, bmp: &[u8]) -> String {
+    let Some(view) = parse_bmp(bmp) else {
+        return String::new();
+    };
+    let (width, height, pixels) = prepare_vision_pixels(&view);
+    let stride = (width * 3).div_ceil(4) * 4;
+    let target = vision_latest_path(root);
+    let Some(dir) = target.parent() else {
+        return String::new();
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return String::new();
+    }
+    let tmp = dir.join(format!("latest-{}.jpg.tmp", unix_millis()));
+    if encode_vision_jpeg(width, height, stride, &pixels, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return String::new();
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return String::new();
+    }
+    target.to_string_lossy().to_string()
+}
+
 /// `POST /api/pet/context/capture` — 真看屏 ROI WinRT OCR 采集。
 ///
 /// 请求体可带 `{ "rect": { "x", "y", "w", "h" } }`（物理像素，缺省取光标所在显示器）。
@@ -688,7 +940,8 @@ pub(super) fn prepare_ocr_bmp(bytes: &[u8]) -> Vec<u8> {
 /// BMP 落临时文件后交给 `lunac_core::ocr::recognize_image`（本地 WinRT，0 Token），
 /// 临时文件用完立刻删除。任何失败都静默回空摘录，绝不打断主动链路。
 pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
-    let empty = || Response::ok(json!({ "ok": true, "ocrExcerpt": "", "charCount": 0 }));
+    let empty =
+        || Response::ok(json!({ "ok": true, "ocrExcerpt": "", "charCount": 0, "imagePath": "" }));
     let started = std::time::Instant::now();
     let payload = body_json(body).unwrap_or_else(|_| json!({}));
     let rect = parse_capture_rect_value(payload.get("rect"));
@@ -702,6 +955,8 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
     let Some(bmp) = captured.binary.filter(|bytes| !bytes.is_empty()) else {
         return empty();
     };
+    // Track B：同一帧顺手产出轻量多模态 JPEG（失败回空串，OCR 照常跑）。
+    let image_path = write_vision_jpeg(root, &bmp);
     let prepared = prepare_ocr_bmp(&bmp);
     let tmp = std::env::temp_dir().join(format!(
         "lunac-pet-roi-{}-{}.bmp",
@@ -730,6 +985,7 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
         "ok": true,
         "ocrExcerpt": excerpt,
         "charCount": char_count,
+        "imagePath": image_path,
     }))
 }
 
@@ -1154,5 +1410,46 @@ mod tests {
 
         // 非 BMP 字节原样返回。
         assert_eq!(prepare_ocr_bmp(b"not a bmp"), b"not a bmp".to_vec());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vision_jpeg_scrolls_one_file_and_caps_long_side() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-pet-vision-{}-{}",
+            std::process::id(),
+            unix_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+
+        // 1600x900 的 BMP 缩到长边 1024（1024x576），原子覆写到唯一 latest.jpg。
+        let mut pixels = vec![0u8; 1600 * 900 * 4];
+        for (index, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+            chunk[0] = (index % 256) as u8;
+            chunk[1] = 120;
+            chunk[2] = 200;
+            chunk[3] = 255;
+        }
+        let bmp = encode_bmp_32(1600, 900, &pixels);
+        let view = parse_bmp(&bmp).unwrap();
+        let (width, height, _) = prepare_vision_pixels(&view);
+        assert_eq!((width, height), (1024, 576));
+
+        let first = write_vision_jpeg(&root, &bmp);
+        let second = write_vision_jpeg(&root, &bmp);
+        assert_eq!(first, second);
+        assert!(first.ends_with("latest.jpg"));
+        let bytes = std::fs::read(&first).expect("jpeg written");
+        assert_eq!(&bytes[..2], &[0xff, 0xd8]);
+        assert_eq!(&bytes[bytes.len() - 2..], &[0xff, 0xd9]);
+        let entries = std::fs::read_dir(root.join("cache").join("pet-vision"))
+            .expect("dir")
+            .count();
+        assert_eq!(entries, 1);
+
+        // 解析不了 / 空字节：返回空串，绝不 panic。
+        assert_eq!(write_vision_jpeg(&root, b"not a bmp"), "");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

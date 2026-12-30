@@ -544,6 +544,8 @@ window.__lunacPetUpdateDaemon = function (port, token) {
   var p = Number(port);
   if (isFinite(p) && p > 0 && p <= 65535) window.__lunacDaemonPort = Math.floor(p);
   if (token !== undefined) window.__lunacDaemonToken = String(token == null ? '' : token);
+  // Track A：事件流也得换到新端口 / 新令牌，否则新 daemon 的 tts-* 与嘴型永远收不到。
+  petEventRestart();
   // 旧端口的 WebSocket 已经作废：若还有回合挂在半空，静默收尾并释放输入框，
   // 保证用户下一次发送立刻走新端口。
   if (petChatSocket || petChatActive) {
@@ -569,6 +571,97 @@ window.__lunacPetUpdateDaemon = function (port, token) {
     base: petApiBase()
   };
 };
+// ── daemon → 显示窗：桌宠事件流（Track A）──────────────────────────────────
+// `tts-start` / `tts-done` / `mouth` 以前只经 Win32 `PostMessage` 送进 WebView2 窗；
+// Electron 显示窗（`PET_HWND == 0`）一条都收不到。daemon 现在把这些页面消息挂在
+// `GET /api/pet/events` 的 SSE 上，这里建一条常驻订阅，收到就喂进 `petHandleMessage`
+// —— `bubbleOn` / `__lunacPetGalTtsDone` / `handle.setMouthOpen` 全在那条链上。
+var PET_EVENT_RETRY_MS = 2000;
+var petEventAbort = null;
+var petEventTimer = 0;
+var petEventGen = 0;
+var petEventBuf = '';
+/// 把一条 SSE `data:` 里的 JSON 交给现有的宿主消息分发器。
+function petEventDispatch(payload) {
+  var m = payload;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { return; } }
+  if (!m || typeof m !== 'object') return;
+  try {
+    if (typeof window.__lunacPetDispatchMessage === 'function') window.__lunacPetDispatchMessage(m);
+    else petHandleMessage(m);
+  } catch (e) {}
+}
+/// 切出缓冲区里已经闭合的 SSE 帧（`: keep-alive` 注释帧直接跳过）。
+function petEventPump() {
+  var cut = petEventBuf.indexOf('\n\n');
+  while (cut >= 0) {
+    var block = petEventBuf.slice(0, cut);
+    petEventBuf = petEventBuf.slice(cut + 2);
+    var data = '';
+    var lines = block.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].replace(/\r$/, '');
+      if (line.indexOf('data:') !== 0) continue;
+      data += line.slice(5).trim();
+    }
+    if (data) petEventDispatch(data);
+    cut = petEventBuf.indexOf('\n\n');
+  }
+}
+/// 排一次重连（2s 退避；`gen` 变了说明期间被热更新 / 手动重连取代，直接作废）。
+function petEventRetry(gen) {
+  if (gen !== petEventGen || petEventTimer) return;
+  petEventTimer = setTimeout(function () {
+    petEventTimer = 0;
+    if (gen !== petEventGen) return;
+    petEventConnect(gen);
+  }, PET_EVENT_RETRY_MS);
+}
+function petEventConnect(gen) {
+  if (gen !== petEventGen) return;
+  if (typeof fetch !== 'function' || typeof AbortController !== 'function'
+      || typeof TextDecoder !== 'function') return;
+  var token = petChatToken();
+  var ctrl = new AbortController();
+  petEventAbort = ctrl;
+  var headers = {};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  fetch(petChatUrl('/api/pet/events'), {
+    headers: headers, cache: 'no-store', signal: ctrl.signal
+  })
+    .then(function (res) {
+      if (!res || !res.ok || !res.body || typeof res.body.getReader !== 'function') {
+        throw new Error('pet events http ' + (res && res.status));
+      }
+      var reader = res.body.getReader();
+      var decoder = new TextDecoder('utf-8');
+      function pump() {
+        return reader.read().then(function (step) {
+          if (gen !== petEventGen) { try { reader.cancel(); } catch (e) {} return null; }
+          if (!step || step.done) return null;
+          petEventBuf += decoder.decode(step.value, { stream: true });
+          petEventPump();
+          return pump();
+        });
+      }
+      return pump();
+    })
+    .then(function () { petEventRetry(gen); })
+    .catch(function () { petEventRetry(gen); });
+}
+/// 断旧连新（热更新端口 / 令牌时用）。
+function petEventRestart() {
+  petEventGen += 1;
+  if (petEventTimer) { clearTimeout(petEventTimer); petEventTimer = 0; }
+  if (petEventAbort) {
+    try { petEventAbort.abort(); } catch (e) {}
+    petEventAbort = null;
+  }
+  petEventBuf = '';
+  petEventConnect(petEventGen);
+}
+/// 控制台加载的是同一份 host.html：事件流只给显示窗用（与 `petHandleMessage` 同口径）。
+if (!(typeof IS_CONSOLE !== 'undefined' && IS_CONSOLE)) petEventRestart();
 /// 对外：看屏幕直连桌宠自身 `slot="pet"` —— 带截图路径走 `/api/agent/pet/resume`，
 /// 以当前人格手动优先看屏回复（preempt 原子顶掉旧回合），绝不跳去 AI 插件。
 window.__lunacPetLookScreen = function (screenshotPath) {

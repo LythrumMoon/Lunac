@@ -746,6 +746,12 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
         });
     }
 
+    // Track A：桌宠事件流（SSE 长连接）。HTTP 路由层是「整块响应 + 写完即关」，
+    // 持续推送必须在连接层接管（照 `/ws/events` 那条分支的写法）；鉴权已在上面做过。
+    if request.method == "GET" && path == "/api/pet/events" {
+        return routes::pet::serve_events(stream);
+    }
+
     if path.starts_with("/api/") {
         let response = routes::dispatch(root, &request.method, &request.target, &request.body);
         match &response.binary {

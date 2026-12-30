@@ -36,18 +36,27 @@ function ttsSanitize(text) {
 }
 /// 首句切分（波次 2）：以第一个 `。` / `！` / `？` / 换行为界。返回
 /// `[首句, 余下]` 或 `[整段]`：首句先送合成，首音延迟最短。
+///
+/// Track A（短句整段 + 残句清洗）：
+///   · 总长 ≤ [`TTS_WHOLE_TEXT_MAX`]（Galgame 的 1–2 句短回复）**整段直接合成**：
+///     不再在第一个 `？` / `。` / `！` 处硬劈成两段 —— 半句截断与句间 2–4 秒的
+///     合成停顿就此消失；
+///   · 长文切出后半段时剔除段首残留的纯标点 / 省略号（`^[…\.。，,、；;：:！？!?\s]+`）——
+///     否则 ZipVoice 收到以 `……` 开头的残句会静音或合成失败。
+var TTS_WHOLE_TEXT_MAX = 90;
 function ttsSplitFirstSentence(text) {
-  var s = String(text == null ? '' : text);
+  var s = String(text == null ? '' : text).trim();
+  if (!s) return [];
+  if (s.length <= TTS_WHOLE_TEXT_MAX) return [s];
   for (var i = 0; i < s.length; i++) {
     var ch = s.charAt(i);
     if (ch !== '。' && ch !== '！' && ch !== '？' && ch !== '!' && ch !== '?' && ch !== '\n') continue;
     var head = s.slice(0, i + 1).trim();
-    var tail = s.slice(i + 1).trim();
     if (!head) continue;
+    var tail = s.slice(i + 1).replace(/^[…\.。，,、；;：:！？!?\s]+/, '').trim();
     return tail ? [head, tail] : [head];
   }
-  var all = s.trim();
-  return all ? [all] : [];
+  return [s];
 }
 
 // ── Batch R3: 桌宠 5 大创意交互原型（纯线性 SVG、零 Emoji、失焦低功耗） ──
