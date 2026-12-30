@@ -9,6 +9,8 @@ import type { Dispatch, ReactNode, SetStateAction } from "react";
 import { ComputerUsePanel, type ComputerUseDataSource } from "./ComputerUsePanel";
 import { ContextTab, type ContextTabData } from "./ContextTab";
 import { ImagePreview } from "./ImagePreview";
+import { KnowledgeTab } from "./KnowledgeTab";
+import { MemoryTab } from "./MemoryTab";
 import { MonacoDiffView } from "./MonacoDiffView";
 import { ReviewTab } from "./ReviewTab";
 import { SideChatDrawer } from "../chat/SideChatDrawer";
@@ -28,6 +30,7 @@ import type {
   PreviewSideChatBinding,
   PreviewTerminalTab,
 } from "./previewTypes";
+import { previewTabKind } from "./previewTypes";
 
 /** A preview-panel prop with its `undefined` default already applied. */
 type Prop<K extends keyof PreviewPanelProps> = Exclude<PreviewPanelProps[K], undefined>;
@@ -54,6 +57,7 @@ export interface PreviewTabBodyProps {
   onCompactContext?: Prop<"onCompactContext">;
   onTrimToolOutputs?: Prop<"onTrimToolOutputs">;
   onExportContext?: Prop<"onExportContext">;
+  onCorrectMemory?: Prop<"onCorrectMemory">;
   reviewGroups?: Prop<"reviewGroups">;
   reviewFiles?: Prop<"reviewFiles">;
   reviewReadFile?: Prop<"reviewReadFile">;
@@ -108,6 +112,7 @@ export function PreviewTabBody({
   onCompactContext,
   onTrimToolOutputs,
   onExportContext,
+  onCorrectMemory,
   reviewGroups,
   reviewFiles,
   reviewReadFile,
@@ -173,6 +178,10 @@ export function PreviewTabBody({
             onTrimToolOutputs={onTrimToolOutputs}
             onExport={onExportContext}
           />
+        ) : previewTabKind(activeTab) === "knowledge" ? (
+          <KnowledgeTab onOpenFile={openFile} />
+        ) : previewTabKind(activeTab) === "memory" ? (
+          <MemoryTab onCorrectMemory={onCorrectMemory} />
         ) : activeTab.kind === "review" ? (
           <ReviewTab
             groups={reviewGroups ?? []}

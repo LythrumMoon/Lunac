@@ -3,11 +3,11 @@
  *
  * Sidebar | chat stream | preview workspace, with the advisory pill in the
  * 40px header, the flush dock + input card at the bottom, and optional side
- * chat. A right-edge pull tab toggles the preview workspace, shows live
- * modified-file / running-command status, and asks Electron to grow the
- * window outward instead of squeezing the stream. The preview split animates
- * via flex-basis for 200ms; the chat stream is never unmounted by a toggle, so
- * its exact scrollTop survives.
+ * chat. Wave 2 Track 2A：右缘 36px 极细磁吸栏（`WorkstationRail`）取代了原先
+ * 悬浮割裂的 `> 预览` 拉杆 —— 四个图标直达文件预览 / 上下文 / 知识空间 /
+ * 长期记忆，点已激活的图标即收起工作站。The preview split animates via
+ * flex-basis for 200ms; the chat stream is never unmounted by a toggle, so its
+ * exact scrollTop survives.
  */
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
@@ -53,7 +53,8 @@ import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter"
 import { WindowHeader } from "../../components/WindowHeader";
 import { ArenaComparePanel } from "./ArenaComparePanel";
 import { MemoryBadge } from "./MemoryBadge";
-import { KnowledgeSpaceDrawer } from "./KnowledgeSpaceDrawer";
+import { KnowledgeSpaceDrawer, loadKnowledgeDocs } from "./KnowledgeSpaceDrawer";
+import { WorkstationRail, type WorkstationRailTab } from "../preview/WorkstationRail";
 import { DynamicWelcomeStrip } from "./DynamicWelcomeStrip";
 import { QueuedMessagesBar, type QueuedMessage } from "./QueuedMessagesBar";
 
@@ -233,6 +234,11 @@ export interface ChatWindowProps {
   onPreviewOpenChange?: (open: boolean) => void;
   preview?: ReactNode;
   previewTitle?: string;
+  /**
+   * Wave 2 Track 2A：右缘磁吸栏点「知识空间 / 长期记忆」时，优先请宿主在右侧
+   * 工作站里打开对应特别标签页；不传则回退到 ChatWindow 自带的浮层抽屉。
+   */
+  onOpenWorkstationTab?: (tab: WorkstationRailTab) => void;
   /** Overrides the pull-tab file badge; defaults to the active session's modified files. */
   modifiedFileCount?: number;
   /** Overrides the pull-tab command status; defaults to the active session activity. */
@@ -327,6 +333,7 @@ export function ChatWindow({
   onPreviewOpenChange,
   preview,
   previewTitle: _previewTitle = "预览",
+  onOpenWorkstationTab,
   modifiedFileCount: _modifiedFileCount,
   runningCommand,
   runningCommands,
@@ -350,6 +357,12 @@ export function ChatWindow({
   const [arenaOpen, setArenaOpen] = useState(false);
   const [kbOpen, setKbOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  /** Wave 2 Track 2A：右缘磁吸栏当前点亮的特别标签页（收起工作站时清空）。 */
+  const [railTab, setRailTab] = useState<WorkstationRailTab | null>(null);
+  /** 知识空间已挂载资料数，驱动磁吸栏上那枚微光点。 */
+  const [knowledgeCount, setKnowledgeCount] = useState<number>(
+    () => loadKnowledgeDocs().filter((doc) => doc.mounted).length,
+  );
   /** Batch 5 / UI-3：预览区占工作区的比例（拖拽分割线可调，持久化恢复）。 */
   const [splitRatio, setSplitRatio] = useState<number>(() => readPreviewSplitRatio());
   const [splitDragging, setSplitDragging] = useState(false);
@@ -817,6 +830,73 @@ export function ChatWindow({
     return null;
   }
 
+  /**
+   * Wave 2 Track 2A：右缘磁吸栏的四个入口。
+   * `knowledge` / `memory` 优先交给宿主在工作站里开特别标签页
+   * （`onOpenWorkstationTab`）；宿主没接回调时退回原来的浮层抽屉，老行为不破。
+   * `files` / `context` 只负责展开工作站并点亮对应图标。
+   * 再点一次当前已激活的图标 = 收起工作站。
+   */
+  const activateRailTab = (tab: WorkstationRailTab) => {
+    if (open && railTab === tab) {
+      setRailTab(null);
+      setOpen(false);
+      return;
+    }
+    if (tab === "knowledge" || tab === "memory") {
+      if (onOpenWorkstationTab) {
+        setKbOpen(false);
+        setMemoryOpen(false);
+        setArenaOpen(false);
+        setRailTab(tab);
+        setOpen(true);
+        onOpenWorkstationTab(tab);
+        return;
+      }
+      if (tab === "knowledge") {
+        setMemoryOpen(false);
+        setArenaOpen(false);
+        setKbOpen((v) => !v);
+      } else {
+        setKbOpen(false);
+        setArenaOpen(false);
+        setMemoryOpen((v) => !v);
+      }
+      return;
+    }
+    setRailTab(tab);
+    setOpen(true);
+    onOpenWorkstationTab?.(tab);
+  };
+
+  /** `/kb`（知识空间胶囊）：优先工作站特别标签页，否则回退旧抽屉。 */
+  const openKnowledgePanel = () => {
+    setMemoryOpen(false);
+    setArenaOpen(false);
+    if (onOpenWorkstationTab) {
+      setKbOpen(false);
+      setRailTab("knowledge");
+      setOpen(true);
+      onOpenWorkstationTab("knowledge");
+      return;
+    }
+    setKbOpen((v) => !v);
+  };
+
+  /** `/memory`（长期记忆胶囊）：优先工作站特别标签页，否则回退旧抽屉。 */
+  const openMemoryPanel = () => {
+    setKbOpen(false);
+    setArenaOpen(false);
+    if (onOpenWorkstationTab) {
+      setMemoryOpen(false);
+      setRailTab("memory");
+      setOpen(true);
+      onOpenWorkstationTab("memory");
+      return;
+    }
+    setMemoryOpen((v) => !v);
+  };
+
   const setOpen = (next: boolean) => {
     if (previewOpen === undefined) {
       setInternalOpen(next);
@@ -902,6 +982,40 @@ export function ChatWindow({
           onClose={onClose}
         />
 
+        {/* Wave 2 Track 2A：iOS 风格顶部通知横幅直接锚定到对话列
+            （`.lunac-chat-window__chat-column`），而不是只覆盖消息流的
+            `__main` —— 无论会话侧栏 / 右侧工作站开合，横幅与问卷弹层都
+            100% 铺满对话区全宽，底部不再露出透明黑边。 */}
+        {advisoryStore ? (
+          <div className="lunac-chat-window__advisories" data-testid="advisory-layer">
+            <AdvisoryToast store={advisoryStore} />
+            {advisoryPanelOpen ? (
+              <div className="lunac-chat-window__advisory-modal">
+                <AdvisoryQuestionnaireOverlay
+                  key={advisorySeverity ?? "all"}
+                  store={advisoryStore}
+                  initialSeverity={advisorySeverity}
+                  onAskAi={
+                    onAskAi
+                      ? (item) => {
+                          onAskAi(advisoryQuestionText(item));
+                          setAdvisoryPanelOpen(false);
+                        }
+                      : undefined
+                  }
+                  onClose={() => setAdvisoryPanelOpen(false)}
+                />
+                <button
+                  type="button"
+                  className="lunac-chat-window__advisory-scrim"
+                  aria-label="关闭提醒"
+                  onClick={() => setAdvisoryPanelOpen(false)}
+                />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
       <div className="lunac-chat-window__body">
       <div
         className="lunac-chat-window__sidebar-slot"
@@ -965,37 +1079,6 @@ export function ChatWindow({
             style={{ transitionDuration: `${CHAT_SPLIT_MS}ms` }}
           >
             <main className="lunac-chat-window__main">
-              {/* iOS-style top banners: anchored at the top of the chat area,
-                  never in the middle of the message stream. */}
-              {advisoryStore ? (
-                <div className="lunac-chat-window__advisories" data-testid="advisory-layer">
-                  <AdvisoryToast store={advisoryStore} />
-                  {advisoryPanelOpen ? (
-                    <div className="lunac-chat-window__advisory-modal">
-                      <AdvisoryQuestionnaireOverlay
-                        key={advisorySeverity ?? "all"}
-                        store={advisoryStore}
-                        initialSeverity={advisorySeverity}
-                        onAskAi={
-                          onAskAi
-                            ? (item) => {
-                                onAskAi(advisoryQuestionText(item));
-                                setAdvisoryPanelOpen(false);
-                              }
-                            : undefined
-                        }
-                        onClose={() => setAdvisoryPanelOpen(false)}
-                      />
-                      <button
-                        type="button"
-                        className="lunac-chat-window__advisory-scrim"
-                        aria-label="关闭提醒"
-                        onClick={() => setAdvisoryPanelOpen(false)}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
               <div className="lunac-chat-window__stream-wrap" ref={streamWrapRef}>
                 {coreSwitchNotice ? (
                   <div
@@ -1073,6 +1156,7 @@ export function ChatWindow({
                   open={kbOpen}
                   onClose={() => setKbOpen(false)}
                   onInjectDocs={(docs) => {
+                    setKnowledgeCount(docs.length);
                     const list = docs.map((d) => `- ${d.name} (${d.path})`).join("\n");
                     const prefix = `[挂载本地知识空间]\n${list}\n\n`;
                     onChange(value ? `${prefix}${value}` : prefix);
@@ -1189,88 +1273,13 @@ export function ChatWindow({
                         setMemoryOpen(false);
                         setArenaOpen((v) => !v);
                       }}
-                      onOpenKnowledge={() => {
-                        setMemoryOpen(false);
-                        setArenaOpen(false);
-                        setKbOpen((v) => !v);
-                      }}
-                      onOpenMemory={() => {
-                        setKbOpen(false);
-                        setArenaOpen(false);
-                        setMemoryOpen((v) => !v);
-                      }}
+                      onOpenKnowledge={openKnowledgePanel}
+                      onOpenMemory={openMemoryPanel}
                     />
                   </>
                 )}
               </div>
 
-              <div
-                className="lunac-chat-window__pull-tabs"
-                aria-label="预览工作区"
-                data-search={searchItems ? "true" : "false"}
-              >
-                <button
-                  type="button"
-                  className="lunac-chat-window__pull-tab"
-                  data-testid="chat-preview-pull-tab"
-                  data-open={open ? "true" : "false"}
-                  aria-expanded={open}
-                  aria-controls="lunac-chat-preview"
-                  aria-label="预览"
-                  title={
-                    searchItems
-                      ? "左键：展开/收起预览 · 右键：全局搜索"
-                      : "左键：展开/收起预览"
-                  }
-                  onClick={() => setOpen(!open)}
-                  onContextMenu={(event) => {
-                    if (!searchItems) {
-                      return;
-                    }
-                    event.preventDefault();
-                    setSearchOpen(true);
-                  }}
-                >
-                  <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
-                    <svg width="10" height="10" viewBox="0 0 24 24">
-                      <path
-                        d="M9 5l7 7l-7 7"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </span>
-                  <span className="lunac-chat-window__pull-tab-label">预览</span>
-                  {searchItems ? (
-                    <span
-                      className="lunac-chat-window__pull-tab-search"
-                      data-testid="chat-preview-pull-tab-search"
-                      aria-hidden="true"
-                    >
-                      <svg width="11" height="11" viewBox="0 0 24 24">
-                        <circle
-                          cx="10.5"
-                          cy="10.5"
-                          r="6.5"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                        />
-                        <path
-                          d="M15.4 15.4L21 21"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                    </span>
-                  ) : null}
-                </button>
-              </div>
             </main>
           </div>
         </div>
@@ -1329,6 +1338,16 @@ export function ChatWindow({
           )}
         </div>
       </aside>
+
+      {/* Wave 2 Track 2A · 方案 B：右缘 36px 极细磁吸栏，取代原来悬浮割裂的
+          `> 预览` 拉杆；四个图标直达文件预览 / 上下文 / 知识空间 / 长期记忆。 */}
+      <WorkstationRail
+        open={open}
+        activeTab={railTab}
+        knowledgeCount={knowledgeCount}
+        onSelectTab={activateRailTab}
+        onOpenSearch={searchItems ? () => setSearchOpen(true) : undefined}
+      />
 
       {sideChat}
 

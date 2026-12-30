@@ -220,13 +220,41 @@
 /* Wave 5.1 P-UI-CTX-1: OpenCode-style 涓婁笅鏂? tab. */
 .lunac-context-tab {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 12px;
   height: 100%;
   min-height: 0;
-  padding: 14px 16px 18px;
+  padding: 14px 16px 24px;
+  overflow-x: hidden;
   overflow-y: auto;
   background: var(--lunac-surface);
+}
+
+/* Wave 2 Track 2C：根容器的直接子块一律禁止被 flex 压缩 ——
+   否则展开「更多明细 / 逐轮原文」后内容被压缩裁切且无法滚动到底。 */
+.lunac-context-tab > * {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+/* Wave 2 Track 2C：概览卡 / 占比色块 / 更多明细 / 逐轮原文 共用同一
+   全宽纵向容器，子卡片严格同宽同边缘，消除左右参差错位。 */
+.lunac-context-tab__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.lunac-context-tab__body > * {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  box-sizing: border-box;
 }
 
 .lunac-context-tab__head {

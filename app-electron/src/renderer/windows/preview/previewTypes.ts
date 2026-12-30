@@ -13,7 +13,7 @@ import type { SideChatController, SideChatSender } from "../chat/SideChatDrawer"
 import type { ComputerUseDataSource } from "./ComputerUsePanel";
 import type { CompactContextResult, ContextTabData } from "./ContextTab";
 import type { ReviewTurnGroup } from "./ReviewTab";
-import type { PreviewTab } from "./TabBar";
+import type { PreviewTab, PreviewTabKind } from "./TabBar";
 
 export type PreviewAction =
   | "file"
@@ -65,6 +65,61 @@ export const WORKTREE_TAB: PreviewTab = {
   kind: "app",
   target: "worktrees",
 };
+
+/**
+ * Wave 2 Track 2B: special workspace tabs hosted inside the preview panel
+ * (`知识空间` / `长期记忆`). They reuse the shared tab strip, resize and
+ * collapse behaviors. `PreviewTabKind` itself lives in `TabBar.tsx`, which is
+ * outside this batch's file scope, so the two extra kinds are widened here
+ * through `previewTabKind` and stay fully assignable to `PreviewTab`.
+ */
+export type SpecialPreviewTabKind = "knowledge" | "memory";
+
+export type ExtendedPreviewTabKind = PreviewTabKind | SpecialPreviewTabKind;
+
+export function previewTabKind(tab: PreviewTab): ExtendedPreviewTabKind {
+  return tab.kind as ExtendedPreviewTabKind;
+}
+
+function specialTab(kind: SpecialPreviewTabKind, title: string): PreviewTab {
+  return {
+    id: kind,
+    title,
+    kind: kind as unknown as PreviewTabKind,
+    target: "",
+  };
+}
+
+export const KNOWLEDGE_TAB: PreviewTab = specialTab("knowledge", "知识空间");
+export const MEMORY_TAB: PreviewTab = specialTab("memory", "长期记忆");
+
+function withSpecialTab(
+  tabs: readonly PreviewTab[],
+  template: PreviewTab,
+): PreviewTab[] {
+  const existing = tabs.find((tab) => tab.kind === template.kind);
+  if (existing) {
+    if (existing.title === template.title && existing.target === template.target) {
+      return [...tabs];
+    }
+    return tabs.map((tab) =>
+      tab.kind === template.kind
+        ? { ...tab, title: template.title, target: template.target }
+        : { ...tab },
+    );
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...template }];
+}
+
+/** Open the single 知识空间 tab: reuse the existing one when present. */
+export function withKnowledgeTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  return withSpecialTab(tabs, KNOWLEDGE_TAB);
+}
+
+/** Open the single 长期记忆 tab: reuse the existing one when present. */
+export function withMemoryTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  return withSpecialTab(tabs, MEMORY_TAB);
+}
 
 export interface PreviewTerminalTab {
   id: string;
@@ -136,6 +191,12 @@ export interface PreviewPanelProps {
   context?: ContextTabData;
   /** Bumped by the composer's right hover capsule to open 上下文. */
   contextTabRequest?: { nonce?: number };
+  /** Wave 2 Track 2B: host request to focus the 知识空间 special tab. */
+  knowledgeTabRequest?: { nonce?: number };
+  /** Wave 2 Track 2B: host request to focus the 长期记忆 special tab. */
+  memoryTabRequest?: { nonce?: number };
+  /** Wave 2 Track 2B: 长期记忆「修正」prefills the composer. */
+  onCorrectMemory?: (prompt: string) => void;
   /** 修复 2.1-B：Review 标签页的按轮次分组的修改文件。 */
   reviewGroups?: readonly ReviewTurnGroup[];
   /** 修复 2.1-B：Review 标签页的整会话修改文件。 */

@@ -23,6 +23,11 @@ import { parentDirectory, visiblePreviewTabs } from "./previewModel";
 import { handlePreviewSearchSelect } from "./previewSearchActions";
 import {
   DEFAULT_PREVIEW_STORAGE_KEY,
+  KNOWLEDGE_TAB,
+  MEMORY_TAB,
+  previewTabKind,
+  withKnowledgeTab,
+  withMemoryTab,
   type PreviewMenuGroup,
   type PreviewPanelProps,
 } from "./previewTypes";
@@ -67,6 +72,9 @@ export function PreviewPanel({
   computerUse,
   context,
   contextTabRequest,
+  knowledgeTabRequest,
+  memoryTabRequest,
+  onCorrectMemory,
   reviewGroups,
   reviewFiles,
   reviewReadFile,
@@ -274,6 +282,40 @@ export function PreviewPanel({
     openContextTab();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextTabRequest?.nonce]);
+
+  /** Wave 2 Track 2B: open / focus the 知识空间 special tab (single instance). */
+  const openKnowledgeTab = () => {
+    setTabs((current) => visiblePreviewTabs(withKnowledgeTab(current)));
+    setActiveId(KNOWLEDGE_TAB.id);
+  };
+
+  /** Wave 2 Track 2B: open / focus the 长期记忆 special tab (single instance). */
+  const openMemoryTab = () => {
+    setTabs((current) => visiblePreviewTabs(withMemoryTab(current)));
+    setActiveId(MEMORY_TAB.id);
+  };
+
+  const knowledgeRequestRef = useRef(0);
+  useEffect(() => {
+    const nonce = knowledgeTabRequest?.nonce ?? 0;
+    if (nonce <= knowledgeRequestRef.current) {
+      return;
+    }
+    knowledgeRequestRef.current = nonce;
+    openKnowledgeTab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [knowledgeTabRequest?.nonce]);
+
+  const memoryRequestRef = useRef(0);
+  useEffect(() => {
+    const nonce = memoryTabRequest?.nonce ?? 0;
+    if (nonce <= memoryRequestRef.current) {
+      return;
+    }
+    memoryRequestRef.current = nonce;
+    openMemoryTab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [memoryTabRequest?.nonce]);
 
   const reviewRequestRef = useRef(0);
   useEffect(() => {
@@ -490,7 +532,10 @@ export function PreviewPanel({
           </div>
 
           <div className="lunac-preview-panel__editor">
-            {activeTab.kind !== "context" && activeTab.kind !== "review" ? (
+            {previewTabKind(activeTab) !== "context" &&
+            previewTabKind(activeTab) !== "review" &&
+            previewTabKind(activeTab) !== "knowledge" &&
+            previewTabKind(activeTab) !== "memory" ? (
               <FloatingWorkspaceDrawer
                 projects={projects}
                 projectRoot={projectRoot}
@@ -547,6 +592,7 @@ export function PreviewPanel({
               onCompactContext={onCompactContext}
               onTrimToolOutputs={onTrimToolOutputs}
               onExportContext={onExportContext}
+              onCorrectMemory={onCorrectMemory}
               reviewGroups={reviewGroups}
               reviewFiles={reviewFiles}
               reviewReadFile={reviewReadFile}

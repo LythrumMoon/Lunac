@@ -214,7 +214,8 @@
 /* F3：次要明细折叠块（趋势 / 会话大户 / 构成 / 指标），默认收起。 */
 .lunac-context-tab__more {
   min-width: 0;
-  margin: 8px 12px 0;
+  margin: 0;
+  box-sizing: border-box;
   border: var(--lunac-border-width) solid var(--lunac-divider);
   border-radius: var(--lunac-radius);
   background: var(--lunac-surface-nav);
@@ -222,7 +223,7 @@
 }
 
 .lunac-context-tab__more > summary {
-  padding: 6px 10px;
+  padding: 10px 12px;
   color: var(--lunac-text-dim);
   font-size: 11.5px;
   cursor: pointer;
@@ -235,6 +236,13 @@
 
 .lunac-context-tab__more[open] > summary {
   border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+/* Wave 2 Track 2C：展开后的明细卡片与折叠卡统一左右内缩与纵向间距。 */
+.lunac-context-tab__more > *:not(summary) {
+  width: auto;
+  margin: 12px;
+  box-sizing: border-box;
 }
 
 /* 防止窄分屏下 上下文卡片的 原始 / 压缩 / 导出 按钮文字竖排折行。 */

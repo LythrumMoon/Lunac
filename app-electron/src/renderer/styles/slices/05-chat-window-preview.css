@@ -14,6 +14,9 @@
 /* The chat column owns the window header, so the pin/minimize/close controls
    stay pinned to the chat/preview divider instead of the preview's far edge. */
 .lunac-chat-window__chat-column {
+  /* Wave 2 Track 2A：通知横幅层（`.lunac-chat-window__advisories`）直接锚定到
+     这一层，横幅因此铺满整条对话列（含会话侧栏），而不是只盖住消息流。 */
+  position: relative;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -21,11 +24,13 @@
   min-height: 0;
 }
 
+/* Wave 2 Track 2A：通知横幅层改成 `inset: 0` 铺满整条对话列 —— 原来只钉在
+   `__main` 的 top/left/right 上、高度随内容塌陷，问卷弹层的黑色遮罩只盖住
+   横幅那一小条，底部于是露出半截「透明黑边」。顶部内边距留出 40px 窗口
+   标题栏高度，卡片依旧贴在标题栏正下方，不压住标题与窗口按钮。 */
 .lunac-chat-window__advisories {
   position: absolute;
-  top: 10px;
-  left: 0;
-  right: 0;
+  inset: 0;
   z-index: 40;
   display: flex;
   flex-direction: column;
@@ -33,7 +38,7 @@
   gap: 6px;
   width: 100%;
   max-width: none;
-  padding: 0 16px;
+  padding: calc(var(--lunac-window-header-height) + 10px) 16px 0;
   box-sizing: border-box;
   pointer-events: none;
 }
@@ -42,6 +47,38 @@
   width: 100%;
   max-width: none;
   pointer-events: auto;
+}
+
+/* 问卷弹层：铺满整条对话列，去掉原来那 24px 的底部内边距（「底部透明黑边」
+   的直接来源），卡片仍从标题栏正下方开始堆叠。 */
+.lunac-chat-window__advisory-modal {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: stretch;
+  width: 100%;
+  max-width: none;
+  padding: calc(var(--lunac-window-header-height) + 10px) 16px 0;
+}
+
+/* 点击空白处收起：全高、无底色、无外边距、无圆角 —— 任何窗口宽度与会话栏 /
+   工作站开合组合下都不再有黑边，点击仍然穿透到这张全高遮罩上。 */
+.lunac-chat-window__advisory-scrim {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  z-index: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: default;
 }
 
 /* Dedicated AI settings surface opened from the chat sidebar (never the
@@ -138,10 +175,14 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  /* Reserved lane for the right-edge pull tab; the tab stays pinned to this
-     chat column even when the preview pane expands beside it. */
-  padding-right: 22px;
+  /* Wave 2 Track 2A：右缘 36px 磁吸栏的车道。工作站收起时对话区一直顶到窗口
+     右缘，这条内边距让正文不被竖条压住；工作站展开后车道归预览区自己让。 */
+  padding-right: 36px;
   transition: flex-basis 200ms var(--lunac-ease-out);
+}
+
+.lunac-chat-window[data-preview-open="true"] .lunac-chat-window__main {
+  padding-right: 0;
 }
 
 .lunac-chat-window__stream-wrap {
@@ -506,6 +547,12 @@
   border-left-color: var(--lunac-border);
 }
 
+/* Wave 2 Track 2A：磁吸栏钉在窗口最右缘，展开后正好压在预览区最右 36px 上，
+   所以预览区自己留出同宽车道，PreviewPanel 的内容不会被竖条盖住。 */
+.lunac-chat-window[data-preview-open="true"] .lunac-chat-window__preview {
+  padding-right: 36px;
+}
+
 /* Batch 5 / UI-3：对话区与预览区之间的可拖拽分割线（禁止 cursor: grab）。 */
 .lunac-chat-window__resizer {
   flex: none;
@@ -601,84 +648,79 @@
   font-size: 11.5px;
 }
 
-/* Right-edge preview pull tab: fixed 28x120, no hover widening, no transform
-   animation. Only the border/background/colour shift to mark the open state. */
-.lunac-chat-window__pull-tab {
+/* ------------------------------------------------------------------ */
+/* Wave 2 Track 2A · 方案 B：右缘 36px 极细磁吸栏（WorkstationRail）      */
+/* ------------------------------------------------------------------ */
+
+/* 贯穿上下的暗玻璃竖条，钉在聊天窗口最右缘，取代原先悬浮割裂的 `> 预览`
+   拉杆。`top` 从 40px 标题栏下沿起算：工作站收起时对话列一直顶到窗口右缘，
+   竖条若从 0 起算会压住标题栏最右的最小化 / 关闭按钮。 */
+.lunac-workstation-rail {
   position: absolute;
-  top: 50%;
+  top: var(--lunac-window-header-height);
   right: 0;
-  z-index: 4;
+  bottom: 0;
+  z-index: 30;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 7px;
-  justify-content: center;
-  width: 28px;
-  height: 120px;
-  max-height: calc(100% - 24px);
-  padding: 10px 0;
-  overflow: hidden;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-right: 0;
-  border-radius: 11px 0 0 11px;
-  background: rgba(27, 30, 34, 0.94);
-  color: var(--lunac-text-muted);
-  cursor: pointer;
-  transform: translateY(-50%);
+  gap: 4px;
+  width: 36px;
+  padding: 8px 0;
+  box-sizing: border-box;
+  border-left: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-audio-glass-deep);
+  backdrop-filter: blur(14px);
   -webkit-app-region: no-drag;
 }
 
-.lunac-chat-window__pull-tab:focus-visible {
+.lunac-workstation-rail__button {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-workstation-rail__button:hover {
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text);
+}
+
+.lunac-workstation-rail__button:focus-visible {
   outline: 1px solid rgba(var(--lunac-accent-rgb), 0.65);
   outline-offset: -1px;
 }
 
-.lunac-chat-window__pull-tab-grip {
-  display: inline-flex;
-  flex: none;
-  color: var(--lunac-text-muted);
-}
-
-.lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-grip {
-  color: var(--lunac-accent);
-}
-
-.lunac-chat-window__pull-tab-label {
-  flex: none;
-  color: var(--lunac-text-dim);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  writing-mode: vertical-rl;
-}
-
-/* Right-click search affordance: a feather-light magnifier that lights up on
-   hover, so "right-click here to search" reads at a glance. */
-.lunac-chat-window__pull-tab-search {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  color: var(--lunac-text-muted);
-  opacity: 0.7;
-  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
-    opacity var(--lunac-motion-fast) var(--lunac-ease-out);
-}
-
-.lunac-chat-window__pull-tab:hover .lunac-chat-window__pull-tab-search,
-.lunac-chat-window__pull-tab:focus-visible .lunac-chat-window__pull-tab-search {
-  color: var(--lunac-accent);
-  opacity: 1;
-}
-
-.lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-label {
-  color: var(--lunac-accent);
-}
-
-/* Open state: the same minimal tab, just lit -- no widening, no badges. */
-.lunac-chat-window__pull-tab[data-open="true"] {
-  border-color: rgba(var(--lunac-accent-rgb), 0.65);
+/* 激活态：只亮边框 / 底色 / 图标色，不做任何宽度或位移动画。 */
+.lunac-workstation-rail__button[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
   background: rgba(var(--lunac-accent-rgb), 0.16);
-  box-shadow: -2px 0 10px rgba(var(--lunac-accent-rgb), 0.22);
+  color: var(--lunac-accent);
+}
+
+/* 已挂载知识资料时的微光点。 */
+.lunac-workstation-rail__dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--lunac-success);
+  box-shadow: 0 0 6px rgba(var(--lunac-success-rgb), 0.75);
+  pointer-events: none;
 }
 
 /* ------------------------------------------------------------------ */

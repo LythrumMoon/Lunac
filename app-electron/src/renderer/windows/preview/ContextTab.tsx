@@ -631,6 +631,9 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
         </div>
       </header>
 
+      {/* 2C：概览 / 更多明细 / 逐轮原文 全部放进同一全宽纵向容器，
+          保证左右边缘严格对齐（不再各自带 margin 造成参差错位）。 */}
+      <div className="lunac-context-tab__body">
       {/* 1. 顶部总览栏 */}
       <div className="lunac-context-tab__overview" data-testid="context-overview">
         <div className="lunac-context-tab__overview-main">
@@ -1069,6 +1072,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
           <pre>{rawJson}</pre>
         </details>
       )}
+      </div>
     </section>
   );
 }

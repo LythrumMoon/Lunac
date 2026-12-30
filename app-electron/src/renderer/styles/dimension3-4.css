@@ -568,6 +568,33 @@
   background: var(--lunac-surface-hover);
 }
 
+/* Wave 2 Track 2B: 知识空间 / 长期记忆 工作站特别标签页容器 */
+.lunac-knowledge-tab {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 12px;
+  padding: 14px 16px;
+  font-family: var(--lunac-font-ui);
+  color: var(--lunac-text);
+}
+
+.lunac-memory-tab {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 12px;
+  padding: 14px 16px;
+  font-family: var(--lunac-font-ui);
+  color: var(--lunac-text);
+}
+
 /* Antigravity-style Add Context (+) Popover & Floating External Slash Palette */
 .lunac-add-ctx-menu {
   position: absolute;
