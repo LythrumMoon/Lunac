@@ -487,6 +487,21 @@
   min-width: 0;
 }
 
+/* 左栏收口：EAPO 导入 / 导出与预设管理合为一体。 */
+.lunac-tuning__preset-eapo-row {
+  display: flex;
+  gap: 5px;
+  padding: 6px 8px 8px;
+}
+
+.lunac-tuning__preset-eapo-row .lunac-tuning__mini-button {
+  min-width: 0;
+  height: 24px;
+  flex: 1 1 0;
+  padding: 0 4px;
+  font-size: 9.5px;
+}
+
 .lunac-tuning__reset-button[data-armed="true"] {
   border-color: rgba(var(--lunac-danger-rgb), 0.6);
   color: var(--lunac-danger);

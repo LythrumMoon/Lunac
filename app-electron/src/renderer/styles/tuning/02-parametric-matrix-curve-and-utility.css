@@ -2,11 +2,15 @@
 
 .lunac-tuning__inline-curve {
   display: flex;
-  flex: none;
+  /* 主画布自适应吃下中栏 38% 的高度，剩下全留给下方推子矩阵。 */
+  flex: 0 0 38%;
+  max-height: 46%;
+  min-height: 148px;
   flex-direction: column;
   gap: 4px;
   margin: 8px 10px 0;
   padding: 6px 8px 8px;
+  overflow: hidden;
   border: 1px solid rgba(var(--lunac-tuning-silver-rgb), 0.12);
   border-radius: 10px;
   background: linear-gradient(180deg, rgba(var(--lunac-tuning-graphite-rgb), 0.5), rgba(var(--lunac-tuning-ink-rgb), 0.42));
@@ -14,11 +18,13 @@
 
 .lunac-tuning__inline-curve-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .lunac-tuning__inline-curve-title {
+  flex: none;
   color: var(--lunac-tuning-slate-light);
   font-size: 9px;
   letter-spacing: 0.12em;
@@ -43,10 +49,48 @@
   white-space: nowrap;
 }
 
+.lunac-tuning__inline-curve-pill {
+  height: 22px;
+  flex: none;
+  padding: 0 9px;
+  border: 1px solid rgba(var(--lunac-tuning-silver-rgb), 0.16);
+  border-radius: 999px;
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.45);
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+
+.lunac-tuning__inline-curve-pill:hover {
+  border-color: rgba(var(--lunac-tuning-silver-rgb), 0.42);
+  color: var(--lunac-tuning-silver);
+}
+
+.lunac-tuning__inline-curve-pill[data-active="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.5);
+  background: rgba(var(--lunac-tuning-steel-rgb), 0.16);
+  color: var(--lunac-tuning-silver);
+}
+
+.lunac-tuning__inline-curve-pill:focus-visible {
+  outline: none;
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.7);
+}
+
+.lunac-tuning__inline-curve-fr-toggle[data-active="true"] {
+  border-color: rgba(var(--lunac-tuning-steel-rgb), 0.55);
+  background: rgba(var(--lunac-tuning-steel-rgb), 0.18);
+  color: var(--lunac-tuning-silver);
+}
+
 .lunac-tuning__inline-curve-canvas {
   position: relative;
   width: 100%;
-  height: 108px;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .lunac-tuning__inline-curve-svg {
@@ -67,6 +111,103 @@
 
 .lunac-tuning__inline-curve-grid--zero {
   stroke: rgba(var(--lunac-tuning-steel-rgb), 0.5);
+}
+
+.lunac-tuning__inline-curve-axis {
+  fill: rgba(var(--lunac-tuning-silver-rgb), 0.46);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 8px;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.lunac-tuning__inline-curve-path--raw {
+  stroke: var(--lunac-tuning-slate-light);
+  stroke-width: 1.3;
+  stroke-dasharray: 4 3;
+  filter: none;
+  opacity: 0.85;
+}
+
+.lunac-tuning__inline-curve-path--eq {
+  stroke: var(--lunac-tuning-slate);
+  stroke-width: 1.2;
+  stroke-dasharray: 2 3;
+  filter: none;
+  opacity: 0.8;
+}
+
+.lunac-tuning__inline-curve-path--predicted {
+  stroke: rgb(var(--lunac-tuning-steel-light-rgb));
+  stroke-width: 1.6;
+  stroke-dasharray: 6 3;
+  filter: none;
+  opacity: 0.9;
+}
+
+/* 耳机 FR 拟合：画布内轻量虚线导入槽 ------------------------------- */
+
+.lunac-tuning__fr-drawer {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 2;
+  display: flex;
+  max-width: min(340px, calc(100% - 56px));
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border: 1px dashed var(--lunac-tuning-line-strong);
+  border-radius: 10px;
+  background: rgba(var(--lunac-tuning-shadow-rgb), 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.lunac-tuning__fr-drawer[data-drag="true"] {
+  border-color: var(--lunac-tuning-slate-light);
+  background: rgba(var(--lunac-tuning-steel-rgb), 0.16);
+}
+
+.lunac-tuning__fr-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-tuning__fr-drawer-hint {
+  color: rgba(var(--lunac-tuning-silver-rgb), 0.62);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.lunac-tuning__fr-drawer-file {
+  overflow: hidden;
+  color: var(--lunac-tuning-text-bright);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-tuning__fr-drawer-meta {
+  color: var(--lunac-tuning-slate-light);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.lunac-tuning__fr-drawer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-tuning__fr-drawer-error {
+  color: var(--lunac-tuning-danger-soft);
+  font-size: 9.5px;
+  line-height: 1.4;
 }
 
 .lunac-tuning__inline-curve-path {

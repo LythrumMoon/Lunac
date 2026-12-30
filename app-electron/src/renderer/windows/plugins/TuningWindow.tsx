@@ -186,7 +186,12 @@ export function TuningWindow(props: TuningWindowProps) {
       <div className="lunac-tuning__body">
         <PresetSidebar ctx={ctx} />
 
-        <CoreMatrix ctx={ctx} />
+        <CoreMatrix
+          ctx={ctx}
+          FrFilePicker={filePicker?.FilePickerModal ?? null}
+          onPickFrFile={onPickFrFile}
+          onPredictFrCurve={audioApi?.predictFrCurve ?? activeApi?.predictFrCurve ?? undefined}
+        />
 
         <UtilityColumn ctx={ctx} />
       </div>

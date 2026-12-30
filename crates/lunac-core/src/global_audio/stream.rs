@@ -61,6 +61,53 @@ pub(super) mod audio_boost {
     }
 }
 
+// ── Windows 1ms 系统时钟精度 ─────────────────────────────────────────
+//
+// Windows 默认系统定时器粒度是 15.6ms：WASAPI 共享模式小包回调（5.3ms / 10ms 周期）
+// 在这种粒度下会被成组地延迟唤醒，缓冲被周期性抽干 -> 电流声 / 断流。
+// `timeBeginPeriod(1)` 把全局定时器粒度提到 1ms（VoiceMeeter / 专业音频软件的常规做法），
+// 用 RAII 守卫在音频桥存活期间自动持有，析构时 `timeEndPeriod(1)` 归还，绝不泄漏。
+pub(super) struct TimerResolutionGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+impl TimerResolutionGuard {
+    pub(super) fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            // TIMERR_NOERROR == 0；失败时按原样继续，不阻塞起桥。
+            let active = unsafe { timeBeginPeriod(1) } == 0;
+            if !active {
+                eprintln!("[global-audio] timeBeginPeriod(1) failed, keeping default 15.6ms timer");
+            }
+            Self { active }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 /// 回调线程首帧注册一次 MMCSS Pro Audio（失败则不重试，不阻塞音频线程）。
 pub(super) struct RealtimeBoost {
     pub(super) tried: bool,
@@ -183,6 +230,25 @@ impl AdaptiveJitter {
         }
     }
 
+    /// 按实际协商到的缓冲包型校准低延迟档水线：
+    /// 定长小包（约 5.3ms）成功 -> 15ms 起步 / 封顶 24ms；
+    /// 回退系统默认缓冲（10ms 共享周期）-> 18ms 起步 / 封顶 28ms。
+    /// 标准档不参与自适应，保持原样。
+    pub(super) fn apply_packet_mode(&mut self, fixed_small_packet: bool) {
+        if !self.enabled {
+            return;
+        }
+        let (floor_ms, ceil_ms) = if fixed_small_packet {
+            (LOW_LATENCY_FIXED_FLOOR_MS, LOW_LATENCY_FIXED_CEIL_MS)
+        } else {
+            (LOW_LATENCY_DEFAULT_FLOOR_MS, LOW_LATENCY_DEFAULT_CEIL_MS)
+        };
+        self.floor_ms = floor_ms;
+        self.ceil_ms = ceil_ms;
+        self.target_ms = floor_ms;
+        self.stable = Duration::ZERO;
+    }
+
     pub(super) fn target_frames(&self) -> usize {
         frames_for_ms(self.rate, self.target_ms)
     }
@@ -297,6 +363,13 @@ impl OutputHandler {
             realtime: RealtimeBoost::new(),
             telemetry,
         }
+    }
+
+    /// 依据采集 / 输出流是否真的以定长小包打开，校准低延迟档自适应水线。
+    pub(super) fn apply_packet_mode(mut self, fixed_small_packet: bool) -> Self {
+        self.jitter.apply_packet_mode(fixed_small_packet);
+        self.target_frames = self.jitter.target_frames().max(1);
+        self
     }
 
     /// 每个输出回调开头跑一次：首帧 MMCSS + 自适应水线更新。
@@ -476,18 +549,74 @@ pub(super) fn choose_output_config(
     default
 }
 
+/// 低延迟档定长小包大小：约 5.3ms，取 2 的幂次帧数。
+///
+/// 48kHz -> 256 帧、96kHz -> 512 帧（44.1kHz -> 256 帧，约 5.8ms）。
+pub(super) fn low_latency_packet_frames(rate: u32) -> u32 {
+    let rate = rate.max(1) as u64;
+    let estimated = ((rate * 53 + 5_000) / 10_000) as u32;
+    estimated.max(1).next_power_of_two()
+}
+
+/// 驱动声明的缓冲范围是否允许 `frames` 的定长缓冲；`Unknown` 视为允许（打开失败会再回退）。
+pub(super) fn buffer_size_supported(
+    config: &cpal::SupportedStreamConfig,
+    frames: u32,
+) -> bool {
+    match config.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => frames >= *min && frames <= *max,
+        cpal::SupportedBufferSize::Unknown => true,
+    }
+}
+
+/// 选择采集配置：`prefer_multichannel`（连接的是 CABLE In 16ch / 多声道虚拟声卡）且
+/// 采集设备支持 8 声道（7.1）F32 时优先 8ch 采集，否则回退默认输入配置。
+pub(super) fn choose_input_config(
+    device: &cpal::Device,
+    prefer_multichannel: bool,
+) -> Result<cpal::SupportedStreamConfig, String> {
+    let default = device
+        .default_input_config()
+        .map_err(|e| format!("读取采集设备格式失败：{e}"))?;
+    if !prefer_multichannel {
+        return Ok(default);
+    }
+    let ranges = match device.supported_input_configs() {
+        Ok(ranges) => ranges,
+        Err(_) => return Ok(default),
+    };
+    let default_rate = default.sample_rate();
+    let mut fallback_8ch = None;
+    for range in ranges {
+        if range.sample_format() != cpal::SampleFormat::F32 || range.channels() != 8 {
+            continue;
+        }
+        // 与默认配置同采样率最省事（桥内通常不用跨率重采样）。
+        if range.min_sample_rate() <= default_rate && default_rate <= range.max_sample_rate() {
+            return Ok(range.with_sample_rate(default_rate));
+        }
+        if fallback_8ch.is_none() {
+            let rate = default_rate.clamp(range.min_sample_rate(), range.max_sample_rate());
+            fallback_8ch = Some(range.with_sample_rate(rate));
+        }
+    }
+    Ok(fallback_8ch.unwrap_or(default))
+}
+
 pub(super) fn input_stream_for<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     mut handler: InputHandler,
     restart: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    buffer_size: cpal::BufferSize,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let stream_config = config.config();
+    let mut stream_config = config.config();
+    stream_config.buffer_size = buffer_size;
     let error_slot = error.clone();
     device
         .build_input_stream::<T, _, _>(
@@ -509,16 +638,33 @@ pub(super) fn build_input_stream(
     handler: InputHandler,
     restart: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    buffer_size: cpal::BufferSize,
 ) -> Result<cpal::Stream, String> {
     match config.sample_format() {
-        cpal::SampleFormat::F32 => input_stream_for::<f32>(device, config, handler, restart, error),
-        cpal::SampleFormat::F64 => input_stream_for::<f64>(device, config, handler, restart, error),
-        cpal::SampleFormat::I16 => input_stream_for::<i16>(device, config, handler, restart, error),
-        cpal::SampleFormat::I32 => input_stream_for::<i32>(device, config, handler, restart, error),
-        cpal::SampleFormat::I8 => input_stream_for::<i8>(device, config, handler, restart, error),
-        cpal::SampleFormat::U16 => input_stream_for::<u16>(device, config, handler, restart, error),
-        cpal::SampleFormat::U32 => input_stream_for::<u32>(device, config, handler, restart, error),
-        cpal::SampleFormat::U8 => input_stream_for::<u8>(device, config, handler, restart, error),
+        cpal::SampleFormat::F32 => {
+            input_stream_for::<f32>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::F64 => {
+            input_stream_for::<f64>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::I16 => {
+            input_stream_for::<i16>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::I32 => {
+            input_stream_for::<i32>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::I8 => {
+            input_stream_for::<i8>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::U16 => {
+            input_stream_for::<u16>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::U32 => {
+            input_stream_for::<u32>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::U8 => {
+            input_stream_for::<u8>(device, config, handler, restart, error, buffer_size)
+        }
         other => Err(format!("不支持的采集样本格式：{other:?}")),
     }
 }
@@ -529,11 +675,13 @@ pub(super) fn output_stream_for<T>(
     mut handler: OutputHandler,
     restart: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    buffer_size: cpal::BufferSize,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
 {
-    let stream_config = config.config();
+    let mut stream_config = config.config();
+    stream_config.buffer_size = buffer_size;
     let error_slot = error.clone();
     device
         .build_output_stream::<T, _, _>(
@@ -554,16 +702,33 @@ pub(super) fn build_output_stream(
     handler: OutputHandler,
     restart: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    buffer_size: cpal::BufferSize,
 ) -> Result<cpal::Stream, String> {
     match config.sample_format() {
-        cpal::SampleFormat::F32 => output_stream_for::<f32>(device, config, handler, restart, error),
-        cpal::SampleFormat::F64 => output_stream_for::<f64>(device, config, handler, restart, error),
-        cpal::SampleFormat::I16 => output_stream_for::<i16>(device, config, handler, restart, error),
-        cpal::SampleFormat::I32 => output_stream_for::<i32>(device, config, handler, restart, error),
-        cpal::SampleFormat::I8 => output_stream_for::<i8>(device, config, handler, restart, error),
-        cpal::SampleFormat::U16 => output_stream_for::<u16>(device, config, handler, restart, error),
-        cpal::SampleFormat::U32 => output_stream_for::<u32>(device, config, handler, restart, error),
-        cpal::SampleFormat::U8 => output_stream_for::<u8>(device, config, handler, restart, error),
+        cpal::SampleFormat::F32 => {
+            output_stream_for::<f32>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::F64 => {
+            output_stream_for::<f64>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::I16 => {
+            output_stream_for::<i16>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::I32 => {
+            output_stream_for::<i32>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::I8 => {
+            output_stream_for::<i8>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::U16 => {
+            output_stream_for::<u16>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::U32 => {
+            output_stream_for::<u32>(device, config, handler, restart, error, buffer_size)
+        }
+        cpal::SampleFormat::U8 => {
+            output_stream_for::<u8>(device, config, handler, restart, error, buffer_size)
+        }
         other => Err(format!("不支持的输出样本格式：{other:?}")),
     }
 }

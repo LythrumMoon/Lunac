@@ -9,6 +9,7 @@ export function PresetSidebar({ ctx }: { ctx: TuningPaneContext }) {
     deletePreset,
     name,
     onChange,
+    openEapo,
     overwritePreset,
     presetName,
     presetRows,
@@ -95,6 +96,26 @@ export function PresetSidebar({ ctx }: { ctx: TuningPaneContext }) {
               }}
             >
               覆盖保存
+            </button>
+          </div>
+          <div className="lunac-tuning__preset-eapo-row">
+            <button
+              type="button"
+              className="lunac-tuning__mini-button"
+              aria-label="导入 EAPO"
+              title="导入 Equalizer APO 配置"
+              onClick={() => openEapo("import")}
+            >
+              导入 EAPO
+            </button>
+            <button
+              type="button"
+              className="lunac-tuning__mini-button"
+              aria-label="导出 EAPO"
+              title="导出为 Equalizer APO 配置"
+              onClick={() => openEapo("export")}
+            >
+              导出 EAPO
             </button>
           </div>
         </aside>

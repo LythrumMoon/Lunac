@@ -226,8 +226,6 @@ struct Session {
     duration_ms: u64,
     /// 起播时用的数据根（[`rebind_output_device`] 重载 `.webm` / 调音配置要用）。
     root: PathBuf,
-    /// 起播时是否挂了内嵌 `TuningSource`（重绑时按同一口径重建）。
-    follow_tuning: bool,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -866,7 +864,6 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
         path: requested,
         duration_ms,
         root: root.to_path_buf(),
-        follow_tuning,
     });
     notify_player_event();
     Ok(dto_of(guard.as_ref()))
@@ -901,7 +898,7 @@ pub fn rebind_output_device() -> bool {
     }
     let path = session.path.clone();
     let root = session.root.clone();
-    let follow_tuning = session.follow_tuning;
+    let follow_tuning = follow_tuning_eq_enabled(&root);
     let position = session.player.get_pos();
     let was_paused = session.player.is_paused();
 
@@ -952,7 +949,6 @@ pub fn rebind_output_device() -> bool {
         path,
         duration_ms,
         root,
-        follow_tuning,
     });
     drop(guard);
     notify_player_event();

@@ -278,7 +278,8 @@
 
 .lunac-tuning__body {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
+  align-items: stretch;
   min-height: 0;
   gap: 10px;
   padding: 10px 12px 12px;
@@ -290,6 +291,7 @@
   width: 185px;
   min-width: 185px;
   flex: none;
+  align-self: stretch;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
@@ -302,6 +304,7 @@
 .lunac-tuning__core {
   display: flex;
   flex: 1;
+  align-self: stretch;
   min-width: 0;
   flex-direction: column;
   min-height: 0;
@@ -316,6 +319,7 @@
   width: 175px;
   min-width: 175px;
   flex: none;
+  align-self: stretch;
   flex-direction: column;
   gap: 10px;
   min-height: 0;
@@ -488,7 +492,9 @@
 /* Parametric matrix ------------------------------------------------ */
 
 .lunac-tuning__matrix-wrap {
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow-x: auto;
@@ -498,9 +504,11 @@
 
 .lunac-tuning__matrix {
   display: flex;
+  flex: 1 1 auto;
   align-items: stretch;
   gap: 6px;
   min-width: max-content;
+  min-height: 0;
   padding: 10px;
 }
 
@@ -521,6 +529,7 @@
   display: flex;
   width: clamp(60px, 4.8vw, 78px);
   min-width: 54px;
+  min-height: 0;
   flex: none;
   flex-direction: column;
   align-items: center;
@@ -592,8 +601,9 @@
   position: relative;
   display: flex;
   width: 100%;
-  height: 132px;
-  align-items: center;
+  flex: 1 1 auto;
+  min-height: 84px;
+  align-items: stretch;
   justify-content: center;
 }
 
@@ -609,7 +619,8 @@
 
 .lunac-tuning__fader-input {
   width: 30px;
-  height: 124px;
+  height: 100%;
+  min-height: 84px;
   margin: 0;
   padding: 0;
   appearance: none;

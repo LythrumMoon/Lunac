@@ -29,10 +29,13 @@
   -webkit-backdrop-filter: blur(18px) saturate(125%);
 }
 
-/* Reserve the floating moonlight-silver console bar lane when the tuning
-   console is embedded in MusicWindow's tuning tab. */
+/* 嵌入 MusicWindow 的调音页签时，底部播放条（nowbar）本就是正常文档流里的兄弟
+   节点，过去在这里预留的 96px 车道只会在推子矩阵和底栏之间留下一大片死黑空白。
+   现在只保证整窗纵向铺满：内容一直落到播放条上沿。 */
 .lunac-tuning[data-embedded="true"] {
-  padding-bottom: 96px;
+  height: 100%;
+  min-height: 0;
+  padding-bottom: 0;
 }
 
 /* Audio routing mode switch ----------------------------------------- */

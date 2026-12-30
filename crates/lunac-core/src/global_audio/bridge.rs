@@ -14,6 +14,9 @@ pub(super) struct Telemetry {
     pub(super) latency_ms_x10: AtomicU64,
     pub(super) input_sample_rate: AtomicU32,
     pub(super) output_sample_rate: AtomicU32,
+    /// 真实协商到的采集 / 输出声道数（8ch 7.1 采集时 input_channels == 8）。
+    pub(super) input_channels: AtomicU32,
+    pub(super) output_channels: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -22,6 +25,8 @@ pub(super) struct TelemetrySnapshot {
     pub(super) latency_ms_x10: u64,
     pub(super) input_sample_rate: u32,
     pub(super) output_sample_rate: u32,
+    pub(super) input_channels: u32,
+    pub(super) output_channels: u32,
 }
 
 impl Telemetry {
@@ -31,6 +36,8 @@ impl Telemetry {
             latency_ms_x10: self.latency_ms_x10.load(Ordering::Relaxed),
             input_sample_rate: self.input_sample_rate.load(Ordering::Relaxed),
             output_sample_rate: self.output_sample_rate.load(Ordering::Relaxed),
+            input_channels: self.input_channels.load(Ordering::Relaxed),
+            output_channels: self.output_channels.load(Ordering::Relaxed),
         }
     }
 }
@@ -110,6 +117,8 @@ pub(super) struct BridgeSpec {
     pub(super) cable_output: DeviceSelector,
     pub(super) output: DeviceSelector,
     pub(super) buffer_profile: String,
+    /// 虚拟声卡是多声道版（CABLE In 16ch）：采集端优先协商 8ch（7.1）。
+    pub(super) prefer_multichannel: bool,
 }
 
 /// 把两条流真正建起来（必须在**桥线程内**调用：cpal 的 Stream 不能跨线程搬）。
@@ -132,10 +141,10 @@ pub(super) fn start_bridge(
         .or_else(|| find_output(&probe, Some(spec.output.name.as_str())))
         .ok_or_else(|| "没有可用的物理输出设备".to_string())?;
 
-    let input_config = cable
-        .device
-        .default_input_config()
-        .map_err(|e| format!("读取采集设备格式失败：{e}"))?;
+    let input_config = choose_input_config(
+        &cable.device,
+        spec.prefer_multichannel || is_vbcable_16ch(&cable.name),
+    )?;
     let in_rate = input_config.sample_rate();
     let in_channels = input_config.channels() as usize;
     if in_channels == 0 || in_rate == 0 {
@@ -154,16 +163,24 @@ pub(super) fn start_bridge(
     telemetry
         .output_sample_rate
         .store(out_rate, Ordering::Relaxed);
+    telemetry
+        .input_channels
+        .store(in_channels as u32, Ordering::Relaxed);
+    telemetry
+        .output_channels
+        .store(out_channels as u32, Ordering::Relaxed);
 
     let target_frames = target_frames_for(&spec.buffer_profile, in_rate);
     let max_frames = max_frames_for(&spec.buffer_profile, in_rate);
+    let low_latency = normalize_buffer_profile(&spec.buffer_profile) == PROFILE_LOW_LATENCY;
+    let in_packet_frames = low_latency_packet_frames(in_rate);
+    let out_packet_frames = low_latency_packet_frames(out_rate);
 
     let fifo: Fifo = Arc::new(RingBuffer::with_capacity(RING_CAPACITY));
-    let shared = tuning::shared_handle(&spec.root);
-    let handler = InputHandler {
+    let make_input_handler = || InputHandler {
         dsp: DspState::new(
             spec.root.clone(),
-            shared,
+            tuning::shared_handle(&spec.root),
             in_channels,
             in_rate,
             out_channels,
@@ -173,30 +190,95 @@ pub(super) fn start_bridge(
         telemetry: telemetry.clone(),
         realtime: RealtimeBoost::new(),
     };
-    let output_handler = OutputHandler::new(
-        fifo,
-        out_channels,
-        in_rate,
-        out_rate,
-        target_frames,
-        &spec.buffer_profile,
-        telemetry.clone(),
-    );
+    let make_output_handler = |fixed_small_packet: bool| {
+        OutputHandler::new(
+            fifo.clone(),
+            out_channels,
+            in_rate,
+            out_rate,
+            target_frames,
+            &spec.buffer_profile,
+            telemetry.clone(),
+        )
+        .apply_packet_mode(fixed_small_packet)
+    };
 
-    let input_stream = build_input_stream(
-        &cable.device,
-        &input_config,
-        handler,
-        restart.clone(),
-        error.clone(),
-    )?;
-    let output_stream = build_output_stream(
-        &output.device,
-        &output_config,
-        output_handler,
-        restart.clone(),
-        error.clone(),
-    )?;
+    // 低延迟档优先按定长小包（约 5.3ms）打开两条流；驱动拒绝就无感回退默认缓冲，
+    // 并把自适应水线从 15/24ms 切到 18/28ms（避免 10ms 共享周期的相位差抽干缓冲）。
+    let (input_stream, input_fixed) =
+        if low_latency && buffer_size_supported(&input_config, in_packet_frames) {
+            match build_input_stream(
+                &cable.device,
+                &input_config,
+                make_input_handler(),
+                restart.clone(),
+                error.clone(),
+                cpal::BufferSize::Fixed(in_packet_frames),
+            ) {
+                Ok(stream) => (stream, true),
+                Err(err) => {
+                    eprintln!(
+                        "[global-audio] 采集流定长小包 {in_packet_frames} 帧打开失败（{err}），回退默认缓冲"
+                    );
+                    let stream = build_input_stream(
+                        &cable.device,
+                        &input_config,
+                        make_input_handler(),
+                        restart.clone(),
+                        error.clone(),
+                        cpal::BufferSize::Default,
+                    )?;
+                    (stream, false)
+                }
+            }
+        } else {
+            let stream = build_input_stream(
+                &cable.device,
+                &input_config,
+                make_input_handler(),
+                restart.clone(),
+                error.clone(),
+                cpal::BufferSize::Default,
+            )?;
+            (stream, false)
+        };
+    let want_output_fixed = input_fixed
+        && low_latency
+        && buffer_size_supported(&output_config, out_packet_frames);
+    let output_stream = if want_output_fixed {
+        match build_output_stream(
+            &output.device,
+            &output_config,
+            make_output_handler(true),
+            restart.clone(),
+            error.clone(),
+            cpal::BufferSize::Fixed(out_packet_frames),
+        ) {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!(
+                    "[global-audio] 输出流定长小包 {out_packet_frames} 帧打开失败（{err}），回退默认缓冲"
+                );
+                build_output_stream(
+                    &output.device,
+                    &output_config,
+                    make_output_handler(false),
+                    restart.clone(),
+                    error.clone(),
+                    cpal::BufferSize::Default,
+                )?
+            }
+        }
+    } else {
+        build_output_stream(
+            &output.device,
+            &output_config,
+            make_output_handler(false),
+            restart.clone(),
+            error.clone(),
+            cpal::BufferSize::Default,
+        )?
+    };
     input_stream
         .play()
         .map_err(|e| format!("启动采集流失败：{e}"))?;
@@ -249,6 +331,8 @@ pub(super) fn bridge_loop(
     _root: PathBuf,
     _cable_input_name: String,
 ) {
+    // 低延迟小包调度依赖 1ms 系统定时器粒度；守卫随桥线程存活，线程退出自动归还。
+    let _timer_resolution = TimerResolutionGuard::acquire();
     let mut ready_sent = false;
     let mut backoff = STREAM_RESTART_DELAY;
     // 启动后 1.5s 无采集回调只允许自愈一次，避免纯静音桌面无限重启。

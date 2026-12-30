@@ -1,16 +1,34 @@
 /*
- * Audio studio - spatial 7.1 pane (A1).
+ * Audio studio - spatial 7.1 workbench (A1).
  * Appended to the shared `audioStudio.shared.css` tokens/base rules.
+ *
+ * Tokens only: every color reads a `--lunac-*` variable, alpha always goes
+ * through `rgba(var(--lunac-*-rgb), x)`. No emoji, no hard-coded hex, no
+ * per-container scrollbar declarations (the global rule in tokens.css owns
+ * that), and never `cursor: grab`.
  */
 
-/* Section lane used by the spatial presets row --------------------- */
-
 .lunac-audio-studio--spatial {
-  gap: 12px;
+  gap: 10px;
+  padding: 12px;
 }
 
-.lunac-audio-studio--spatial .lunac-audio-studio__preset-grid {
-  grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+.lunac-audio-studio--spatial .lunac-audio-studio__title {
+  font-size: 13px;
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__subtitle {
+  font-size: 10.5px;
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__header {
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__header-actions {
+  align-items: center;
+  gap: 6px;
 }
 
 .lunac-audio-studio--spatial .lunac-audio-studio__card {
@@ -21,6 +39,315 @@
   );
 }
 
-.lunac-audio-studio--spatial .lunac-audio-studio__ring {
-  max-width: 236px;
+/* Live chain channel badge ----------------------------------------- */
+
+.lunac-audio-studio__badge--chain {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+/* Both columns are padded the same so the stage and the stack line up */
+.lunac-audio-studio__workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 44fr) minmax(0, 56fr);
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  align-items: stretch;
+}
+
+@media (max-width: 720px) {
+  .lunac-audio-studio__workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Left column: sound-field radar stage ----------------------------- */
+
+.lunac-audio-studio__stage {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background:
+    radial-gradient(circle at 50% 38%, rgba(var(--lunac-accent-rgb), 0.08), transparent 62%),
+    var(--lunac-audio-glass-deep);
+}
+
+.lunac-audio-studio__stage-canvas {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  place-items: center;
+}
+
+.lunac-audio-studio__radar {
+  display: block;
+  width: 100%;
+  max-width: 252px;
+  height: auto;
+  margin: 0 auto;
+  touch-action: none;
+}
+
+.lunac-audio-studio__stage-readout {
+  margin: 0;
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-audio-studio__stage-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-audio-studio__stage-action {
+  min-width: 0;
+  padding: 5px 6px;
+  overflow: hidden;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-audio-studio__stage-action[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+/* Right column: stacked panels, no dead space ---------------------- */
+
+.lunac-audio-studio__side {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lunac-audio-studio__side-top,
+.lunac-audio-studio__side-bottom {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: var(--lunac-audio-glass-deep);
+}
+
+.lunac-audio-studio__side-top {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lunac-audio-studio__side-bottom {
+  flex: 0 0 auto;
+}
+
+.lunac-audio-studio__side-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  align-items: start;
+  min-width: 0;
+}
+
+.lunac-audio-studio__side .lunac-audio-studio__field {
+  gap: 5px;
+  min-width: 0;
+}
+
+.lunac-audio-studio__side .lunac-audio-studio__section-head {
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-audio-studio__button--compact {
+  padding: 3px 8px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+/* HRIR preset grid lives here now (used to be clipped at the bottom) */
+.lunac-audio-studio__preset-scroll {
+  min-width: 0;
+  min-height: 0;
+  max-height: 116px;
+  overflow-y: auto;
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__preset-grid {
+  grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
+  gap: 6px;
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__preset {
+  padding: 6px 8px;
+  gap: 1px;
+}
+
+/* Single-row speaker channel table --------------------------------- */
+
+.lunac-audio-studio__channel-table {
+  display: flex;
+  min-width: 0;
+  max-height: 126px;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+}
+
+.lunac-audio-studio__channel-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px 34px 24px 24px 28px;
+  gap: 5px;
+  align-items: center;
+  min-width: 0;
+  padding: 1px 4px;
+  border-radius: 7px;
+}
+
+.lunac-audio-studio__channel-row--head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-top: 2px;
+  padding-bottom: 3px;
+  background: var(--lunac-audio-glass-deep);
+  color: var(--lunac-text-muted);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.lunac-audio-studio__channel-row--head span {
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-audio-studio__channel-row--head span:first-child {
+  text-align: left;
+}
+
+.lunac-audio-studio__channel-row[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+}
+
+.lunac-audio-studio__channel-pick {
+  display: grid;
+  /* Spans the 声道 / 方位 / 距离 columns of the row grid, so the three
+     sub-cells stay pixel-aligned with the header row above. */
+  grid-column: 1 / 4;
+  grid-template-columns: minmax(0, 1fr) 40px 34px;
+  gap: 5px;
+  align-items: center;
+  min-width: 0;
+  padding: 4px 0;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font: inherit;
+  font-size: 10.5px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-audio-studio__channel-pick:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-audio-studio__channel-pick[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-audio-studio__channel-pick:focus-visible,
+.lunac-audio-studio__channel-flag:focus-visible,
+.lunac-audio-studio__stage-action:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(var(--lunac-accent-rgb), 0.45);
+}
+
+.lunac-audio-studio__channel-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-audio-studio__channel-num {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-audio-studio__channel-flag {
+  width: 100%;
+  min-width: 0;
+  height: 21px;
+  padding: 0;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font: inherit;
+  font-size: 9.5px;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-audio-studio__channel-flag:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: var(--lunac-text);
+}
+
+.lunac-audio-studio__channel-flag[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  color: var(--lunac-text);
+}
+
+.lunac-audio-studio__channel-flag[data-danger="true"][data-active="true"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.6);
+  background: rgba(var(--lunac-danger-rgb), 0.18);
+}
+
+.lunac-audio-studio__channel-flag:disabled {
+  opacity: 0.4;
+  cursor: default;
 }

@@ -64,6 +64,8 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
         underrun_count: snapshot.telemetry.underrun_count,
         input_sample_rate: snapshot.telemetry.input_sample_rate,
         output_sample_rate: snapshot.telemetry.output_sample_rate,
+        input_channels: snapshot.telemetry.input_channels,
+        output_channels: snapshot.telemetry.output_channels,
     }
 }
 
@@ -149,6 +151,7 @@ pub fn set_mode(
 
     let cfg = load_config(root);
     let profile = requested_profile.unwrap_or_else(|| cfg.buffer_profile.clone());
+    let cable_16ch = is_vbcable_16ch(&cable_playback_name);
     let stop = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(AtomicBool::new(false));
@@ -166,6 +169,7 @@ pub fn set_mode(
             name: target.name.clone(),
         },
         buffer_profile: profile.clone(),
+        prefer_multichannel: cable_16ch || is_vbcable_16ch(&cable.name),
     };
     // Batch 20：持久化精确的 endpoint ID（而不是泛化的友好名）。同名/改名场景下
     // 名字会变，ID 不会；`status()` 会把 ID 映回友好名给 UI，`find_output` 也是
@@ -183,7 +187,6 @@ pub fn set_mode(
     }
     // 先切系统默认播放设备，再起桥线程：桥线程里绝不能再抢跑切默认设备（否则
     // `was_already_exact_cable` 恒为 true，流重建永远被跳过 -> 开机后必须手动重选扬声器）。
-    let cable_16ch = is_vbcable_16ch(&cable_playback_name);
     let was_already_exact_cable = current_default_is_exact_cable(cable_16ch);
     if !was_already_exact_cable {
         if let Err(message) = switch_default_output_to_cable(cable_16ch) {

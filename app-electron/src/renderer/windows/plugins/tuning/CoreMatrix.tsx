@@ -1,13 +1,32 @@
 /** 调音台视图分区（结构拆分自 TuningWindow.tsx）。 */
 
+import { type ComponentType } from "react";
+import { type FilePickerModalProps } from "../../chat/FilePickerModal";
 import { DraftNumberInput } from "./DraftNumberInput";
 import { InlineResponseCurve } from "./InlineResponseCurve";
 import { MAX_FREQ, MAX_GAIN, MIN_FREQ, clampFrequency, clampTuningDb, kindIconPath } from "./model";
-import { KIND_LABELS, TUNING_KINDS, type TuningKind } from "./types";
+import {
+  KIND_LABELS,
+  TUNING_KINDS,
+  type FrPredictionPoint,
+  type TuningKind,
+} from "./types";
 
 import type { TuningPaneContext } from "./context";
 
-export function CoreMatrix({ ctx }: { ctx: TuningPaneContext }) {
+export interface CoreMatrixProps {
+  ctx: TuningPaneContext;
+  /** 耳机 FR 自定义文件选择器；`null` 表示尚未加载或测试未注入。 */
+  FrFilePicker?: ComponentType<FilePickerModalProps> | null;
+  onPickFrFile?: () => string | null | Promise<string | null>;
+  onPredictFrCurve?: (
+    frText: string,
+    includePreamp: boolean,
+    includeShelves: boolean,
+  ) => Promise<FrPredictionPoint[]>;
+}
+
+export function CoreMatrix({ ctx, FrFilePicker, onPickFrFile, onPredictFrCurve }: CoreMatrixProps) {
   const {
     addBand,
     curveSampleRate,
@@ -22,9 +41,9 @@ export function CoreMatrix({ ctx }: { ctx: TuningPaneContext }) {
     resetArmed,
     setBand,
     setDragBand,
-    setGraphOpen,
     setOpenKind,
     state,
+    stateRef,
     targetBands,
     toggleBand,
   } = ctx;
@@ -79,7 +98,10 @@ export function CoreMatrix({ ctx }: { ctx: TuningPaneContext }) {
             state={state}
             sampleRate={curveSampleRate}
             onBandChange={setBand}
-            onOpenFull={() => setGraphOpen(true)}
+            onCommit={() => onCommit?.(stateRef.current)}
+            FrFilePicker={FrFilePicker}
+            onPickFrFile={onPickFrFile}
+            onPredictFrCurve={onPredictFrCurve}
           />
 
           <div className="lunac-tuning__matrix-wrap">

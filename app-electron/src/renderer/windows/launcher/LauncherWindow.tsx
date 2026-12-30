@@ -704,6 +704,52 @@ export function LauncherWindow({
     };
   }, []);
 
+  // 主搜索的 Esc 不能只绑在 <input> 上：点过结果列表 / 按钮 / 空白处后焦点就离开
+  // 了输入框，旧实现里按 Esc 完全没反应。这里挂一个全局兜底：焦点仍在搜索框内时
+  // 交给它自己的 onKeyDown（避免一次按键退两层），否则按统一优先级逐层收起。
+  const escapeFallbackRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  escapeFallbackRef.current = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) {
+      return;
+    }
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    const input = inputRef.current;
+    if (input && (active === input || (active instanceof Node && input.contains(active)))) {
+      return;
+    }
+    event.preventDefault();
+    if (contextMenu) {
+      setContextMenu(null);
+    } else if (controlCenter.visible) {
+      controlCenter.close();
+    } else if (customLaunchOpen) {
+      setCustomLaunchOpen(false);
+    } else if (settingsOpen) {
+      setSettings(false);
+    } else if (attachedRef.current.length > 0) {
+      dismissClipboard();
+      setFiles([]);
+    } else if (query.trim().length > 0) {
+      setQuery("");
+    } else if (detailedSearch) {
+      setDetailed(false);
+    } else {
+      onClose?.();
+    }
+  };
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      escapeFallbackRef.current(event);
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+    };
+  }, []);
+
   useEffect(() => {
     if (!settingsOpen) {
       return;

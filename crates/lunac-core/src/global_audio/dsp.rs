@@ -243,17 +243,63 @@ impl DspState {
         }
         let in_channels = self.channels.max(1);
         self.mapped.clear();
-        for channel in 0..self.out_channels {
-            let value = if self.out_channels == 1 {
-                self.frame.iter().sum::<f64>() / in_channels as f64
-            } else {
-                self.frame[channel % in_channels]
-            };
-            self.mapped.push(value as f32);
+        if self.spatial.is_none() && in_channels >= 6 && self.out_channels == 2 {
+            // ITU-R BS.775 标准恒功率下混：保留中置人声与环绕细节，
+            // 不再像旧实现那样只截取前两个通道（FL/FR）把 7.1 内容砍掉。
+            let (left, right) = downmix_surround_to_stereo(&self.frame);
+            self.mapped.push(left);
+            self.mapped.push(right);
+        } else {
+            for channel in 0..self.out_channels {
+                let value = if self.out_channels == 1 {
+                    self.frame.iter().sum::<f64>() / in_channels as f64
+                } else {
+                    self.frame[channel % in_channels]
+                };
+                self.mapped.push(value as f32);
+            }
         }
         batch.extend_from_slice(&self.mapped);
         self.frame.clear();
     }
+}
+
+// ── ITU-R BS.775 标准 7.1 / 5.1 → 2.0 恒功率下混 ─────────────────────
+//
+// 7.1 布局：FL=0 FR=1 FC=2 LFE=3 BL=4 BR=5 SL=6 SR=7
+// 5.1 布局：FL=0 FR=1 FC=2 LFE=3 BL=4 BR=5
+// 中置 / 环绕统一按 -3dB（0.7071）恒功率混入，LFE 按 0.5 并入；
+// 输出整体再乘 -3dB 余量，单帧峰值超 1.0 时等比例温和压缩（保声像、不削波）。
+const DOWNMIX_CENTER: f64 = 0.7071;
+const DOWNMIX_LFE: f64 = 0.5;
+const DOWNMIX_SURROUND: f64 = 0.7071;
+const DOWNMIX_HEADROOM: f64 = 0.7071;
+
+/// 把 6ch（5.1）或 8ch（7.1）整帧按 ITU-R BS.775 恒功率下混成立体声。
+pub(super) fn downmix_surround_to_stereo(frame: &[f64]) -> (f32, f32) {
+    let mut left = frame[0];
+    let mut right = frame[1];
+    if frame.len() >= 6 {
+        let fc = frame[2];
+        let lfe = frame[3];
+        let bl = frame[4];
+        let br = frame[5];
+        left += DOWNMIX_CENTER * fc + DOWNMIX_LFE * lfe + DOWNMIX_SURROUND * bl;
+        right += DOWNMIX_CENTER * fc + DOWNMIX_LFE * lfe + DOWNMIX_SURROUND * br;
+    }
+    if frame.len() >= 8 {
+        left += DOWNMIX_SURROUND * frame[6];
+        right += DOWNMIX_SURROUND * frame[7];
+    }
+    left *= DOWNMIX_HEADROOM;
+    right *= DOWNMIX_HEADROOM;
+    // 温和防过载：仅在单帧峰值超过满刻度时等比例压缩，保持左右声像关系。
+    let peak = left.abs().max(right.abs());
+    if peak > 1.0 {
+        left /= peak;
+        right /= peak;
+    }
+    (left as f32, right as f32)
 }
 
 // ── 无锁 SPSC 环形缓冲（采集回调只写、播放回调只读）──────────────────
@@ -432,5 +478,89 @@ pub(super) fn push_frames_frame_aligned(fifo: &RingBuffer, batch: &[f32], max_sa
         fifo.push_slice(batch);
     } else {
         fifo.push_slice(&batch[batch.len() - room..]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::downmix_surround_to_stereo;
+
+    const EPS: f32 = 1e-4;
+
+    fn frame71(values: &[(usize, f64)]) -> [f64; 8] {
+        let mut frame = [0.0f64; 8];
+        for (index, value) in values {
+            frame[*index] = *value;
+        }
+        frame
+    }
+
+    #[test]
+    fn bs775_downmix_71_keeps_center_lfe_and_surround() {
+        // 前置左右：各按 0.7071 余量输出，互不串扰。
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(0, 1.0)]));
+        assert!((left - 0.7071).abs() < EPS, "left={left}");
+        assert!(right.abs() < EPS, "right={right}");
+
+        // 中置人声：恒功率 0.7071 同时进左右，再乘 0.7071 余量。
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(2, 1.0)]));
+        let expected = (0.7071 * 0.7071) as f32;
+        assert!((left - expected).abs() < EPS, "left={left}");
+        assert!((right - expected).abs() < EPS, "right={right}");
+
+        // 低音通道：0.5 并入左右。
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(3, 1.0)]));
+        let expected = (0.5 * 0.7071) as f32;
+        assert!((left - expected).abs() < EPS, "left={left}");
+        assert!((right - expected).abs() < EPS, "right={right}");
+
+        // 后置左右 BL/BR（按 0.7071 下混再乘 0.7071 余量）。
+        let expected_sur = (0.7071 * 0.7071) as f32;
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(4, 1.0)]));
+        assert!((left - expected_sur).abs() < EPS, "left={left}");
+        assert!(right.abs() < EPS, "right={right}");
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(5, 1.0)]));
+        assert!(left.abs() < EPS, "left={left}");
+        assert!((right - expected_sur).abs() < EPS, "right={right}");
+
+        // 侧置左右 SL/SR：8ch 独有（同样按 0.7071 下混再乘 0.7071 余量）。
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(6, 1.0)]));
+        assert!((left - expected_sur).abs() < EPS, "left={left}");
+        assert!(right.abs() < EPS, "right={right}");
+        let (left, right) = downmix_surround_to_stereo(&frame71(&[(7, 1.0)]));
+        assert!(left.abs() < EPS, "left={left}");
+        assert!((right - expected_sur).abs() < EPS, "right={right}");
+    }
+
+    #[test]
+    fn bs775_downmix_51_matches_formula() {
+        let mut frame = [0.0f64; 6];
+        frame[0] = 0.125;
+        frame[1] = 0.25;
+        frame[2] = 0.375;
+        frame[3] = 0.125;
+        frame[4] = 0.25;
+        frame[5] = 0.5;
+        let (left, right) = downmix_surround_to_stereo(&frame);
+        let expected_left = ((0.125 + 0.7071 * 0.375 + 0.5 * 0.125 + 0.7071 * 0.25) * 0.7071) as f32;
+        let expected_right = ((0.25 + 0.7071 * 0.375 + 0.5 * 0.125 + 0.7071 * 0.5) * 0.7071) as f32;
+        assert!((left - expected_left).abs() < EPS, "left={left}");
+        assert!((right - expected_right).abs() < EPS, "right={right}");
+    }
+
+    #[test]
+    fn bs775_downmix_soft_limits_overload_without_losing_image() {
+        let hot = frame71(&[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0), (5, 1.0), (6, 1.0), (7, 1.0)]);
+        let (left, right) = downmix_surround_to_stereo(&hot);
+        assert!(left.is_finite() && right.is_finite());
+        assert!(left.abs() <= 1.0 + EPS, "left={left}");
+        assert!(right.abs() <= 1.0 + EPS, "right={right}");
+        assert!((left - right).abs() < EPS, "对称输入应保持左右对称");
+
+        // 只有单侧超载时也要保持声像比例（right = 0.5 * left 的输入仍按比例缩）。
+        let skewed = frame71(&[(0, 4.0), (1, 2.0)]);
+        let (left, right) = downmix_surround_to_stereo(&skewed);
+        assert!(left.abs() <= 1.0 + EPS, "left={left}");
+        assert!((right - left * 0.5).abs() < EPS, "left={left} right={right}");
     }
 }

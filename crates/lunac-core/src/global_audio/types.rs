@@ -33,6 +33,12 @@ pub struct GlobalAudioStatus {
     pub underrun_count: u64,
     pub input_sample_rate: u32,
     pub output_sample_rate: u32,
+    /// 真实协商到的采集声道数（多声道虚拟声卡 7.1 采集时为 8）。
+    #[serde(default)]
+    pub input_channels: u32,
+    /// 真实协商到的输出声道数。
+    #[serde(default)]
+    pub output_channels: u32,
 }
 
 /// `set_global_mode` 的失败原因（`code` 直接进 HTTP 响应）。

@@ -88,6 +88,13 @@ const STANDARD_MAX_MS: u32 = 65;
 /// 连续 10 秒 0 欠载再缓慢 -1ms 回调至 14ms。
 const LOW_LATENCY_TARGET_MS: u32 = 14;
 const LOW_LATENCY_MAX_TARGET_MS: u32 = 22;
+/// 低延迟档成功以定长小包（约 5.3ms）打开时的自适应水线：15ms 起步、封顶 24ms。
+const LOW_LATENCY_FIXED_FLOOR_MS: u32 = 15;
+const LOW_LATENCY_FIXED_CEIL_MS: u32 = 24;
+/// 低延迟档回退系统默认缓冲（10ms 共享周期）时的水线：18ms 起步、封顶 28ms，
+/// 避免 10ms 周期相位差反复抽干缓冲引发电流声与断流。
+const LOW_LATENCY_DEFAULT_FLOOR_MS: u32 = 18;
+const LOW_LATENCY_DEFAULT_CEIL_MS: u32 = 28;
 const LOW_LATENCY_MAX_MS: u32 = 35;
 /// 自适应水线步长与稳定窗。
 const JITTER_STEP_UP_MS: u32 = 2;
