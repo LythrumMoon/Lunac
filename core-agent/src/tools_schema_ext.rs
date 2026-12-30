@@ -40,7 +40,12 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Short notification title (one line)" },
-                    "body": { "type": "string", "description": "Notification body text" }
+                    "body": { "type": "string", "description": "Notification body text" },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["info", "warning", "critical"],
+                        "description": "How urgent this notification is: \"info\" (default, a plain heads-up), \"warning\" (something needs attention soon) or \"critical\" (a failure or a blocking problem). Unknown values fall back to \"info\"."
+                    }
                 },
                 "required": ["title", "body"]
             }

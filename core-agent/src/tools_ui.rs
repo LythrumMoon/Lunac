@@ -7,8 +7,9 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -486,6 +487,32 @@ pub(crate) const PUSH_BODY_MAX_CHARS: usize = 500;
 pub const PUSH_NOTIFICATION_MIN_INTERVAL_MS: u128 = 3000;
 /// 上一次成功发出通知的时刻（进程级；`PushNotification` 串行执行，见 `parallel_safe`）。
 pub(crate) static LAST_PUSH_NOTIFICATION: Mutex<Option<Instant>> = Mutex::new(None);
+/// 通知事件 `id` 的原子递增序号（进程级）：同一毫秒内的两条通知也不会撞 id。
+static PUSH_NOTIFICATION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 把模型给的 `severity` 归一化成 `"info" | "warning" | "critical"`。
+///
+/// 缺省 / 未知 / 拼写变体一律落到 `"info"`（**不**因为一个没见过的级别就拒发通知）。
+pub(crate) fn normalize_push_severity(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" | "fatal" => "critical",
+        "warning" | "warn" => "warning",
+        _ => "info",
+    }
+}
+
+/// 本次通知事件的唯一 id：`push-<毫秒时间戳>-<原子递增序号>`。
+///
+/// 前端把它当去重键的输入（`push:<id>`），因此**每一条**通知都必须拿到不同的 id
+/// —— 固定键会让后续通知被上一次的「已读 / 不再提醒」静默吞掉。
+pub(crate) fn next_push_notification_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let seq = PUSH_NOTIFICATION_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("push-{millis}-{seq}")
+}
 
 /// 按扩展名把文件归一类（只影响前端显示的一行**类型标签**，不参与任何安全判定）。
 /// 刻意**不读内容** —— 元信息要便宜；图片/二进制只给类型与大小，不给正文。
@@ -596,10 +623,13 @@ pub(crate) fn push_notification_wait_ms(now: Instant, last: Option<Instant>) -> 
 /// **防滥用**：进程级**节流** —— 距上一次成功发出 < `PUSH_NOTIFICATION_MIN_INTERVAL_MS`
 /// （3 秒）时直接拒，并如实告知还要等多久；标题 / 正文各自截断到上限。
 ///
-/// **返回**：`(回执, 进 `system/push_notification` 事件的载荷)`，载荷字段 = `title` / `body`。
+/// **返回**：`(回执, 进 `system/push_notification` 事件的载荷)`，载荷字段 =
+/// `id`（唯一事件 id，见 `next_push_notification_id`）/ `severity`（归一化后的
+/// `info` / `warning` / `critical`）/ `title` / `body`。
 pub fn push_notification(input: &Value) -> Result<(String, Value), String> {
     let title_raw = input.get("title").and_then(Value::as_str).unwrap_or("").trim();
     let body_raw = input.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    let severity_raw = input.get("severity").and_then(Value::as_str).unwrap_or("");
     if title_raw.is_empty() {
         return Err("PushNotification needs a non-empty \"title\".".into());
     }
@@ -623,6 +653,13 @@ pub fn push_notification(input: &Value) -> Result<(String, Value), String> {
 
     let title: String = title_raw.chars().take(PUSH_TITLE_MAX_CHARS).collect();
     let body: String = body_raw.chars().take(PUSH_BODY_MAX_CHARS).collect();
-    let payload = json!({ "title": title, "body": body });
+    let severity = normalize_push_severity(severity_raw);
+    let id = next_push_notification_id();
+    let payload = json!({
+        "id": id,
+        "severity": severity,
+        "title": title,
+        "body": body,
+    });
     Ok((format!("Notification sent: \"{title}\"."), payload))
 }

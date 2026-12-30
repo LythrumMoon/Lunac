@@ -1,0 +1,162 @@
+/*
+ * 独立插件式「全局下载中心」窗口（Wave 5B）。
+ * 壳层与其它 Lunac 插件窗口一致（共享 WindowHeader + 暗玻璃底色），
+ * 所有颜色走 --lunac-* 变量，不写任何硬编码色值。
+ */
+
+.lunac-download-window {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+}
+
+.lunac-download-window__bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 6px 16px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-download-window__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--lunac-text);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.lunac-download-window__tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-download-window__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: var(--lunac-font-ui);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.lunac-download-window__tab:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.35);
+  color: var(--lunac-text);
+}
+
+.lunac-download-window__tab[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+  font-weight: 500;
+}
+
+.lunac-download-window__tab:focus-visible {
+  outline: 2px solid rgba(var(--lunac-accent-rgb), 0.55);
+  outline-offset: 1px;
+}
+
+.lunac-download-window__tab-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.22);
+  color: var(--lunac-accent);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  text-align: center;
+}
+
+.lunac-download-window__spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-download-window__summary {
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-download-window__tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.lunac-download-window__tool:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-download-window__tool:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-download-window__tool:focus-visible {
+  outline: 2px solid rgba(var(--lunac-accent-rgb), 0.55);
+  outline-offset: 1px;
+}
+
+.lunac-download-window__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+}
+
+.lunac-download-window__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-download-window__empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  border: 1px dashed var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  color: var(--lunac-text-muted);
+  font-size: 12.5px;
+}

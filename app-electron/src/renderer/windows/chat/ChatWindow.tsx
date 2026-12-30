@@ -25,8 +25,8 @@ import type {
 import {
   AdvisoryQuestionnaireOverlay,
   AdvisoryToast,
-  advisoryQuestionText,
 } from "./AdvisoryOverlay";
+import { notificationDiagnosticMessage } from "./notificationDiagnostic";
 import type { ChatSessionMeta, SessionActivity } from "../../stores/chatStore";
 import { AdvisoryHeaderPill } from "./AdvisoryHeaderPill";
 import { ApprovalDock, type ApprovalRequest } from "./ApprovalDock";
@@ -998,7 +998,10 @@ export function ChatWindow({
                   onAskAi={
                     onAskAi
                       ? (item) => {
-                          onAskAi(advisoryQuestionText(item));
+                          // Track 2A-5：`提问 AI` 发的是**结构化通知诊断消息**
+                          // （稳定标记 + JSON 载荷），而不是一段随意纯文本；对话流
+                          // 的用户气泡会把它渲染成专属诊断卡片。
+                          onAskAi(notificationDiagnosticMessage(item));
                           setAdvisoryPanelOpen(false);
                         }
                       : undefined

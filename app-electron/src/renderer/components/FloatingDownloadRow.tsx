@@ -52,7 +52,11 @@ export function DownloadRow({
   const hasTotal = entry.totalBytes > 0;
   const ratio = hasTotal ? Math.max(0, Math.min(1, entry.receivedBytes / entry.totalBytes)) : 0;
   const arc = hasTotal ? RING_CIRCUMFERENCE * ratio : RING_CIRCUMFERENCE * 0.26;
-  const percent = hasTotal ? `${Math.floor(ratio * 100)}%` : entry.state === "downloading" ? "…" : "";
+  const percent = hasTotal
+    ? `${Math.floor(ratio * 100)}%`
+    : entry.state === "downloading" || entry.state === "queued"
+      ? "…"
+      : "";
   const sizeText = hasTotal
     ? `${formatByteSize(entry.receivedBytes)} / ${formatByteSize(entry.totalBytes)}`
     : formatByteSize(entry.receivedBytes);
@@ -65,6 +69,7 @@ export function DownloadRow({
       className="lunac-download-row"
       data-state={entry.state}
       data-source={entry.source}
+      data-scope={entry.scope}
       data-testid={`download-item-${entry.id}`}
     >
       <span className="lunac-download-row__ring" aria-hidden="true">
@@ -101,6 +106,8 @@ export function DownloadRow({
           <span className="lunac-download-row__size">{sizeText}</span>
           {speedText ? (
             <span className="lunac-download-row__speed">{speedText}</span>
+          ) : entry.state === "queued" ? (
+            <span className="lunac-download-row__state">排队中</span>
           ) : entry.state === "paused" ? (
             <span className="lunac-download-row__state">已暂停</span>
           ) : entry.state === "completed" ? (

@@ -266,21 +266,12 @@ describe("LauncherControlDrawer Bento tiles", () => {
     fireEvent.click(screen.getByTestId("control-center-proxy-open"));
     expect(onOpenWindow).toHaveBeenCalledWith("plugin:proxy");
 
-    // Downloads: open the unified download-center overlay (Slice F1 no longer
-    // squishes an inline list into the 2-column Bento tile) and wire
-    // pause / cancel / reveal to the Batch 3 actions.
-    fireEvent.click(screen.getByTestId("control-center-downloads-toggle"));
-    const overlay = screen.getByTestId("control-center-downloads-popover");
-    expect(overlay.className).toContain("lunac-download-center__panel");
-    expect(overlay.textContent).toContain("archive.zip");
-    await waitFor(() => expect(screen.getByTestId("control-center-download-pause-dl-1")).toBeTruthy());
-    fireEvent.click(screen.getByTestId("control-center-download-pause-dl-1"));
-    await waitFor(() => expect(downloadsAction).toHaveBeenCalledWith({ id: "dl-1", action: "pause" }));
-    await waitFor(() => expect(screen.getByTestId("control-center-download-pause-dl-1")).toBeTruthy());
-    fireEvent.click(screen.getByTestId("control-center-download-cancel-dl-1"));
-    await waitFor(() => expect(downloadsAction).toHaveBeenCalledWith({ id: "dl-1", action: "cancel" }));
-    fireEvent.click(screen.getByTestId("control-center-download-reveal-dl-1"));
-    await waitFor(() => expect(downloadsAction).toHaveBeenCalledWith({ id: "dl-1", action: "reveal" }));
+    // Wave 5B：总览只留「全局下载中心」入口按钮，点击打开独立插件窗口，
+    // 完整下载列表（暂停 / 取消 / 清理）搬进该窗口，不再塞进抽屉。
+    expect(screen.getByTestId("control-center-downloads-badge").textContent).toBe("1");
+    fireEvent.click(screen.getByTestId("control-center-downloads-open"));
+    expect(onOpenWindow).toHaveBeenCalledWith("plugin:download-center");
+    expect(screen.queryByTestId("control-center-downloads-popover")).toBeNull();
   });
 });
 
@@ -352,29 +343,30 @@ describe("Launcher Control Center keyboard + launcher lifecycle", () => {
 });
 
 describe("Slice F1 launcher layout + unified download center", () => {
-  it("opens the download center as an overlay (FloatingDownloadCenter panel) and closes it again", () => {
+  it("keeps only a concise entry button with an active badge in the overview", () => {
     (window as unknown as { lunac?: unknown }).lunac = {
       getDaemon: vi.fn().mockResolvedValue(null),
     };
+    const onOpenWindow = vi.fn();
     render(
       <LauncherControlDrawer
         status={activeSnapshot}
         onRefresh={vi.fn()}
         onClose={vi.fn()}
-        onOpenWindow={vi.fn()}
+        onOpenWindow={onOpenWindow}
       />,
     );
+    // 总览里不再有可展开的下载列表浮层。
     expect(screen.queryByTestId("control-center-downloads-popover")).toBeNull();
-    fireEvent.click(screen.getByTestId("control-center-downloads-toggle"));
-    const overlay = screen.getByTestId("control-center-downloads-popover");
-    expect(overlay.className).toContain("lunac-download-center__panel");
-    expect(overlay.textContent).toContain("下载中心");
-    expect(overlay.textContent).toContain("1 个进行中");
-    fireEvent.click(screen.getByTestId("control-center-downloads-close"));
-    expect(screen.queryByTestId("control-center-downloads-popover")).toBeNull();
+    expect(screen.queryByTestId("control-center-download-dl-1")).toBeNull();
+    const entryButton = screen.getByTestId("control-center-downloads-open");
+    expect(entryButton.textContent).toContain("全局下载中心");
+    expect(screen.getByTestId("control-center-downloads-badge").textContent).toBe("1");
+    fireEvent.click(entryButton);
+    expect(onOpenWindow).toHaveBeenCalledWith("plugin:download-center");
   });
 
-  it("shows the shared empty state inside the download overlay", () => {
+  it("hides the active badge when there is no active download", () => {
     (window as unknown as { lunac?: unknown }).lunac = {
       getDaemon: vi.fn().mockResolvedValue(null),
     };
@@ -386,10 +378,11 @@ describe("Slice F1 launcher layout + unified download center", () => {
         onOpenWindow={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByTestId("control-center-downloads-toggle"));
-    expect(screen.getByTestId("control-center-downloads-popover").textContent).toContain(
+    expect(screen.getByTestId("control-center-tile-downloads").textContent).toContain(
       "暂无下载任务",
     );
+    expect(screen.queryByTestId("control-center-downloads-badge")).toBeNull();
+    expect(screen.getByTestId("control-center-downloads-open")).toBeTruthy();
   });
 
   it("collapses the control center when the launcher enters detailed search", () => {

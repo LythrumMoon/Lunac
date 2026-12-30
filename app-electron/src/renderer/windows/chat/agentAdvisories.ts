@@ -18,6 +18,10 @@ interface AdvisoryCopy {
   detail?: string;
   suggestion?: string;
   technicalDetails?: string;
+  /** 逐条唯一的事件 id（缺省时回落到 `categoryKey`，即同类的历史「合并」行为）。 */
+  eventId?: string;
+  /** 独立去重键：决定「已读 / 不再提醒」只闭嘴这一条，而不是整个类别。 */
+  dedupKey?: string;
 }
 
 function text(value: unknown): string {
@@ -30,8 +34,9 @@ function record(value: unknown): Record<string, unknown> {
 
 function notice(copy: AdvisoryCopy): AdvisoryInput {
   return {
-    id: copy.categoryKey,
+    id: copy.eventId ?? copy.categoryKey,
     categoryKey: copy.categoryKey,
+    dedupKey: copy.dedupKey,
     severity: copy.severity,
     title: copy.title,
     detail: copy.detail,
@@ -39,6 +44,12 @@ function notice(copy: AdvisoryCopy): AdvisoryInput {
     technicalDetails: copy.technicalDetails,
   };
 }
+
+/**
+ * 模型侧通知在**没有事件 id**（老后端 / 历史事件）时的兜底序号：
+ * 保证连续两条通知也拿到不同的键，而不是撞到同一个固定键上。
+ */
+let pushNotificationFallbackSeq = 0;
 
 function firstText(...values: unknown[]): string {
   for (const value of values) {
@@ -247,8 +258,21 @@ export function advisoryFromAgentEvent(event: Record<string, unknown>): Advisory
     if (subtype === "push_notification") {
       const payload = record(event.notification);
       const category = text(payload.category) || "agent:push";
+      /**
+       * 事件自带的唯一 id（后端 `push-<ms>-<seq>`）是**首选**去重键：模型每调用
+       * 一次 `PushNotification`，前端就必须真的弹一次。固定的 `push:agent:push`
+       * 会把连续触发的新通知静默吞掉（同一个键一旦被「已读 / 不再提醒」记住，
+       * 后面所有通知都会消失）—— 因此这里逐条唯一，并且把 `dedupKey` 也设成
+       * 同一个唯一键，让「已读」只闭嘴这一条。历史事件没有 `id` 时退回
+       * `Date.now()` + 进程内自增序号，仍然保证逐条唯一。
+       */
+      const eventId =
+        text(payload.id) || `${Date.now()}-${++pushNotificationFallbackSeq}`;
+      const uniqueKey = `push:${eventId}`;
       return notice({
         categoryKey: `push:${category}`,
+        eventId: uniqueKey,
+        dedupKey: uniqueKey,
         severity:
           payload.severity === "critical" || payload.severity === "warning"
             ? payload.severity

@@ -872,3 +872,90 @@
   font-weight: 500;
 }
 
+
+/* ── 通知诊断卡片（Track 2A-5）────────────────────────────────────────────
+   `提问 AI` 自动发出的结构化诊断消息在用户气泡里的专属卡片：级别徽章 + 标题 +
+   原始正文 + 可折叠技术详情。颜色全部取自 tokens.css 的变量，无硬编码色值。 */
+.lunac-notification-diagnostic {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 720px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-left-width: 3px;
+  border-radius: 10px;
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text);
+}
+
+.lunac-notification-diagnostic__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-notification-diagnostic__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: var(--lunac-border-width) solid currentColor;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.lunac-notification-diagnostic__kicker {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.lunac-notification-diagnostic__title {
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.lunac-notification-diagnostic__detail {
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-notification-diagnostic__suggestion {
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-notification-diagnostic__technical summary {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-notification-diagnostic__technical pre {
+  max-height: 180px;
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-background);
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

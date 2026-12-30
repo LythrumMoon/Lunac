@@ -21,6 +21,7 @@ import {
   type SessionStatus,
 } from "../../stores/chatStore";
 import { BranchMiniMap } from "./BranchMiniMap";
+import { openDownloadCenterWindow } from "../../components/floatingDownloadCenterModel";
 
 const RAIL_WIDTH = 250;
 const PINNED_SESSIONS_KEY = "lunac.pinnedSessions.v1";
@@ -899,6 +900,30 @@ export function SessionSidebar({
             <path d="M5 12h14" />
           </svg>
           <span>新建对话</span>
+        </button>
+        <button
+          type="button"
+          className="lunac-session-rail__action"
+          aria-label="下载中心"
+          data-testid="session-rail-download-center"
+          onClick={() => openDownloadCenterWindow("ai")}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 4v11" />
+            <path d="M7 11l5 5 5-5" />
+            <path d="M5 20h14" />
+          </svg>
+          <span>下载中心</span>
         </button>
         <button
           type="button"

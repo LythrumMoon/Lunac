@@ -1,10 +1,14 @@
 /**
- * AI Models pane (Batch 3B): v2 open rows + a standalone centered model dialog
- * with provider presets, command import, connectivity test and a save path that
- * immediately updates both this list and the Chat composer.
+ * AI Models pane (Batch 3B + Wave 5C): v2 open rows + a standalone centered
+ * model dialog with provider presets, command import, connectivity test and a
+ * save path that immediately updates both this list and the Chat composer.
+ *
+ * Wave 5C：「角色用途标签」与「容灾降级目标」已合进「编辑模型」弹窗，页面不再
+ * 单开「视觉辅助模型」与「角色分级路由与容灾」两大块；每行只用紧凑徽章展示该
+ * 模型的用途角色与容灾链路，底部仅留一个极简折叠的「会话预算上限」。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   EMPTY_MODEL_DRAFT,
@@ -16,8 +20,22 @@ import {
   type ModelProfile,
   type ModelProviderPreset,
 } from "./modelPresets";
-import { RoutingPane } from "./RoutingPane";
-import type { ModelRoutingConfig } from "../../api/daemonClient";
+import {
+  MODEL_ROLE_TAGS,
+  RoutePicker,
+  emptyRouting,
+  fallbackOptionsFrom,
+  fallbackTargetOf,
+  labelFor,
+  optionsFrom,
+  readRoutingConfig,
+  resolveModelClient,
+  roleTagsFor,
+  withModelRoleTags,
+  writeRoutingConfig,
+  type ModelRoleTagId,
+} from "./modelRouting";
+import type { DaemonClient, ModelRoutingConfig } from "../../api/daemonClient";
 
 export type { ModelProfile } from "./modelPresets";
 
@@ -77,11 +95,138 @@ function modelToDraft(model: ModelProfile): ModelDraft {
   };
 }
 
+/** 预算输入框的可选正数解析：空 = 不限制，非正整数 = invalid。 */
+function optionalPositive(raw: string): number | null | "invalid" {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const value = Number(trimmed);
+  return Number.isFinite(value) && value > 0 ? value : "invalid";
+}
+
+function textOf(value: number | null | undefined): string {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+/* ------------------------------------------------------------------ 预算折叠 */
+
+interface BudgetFoldProps {
+  routing: ModelRoutingConfig | null;
+  note: string;
+  onCommit: (budget: { maxCostCny: number | null; maxTokens: number | null }) => void;
+}
+
+/** 底部极简折叠项：会话硬预算上限，改动后自动落盘。 */
+function BudgetFold({ routing, note, onCommit }: BudgetFoldProps) {
+  const [maxCost, setMaxCost] = useState("");
+  const [maxTokens, setMaxTokens] = useState("");
+  const [error, setError] = useState("");
+  const loadedRef = useRef(false);
+  const touchedRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (loadedRef.current || touchedRef.current || !routing) {
+      return;
+    }
+    loadedRef.current = true;
+    setMaxCost(textOf(routing.budget.maxCostCny));
+    setMaxTokens(textOf(routing.budget.maxTokens));
+  }, [routing]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    },
+    [],
+  );
+
+  const commit = (costText: string, tokensText: string) => {
+    const cost = optionalPositive(costText);
+    const tokens = optionalPositive(tokensText);
+    if (cost === "invalid" || tokens === "invalid" || (tokens !== null && !Number.isInteger(tokens))) {
+      setError("预算上限必须是大于 0 的数字（留空表示不限制）。");
+      return;
+    }
+    setError("");
+    onCommit({ maxCostCny: cost, maxTokens: tokens });
+  };
+
+  const schedule = (costText: string, tokensText: string) => {
+    touchedRef.current = true;
+    setError("");
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      commit(costText, tokensText);
+    }, 600);
+  };
+
+  return (
+    <details className="lunac-model-budget" data-testid="session-budget-fold">
+      <summary className="lunac-model-budget__summary">会话预算上限（金额 / Token）</summary>
+      <div className="lunac-model-budget__body">
+        <label className="lunac-model-budget__field">
+          <span>金额上限（¥）</span>
+          <input
+            aria-label="金额上限（¥）"
+            type="number"
+            min="0"
+            step="0.01"
+            inputMode="decimal"
+            value={maxCost}
+            placeholder="留空不限制"
+            onChange={(event) => {
+              const next = event.target.value;
+              setMaxCost(next);
+              schedule(next, maxTokens);
+            }}
+            onBlur={() => commit(maxCost, maxTokens)}
+          />
+        </label>
+        <label className="lunac-model-budget__field">
+          <span>词元上限（Tokens）</span>
+          <input
+            aria-label="词元上限（Tokens）"
+            type="number"
+            min="0"
+            step="1"
+            inputMode="numeric"
+            value={maxTokens}
+            placeholder="留空不限制"
+            onChange={(event) => {
+              const next = event.target.value;
+              setMaxTokens(next);
+              schedule(maxCost, next);
+            }}
+            onBlur={() => commit(maxCost, maxTokens)}
+          />
+        </label>
+        <span className="lunac-model-budget__note" role="status">
+          {error || note || "改动后自动保存；达到 80% 预警，100% 自动暂停。"}
+        </span>
+      </div>
+    </details>
+  );
+}
+
+/* -------------------------------------------------------------------- 弹窗 */
+
 interface ModelModalProps {
   mode: "add" | "edit";
   draft: ModelDraft;
   editing: ModelProfile | null;
   presets: readonly ModelProviderPreset[];
+  models: readonly ModelProfile[];
+  roleTags: readonly ModelRoleTagId[];
+  fallbackTarget: string;
+  onRoleTagToggle: (tag: ModelRoleTagId) => void;
+  onFallbackTargetChange: (id: string) => void;
   onDraftChange: (draft: ModelDraft) => void;
   onSave: () => void;
   onClose: () => void;
@@ -93,6 +238,11 @@ function ModelModal({
   draft,
   editing,
   presets,
+  models,
+  roleTags,
+  fallbackTarget,
+  onRoleTagToggle,
+  onFallbackTargetChange,
   onDraftChange,
   onSave,
   onClose,
@@ -114,6 +264,11 @@ function ModelModal({
     }
     return [];
   }, [draft.provider, preset, presets]);
+
+  const fallbackOptions = useMemo(
+    () => fallbackOptionsFrom(models, editing?.id ?? ""),
+    [models, editing],
+  );
 
   const changeProvider = (value: string) => {
     const nextPreset = findProviderPreset(value) ?? presets.find((entry) => entry.id === value);
@@ -253,6 +408,41 @@ function ModelModal({
               onChange={(event) => onDraftChange({ ...draft, key: event.target.value })}
             />
           </label>
+
+          <div className="lunac-model-field lunac-model-field--wide">
+            <span>用途分类</span>
+            <div className="lunac-role-tags" role="group" aria-label="用途分类标签">
+              {MODEL_ROLE_TAGS.map((tag) => {
+                const active = roleTags.includes(tag.id);
+                return (
+                  <button
+                    key={tag.id}
+                    type="button"
+                    className="lunac-role-tag"
+                    title={tag.hint}
+                    aria-pressed={active}
+                    data-active={active ? "true" : "false"}
+                    onClick={() => onRoleTagToggle(tag.id)}
+                  >
+                    {tag.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="lunac-model-field lunac-model-field--wide">
+            <span>容灾降级目标</span>
+            <RoutePicker
+              label="容灾降级目标"
+              value={fallbackTarget}
+              options={fallbackOptions}
+              includeEmpty
+              emptyLabel="不自动降级"
+              emptyMeta="触发 429 / 5xx / 超时后不切换备选模型"
+              onChange={onFallbackTargetChange}
+            />
+          </div>
         </div>
 
         <div className="lunac-model-modal__import">
@@ -322,6 +512,8 @@ function ModelModal({
   );
 }
 
+/* -------------------------------------------------------------------- 主窗格 */
+
 export function ModelsPane({
   models = EMPTY_MODELS,
   activeModelId,
@@ -339,11 +531,18 @@ export function ModelsPane({
   const [modal, setModal] = useState<"add" | "edit" | null>(null);
   const [editing, setEditing] = useState<ModelProfile | null>(null);
   const [routing, setRouting] = useState<ModelRoutingConfig | null>(null);
+  const [routingNote, setRoutingNote] = useState("");
+  const [vision, setVision] = useState(visionModelId);
   const [draft, setDraft] = useState<ModelDraft>(EMPTY_MODEL_DRAFT);
+  const [roleTags, setRoleTags] = useState<ModelRoleTagId[]>([]);
+  const [fallbackTarget, setFallbackTarget] = useState("");
   const [saving, setSaving] = useState(false);
-  const [visionMenuOpen, setVisionMenuOpen] = useState(false);
+  const clientRef = useRef<DaemonClient | null>(null);
+  /** 只有成功读到过磁盘上的路由配置，才允许把它写回去。 */
+  const routingLoadedRef = useRef(false);
 
   useEffect(() => setList(models), [models]);
+  useEffect(() => setVision(visionModelId), [visionModelId]);
   useEffect(() => {
     setActive((current) => {
       if (activeModelId && models.some((model) => model.id === activeModelId)) {
@@ -353,15 +552,78 @@ export function ModelsPane({
     });
   }, [activeModelId, models]);
 
+  // 路由 / 容灾 / 预算共用同一份 `routing` 配置（GET/POST /api/ai/models 的 routing 字段）。
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const client = await resolveModelClient();
+      if (cancelled) {
+        return;
+      }
+      if (!client) {
+        setRoutingNote("daemon 未连接；路由与容灾需连接后才能保存。");
+        return;
+      }
+      clientRef.current = client;
+      try {
+        const snapshot = await readRoutingConfig(client);
+        if (!cancelled) {
+          routingLoadedRef.current = true;
+          setRouting(snapshot.config);
+        }
+      } catch {
+        if (!cancelled) {
+          setRoutingNote("读取路由配置失败；改动前请先刷新。");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persistRouting = useCallback(async (config: ModelRoutingConfig) => {
+    const client = clientRef.current;
+    if (!client || !routingLoadedRef.current) {
+      // 没读到旧配置时只改本地视图：绝不拿空配置回写覆盖磁盘上的 routing.json。
+      setRouting(config);
+      setRoutingNote("路由配置尚未读取成功，本次改动未写入 daemon。");
+      return;
+    }
+    try {
+      const snapshot = await writeRoutingConfig(client, config);
+      setRouting(snapshot.config);
+      setRoutingNote("路由与容灾配置已保存，下一回合生效。");
+    } catch (error) {
+      setRouting(config);
+      const detail = error instanceof Error ? error.message.trim() : "";
+      setRoutingNote(
+        detail
+          ? `保存路由配置失败：${detail}`
+          : "保存路由配置失败：请检查所选模型与容灾链后重试。",
+      );
+    }
+  }, []);
+
   const beginAdd = () => {
     setEditing(null);
     setDraft(EMPTY_MODEL_DRAFT);
+    setRoleTags([]);
+    setFallbackTarget("");
     setModal("add");
   };
 
   const beginEdit = (model: ModelProfile) => {
     setEditing(model);
     setDraft(modelToDraft(model));
+    setRoleTags(roleTagsFor(model.id, routing, vision).map((tag) => tag.id));
+    setFallbackTarget(
+      fallbackTargetOf(
+        routing?.fallbackChain ?? [],
+        model.id,
+        routing?.tiers.deep === model.id,
+      ),
+    );
     setModal("edit");
   };
 
@@ -369,6 +631,14 @@ export function ModelsPane({
     setModal(null);
     setEditing(null);
     setDraft(EMPTY_MODEL_DRAFT);
+    setRoleTags([]);
+    setFallbackTarget("");
+  };
+
+  const toggleRoleTag = (tag: ModelRoleTagId) => {
+    setRoleTags((current) =>
+      current.includes(tag) ? current.filter((entry) => entry !== tag) : [...current, tag],
+    );
   };
 
   const save = async () => {
@@ -377,6 +647,7 @@ export function ModelsPane({
     }
     setSaving(true);
     try {
+      let modelId = editing?.id ?? "";
       if (editing) {
         const updated = draftToModel(draft, editing.id);
         // Batch 5 / Model-1：编辑弹窗不碰思考力度，改完不能把它抹掉。
@@ -390,10 +661,26 @@ export function ModelsPane({
           draft,
           `model-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         );
+        modelId = created.id;
         setList((current) => [...current, created]);
         setActive(created.id);
         await onAdd?.(created);
       }
+
+      // 视觉看屏槽位（`visionModelId`）随弹窗一起保存。
+      const wantsVision = roleTags.includes("vision");
+      if (wantsVision && vision !== modelId) {
+        setVision(modelId);
+        await onSetVisionModel?.(modelId);
+      } else if (!wantsVision && vision === modelId) {
+        setVision("");
+        await onSetVisionModel?.("");
+      }
+
+      // 角色路由 + 容灾降级目标一并落盘，不必再单独点一次「保存路由」。
+      await persistRouting(
+        withModelRoleTags({ config: routing, modelId, tags: roleTags, fallbackTarget }),
+      );
       closeModal();
     } finally {
       setSaving(false);
@@ -421,36 +708,24 @@ export function ModelsPane({
     await onSetActive?.(id);
   };
 
-  /**
-   * 这一行在角色分级路由里担什么角色（`规划` / `力工` / `杂活` / `备胎`）。
-   *
-   * 槽位为空 = 跟随当前模型，所以「当前模型」本身也会承担未显式指定的角色 ——
-   * 徽章如实反映**当前生效**的分配，而不是只显示显式写进 routing.json 的那几格。
-   */
-  const rolesFor = (modelId: string): string[] => {
-    const roles: string[] = [];
-    if (routing) {
-      const deep = routing.tiers.deep || active;
-      const balanced = routing.tiers.balanced || active;
-      const fast = routing.tiers.fast || active;
-      if (deep && deep === modelId) {
-        roles.push("规划");
-      }
-      if (balanced && balanced === modelId) {
-        roles.push("力工");
-      }
-      if (fast && fast === modelId) {
-        roles.push("杂活");
-      }
-      if (routing.fallbackChain.includes(modelId)) {
-        roles.push("备胎");
-      }
-    }
-    if (visionModelId && visionModelId === modelId) {
-      roles.push("视觉");
-    }
-    return roles;
-  };
+  const commitBudget = useCallback(
+    (budget: { maxCostCny: number | null; maxTokens: number | null }) => {
+      const base = routing ?? emptyRouting();
+      void persistRouting({
+        ...base,
+        tiers: { ...base.tiers },
+        fallbackChain: [...base.fallbackChain],
+        budget: {
+          ...(budget.maxCostCny === null ? {} : { maxCostCny: budget.maxCostCny }),
+          ...(budget.maxTokens === null ? {} : { maxTokens: budget.maxTokens }),
+        },
+      });
+    },
+    [persistRouting, routing],
+  );
+
+  const chain = routing?.fallbackChain ?? [];
+  const options = optionsFrom(list);
 
   return (
     <section className="lunac-settings-pane" aria-label="模型">
@@ -473,6 +748,9 @@ export function ModelsPane({
           {list.map((model) => {
             const isActive = active === model.id;
             const subtitle = [model.provider, model.model].filter(Boolean).join(" · ");
+            const tags = roleTagsFor(model.id, routing, vision);
+            const target = fallbackTargetOf(chain, model.id, routing?.tiers.deep === model.id);
+            const roleLabel = tags.map((tag) => tag.label).join("、");
             return (
               <li key={model.id} className="lunac-model-row" data-active={isActive ? "true" : "false"}>
                 <button
@@ -495,13 +773,29 @@ export function ModelsPane({
                     <span className="lunac-model-row__subtitle">{subtitle || "未配置接口"}</span>
                   </span>
                 </button>
-                {rolesFor(model.id).length > 0 ? (
-                  <span className="lunac-model-row__roles" aria-label={`路由角色：${rolesFor(model.id).join("、")}`}>
-                    {rolesFor(model.id).map((role) => (
-                      <span className="lunac-settings-badge" key={role}>
-                        {role}
+                {tags.length > 0 || target ? (
+                  <span
+                    className="lunac-model-row__roles"
+                    aria-label={`用途角色：${[roleLabel, target ? `容灾降级到 ${labelFor(options, target)}` : ""].filter(Boolean).join("；")}`}
+                  >
+                    {tags.map((tag) => (
+                      <span
+                        className="lunac-model-badge"
+                        key={tag.id}
+                        title={tag.hint}
+                        data-role={tag.id}
+                      >
+                        {tag.label}
                       </span>
                     ))}
+                    {target ? (
+                      <span
+                        className="lunac-model-badge lunac-model-badge--chain"
+                        title="触发 429 / 5xx / 超时后自动切到该备选模型"
+                      >
+                        {`→ 容灾: ${labelFor(options, target)}`}
+                      </span>
+                    ) : null}
                   </span>
                 ) : null}
                 <button
@@ -540,139 +834,7 @@ export function ModelsPane({
         保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。
       </p>
 
-      <div
-        className="lunac-settings-field"
-        data-testid="vision-model-slot"
-        style={{
-          marginTop: "12px",
-          padding: "12px 14px",
-          borderRadius: "10px",
-          border: "1px solid var(--lunac-border)",
-          background: "var(--lunac-surface-soft, rgba(255, 255, 255, 0.02))",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "12px",
-            flexWrap: "wrap",
-          }}
-        >
-          <label
-            htmlFor="lunac-vision-model-select"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "8px",
-              fontSize: "13px",
-              fontWeight: 500,
-              color: "var(--lunac-text)",
-            }}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M2 12s3.5-7 10-7s10 7 10 7s-3.5 7-10 7s-10-7-10-7Z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-            <span>视觉辅助模型（看屏 / 桌宠圈选 / 桌面视觉兜底）</span>
-          </label>
-          <div style={{ position: "relative", minWidth: "220px" }}>
-            <button
-              id="lunac-vision-model-select"
-              type="button"
-              className="lunac-settings-button"
-              aria-label="视觉辅助模型"
-              aria-haspopup="listbox"
-              aria-expanded={visionMenuOpen}
-              onClick={() => setVisionMenuOpen((open) => !open)}
-              style={{
-                width: "100%",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "8px",
-              }}
-            >
-              <span>
-                {(() => {
-                  const found = list.find((m) => m.id === visionModelId);
-                  return found ? `${found.name || found.model} (${found.model})` : "跟随当前主模型（默认）";
-                })()}
-              </span>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M6 9l6 6l6-6" />
-              </svg>
-            </button>
-            {visionMenuOpen ? (
-              <div
-                role="listbox"
-                aria-label="视觉辅助模型选项"
-                style={{
-                  position: "absolute",
-                  top: "calc(100% + 4px)",
-                  left: 0,
-                  right: 0,
-                  zIndex: 40,
-                  padding: "4px",
-                  borderRadius: "8px",
-                  border: "1px solid var(--lunac-border)",
-                  background: "var(--lunac-surface-elevated, var(--lunac-bg))",
-                  boxShadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "2px",
-                }}
-              >
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={!visionModelId}
-                  className="lunac-settings-button"
-                  style={{ textAlign: "left", justifyContent: "flex-start" }}
-                  onClick={() => {
-                    setVisionMenuOpen(false);
-                    void onSetVisionModel?.("");
-                  }}
-                >
-                  跟随当前主模型（默认）
-                </button>
-                {list.map((model) => (
-                  <button
-                    key={model.id}
-                    type="button"
-                    role="option"
-                    aria-selected={visionModelId === model.id}
-                    className="lunac-settings-button"
-                    style={{ textAlign: "left", justifyContent: "flex-start" }}
-                    onClick={() => {
-                      setVisionMenuOpen(false);
-                      void onSetVisionModel?.(model.id);
-                    }}
-                  >
-                    {model.name || model.model} ({model.model})
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        </div>
-        <p className="lunac-settings-note" style={{ marginTop: "6px", marginBottom: 0 }}>
-          纯文本与网页 DOM 仍走主模型；仅在截屏分析、桌宠看屏或桌面视觉兜底时自动切换此模型。
-        </p>
-      </div>
-
-        <RoutingPane models={list} onConfigChange={setRouting} />
+      <BudgetFold routing={routing} note={routingNote} onCommit={commitBudget} />
       </div>
 
       {modal ? (
@@ -681,6 +843,11 @@ export function ModelsPane({
           draft={draft}
           editing={editing}
           presets={presets}
+          models={list}
+          roleTags={roleTags}
+          fallbackTarget={fallbackTarget}
+          onRoleTagToggle={toggleRoleTag}
+          onFallbackTargetChange={setFallbackTarget}
           onDraftChange={setDraft}
           onSave={() => void save()}
           onClose={closeModal}

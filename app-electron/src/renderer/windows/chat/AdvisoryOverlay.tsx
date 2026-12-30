@@ -239,7 +239,12 @@ export function AdvisoryQuestionnaireOverlay({
 
   // Every item dismisses locally; only actionable proposals and problems
   // escalate to the composer (`提问 AI`). A pure `info` note stays quiet.
-  const actionable = item.severity !== "info" || Boolean(item.onAction || item.actionLabel);
+  // Track 2A-5：模型侧 `PushNotification` 通知（级别默认 info）例外 —— 它本来
+  // 就是「需要用户看见并追查」的那一类事件，因此一律提供「提问 AI」。
+  const actionable =
+    item.severity !== "info" ||
+    Boolean(item.onAction || item.actionLabel) ||
+    item.categoryKey.startsWith("push:");
   const offersAccept =
     item.severity === "info" && Boolean(item.onAction);
   const offersAsk = actionable && Boolean(onAskAi);

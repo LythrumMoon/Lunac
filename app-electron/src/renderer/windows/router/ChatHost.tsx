@@ -406,9 +406,18 @@ export function ChatHost() {
         searchItems={searchItems}
         onSearchSelect={handleSearchSelect}
         advisoryStore={advisoryStore}
-        onAskAi={(text) =>
-          setValue((current) => (current.trim() ? `${current}\n${text}` : text))
-        }
+        onAskAi={(text) => {
+          /**
+           * Track 2A-5：`提问 AI` 发来的是一条**结构化通知诊断消息**（稳定标记 +
+           * JSON 载荷）。它必须**直接自动发送**给模型，而不是塞进输入框等用户
+           * 再按回车。输入框里没发出去的草稿原样留着（`send` 会清空它）。
+           */
+          const draft = value;
+          send(text);
+          if (draft.trim()) {
+            setValue(draft);
+          }
+        }}
         onRetryError={retryLast}
         resumableRun={activeResumableRun}
         onResumeRun={resumeInterruptedRun}

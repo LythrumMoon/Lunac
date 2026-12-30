@@ -146,15 +146,16 @@ describe("ModelsPane", () => {
         />,
       );
 
-      // 规划槽 = m1、力工槽 = m2、容灾链里 m2 还是备胎；`fast` 空 = 跟随当前模型（m1）。
+      // 规划槽 deep = m1（主对话）、力工槽 balanced = m2（力工后台）+ 容灾链里 m2 还是备选。
       const rows = Array.from(document.querySelectorAll(".lunac-model-row"));
       expect(rows.length).toBe(2);
       const rolesOf = (index: number) =>
         Array.from(
-          rows[index].querySelectorAll(".lunac-model-row__roles .lunac-settings-badge"),
+          rows[index].querySelectorAll(".lunac-model-row__roles .lunac-model-badge"),
         ).map((node) => node.textContent);
-      await waitFor(() => expect(rolesOf(0)).toEqual(["规划", "杂活"]));
-      expect(rolesOf(1)).toEqual(["力工", "备胎"]);
+      // m1 是主对话（deep），它的容灾降级目标就是链首链上的 m2；m2 既是力工后台又在容灾链里。
+      await waitFor(() => expect(rolesOf(0)).toEqual(["主对话", "→ 容灾: Pro"]));
+      expect(rolesOf(1)).toEqual(["力工后台", "仅容灾备选"]);
     } finally {
       delete window.lunac;
       vi.unstubAllGlobals();

@@ -129,25 +129,26 @@ describe("FloatingDownloadCenter", () => {
     expect(screen.queryByTestId("download-center-panel")).toBeNull();
   });
 
-  it("marks newly finished downloads as unread and clears the badge on open", async () => {
+  it("hides the floating trigger when no active or failed task remains", async () => {
     const bridge = setupBridge({});
     render(<FloatingDownloadCenter pollMs={50} />);
     await waitFor(() => expect(bridge.bridge.listDownloads).toHaveBeenCalled());
-    expect(screen.queryByTestId("download-center-badge")).toBeNull();
+    // Wave 5B：无任务时右下角浮窗彻底隐藏（不常驻占位）。
+    expect(screen.queryByTestId("download-center-fab")).toBeNull();
 
     bridge.push([entry({ id: "dl-9", state: "downloading" })]);
     expect(screen.getByTestId("download-center-badge").textContent).toBe("1");
 
+    // 仅剩已完成任务：仍然隐藏。
     bridge.push([entry({ id: "dl-9", state: "completed", receivedBytes: 1024 * 1024 })]);
-    await waitFor(() => {
-      const badge = screen.getByTestId("download-center-badge");
-      expect(badge.textContent).toBe("1");
-      expect(badge.getAttribute("data-tone")).toBe("unread");
-    });
+    await waitFor(() => expect(screen.queryByTestId("download-center-fab")).toBeNull());
 
+    // 失败任务算「有任务」：浮窗回来，并展示失败原因。
+    bridge.push([entry({ id: "dl-10", state: "failed", error: "network reset" })]);
+    await waitFor(() => expect(screen.getByTestId("download-center-fab")).toBeTruthy());
     fireEvent.click(screen.getByTestId("download-center-fab"));
-    expect(screen.queryByTestId("download-center-badge")).toBeNull();
-    expect(screen.getByTestId("download-item-dl-9").textContent).toContain("已完成");
+    expect(screen.getByTestId("download-item-dl-10").textContent).toContain("下载失败");
+    expect(screen.getByTestId("download-item-dl-10").textContent).toContain("network reset");
   });
 
   it("normalizes snake_case daemon payloads into unified entries", () => {
@@ -175,8 +176,21 @@ describe("FloatingDownloadCenter", () => {
       speedBytesPerSec: 30,
       state: "paused",
       source: "pet",
+      scope: "pet",
       origin: "daemon",
     });
+  });
+
+  it("normalizes download scope from explicit fields and legacy source / id hints", () => {
+    const scopeOf = (raw: Record<string, unknown>) =>
+      normalizeDownloadEntry(raw, "electron")?.scope;
+    expect(scopeOf({ id: "dl-scope", scope: "tuning", source: "agent" })).toBe("tuning");
+    expect(scopeOf({ id: "market-install", source: "market" })).toBe("market");
+    expect(scopeOf({ id: "pet-voice-pack", source: "browser" })).toBe("pet");
+    expect(scopeOf({ id: "tuning-dsp-pack", source: "browser" })).toBe("tuning");
+    expect(scopeOf({ id: "Lunac-2.1.0-installer", source: "browser" })).toBe("app");
+    expect(scopeOf({ id: "agent-artifact", source: "agent" })).toBe("ai");
+    expect(scopeOf({ id: "plain-file", source: "browser" })).toBe("ai");
   });
 
   it("renders compact inline trigger for the pet console", async () => {

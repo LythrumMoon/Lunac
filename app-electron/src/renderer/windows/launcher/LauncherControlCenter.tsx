@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useWindowActive } from "../../hooks/useWindowActive";
+import { DOWNLOAD_CENTER_WINDOW_KIND } from "../../components/floatingDownloadCenterModel";
 import {
   CONTROL_CENTER_POLL_COLLAPSED_MS,
   CONTROL_CENTER_POLL_EXPANDED_MS,
@@ -13,13 +14,10 @@ import {
   fetchControlCenterSnapshot,
   formatCompactSpeed,
   isPetAgentSlot,
-  runDownloadAction,
   setPetVisible,
   subscribeDownloadUpdates,
   summarizeDownloads,
   type ControlCenterSnapshot,
-  type DownloadAction,
-  type DownloadEntry,
 } from "./launcherControlCenterModel";
 
 function Icon({ children, size = 15 }: { children: ReactNode; size?: number }) {
@@ -43,8 +41,6 @@ const IconPlay = ({ size = 13 }: IconProps) => (<Icon size={size}><path d="M7 5l
 const IconPause = ({ size = 13 }: IconProps) => (<Icon size={size}><path d="M9 5v14" /><path d="M15 5v14" /></Icon>);
 const IconNext = ({ size = 13 }: IconProps) => (<Icon size={size}><path d="M5 5l9 7-9 7z" /><path d="M19 5v14" /></Icon>);
 const IconStop = ({ size = 12 }: IconProps) => (<Icon size={size}><rect x="6" y="6" width="12" height="12" rx="1.5" /></Icon>);
-const IconFolder = ({ size = 13 }: IconProps) => (<Icon size={size}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></Icon>);
-const IconCancel = ({ size = 13 }: IconProps) => (<Icon size={size}><path d="M6 6l12 12" /><path d="M18 6L6 18" /></Icon>);
 
 /** Visibility-aware polling: 5s collapsed, 2.5s expanded; stops on unmount/hidden. */
 export function useControlCenterStatus(expanded: boolean) {
@@ -162,120 +158,6 @@ export function LauncherControlTrigger({ open, status, onToggle }: LauncherContr
   );
 }
 
-function downloadStateLabel(state: DownloadEntry["state"]): string {
-  return state === "paused" ? "已暂停" : state === "completed" ? "已完成" : state === "failed" ? "失败" : state === "cancelled" ? "已取消" : "下载中";
-}
-
-/**
- * Slice F1：统一下载中心浮层。
- *
- * 复用 `FloatingDownloadCenter` 的视觉规范（`lunac-download-center__panel` /
- * `__head` / `__title` / `__summary` / `__tool` / `__list`），以覆盖层形式盖在
- * 控制中心抽屉之上，而不是把列表挤进 2 列 Bento 卡片里。
- */
-export function LauncherDownloadPopover({
-  downloads,
-  busy,
-  onAction,
-  onClose,
-}: {
-  downloads: ControlCenterSnapshot["downloads"] | undefined;
-  busy: string;
-  onAction: (entry: DownloadEntry, action: DownloadAction) => void;
-  onClose: () => void;
-}) {
-  const items = downloads?.items ?? [];
-  const activeCount = downloads?.activeCount ?? 0;
-  return (
-    <section
-      className="lunac-download-center__panel lunac-cc-download-popover"
-      data-testid="control-center-downloads-popover"
-      aria-label="下载中心"
-    >
-      <header className="lunac-download-center__head">
-        <span className="lunac-download-center__title">下载中心</span>
-        <span className="lunac-download-center__summary">
-          {activeCount > 0 ? `${activeCount} 个进行中` : "暂无进行中的下载"}
-        </span>
-        <span className="lunac-download-center__spacer" />
-        <button
-          type="button"
-          className="lunac-download-center__tool"
-          aria-label="收起下载中心"
-          title="收起"
-          data-testid="control-center-downloads-close"
-          onClick={onClose}
-        >
-          <IconClose size={13} />
-        </button>
-      </header>
-      <div className="lunac-download-center__list">
-        {items.length === 0 ? (
-          <div className="lunac-download-center__empty">暂无下载任务</div>
-        ) : (
-          <ul className="lunac-download-center__rows">
-            {items.map((entry) => {
-              const active = entry.state === "downloading" || entry.state === "paused";
-              return (
-                <li
-                  key={entry.id}
-                  className="lunac-cc-download"
-                  data-testid={`control-center-download-${entry.id}`}
-                  data-state={entry.state}
-                >
-                  <span className="lunac-cc-download__name" title={entry.filename}>{entry.filename}</span>
-                  <span className="lunac-cc-download__meta">
-                    {entry.state === "downloading"
-                      ? formatCompactSpeed(entry.speedBytesPerSec) || downloadStateLabel(entry.state)
-                      : downloadStateLabel(entry.state)}
-                  </span>
-                  <span className="lunac-cc-download__actions">
-                    {active ? (
-                      <button
-                        type="button"
-                        className="lunac-cc-iconbtn"
-                        aria-label={entry.state === "paused" ? "继续下载" : "暂停下载"}
-                        title={entry.state === "paused" ? "继续" : "暂停"}
-                        disabled={busy === `download-${entry.id}-${entry.state === "paused" ? "resume" : "pause"}`}
-                        data-testid={`control-center-download-${entry.state === "paused" ? "resume" : "pause"}-${entry.id}`}
-                        onClick={() => onAction(entry, entry.state === "paused" ? "resume" : "pause")}
-                      >
-                        {entry.state === "paused" ? <IconPlay /> : <IconPause />}
-                      </button>
-                    ) : null}
-                    {active ? (
-                      <button
-                        type="button"
-                        className="lunac-cc-iconbtn"
-                        aria-label="取消下载"
-                        title="取消"
-                        data-testid={`control-center-download-cancel-${entry.id}`}
-                        onClick={() => onAction(entry, "cancel")}
-                      >
-                        <IconCancel />
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="lunac-cc-iconbtn"
-                      aria-label="打开所在文件夹"
-                      title="打开所在文件夹"
-                      data-testid={`control-center-download-reveal-${entry.id}`}
-                      onClick={() => onAction(entry, "reveal")}
-                    >
-                      <IconFolder />
-                    </button>
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
-    </section>
-  );
-}
-
 function Switch({ checked, label, testId, onClick }: { checked: boolean; label: string; testId: string; onClick: () => void }) {
   return (
     <button type="button" role="switch" aria-checked={checked} aria-label={label} title={label} className="lunac-cc-switch" data-testid={testId} data-on={checked ? "true" : "false"} onClick={onClick}>
@@ -323,7 +205,6 @@ export interface LauncherControlDrawerProps {
 
 export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow }: LauncherControlDrawerProps) {
   const [busy, setBusy] = useState("");
-  const [downloadsOpen, setDownloadsOpen] = useState(false);
   const activeCount = countActiveControlCenterPlugins(status);
   const ai = status?.ai; const music = status?.music; const tuning = status?.tuning;
   const pet = status?.pet; const proxy = status?.proxy; const downloads = status?.downloads;
@@ -371,7 +252,6 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
     const index = tracks.indexOf(current);
     await controlCenterRequest("/api/music/play", "POST", { path: tracks[(index + 1 + tracks.length) % tracks.length] ?? tracks[0] });
   });
-  const openDownloads = (entry: DownloadEntry, action: DownloadAction) => run(`download-${entry.id}-${action}`, () => runDownloadAction(entry.id, action));
   const openPlugin = (target: string) => {
     onClose();
     onOpenWindow(target);
@@ -449,7 +329,7 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
           </div>
         </Tile>
 
-        <Tile id="downloads" className="lunac-cc-tile--downloads" expanded={downloadsOpen} icon={<IconDownload />} title="全局下载中心" state={downloadsActive ? `${downloads?.activeCount ?? 0} 个进行中` : "无活跃下载"} active={downloadsActive}>
+        <Tile id="downloads" className="lunac-cc-tile--downloads" icon={<IconDownload />} title="全局下载中心" state={downloadsActive ? `${downloads?.activeCount ?? 0} 个进行中` : "无活跃下载"} active={downloadsActive}>
           <div className="lunac-cc-tile__body">
             <span className="lunac-cc-tile__primary">{downloadsActive ? formatCompactSpeed(downloads?.totalSpeedBps ?? 0) : downloads?.items.length ? `共 ${downloads.items.length} 项` : "暂无下载任务"}</span>
             {downloadsActive ? (
@@ -458,19 +338,19 @@ export function LauncherControlDrawer({ status, onRefresh, onClose, onOpenWindow
               </span>
             ) : null}
             <span className="lunac-cc-tile__actions">
-              <Btn testId="control-center-downloads-toggle" onClick={() => setDownloadsOpen((value) => !value)}>{downloadsOpen ? "收起下载中心" : "打开下载中心"}</Btn>
+              <Btn testId="control-center-downloads-open" label="打开全局下载中心" onClick={() => openPlugin(DOWNLOAD_CENTER_WINDOW_KIND)}>
+                <IconDownload size={12} />
+                全局下载中心
+                {(downloads?.activeCount ?? 0) > 0 ? (
+                  <span className="lunac-cc-badge" data-testid="control-center-downloads-badge" aria-hidden="true">
+                    {(downloads?.activeCount ?? 0) > 99 ? "99+" : downloads?.activeCount}
+                  </span>
+                ) : null}
+              </Btn>
             </span>
           </div>
         </Tile>
       </div>
-      {downloadsOpen ? (
-        <LauncherDownloadPopover
-          downloads={downloads}
-          busy={busy}
-          onAction={(entry, action) => void openDownloads(entry, action)}
-          onClose={() => setDownloadsOpen(false)}
-        />
-      ) : null}
     </section>
     </div>
   );

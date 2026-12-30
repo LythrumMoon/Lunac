@@ -1892,6 +1892,22 @@
 
 /* The session rail spells the same chrome with its own prefix: one transparent,
    theme-matched header row per group, no box, no fill. */
+/* 分组容器（运行中 / 静默中）：纵向堆叠，自身不滚动 —— 滚动由外层
+   `.lunac-session-rail__scroll` 独占，避免第二层滚动条。 */
+.lunac-session-rail__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 2px 0 4px;
+}
+
+.lunac-session-rail__group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 .lunac-session-rail__group-head {
   display: flex;
   align-items: center;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { ModelsPane, type ModelProfile } from "../src/renderer/windows/settings/ModelsPane";
 
@@ -25,8 +25,8 @@ const SAMPLE_MODELS: ModelProfile[] = [
   },
 ];
 
-describe("ModelsPane visionModelId slot (custom dropdown)", () => {
-  it("renders default fallback and selects a vision model via custom listbox", () => {
+describe("ModelsPane vision slot through the model dialog (Wave 5C)", () => {
+  it("sets the vision slot from the 视觉看屏 role tag inside the edit dialog", async () => {
     const onSetVisionModel = vi.fn();
     render(
       <ModelsPane
@@ -37,15 +37,15 @@ describe("ModelsPane visionModelId slot (custom dropdown)", () => {
       />,
     );
 
-    const trigger = screen.getByLabelText("视觉辅助模型");
-    expect(trigger.textContent).toContain("跟随当前主模型（默认）");
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[1]);
+    await screen.findByRole("dialog", { name: "编辑模型" });
+    fireEvent.click(screen.getByRole("button", { name: "视觉看屏" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
-    fireEvent.click(trigger);
-    fireEvent.click(screen.getByRole("option", { name: /Qwen VL/ }));
-    expect(onSetVisionModel).toHaveBeenCalledWith("m-vision");
+    await waitFor(() => expect(onSetVisionModel).toHaveBeenCalledWith("m-vision"));
   });
 
-  it("displays the vision role badge on the selected vision model", () => {
+  it("badges the vision model row with its role tag", () => {
     render(
       <ModelsPane
         models={SAMPLE_MODELS}
@@ -54,8 +54,9 @@ describe("ModelsPane visionModelId slot (custom dropdown)", () => {
       />,
     );
 
-    const trigger = screen.getByLabelText("视觉辅助模型");
-    expect(trigger.textContent).toContain("Qwen VL");
-    expect(screen.getByText("视觉")).toBeTruthy();
+    expect(screen.getByText("视觉看屏")).toBeTruthy();
+    // 主页面不再重复渲染独立占屏的「视觉辅助模型」大块。
+    expect(document.querySelector('[data-testid="vision-model-slot"]')).toBeNull();
+    expect(document.querySelector("select")).toBeNull();
   });
 });

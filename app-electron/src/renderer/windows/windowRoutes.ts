@@ -19,6 +19,7 @@ export type RoutedWindow =
   | "proxy"
   | "tuning"
   | "market"
+  | "download-center"
   | "plugin-console";
 
 const PLUGIN_ROUTES: Record<string, RoutedWindow> = {
@@ -31,6 +32,7 @@ const PLUGIN_ROUTES: Record<string, RoutedWindow> = {
   proxy: "proxy",
   tuning: "tuning",
   market: "market",
+  "download-center": "download-center",
   runtime: "plugin-console",
   console: "plugin-console",
 };

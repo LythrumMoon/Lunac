@@ -235,6 +235,52 @@ const RENDER_GONE_RELOAD_WINDOW_MS = 60_000;
 const MOUSE_HOOK_POLL_MS = 120;
 /** 切片 2：窗口矩形变化时把多次边界同步合并成一次（节流窗口）。 */
 const MOUSE_HOOK_BOUNDS_THROTTLE_MS = 120;
+/**
+ * Track 3C：桌宠子进程启动失败后的指数退避表（`5s → 15s → 30s → 60s`，之后封顶）。
+ * 以前失败没有任何退避，子进程几乎每 ~56s 被盲目重启一次，日志里刷满 TLS 握手失败。
+ */
+const PET_RESTART_BACKOFF_MS: readonly number[] = [5_000, 15_000, 30_000, 60_000];
+/** Track 3C：连续失败清零窗口 —— 撑过这么久没有再失败，退避计数归零。 */
+const PET_RESTART_BACKOFF_RESET_MS = 120_000;
+
+/**
+ * Track 3C：连续失败次数 → 下一次重试要等多久（纯函数，便于单测）。
+ *
+ * 第 1 次 5s、第 2 次 15s、第 3 次 30s、第 4 次起封顶 60s；0 次也按第 1 档处理。
+ */
+export function petRestartBackoffMs(failures: number): number {
+  const count = Number.isFinite(failures) ? Math.floor(failures) : 1;
+  const step = Math.max(0, Math.min(count - 1, PET_RESTART_BACKOFF_MS.length - 1));
+  return PET_RESTART_BACKOFF_MS[step] ?? 60_000;
+}
+
+/**
+ * Track 3C：这次失败是不是 TLS 握手被断 / 连接层掉线（纯函数，便于单测）。
+ *
+ * 命中 `unexpected EOF during handshake`、`TLS`、连接被重置 / 超时等一律算网络类失败 ——
+ * 这类失败必须先重建 HTTP/TLS 连接池再重试，否则下一次只是拿旧连接再撞一次。
+ */
+export function isPetNetworkFailure(reason: string): boolean {
+  const text = String(reason ?? "").toLowerCase();
+  if (!text) {
+    return false;
+  }
+  const needles = [
+    "unexpected eof",
+    "handshake",
+    "tls",
+    "econnreset",
+    "econnrefused",
+    "connection reset",
+    "connection closed",
+    "connection aborted",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "network",
+  ];
+  return needles.some((needle) => text.includes(needle));
+}
 
 export function positionPetWindow(
   config: PetWindowConfig,
@@ -403,6 +449,12 @@ export class PetWindowController {
   private petSlotReclaimed = false;
   /** 桌宠轨道：崩溃自愈「原地重建」期间不得顺手回收常驻子进程。 */
   private petRebuildInFlight = false;
+  /** Track 3C：桌宠子进程连续启动 / 链路失败次数（决定指数退避间隔）。 */
+  private petStartFailures = 0;
+  /** Track 3C：退避重试定时器（每次失败只留一个，绝不叠加）。 */
+  private petRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Track 3C：连续失败计数清零定时器。 */
+  private petBackoffResetTimer: ReturnType<typeof setTimeout> | null = null;
   /** Batch A: debounce timer for the bubble-height driven `setBounds`. */
   private bubbleResizeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Batch A: pending bubble height while the debounce timer runs. */
@@ -945,6 +997,18 @@ export class PetWindowController {
     }
     if (type === "pet-chat-stop") {
       this.stopAgentChat();
+      return;
+    }
+    // Track 3C：桌宠页报告本轮对话断连 / 出错 —— 走同一套自愈（重建连接池 +
+    // 指数退避），并确保思考圈被收掉，绝不永远转圈。
+    if (type === "pet-chat-error") {
+      const reason =
+        typeof message.reason === "string"
+          ? message.reason
+          : typeof message.text === "string"
+            ? message.text
+            : "";
+      this.handlePetSlotFailure(reason || "pet-chat-error");
       return;
     }
     // ── Window drag / resize / context menu ───────────────────────────
@@ -1535,6 +1599,13 @@ export class PetWindowController {
     }
   }
 
+  private cancelPetRestart(): void {
+    if (this.petRestartTimer !== null) {
+      clearTimeout(this.petRestartTimer);
+      this.petRestartTimer = null;
+    }
+  }
+
   private cancelPetReclaim(): void {
     if (this.petReclaimTimer !== null) {
       clearTimeout(this.petReclaimTimer);
@@ -1549,6 +1620,7 @@ export class PetWindowController {
   private schedulePetWarmup(): void {
     this.cancelPetReclaim();
     this.cancelPetWarmup();
+    this.cancelPetRestart();
     this.petSlotReclaimed = false;
     this.petWarmupTimer = setTimeout(() => {
       this.petWarmupTimer = null;
@@ -1581,6 +1653,12 @@ export class PetWindowController {
   private reclaimPetSlotNow(): void {
     this.cancelPetWarmup();
     this.cancelPetReclaim();
+    this.cancelPetRestart();
+    this.petStartFailures = 0;
+    if (this.petBackoffResetTimer !== null) {
+      clearTimeout(this.petBackoffResetTimer);
+      this.petBackoffResetTimer = null;
+    }
     if (this.petRebuildInFlight || this.petSlotReclaimed) {
       return;
     }
@@ -1591,6 +1669,9 @@ export class PetWindowController {
   /**
    * 静默调用 `POST /api/agent/pet/start|stop`。拿不到 daemon 握手（还没加载过宿主页）、
    * 没有 `fetch`、或 daemon 正在重启时一律静默忽略 —— 桌宠的 UI 绝不被它阻塞。
+   *
+   * Track 3C：`start` 失败（HTTP 非 2xx / fetch 被拒）不再「静默」—— 交给
+   * `handlePetSlotFailure` 做连接池重建 + 指数退避，并顺手关掉思考圈。
    */
   private postPetSlotLifecycle(action: "start" | "stop"): void {
     const target = this.petDaemonTarget();
@@ -1598,13 +1679,108 @@ export class PetWindowController {
       return;
     }
     try {
-      void fetch(`${target.base}/api/agent/pet/${action}`, {
+      const request = fetch(`${target.base}/api/agent/pet/${action}`, {
+        method: "POST",
+        headers: this.petRouteHeaders(target.token),
+        body: "{}",
+      });
+      void Promise.resolve(request)
+        .then((response) => {
+          if (action !== "start") {
+            return;
+          }
+          if (response && response.ok === false) {
+            this.handlePetSlotFailure(`HTTP ${response.status}`);
+            return;
+          }
+          // 拉起成功：连续失败计数归零。
+          this.petStartFailures = 0;
+          if (this.petBackoffResetTimer !== null) {
+            clearTimeout(this.petBackoffResetTimer);
+            this.petBackoffResetTimer = null;
+          }
+        })
+        .catch((error: unknown) => {
+          if (action === "start") {
+            this.handlePetSlotFailure(String(error));
+          }
+        });
+    } catch (error) {
+      // daemon 重启中：忽略，下一次显示 / 隐藏会重试。
+      if (action === "start") {
+        this.handlePetSlotFailure(String(error));
+      }
+    }
+  }
+
+  /**
+   * Track 3C：桌宠子进程启动 / 对话链路失败（TLS 握手被断、连接被重置等）。
+   *
+   * 顺序固定为：
+   *   ① 网络类失败先请 daemon 重建 HTTP/TLS 连接池（`POST /api/agent/pet/network-refresh`），
+   *      否则下一次重试只是拿旧连接再撞一次墙；
+   *   ② 指数退避（`5s → 15s → 30s → 60s` 封顶）后重试一次 `start`，绝不每 ~56s 盲目
+   *      死循环重启子进程；
+   *   ③ 无论哪条路径都向桌宠前端下发「结束思考圈 + 网络提示」，绝不永久卡在转圈。
+   */
+  private handlePetSlotFailure(reason: string): void {
+    this.petStartFailures += 1;
+    const failures = this.petStartFailures;
+    const delay = petRestartBackoffMs(failures);
+    if (isPetNetworkFailure(reason)) {
+      this.postPetNetworkRefresh();
+    }
+    this.endPetThinkingWithNotice(
+      failures >= 3
+        ? "网络一直连不上，我先停止重试了；网络恢复后跟我说句话就会重新连上。"
+        : "网络刚刚断开了，我正在自动重连，请稍等…",
+    );
+    this.cancelPetRestart();
+    this.petRestartTimer = setTimeout(() => {
+      this.petRestartTimer = null;
+      if (this.closing) {
+        return;
+      }
+      this.postPetSlotLifecycle("start");
+    }, delay);
+    if (this.petBackoffResetTimer !== null) {
+      clearTimeout(this.petBackoffResetTimer);
+    }
+    this.petBackoffResetTimer = setTimeout(() => {
+      this.petBackoffResetTimer = null;
+      this.petStartFailures = 0;
+    }, PET_RESTART_BACKOFF_RESET_MS);
+  }
+
+  /**
+   * Track 3C：结束思考圈 + 说清网络状况。
+   *
+   * `say-done` 先把 `thinking` 气泡收掉，`say-error` 再把原因写进气泡（`err` 样式）；
+   * 两条都走页面已有的气泡通道，窗口不在 / 页面没有该函数时静默忽略。
+   */
+  private endPetThinkingWithNotice(text: string): void {
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return;
+    }
+    this.dispatch({ type: "say-done" }, window);
+    this.dispatch({ type: "say-error", text }, window);
+  }
+
+  /** Track 3C：请 daemon 重建 HTTP/TLS 连接池（失败静默，下一次失败路径还会再试）。 */
+  private postPetNetworkRefresh(): void {
+    const target = this.petDaemonTarget();
+    if (!target || typeof fetch !== "function") {
+      return;
+    }
+    try {
+      void fetch(`${target.base}/api/agent/pet/network-refresh`, {
         method: "POST",
         headers: this.petRouteHeaders(target.token),
         body: "{}",
       }).catch(() => undefined);
     } catch {
-      // daemon 重启中：忽略，下一次显示 / 隐藏会重试。
+      // daemon 重启中：忽略，下一次失败路径还会再试。
     }
   }
 

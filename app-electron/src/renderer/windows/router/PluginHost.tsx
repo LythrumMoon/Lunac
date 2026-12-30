@@ -13,6 +13,9 @@ import { WindowLoading } from "./hostShared";
 const MarketWindow = lazy(() =>
   import("../plugins/MarketWindow").then((m) => ({ default: m.MarketWindow })),
 );
+const DownloadCenterWindow = lazy(() =>
+  import("../plugins/DownloadCenterWindow").then((m) => ({ default: m.DownloadCenterWindow })),
+);
 const MusicWindow = lazy(() =>
   import("../plugins/MusicWindow").then((m) => ({ default: m.MusicWindow })),
 );
@@ -56,6 +59,8 @@ function pluginWindow(id: string) {
       return <TuningWindow />;
     case "market":
       return <MarketWindow />;
+    case "download-center":
+      return <DownloadCenterWindow />;
     case "music":
       return <MusicWindow />;
     case "preview":

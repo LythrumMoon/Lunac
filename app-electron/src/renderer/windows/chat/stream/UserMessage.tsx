@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { QuoteRefIcon, inlineReferenceLabel, splitInlineReferences } from "../ChatInputCard";
 import { renderUserCommandText } from "../slashCommandChips";
+import { NotificationDiagnosticCard } from "./NotificationDiagnosticCard";
+import { parseNotificationDiagnostic } from "../notificationDiagnostic";
 
 /**
  * 批次 1：用户消息气泡里的行内引用胶囊。引用段落按位置内嵌，左侧带引用
@@ -41,7 +43,19 @@ export function shouldCollapseUserMessage(text: string): boolean {
   return text.length > USER_MESSAGE_COLLAPSE_CHARS;
 }
 
+/**
+ * 用户消息气泡：**结构化「通知诊断消息」**（`提问 AI` 自动发出，见
+ * `notificationDiagnostic.ts`）渲染成专属诊断卡片，其余一律走原来的纯文本气泡。
+ */
 export function UserMessageText({ text }: { text: string }) {
+  const diagnostic = parseNotificationDiagnostic(text);
+  if (diagnostic) {
+    return <NotificationDiagnosticCard payload={diagnostic} />;
+  }
+  return <UserMessagePlainText text={text} />;
+}
+
+function UserMessagePlainText({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
   // 记录「按当前文本量过的高度是否超 6 行」；text 变化时旧测量自动失效，
   // 先以未截断态渲染再在 layout effect 里测量真实行高。

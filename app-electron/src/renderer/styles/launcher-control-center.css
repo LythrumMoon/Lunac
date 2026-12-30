@@ -217,35 +217,23 @@
 }
 
 /*
- * Slice F1：统一下载中心浮层。
- * 复用 `.lunac-download-center__panel` 的视觉规范（360px 浮窗 + 暗色玻璃），
- * 这里只把它覆盖在控制中心抽屉之上，不再挤进 2 列 Bento 卡片。
+ * Wave 5B：控制中心只保留「全局下载中心」入口按钮（完整列表在独立插件窗口里）。
+ * 徽标显示当前活跃下载任务数，无活跃任务时不渲染。
  */
-.lunac-cc-drawer { position: relative; }
-.lunac-cc-download-popover {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  top: 44px;
-  left: 12px;
-  width: auto;
-  max-height: none;
-  z-index: 6;
+.lunac-cc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.22);
+  color: var(--lunac-accent);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
 }
-.lunac-cc-download {
-  display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 5px;
-  border: 1px solid var(--lunac-border); border-radius: 6px;
-  background: rgba(var(--lunac-white-rgb), 0.025); font-size: 11.5px;
-}
-.lunac-cc-download__name {
-  flex: 1; min-width: 0; overflow: hidden; color: var(--lunac-text-dim);
-  text-overflow: ellipsis; white-space: nowrap;
-}
-.lunac-cc-download__meta {
-  flex: none; color: var(--lunac-text-muted); font-size: 11px;
-  font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.lunac-cc-download__actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 
 @media (max-width: 440px) {
   .lunac-cc-grid { grid-template-columns: 1fr; }

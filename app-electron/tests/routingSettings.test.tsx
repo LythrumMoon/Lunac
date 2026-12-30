@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { RoutingPane } from "../src/renderer/windows/settings/RoutingPane";
+import { ModelsPane } from "../src/renderer/windows/settings/ModelsPane";
 
 const MODELS = [
   {
@@ -38,7 +38,7 @@ beforeEach(() => {
   failPost = false;
   vi.stubGlobal("WebSocket", undefined);
   window.lunac = {
-    getDaemon: vi.fn(async () => ({ port: 41234, token: "token", pid: 1 })),
+    getDaemon: vi.fn(async () => ({ port: 41235, token: "token", pid: 1 })),
     onWindowVisibility: vi.fn(() => () => undefined),
     openWindow: vi.fn(async () => true),
     closeWindow: vi.fn(async () => true),
@@ -70,12 +70,8 @@ beforeEach(() => {
       if (url.includes("/api/ai/models")) {
         return json({
           ok: true,
-          routing: {
-            tiers: {},
-            fallbackChain: [],
-            budget: {},
-          },
-          routingConfigured: false,
+          routing: { tiers: {}, fallbackChain: [], budget: { maxCostCny: 12 } },
+          routingConfigured: true,
           routingPath: "D:/Lunac/config/ai/routing.json",
           models: { savedModels: MODELS, activeModelId: "m1" },
         });
@@ -91,148 +87,139 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("RoutingPane", () => {
-  it("starts in single-model mode with the three role slots folded away", async () => {
-    render(<RoutingPane models={MODELS} />);
-    await waitFor(() => expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy());
+/** 等路由配置从 daemon 读回来（预算输入框被回填即视为就绪）。 */
+async function waitForRouting(fold = false): Promise<void> {
+  if (fold) {
+    const details = document.querySelector(".lunac-model-budget") as HTMLDetailsElement;
+    details.open = true;
+  }
+  await waitFor(() =>
+    expect((screen.getByLabelText("金额上限（¥）") as HTMLInputElement).value).toBe("12"),
+  );
+}
 
-    // 单模型模式：三槽配置不渲染，页面只剩预算与降级链。
-    expect(screen.getByRole("button", { name: "单模型（全跟随当前）" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "角色分级路由" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /规划 \/ 深度（Architect）模型/ })).toBeNull();
-  });
+describe("Wave 5C model dialog routing fields", () => {
+  it("saves role tags and the failover target together with the model", async () => {
+    const onUpdate = vi.fn();
+    const onSetVisionModel = vi.fn();
+    render(
+      <ModelsPane
+        models={MODELS}
+        activeModelId="m1"
+        visionModelId=""
+        onUpdate={onUpdate}
+        onSetVisionModel={onSetVisionModel}
+      />,
+    );
+    await waitForRouting(true);
 
-  it("switches to role-tiered routing and edits all three role slots", async () => {
-    const onSaved = vi.fn();
-    render(<RoutingPane models={MODELS} onSaved={onSaved} />);
-    await waitFor(() => expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy());
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[0]);
+    const dialog = await screen.findByRole("dialog", { name: "编辑模型" });
 
-    fireEvent.click(screen.getByRole("button", { name: "角色分级路由" }));
-
-    // 三个角色槽按「规划 / 力工 / 杂活」展开。
-    const planner = screen.getByRole("button", { name: "规划 / 深度（Architect）模型" });
-    const worker = screen.getByRole("button", { name: "力工 / 执行（Worker）模型" });
-    expect(planner).toBeTruthy();
-    expect(worker).toBeTruthy();
-    expect(screen.getByRole("button", { name: "后台杂活（Utility）模型" })).toBeTruthy();
-
-    // 规划槽选 Lunac Pro，力工槽选 DeepSeek Chat。
-    fireEvent.click(planner);
-    fireEvent.click(screen.getByRole("option", { name: "Lunac Pro" }));
-    fireEvent.click(worker);
+    // 弹窗里的用途分类胶囊：主对话 + 容灾降级目标。
+    fireEvent.click(screen.getByRole("button", { name: "主对话" }));
+    fireEvent.click(screen.getByRole("button", { name: "容灾降级目标" }));
     fireEvent.click(screen.getByRole("option", { name: "DeepSeek Chat" }));
-    expect(
-      (screen.getByRole("button", { name: "力工 / 执行（Worker）模型" }) as HTMLButtonElement)
-        .textContent,
-    ).toContain("DeepSeek Chat");
+    expect(dialog.textContent).toContain("DeepSeek Chat");
 
-    // 力工免深度思考开关。
-    const noThinking = screen.getByRole("checkbox", { name: "力工免深度思考" }) as HTMLInputElement;
-    expect(noThinking.checked).toBe(false);
-    fireEvent.click(noThinking);
-    expect(noThinking.checked).toBe(true);
-
-    fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
-    expect(await screen.findByText("已保存，下一回合生效。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(() => expect(posted).not.toBeNull());
+    // 一次保存同时落盘模型与路由 / 容灾字段，不必再单独点「保存路由」。
     expect(posted).toEqual({
       routing: {
-        tiers: { deep: "m1", balanced: "m2" },
-        fallbackChain: [],
-        budget: {},
-        workerNoThinking: true,
+        tiers: { deep: "m1" },
+        fallbackChain: ["m2"],
+        budget: { maxCostCny: 12 },
       },
     });
-    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    // 没勾「视觉看屏」时不动视觉槽位。
+    expect(onSetVisionModel).not.toHaveBeenCalled();
     expect(document.querySelector("select")).toBeNull();
   });
 
-  it("reorders the capsule failover chain and saves budget through the fold panel", async () => {
-    render(<RoutingPane models={MODELS} />);
-    await waitFor(() => expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy());
+  it("writes the vision slot when the 视觉看屏 tag is selected", async () => {
+    const onSetVisionModel = vi.fn();
+    render(
+      <ModelsPane
+        models={MODELS}
+        activeModelId="m1"
+        visionModelId=""
+        onSetVisionModel={onSetVisionModel}
+      />,
+    );
+    await waitForRouting(true);
 
-    // 容灾与预算折叠区默认展开，且写明了触发条件。
-    expect(screen.getAllByText(/429 \/ 5xx \/ 超时/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[1]);
+    await screen.findByRole("dialog", { name: "编辑模型" });
+    fireEvent.click(screen.getByRole("button", { name: "视觉看屏" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
-    fireEvent.click(screen.getByRole("option", { name: "Lunac Pro" }));
-    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
+    await waitFor(() => expect(onSetVisionModel).toHaveBeenCalledWith("m2"));
+  });
+
+  it("badges each row with its role tags and failover chain", async () => {
+    render(<ModelsPane models={MODELS} activeModelId="m1" visionModelId="m2" />);
+    await waitForRouting(true);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[0]);
+    await screen.findByRole("dialog", { name: "编辑模型" });
+    fireEvent.click(screen.getByRole("button", { name: "主对话" }));
+    fireEvent.click(screen.getByRole("button", { name: "容灾降级目标" }));
     fireEvent.click(screen.getByRole("option", { name: "DeepSeek Chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(posted).not.toBeNull());
 
-    const chainCapsules = () =>
-      Array.from(document.querySelectorAll(".lunac-routing-chaincaps__label")).map(
+    const rows = Array.from(document.querySelectorAll(".lunac-model-row"));
+    const badgesOf = (index: number) =>
+      Array.from(rows[index].querySelectorAll(".lunac-model-row__roles .lunac-model-badge")).map(
         (node) => node.textContent,
       );
-    expect(chainCapsules()).toEqual(["Lunac Pro", "DeepSeek Chat"]);
+    await waitFor(() => expect(badgesOf(0)).toEqual(["主对话", "→ 容灾: DeepSeek Chat"]));
+    expect(badgesOf(1)).toEqual(["视觉看屏", "仅容灾备选"]);
+  });
+});
 
-    fireEvent.click(screen.getByRole("button", { name: "上移 DeepSeek Chat" }));
-    expect(chainCapsules()).toEqual(["DeepSeek Chat", "Lunac Pro"]);
+describe("Wave 5C budget fold", () => {
+  it("auto-saves the session budget cap without a save button", async () => {
+    render(<ModelsPane models={MODELS} activeModelId="m1" />);
+    await waitForRouting(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "移除 Lunac Pro" }));
-    expect(chainCapsules()).toEqual(["DeepSeek Chat"]);
+    expect(screen.getByText("会话预算上限（金额 / Token）")).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText("金额上限（¥）"), { target: { value: "5.5" } });
-    fireEvent.change(screen.getByLabelText("词元上限（Tokens）"), {
-      target: { value: "120000" },
-    });
-
-    // 有改动时保存按钮高亮。
-    expect(
-      (screen.getByRole("button", { name: "保存路由与预算" }) as HTMLButtonElement).dataset.dirty,
-    ).toBe("true");
-
-    fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
-    expect(await screen.findByText("已保存，下一回合生效。")).toBeTruthy();
+    const cost = screen.getByLabelText("金额上限（¥）") as HTMLInputElement;
+    const tokens = screen.getByLabelText("词元上限（Tokens）") as HTMLInputElement;
+    fireEvent.change(cost, { target: { value: "5.5" } });
+    fireEvent.change(tokens, { target: { value: "120000" } });
+    fireEvent.blur(tokens);
 
     await waitFor(() => expect(posted).not.toBeNull());
     expect(posted).toEqual({
-      routing: {
-        tiers: {},
-        fallbackChain: ["m2"],
-        budget: { maxCostCny: 5.5, maxTokens: 120000 },
-      },
+      routing: { tiers: {}, fallbackChain: [], budget: { maxCostCny: 5.5, maxTokens: 120000 } },
     });
-    expect(screen.getByText("达到 80% 预警，100% 自动暂停。")).toBeTruthy();
   });
 
   it("rejects invalid budget values and surfaces save failures honestly", async () => {
-    render(<RoutingPane models={MODELS} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "保存路由与预算" })).toBeTruthy());
+    render(<ModelsPane models={MODELS} activeModelId="m1" />);
+    await waitForRouting(true);
 
-    fireEvent.change(screen.getByLabelText("金额上限（¥）"), { target: { value: "-3" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
-    expect(await screen.findByText(/金额上限必须大于 0/)).toBeTruthy();
+    const cost = screen.getByLabelText("金额上限（¥）") as HTMLInputElement;
+    fireEvent.change(cost, { target: { value: "-3" } });
+    fireEvent.blur(cost);
+    expect(await screen.findByText(/预算上限必须是大于 0 的数字/)).toBeTruthy();
     expect(posted).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("金额上限（¥）"), { target: { value: "2" } });
+    fireEvent.change(cost, { target: { value: "2" } });
     failPost = true;
-    fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
-    expect(await screen.findByText(/保存失败/)).toBeTruthy();
-    expect(screen.queryByText("已保存，下一回合生效。")).toBeNull();
+    fireEvent.blur(cost);
+    expect(await screen.findByText(/保存路由配置失败/)).toBeTruthy();
   });
 
-  it("keeps the editor usable and disables saving while the daemon is absent", async () => {
+  it("stays usable and reports the disconnection when the daemon is absent", async () => {
     delete window.lunac;
-    render(<RoutingPane models={MODELS} />);
-    expect(await screen.findByText("daemon 未连接；仍可编辑，连接后才能保存。")).toBeTruthy();
-    const save = screen.getByRole("button", { name: "保存路由与预算" }) as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
-
-    // 单模型模式下三槽折叠，先切到角色分级路由才看得到槽位选择器。
-    fireEvent.click(screen.getByRole("button", { name: "角色分级路由" }));
-    fireEvent.click(screen.getByRole("button", { name: "规划 / 深度（Architect）模型" }));
-    const listbox = screen.getByRole("listbox", { name: "规划 / 深度（Architect）模型" });
-    fireEvent.click(within(listbox).getByRole("option", { name: "跟随当前模型" }));
-    expect(screen.queryByRole("listbox", { name: "规划 / 深度（Architect）模型" })).toBeNull();
-    expect(document.querySelector("select")).toBeNull();
-  });
-
-  it("reports the routing config back so the model list can badge each row", async () => {
-    const onConfigChange = vi.fn();
-    render(<RoutingPane models={MODELS} onConfigChange={onConfigChange} />);
-    await waitFor(() => expect(onConfigChange).toHaveBeenCalled());
-    const first = onConfigChange.mock.calls[0]?.[0] as { tiers: Record<string, string> };
-    expect(first.tiers).toEqual({});
+    render(<ModelsPane models={MODELS} activeModelId="m1" />);
+    expect(await screen.findByText("daemon 未连接；路由与容灾需连接后才能保存。")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "+ 新增模型" })).toBeTruthy();
   });
 });
