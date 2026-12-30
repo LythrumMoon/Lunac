@@ -64,6 +64,25 @@ export function selfUpdatePhaseLabel(phase: string | undefined): string {
   return SELF_UPDATE_PHASE_LABELS[phase] ?? phase;
 }
 
+/** 热更新与本地源码的三态对齐状态（与主进程 `UpdateAlignmentState` 对齐）。 */
+export type UpdateAlignmentState = "synced" | "local_ahead" | "remote_available";
+
+/** 三态 → 用户可读文案；`local_ahead` 明确表述为「本地热更新已对齐（开发领先）」。 */
+export function selfUpdateAlignmentLabel(
+  state: UpdateAlignmentState | null | undefined,
+): string {
+  switch (state) {
+    case "local_ahead":
+      return "本地热更新已对齐（开发领先）";
+    case "remote_available":
+      return "远端有新版可拉取";
+    case "synced":
+      return "已同步";
+    default:
+      return "";
+  }
+}
+
 /** 受影响层级徽章：前端热切 / 后端热换 / 含主进程改动。 */
 export function selfUpdateTierBadges(
   tiers: LunacSelfUpdateTiers | null | undefined,
@@ -148,6 +167,8 @@ export interface SelfUpdateRowProps {
   /** 发行版（GitHub Releases）是否有更新；有则优先显示「发行版下载」。 */
   releaseHasUpdate?: boolean;
   releaseLatestVersion?: string | null;
+  /** 三态对齐状态（主进程统一检测回传；缺省时由本地快照推导）。 */
+  alignmentState?: UpdateAlignmentState | null;
   /** 合并后的统一「检查更新」回调（发行版 + 本地源码）。 */
   onCheckUpdate?: () => void | Promise<unknown>;
   /** 触发发行版下载；返回是否成功。 */
@@ -180,6 +201,7 @@ function pullSourceBridge(): PullSourceBridge {
 export function SelfUpdateRow({
   releaseHasUpdate = false,
   releaseLatestVersion = null,
+  alignmentState = null,
   onCheckUpdate,
   onDownloadRelease,
   onHotUpdate,
@@ -447,6 +469,15 @@ export function SelfUpdateRow({
     }
   };
 
+  /** 「本地对齐」：以本地源码 HEAD 重新编译热推，让运行态构建与源码对齐。 */
+  const alignLocalSource = async () => {
+    if (snapshot?.found !== true) {
+      setNote("未检测到本地源码仓库，无法本地对齐");
+      return;
+    }
+    await runHotUpdate();
+  };
+
   /** Hot-Update V2「立即重启」：先进专属覆盖层，再走统一应用并重启。 */
   const runApplyAndRestart = async () => {
     setNote("");
@@ -557,6 +588,31 @@ export function SelfUpdateRow({
   const defaultSourceDir = snapshot?.defaultSourceDir ?? "<Lunac目录>\\core";
   const upstreamState = snapshot?.upstreamState;
   const upstreamSuffix = selfUpdateUpstreamSuffix(upstreamState, upstreamAhead);
+  /**
+   * 三态对齐状态：优先用主进程回传值；缺省时由快照推导（源码存在且构建 commit
+   * 与源码 HEAD 一致 = 本地已对齐）。
+   */
+  const resolvedAlignment: UpdateAlignmentState =
+    alignmentState ??
+    (snapshot?.found
+      ? snapshot.lastDeployedCommit &&
+        snapshot.sourceCommit &&
+        snapshot.lastDeployedCommit === snapshot.sourceCommit &&
+        (snapshot.upstreamState === "ahead" || releaseHasUpdate)
+        ? "local_ahead"
+        : snapshot.upstreamState === "behind" ||
+            snapshot.upstreamState === "diverged" ||
+            upstreamAhead > 0 ||
+            releaseHasUpdate
+          ? "remote_available"
+          : "synced"
+      : releaseHasUpdate
+        ? "remote_available"
+        : "synced");
+  const alignmentLabel = selfUpdateAlignmentLabel(resolvedAlignment);
+  /** 开发领先态：本地热更已对齐源码 HEAD，绝不误报「有新版本更新」提示。 */
+  const developerAhead = resolvedAlignment === "local_ahead";
+  const remoteAvailable = resolvedAlignment === "remote_available";
   const pullSourceLabel = selfUpdatePullSourceLabel({
     pulling: pullingSource,
     found: snapshot?.found === true,
@@ -584,6 +640,21 @@ export function SelfUpdateRow({
                 }`
               : "未检测到本地源码仓库，仅检查发行版更新。"}
           </span>
+          {alignmentLabel ? (
+            <span
+              className="lunac-self-update__badge"
+              data-testid="self-update-alignment"
+              data-kind={
+                resolvedAlignment === "remote_available"
+                  ? "update"
+                  : resolvedAlignment === "local_ahead"
+                    ? "aligned"
+                    : "synced"
+              }
+            >
+              {alignmentLabel}
+            </span>
+          ) : null}
         </span>
         <span className="lunac-settings-row__actions">
           {showRestart ? (
@@ -596,7 +667,17 @@ export function SelfUpdateRow({
             >
               立即重启
             </button>
-          ) : releaseHasUpdate ? (
+          ) : developerAhead ? (
+            <button
+              type="button"
+              className="lunac-settings-pill-btn"
+              data-testid="self-update-run-btn"
+              data-state="up-to-date"
+              disabled
+            >
+              本地已对齐
+            </button>
+          ) : releaseHasUpdate && remoteAvailable ? (
             <button
               type="button"
               className="lunac-settings-pill-btn"
@@ -606,7 +687,7 @@ export function SelfUpdateRow({
             >
               发行版下载{releaseLatestVersion ? ` ${releaseLatestVersion}` : ""}
             </button>
-          ) : snapshot?.found && snapshot.hasUpdate ? (
+          ) : snapshot?.found && snapshot.hasUpdate && remoteAvailable ? (
             <button
               type="button"
               className="lunac-settings-pill-btn"
@@ -625,7 +706,11 @@ export function SelfUpdateRow({
               data-state="up-to-date"
               disabled
             >
-              已是最新
+              {resolvedAlignment === "remote_available"
+                ? "远端有新版可拉取"
+                : resolvedAlignment === "synced"
+                  ? "已同步"
+                  : "已是最新"}
             </button>
           )}
           <button
@@ -640,7 +725,17 @@ export function SelfUpdateRow({
         </span>
       </div>
 
-      {/* Batch 4B：源码目录子行（下载 / 更改 / 在工作区预览）。 */}
+      {/* Wave 5B：版本更新区与源码目录区的清晰分界线。 */}
+      <div
+        className="lunac-self-update-divider"
+        role="separator"
+        aria-label="更新与源码目录分界"
+        data-testid="self-update-divider"
+      >
+        <span className="lunac-self-update-divider__label">源码目录</span>
+      </div>
+
+      {/* Batch 4B：源码目录子行（本地对齐 / 拉取源码 / 更改目录 / 在工作区预览）。 */}
       <div className="lunac-self-update-source-row" data-testid="self-update-source-row">
         <span className="lunac-settings-row__label">
           源码目录
@@ -651,6 +746,15 @@ export function SelfUpdateRow({
           </span>
         </span>
         <span className="lunac-settings-row__actions">
+          <button
+            type="button"
+            className="lunac-settings-pill-btn"
+            data-testid="self-update-align-local-btn"
+            disabled={busy || pullingSource || snapshot?.found !== true}
+            onClick={() => void alignLocalSource()}
+          >
+            本地对齐
+          </button>
           <button
             type="button"
             className="lunac-settings-pill-btn"

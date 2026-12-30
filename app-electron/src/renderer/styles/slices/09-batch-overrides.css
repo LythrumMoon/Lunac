@@ -2535,6 +2535,19 @@
   color: var(--lunac-info);
 }
 
+/* Wave 5B：三态对齐徽章（开发领先 / 已同步）。 */
+.lunac-self-update__badge[data-kind="aligned"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
+  color: var(--lunac-accent, var(--lunac-text));
+  margin-top: 4px;
+}
+
+.lunac-self-update__badge[data-kind="synced"] {
+  border-color: rgba(var(--lunac-white-rgb), 0.16);
+  color: var(--lunac-text-muted);
+  margin-top: 4px;
+}
+
 .lunac-self-update__log {
   margin: 8px 0 0;
   padding: 8px 10px;
@@ -2688,6 +2701,124 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+/* Wave 5B：版本更新区与源码目录区之间的清晰分界线。 */
+.lunac-self-update-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 2px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-self-update-divider::before,
+.lunac-self-update-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: var(--lunac-border-width, 1px);
+  background: var(--lunac-border);
+}
+
+.lunac-self-update-divider__label {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Wave 5A：个人配置一键备份与恢复卡片。 */
+.lunac-config-backup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: var(--lunac-border-width, 1px) solid var(--lunac-border);
+  border-radius: 10px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+  min-width: 0;
+}
+
+.lunac-config-backup-card__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lunac-config-backup-card__title {
+  margin: 0;
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-config-backup-card__desc {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.lunac-config-backup-card__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding-top: 6px;
+}
+
+.lunac-config-backup-card__label {
+  flex: none;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.lunac-config-backup-card__actions {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-config-backup-card__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 340px;
+  padding: 5px 9px;
+  border: var(--lunac-border-width, 1px) solid var(--lunac-border);
+  border-radius: 7px;
+  background: rgba(var(--lunac-black-rgb), 0.22);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.lunac-config-backup-card__input::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-config-backup-card__result {
+  padding: 6px 0 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.lunac-config-backup-card__hint {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.lunac-config-backup-card .lunac-settings-note[data-state="error"] {
+  color: var(--lunac-danger);
 }
 
 /* 低调的文字按钮：与同行的胶囊按钮形成层级差。 */

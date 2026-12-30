@@ -435,6 +435,7 @@ export function SettingsHost({ onClose }: { onClose?: () => void }) {
         generalContent={generalContent}
         searchContent={searchContent}
         pluginsContent={pluginsContent}
+        daemonClient={client ?? null}
         onClose={onClose ?? (() => window.lunac?.closeWindow("settings").catch(() => {}))}
       />
     </Suspense>

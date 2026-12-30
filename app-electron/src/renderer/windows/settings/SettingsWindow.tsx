@@ -7,6 +7,7 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import { AiSettingsWindow, type AiSettingsWindowProps } from "./AiSettingsWindow";
 import { AppearancePane, type AppearancePaneProps } from "./AppearancePane";
+import { ConfigBackupCard, type ConfigBackupClient } from "./ConfigBackupCard";
 import {
   appendUpdatingOverlayLog,
   setUpdatingOverlay,
@@ -32,6 +33,8 @@ export interface SettingsWindowProps {
   generalContent?: ReactNode;
   searchContent?: ReactNode;
   pluginsContent?: ReactNode;
+  /** 「个人配置备份与恢复」卡片所需的后端连接（缺省时卡片仍展示但按钮提示未就绪）。 */
+  daemonClient?: ConfigBackupClient | null;
 }
 
 export function SettingsWindow({
@@ -43,6 +46,7 @@ export function SettingsWindow({
   generalContent,
   searchContent,
   pluginsContent,
+  daemonClient = null,
 }: SettingsWindowProps) {
   const [category, setCategory] = useState<SettingsCategory>(initialCategory);
 
@@ -77,7 +81,12 @@ export function SettingsWindow({
   );
 
   const content: Record<SettingsCategory, ReactNode> = {
-    general: generalContent ?? placeholder("常规", "启动、热键与更新"),
+    general: (
+      <>
+        {generalContent ?? placeholder("常规", "启动、热键与更新")}
+        <ConfigBackupCard client={daemonClient} />
+      </>
+    ),
     appearance: <AppearancePane {...appearance} />,
     search: searchContent ?? placeholder("搜索", "默认搜索引擎"),
     plugins: pluginsContent ?? placeholder("插件", "已安装插件与市场"),

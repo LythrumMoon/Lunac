@@ -103,10 +103,54 @@ export async function selfUpdateSnapshot(
   });
 }
 
+/**
+ * 热更新与本地源码的三态对齐状态机：
+ *   `synced`           本地构建 commit = 本地源码 HEAD = 远端最新；
+ *   `local_ahead`      本地热更新构建已与本地源码 HEAD 对齐，且本地源码领先 / 领先于远端
+ *                      Release（开发者自改领先，不得误报「有新版本更新」）；
+ *   `remote_available` 远端有更新版本（远端 Release 或上游源码）且尚未应用。
+ */
+export type UpdateAlignmentState = "synced" | "local_ahead" | "remote_available";
+
 /** 统一低频更新快照：GitHub Releases + （开发者机器）本地源码热更新并行结果。 */
 export interface UnifiedUpdateSnapshot {
   release: ReleaseUpdateStatus;
   devSource: SelfUpdateSnapshot | null;
+  alignmentState: UpdateAlignmentState;
+}
+
+/** 三态对齐状态机：根据发行版状态与本地源码快照推导唯一对齐态。 */
+export function resolveUpdateAlignment(
+  release: Pick<ReleaseUpdateStatus, "hasUpdate">,
+  devSource: SelfUpdateSnapshot | null,
+): UpdateAlignmentState {
+  if (devSource?.found) {
+    // 远端源码领先本地（behind / diverged / upstreamAhead > 0）→ 远端有新版可拉取。
+    const upstreamBehind =
+      devSource.upstreamState === "behind" ||
+      devSource.upstreamState === "diverged" ||
+      devSource.upstreamAhead > 0;
+    if (upstreamBehind) {
+      return "remote_available";
+    }
+    // 本地热更新构建 commit 与本地源码 HEAD 已对齐。
+    const builtCommit = devSource.lastDeployedCommit;
+    const headCommit = devSource.sourceCommit;
+    const localBuildAligned = Boolean(
+      builtCommit && headCommit && builtCommit === headCommit,
+    );
+    if (
+      localBuildAligned &&
+      (devSource.upstreamState === "ahead" || release.hasUpdate)
+    ) {
+      // 用户自改热更领先远端 Release：不得误报有新版本更新提示。
+      return "local_ahead";
+    }
+  }
+  if (release.hasUpdate) {
+    return "remote_available";
+  }
+  return "synced";
 }
 
 /** 启动后延迟低频检测的延时（毫秒）：不占冷启动路径。 */
@@ -145,7 +189,11 @@ export async function checkUnifiedUpdates(options: {
         runStatus: bootState.selfUpdateRun,
       })
     : null;
-  return { release, devSource };
+  return {
+    release,
+    devSource,
+    alignmentState: resolveUpdateAlignment(release, devSource),
+  };
 }
 
 /** 下载最新 GitHub 安装包（进度经 `lunac:update-progress` 广播）。 */

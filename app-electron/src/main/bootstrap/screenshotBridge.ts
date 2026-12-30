@@ -1,11 +1,19 @@
 /**
  * Screenshot hotkey ledger, overlay controller and daemon window-rect helpers.
  */
-import { BrowserWindow, desktopCapturer, screen } from "electron";
+import { BrowserWindow, clipboard, desktopCapturer, nativeImage, screen } from "electron";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
+  PIN_MAX_OPACITY,
+  PIN_MAX_SCALE,
+  PIN_MAX_SCREEN_RATIO,
+  PIN_MIN_OPACITY,
+  PIN_MIN_SCALE,
+  PIN_WINDOW_SENTINEL,
   ScreenshotOverlayController,
+  pinWindowHtml,
   type ScreenshotMode,
   type ScreenshotSavedPayload,
 } from "../screenshotOverlay";
@@ -98,9 +106,311 @@ export function getScreenshotOverlay(): ScreenshotOverlayController {
       onOpenHistory: () => {
         void bootState.pool?.open("plugin:toolbox");
       },
+      // Wave 4A：贴图（Pin）——把选区 PNG 钉成独立桌面置顶浮窗（不落盘、不进历史）。
+      pin: (dataUrl, width, height) => {
+        openPinnedShot(dataUrl, width, height);
+      },
     });
   }
   return bootState.screenshotOverlay;
+}
+
+/**
+ * Wave 4A：桌面贴图（Pin）窗口。
+ *
+ * 每张贴图都是一扇独立的无边框透明圆角置顶小窗，登记在 `pinnedShots` 里；
+ * 关闭时（`closed`）立刻从表里删除并清掉临时 HTML，绝不泄漏引用。
+ * 页面侧只通过 `console.log` 哨兵（`PIN_WINDOW_SENTINEL`）回传手势：
+ * 拖拽移动 / 滚轮缩放 / Ctrl+滚轮透明度 / 双击与 Esc 关闭 / 复制图片。
+ */
+interface PinnedShot {
+  win: BrowserWindow;
+  dataUrl: string;
+  /** 初始贴合尺寸（scale = 1.0 时的 DIP 宽高），缩放以它为基准。 */
+  baseWidth: number;
+  baseHeight: number;
+  scale: number;
+  opacity: number;
+  /** 拖拽起点：窗口左上角相对指针的屏幕偏移。 */
+  grab: { dx: number; dy: number } | null;
+  /** 贴图页面的临时 HTML（关闭时删除）。 */
+  tempFile: string;
+}
+
+/** 在册的贴图窗口（key = BrowserWindow.id），关闭即删。 */
+const pinnedShots = new Map<number, PinnedShot>();
+
+function clampNumber(value: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, value));
+}
+
+/** 贴图默认落在指针所在显示器的工作区（拿不到退回主屏，再不行退回保守矩形）。 */
+function pinWorkArea(): { x: number; y: number; width: number; height: number } {
+  try {
+    const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+      ?? screen.getPrimaryDisplay();
+    const area = display?.workArea ?? display?.bounds;
+    if (area && area.width > 0 && area.height > 0) {
+      return { x: area.x, y: area.y, width: area.width, height: area.height };
+    }
+  } catch {
+    // 无显示器 / 无 screen API：退回保守矩形。
+  }
+  return { x: 0, y: 0, width: 1280, height: 800 };
+}
+
+/** 初始尺寸：贴合截图标注尺寸，超出工作区 80% 时等比缩回（绝不溢出）。 */
+function pinInitialSize(
+  width: number,
+  height: number,
+  area: { width: number; height: number },
+): { width: number; height: number } {
+  const w = Math.max(1, Math.round(Number.isFinite(width) ? width : 0));
+  const h = Math.max(1, Math.round(Number.isFinite(height) ? height : 0));
+  const maxWidth = Math.max(1, Math.floor(area.width * PIN_MAX_SCREEN_RATIO));
+  const maxHeight = Math.max(1, Math.floor(area.height * PIN_MAX_SCREEN_RATIO));
+  const fit = Math.min(1, maxWidth / w, maxHeight / h);
+  return { width: Math.max(1, Math.round(w * fit)), height: Math.max(1, Math.round(h * fit)) };
+}
+
+/** 删掉贴图窗口的临时 HTML；缺失 / 被占用都不算错。 */
+function removePinTempFile(file: string): void {
+  const target = String(file ?? "");
+  if (!target) {
+    return;
+  }
+  try {
+    fs.unlinkSync(target);
+  } catch {
+    // 已经不在磁盘上：忽略。
+  }
+}
+
+/** 把贴图 PNG 写进系统剪贴板。 */
+function copyPinnedImage(shot: PinnedShot): void {
+  try {
+    const image = nativeImage.createFromDataURL(shot.dataUrl);
+    if (image && !image.isEmpty()) {
+      clipboard.writeImage(image);
+    }
+  } catch {
+    // 剪贴板不可用不影响贴图继续挂在桌面上。
+  }
+}
+
+/** 读取贴图页面的 `LUNAC_PIN::` 哨兵并执行对应窗口动作。 */
+function handlePinSentinel(win: BrowserWindow, shot: PinnedShot, message: string): void {
+  const raw = String(message ?? "");
+  if (!raw.startsWith(PIN_WINDOW_SENTINEL)) {
+    return;
+  }
+  let record: { t?: unknown; x?: unknown; y?: unknown; factor?: unknown; delta?: unknown };
+  try {
+    record = JSON.parse(raw.slice(PIN_WINDOW_SENTINEL.length)) as typeof record;
+  } catch {
+    return;
+  }
+  if (!record || typeof record !== "object") {
+    return;
+  }
+  const action = typeof record.t === "string" ? record.t : "";
+  if (action === "close") {
+    if (!win.isDestroyed()) {
+      win.close();
+    }
+    return;
+  }
+  if (win.isDestroyed()) {
+    return;
+  }
+  if (action === "copy") {
+    copyPinnedImage(shot);
+    return;
+  }
+  if (action === "grab") {
+    const bounds = win.getBounds();
+    shot.grab = {
+      dx: bounds.x - Number(record.x ?? 0),
+      dy: bounds.y - Number(record.y ?? 0),
+    };
+    return;
+  }
+  if (action === "drop") {
+    shot.grab = null;
+    return;
+  }
+  if (action === "move") {
+    // 只认屏幕绝对坐标：丢帧 / 卡顿都不会让窗口漂移。
+    if (!shot.grab) {
+      return;
+    }
+    const x = Math.round(Number(record.x ?? 0) + shot.grab.dx);
+    const y = Math.round(Number(record.y ?? 0) + shot.grab.dy);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return;
+    }
+    win.setPosition(x, y);
+    return;
+  }
+  if (action === "zoom") {
+    const factor = Number(record.factor ?? 1);
+    if (!Number.isFinite(factor) || factor <= 0) {
+      return;
+    }
+    const next = clampNumber(shot.scale * factor, PIN_MIN_SCALE, PIN_MAX_SCALE);
+    if (Math.abs(next - shot.scale) < 0.001) {
+      return;
+    }
+    shot.scale = next;
+    const bounds = win.getBounds();
+    const centerX = bounds.x + bounds.width / 2;
+    const centerY = bounds.y + bounds.height / 2;
+    const area = pinWorkArea();
+    // 缩放后尺寸夹在屏幕工作区内：贴图永远不会大过屏幕看不见边。
+    const width = clampNumber(Math.round(shot.baseWidth * next), 1, Math.max(1, area.width));
+    const height = clampNumber(Math.round(shot.baseHeight * next), 1, Math.max(1, area.height));
+    const x = Math.round(
+      clampNumber(centerX - width / 2, area.x, area.x + Math.max(0, area.width - width)),
+    );
+    const y = Math.round(
+      clampNumber(centerY - height / 2, area.y, area.y + Math.max(0, area.height - height)),
+    );
+    win.setBounds({ x, y, width, height });
+    return;
+  }
+  if (action === "opacity") {
+    const delta = Number(record.delta ?? 0);
+    if (!Number.isFinite(delta) || delta === 0) {
+      return;
+    }
+    const next = clampNumber(shot.opacity + delta, PIN_MIN_OPACITY, PIN_MAX_OPACITY);
+    shot.opacity = next;
+    try {
+      win.setOpacity(next);
+    } catch {
+      // 平台不支持逐窗透明度：保持不透明即可。
+    }
+  }
+}
+
+/**
+ * 创建一张桌面贴图窗口（Wave 4A）。
+ *
+ * 返回新窗口 id；参数非法 / 已有异常时返回 `0`（调用方静默忽略）。
+ */
+export function openPinnedShot(dataUrl: string, width: number, height: number): number {
+  const source = typeof dataUrl === "string" ? dataUrl : "";
+  if (!source.startsWith("data:image/")) {
+    return 0;
+  }
+  const area = pinWorkArea();
+  const initial = pinInitialSize(width, height, area);
+  // 多张贴图时按 24px 阶梯错开，避免完全叠死在一起。
+  const cascade = (pinnedShots.size % 6) * 24;
+  const x = Math.round(
+    clampNumber(
+      area.x + (area.width - initial.width) / 2 + cascade,
+      area.x,
+      area.x + Math.max(0, area.width - initial.width),
+    ),
+  );
+  const y = Math.round(
+    clampNumber(
+      area.y + (area.height - initial.height) / 2 + cascade,
+      area.y,
+      area.y + Math.max(0, area.height - initial.height),
+    ),
+  );
+  let win: BrowserWindow;
+  try {
+    win = new BrowserWindow({
+      x,
+      y,
+      width: initial.width,
+      height: initial.height,
+      frame: false,
+      transparent: true,
+      resizable: true,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      hasShadow: false,
+      show: false,
+      title: "Lunac Pin",
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+  } catch (error) {
+    console.warn(`create pinned shot failed: ${String(error)}`);
+    return 0;
+  }
+  try {
+    win.setAlwaysOnTop(true, "floating");
+  } catch {
+    // 某些平台不支持层级参数：alwaysOnTop: true 已经生效。
+  }
+  const shot: PinnedShot = {
+    win,
+    dataUrl: source,
+    baseWidth: initial.width,
+    baseHeight: initial.height,
+    scale: 1,
+    opacity: 1,
+    grab: null,
+    tempFile: "",
+  };
+  // 先记下窗口 id：`closed` 之后窗口已销毁，再读 `win.id` 可能抛错，一旦抛错就会
+  // 漏掉表项与临时文件的清理（贴图窗口必须关得干净）。
+  const winId = win.id;
+  pinnedShots.set(winId, shot);
+  win.on("closed", () => {
+    pinnedShots.delete(winId);
+    removePinTempFile(shot.tempFile);
+    shot.tempFile = "";
+  });
+  /**
+   * 手势通道：与覆层同一条 `console-message` 哨兵。Electron 33.4.11 传的是
+   * `(event, level: number, message, line, sourceId)`，旧签名是
+   * `(event, details: { message })`，两种都收。
+   */
+  win.webContents.on(
+    "console-message",
+    (_event: unknown, levelOrDetails: unknown, legacyMessage?: unknown) => {
+      const text =
+        typeof legacyMessage === "string"
+          ? legacyMessage
+          : typeof (levelOrDetails as { message?: unknown } | undefined)?.message === "string"
+            ? (levelOrDetails as { message: string }).message
+            : "";
+      handlePinSentinel(win, shot, text);
+    },
+  );
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) {
+      win.show();
+      win.focus();
+    }
+  });
+  const html = pinWindowHtml(source);
+  const tmpHtml = path.join(
+    os.tmpdir(),
+    `lunac-pin-${process.pid}-${Date.now()}-${winId}.html`,
+  );
+  try {
+    // 几 MB 的 data: URL 会被 Electron 33 截断：先落临时 HTML 再 loadFile，关闭时删。
+    fs.writeFileSync(tmpHtml, html, "utf8");
+    shot.tempFile = tmpHtml;
+    void win.loadFile(tmpHtml);
+  } catch {
+    void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  }
+  return winId;
 }
 
 /**

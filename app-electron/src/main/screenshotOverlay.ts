@@ -71,6 +71,22 @@ export const PREVIEW_HEIGHT = 172;
 /** 输入是 PNG 却超过这个字节数：判为坏包，不落盘。 */
 export const MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
 
+/**
+ * Wave 4A：桌面贴图（Pin）窗口的 console 哨兵前缀。
+ *
+ * 贴图窗是独立的一次性窗口（不带 preload），页面与主进程之间只走这条
+ * `console.log` 哨兵通道：`LUNAC_PIN::{"t":"move","x":..,"y":..}`。
+ */
+export const PIN_WINDOW_SENTINEL = "LUNAC_PIN::";
+/** 贴图缩放范围（1.0 = 初始贴合尺寸）。 */
+export const PIN_MIN_SCALE = 0.3;
+export const PIN_MAX_SCALE = 3.0;
+/** 贴图窗口透明度范围。 */
+export const PIN_MIN_OPACITY = 0.25;
+export const PIN_MAX_OPACITY = 1.0;
+/** 贴图初始尺寸最多占屏幕工作区的比例（超出等比缩回，绝不溢出）。 */
+export const PIN_MAX_SCREEN_RATIO = 0.8;
+
 /** 覆层窗口的 kind：preload 用它决定是否挂上 commit 桥。 */
 export const OVERLAY_WINDOW_KIND = "screenshot-overlay";
 
@@ -172,6 +188,11 @@ export interface ScreenshotOverlayDeps {
    * `fetch` 原生抓屏路由；`captureNative` 优先于它。
    */
   daemonAuth?: () => { baseUrl: string; token?: string } | null;
+  /**
+   * Wave 4A：贴图（Pin）——把选区 PNG 交给主进程钉成独立桌面置顶浮窗。
+   * 贴图不落盘、不进历史，只挂在桌面上。
+   */
+  pin?: (dataUrl: string, width: number, height: number) => void;
 }
 
 /** 覆层页面回传的裁剪结果。 */
@@ -181,6 +202,8 @@ export interface OverlayCommit {
   height: number;
   /** `ocr` = 用户点了「OCR 识别」，除了落盘还要提示直达 OCR。 */
   ocr?: boolean;
+  /** Wave 4A：`pin` = 贴图（创建桌面置顶浮窗，不落盘）。 */
+  action?: string;
 }
 
 /**
@@ -343,6 +366,8 @@ export class ScreenshotOverlayController {
   private chunkWidth = 0;
   private chunkHeight = 0;
   private chunkOcr = false;
+  /** Wave 4A：分片回传里携带的动作（`pin` = 贴图）。 */
+  private chunkAction = "";
 
   constructor(deps: ScreenshotOverlayDeps) {
     this.deps = deps;
@@ -521,6 +546,7 @@ export class ScreenshotOverlayController {
     this.overlayDir = "";
     this.chunkId = "";
     this.chunks = [];
+    this.chunkAction = "";
     if (win && this.overlayWarm && !win.isDestroyed()) {
       // 预热窗只隐藏不销毁：下一次截屏直接复用（壳页面与 preload 桥都在）。
       try {
@@ -841,6 +867,11 @@ export class ScreenshotOverlayController {
     }
     const width = Number.isFinite(payload.width) ? Math.round(payload.width) : 0;
     const height = Number.isFinite(payload.height) ? Math.round(payload.height) : 0;
+    // Wave 4A：贴图——只把选区 PNG 交给主进程钉成置顶浮窗，不落盘、不进历史。
+    if (payload?.action === "pin") {
+      this.deps.pin?.(dataUrl, width, height);
+      return null;
+    }
     return this.persist(dataUrl, width, height, dir, { preview: dataUrl, mode });
   }
 
@@ -1188,6 +1219,7 @@ export class ScreenshotOverlayController {
       width?: unknown;
       height?: unknown;
       ocr?: unknown;
+      action?: unknown;
     };
     if (record.type === "cancel") {
       this.cancelOverlay();
@@ -1200,6 +1232,7 @@ export class ScreenshotOverlayController {
         width: Number(record.width ?? 0),
         height: Number(record.height ?? 0),
         ocr: record.ocr === true,
+        action: typeof record.action === "string" && record.action ? record.action : undefined,
       });
       return;
     }
@@ -1221,6 +1254,9 @@ export class ScreenshotOverlayController {
     this.chunkWidth = Number(record.width ?? this.chunkWidth ?? 0);
     this.chunkHeight = Number(record.height ?? this.chunkHeight ?? 0);
     this.chunkOcr = record.ocr === true;
+    if (typeof record.action === "string" && record.action) {
+      this.chunkAction = record.action;
+    }
     if (this.chunks.some((part) => part.length === 0)) {
       return;
     }
@@ -1228,9 +1264,11 @@ export class ScreenshotOverlayController {
     const width = this.chunkWidth;
     const height = this.chunkHeight;
     const ocr = this.chunkOcr;
+    const action = this.chunkAction;
     this.chunkId = "";
     this.chunks = [];
-    void this.commitOverlay({ dataUrl, width, height, ocr });
+    this.chunkAction = "";
+    void this.commitOverlay({ dataUrl, width, height, ocr, action: action || undefined });
   }
 }
 
@@ -1520,6 +1558,10 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     if (rect || shapes.length) {
       actionRow.appendChild(addButton("完成", {
         className: "wide", title: "完成并复制到剪贴板（Enter）", onClick: finish
+      }));
+      // Wave 4A：贴图——把选区（含已绘制标注）钉成桌面置顶浮窗，不落盘。
+      actionRow.appendChild(addButton("贴图", {
+        className: "wide", title: "贴到桌面（置顶浮窗，可拖动 / 缩放）", onClick: pinSelection
       }));
     }
     // Slice A2：极简切换按钮——一键退出绘图模式回到「框选截屏」态（鼠标党不用记 Esc）。
@@ -1922,9 +1964,10 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     return { x: x, y: y, w: right - x, h: bottom - y };
   }
 
-  function finish(){
+  // 把选区（含已绘制标注）连同画面帧导出成 PNG；没有可导出区域时返回 null。
+  function renderSelectionPng(){
     var target = exportRect();
-    if (!target) { toast("请先框选一块区域，或直接绘制标注后按 Enter"); return; }
+    if (!target) return null;
     // 帧图还没解码完时 naturalWidth 是 0，缩放比会变成 0 把结果裁成 1×1；
     // 这里退回 1:1（图与窗口同为该显示器尺寸）。
     var scaleX = (frameImg.naturalWidth || window.innerWidth) / (window.innerWidth || 1);
@@ -1942,33 +1985,60 @@ font-size:12px;line-height:16px;white-space:nowrap;color:var(--lunac-text);point
     ctx.setTransform(scaleX, 0, 0, scaleY, -target.x * scaleX, -target.y * scaleY);
     for (var i = 0; i < shapes.length; i++) paintShape(ctx, shapes[i]);
     ctx.restore();
-    var payload = {
+    return {
       dataUrl: canvas.toDataURL("image/png"),
       width: canvas.width,
-      height: canvas.height,
-      ocr: false
+      height: canvas.height
     };
-    // Batch 15：两条回传通道——preload 桥优先（在就用它，避免双份落盘）；
-    // 桥不在（dist/preload/index.js 缺失等）时才走 console 哨兵。哨兵按片发
-    // （每片 256KB），避免一条几 MB 的 console 消息被截断。
+  }
+
+  // 回传导出结果：Batch 15 两条通道——preload 桥优先（在就用它，避免双份落盘）；
+  // 桥不在（dist/preload/index.js 缺失等）时才走 console 哨兵。哨兵按片发
+  // （每片 256KB），避免一条几 MB 的 console 消息被截断。
+  function sendResult(payload){
     if (window.__lunacShotCommit) {
       window.__lunacShotCommit(payload);
-    } else {
-      try {
-        var SENTINEL = "${OVERLAY_BRIDGE_SENTINEL}";
-        var CHUNK = 262144;
-        var data = payload.dataUrl;
-        var id = String(Date.now()) + "-" + Math.floor(Math.random() * 1e6);
-        var total = Math.max(1, Math.ceil(data.length / CHUNK));
-        for (var n = 0; n < total; n++) {
-          console.log(SENTINEL + JSON.stringify({
-            type: "chunk", id: id, index: n, total: total,
-            data: data.slice(n * CHUNK, (n + 1) * CHUNK),
-            width: payload.width, height: payload.height, ocr: false
-          }));
-        }
-      } catch (e) {}
+      return;
     }
+    try {
+      var SENTINEL = "${OVERLAY_BRIDGE_SENTINEL}";
+      var CHUNK = 262144;
+      var data = payload.dataUrl;
+      var id = String(Date.now()) + "-" + Math.floor(Math.random() * 1e6);
+      var total = Math.max(1, Math.ceil(data.length / CHUNK));
+      for (var n = 0; n < total; n++) {
+        console.log(SENTINEL + JSON.stringify({
+          type: "chunk", id: id, index: n, total: total,
+          data: data.slice(n * CHUNK, (n + 1) * CHUNK),
+          width: payload.width, height: payload.height, ocr: false,
+          action: payload.action || ""
+        }));
+      }
+    } catch (e) {}
+  }
+
+  function finish(){
+    var png = renderSelectionPng();
+    if (!png) { toast("请先框选一块区域，或直接绘制标注后按 Enter"); return; }
+    sendResult({
+      dataUrl: png.dataUrl,
+      width: png.width,
+      height: png.height,
+      ocr: false
+    });
+  }
+
+  // Wave 4A：贴图——把选区 PNG 交给主进程钉成桌面置顶浮窗，覆层随即关闭。
+  function pinSelection(){
+    var png = renderSelectionPng();
+    if (!png) { toast("请先框选一块区域，再贴到桌面"); return; }
+    sendResult({
+      dataUrl: png.dataUrl,
+      width: png.width,
+      height: png.height,
+      ocr: false,
+      action: "pin"
+    });
   }
 
   // Slice 3：把主进程推来的 BMP 字节（Uint8Array / Buffer）解成可显示的图。
@@ -2181,5 +2251,165 @@ var card = document.getElementById("card");
 card.onmouseenter = function(){ console.log("LUNAC_PREVIEW::pause"); };
 card.onmouseleave = function(){ console.log("LUNAC_PREVIEW::resume"); };
 card.onclick = function(){ console.log("LUNAC_PREVIEW::open-history"); };
+</script></body></html>`;
+}
+
+/**
+ * Wave 4A：桌面贴图（Pin）窗口页面。
+ *
+ * 无边框透明圆角小窗，只放一张已导出的 PNG，交互全部走 `console.log` 哨兵
+ * （`PIN_WINDOW_SENTINEL`）回主进程，再由主进程调窗口 API：
+ *   · 按住拖拽  → `{t:"grab"}` / `{t:"move",x,y}` / `{t:"drop"}` 移动窗口；
+ *   · 滚轮      → `{t:"zoom",factor}` 平滑缩放窗口（0.3x - 3.0x）；
+ *   · Ctrl+滚轮 → `{t:"opacity",delta}` 调节窗口透明度（0.25 - 1.0）；
+ *   · 双击 / Esc → `{t:"close"}` 关闭；
+ *   · 悬停右上角微型操作栏 / 右键菜单 → 「复制图片」「关闭」。
+ *
+ * 颜色一律经 CSS 变量，页面里不写散落的 hex；文案零 Emoji。
+ */
+export function pinWindowHtml(dataUrl: string): string {
+  const src = String(dataUrl ?? "");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Lunac Pin</title>
+<style>
+:root{--lunac-pin-surface:rgba(27,30,34,.86);--lunac-pin-border:rgba(255,255,255,.16);
+--lunac-pin-text:rgba(242,241,238,1);--lunac-pin-shadow:rgba(0,0,0,.45);--lunac-pin-hover:rgba(255,255,255,.1)}
+html,body{margin:0;height:100%;overflow:hidden;background:transparent;
+font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;user-select:none;cursor:grab}
+body.dragging{cursor:grabbing}
+#shot{display:block;width:100%;height:100%;object-fit:fill;border-radius:10px;
+box-shadow:0 6px 22px var(--lunac-pin-shadow);-webkit-user-drag:none}
+#tools{position:fixed;top:6px;right:6px;display:flex;gap:4px;padding:4px;border-radius:8px;
+background:var(--lunac-pin-surface);border:1px solid var(--lunac-pin-border);
+box-shadow:0 2px 10px var(--lunac-pin-shadow);opacity:0;transition:opacity 140ms ease;z-index:3}
+body:hover #tools{opacity:1}
+#tools button,#menu button{font:inherit;font-size:12px;line-height:16px;padding:3px 8px;border-radius:6px;
+border:1px solid var(--lunac-pin-border);background:transparent;color:var(--lunac-pin-text);
+cursor:pointer;white-space:nowrap}
+#tools button:hover,#menu button:hover{background:var(--lunac-pin-hover)}
+#menu{position:fixed;left:0;top:0;display:none;flex-direction:column;gap:2px;padding:4px;border-radius:8px;
+background:var(--lunac-pin-surface);border:1px solid var(--lunac-pin-border);
+box-shadow:0 6px 18px var(--lunac-pin-shadow);z-index:4}
+#toast{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:none;padding:3px 10px;
+border-radius:6px;background:var(--lunac-pin-surface);border:1px solid var(--lunac-pin-border);
+color:var(--lunac-pin-text);font-size:12px;line-height:16px;pointer-events:none;z-index:5}
+</style></head><body>
+<img id="shot" alt="" draggable="false" src="${src}">
+<div id="tools">
+  <button id="copyBtn" type="button" title="复制图片">复制</button>
+  <button id="closeBtn" type="button" title="关闭贴图（Esc / 双击）">关闭</button>
+</div>
+<div id="menu">
+  <button id="menuCopy" type="button">复制图片</button>
+  <button id="menuClose" type="button">关闭</button>
+</div>
+<div id="toast"></div>
+<script>
+(function(){
+  var SENTINEL = "${PIN_WINDOW_SENTINEL}";
+  var shot = document.getElementById("shot");
+  var tools = document.getElementById("tools");
+  var menu = document.getElementById("menu");
+  var toastEl = document.getElementById("toast");
+  // 滚轮增量 → 缩放倍率的系数（一次标准滚轮约 1.16 倍），并把单次倍率夹住防抖。
+  var ZOOM_WHEEL_GAIN = 0.0015;
+  var ZOOM_STEP_MIN = 0.6, ZOOM_STEP_MAX = 1.6;
+  var OPACITY_STEP = 0.05;
+  var toastTimer = 0;
+
+  function send(message) {
+    try { console.log(SENTINEL + JSON.stringify(message)); } catch (e) {}
+  }
+  function toast(text) {
+    toastEl.textContent = text;
+    toastEl.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ toastEl.style.display = "none"; }, 1400);
+  }
+  function hideMenu(){ menu.style.display = "none"; }
+  function close(){ send({ t: "close" }); }
+  function copy(){ send({ t: "copy" }); toast("已复制到剪贴板"); }
+  function clamp(v, lo, hi){ return Math.max(lo, Math.min(hi, v)); }
+
+  // --- 拖拽移动：mousedown 记屏幕坐标换窗口偏移，move 只发绝对坐标（防丢帧漂移） ---
+  var dragging = false;
+  var movePoint = null;
+  var moveFrame = 0;
+  function flushMove(){
+    moveFrame = 0;
+    if (movePoint) { send(movePoint); movePoint = null; }
+  }
+  document.addEventListener("mousedown", function(event){
+    if (event.button !== 0) return;
+    if (menu.contains(event.target) || tools.contains(event.target)) return;
+    hideMenu();
+    dragging = true;
+    document.body.className = "dragging";
+    send({ t: "grab", x: event.screenX, y: event.screenY });
+  });
+  document.addEventListener("mousemove", function(event){
+    if (!dragging) return;
+    movePoint = { t: "move", x: event.screenX, y: event.screenY };
+    if (moveFrame) return;
+    if (typeof requestAnimationFrame === "function") {
+      moveFrame = requestAnimationFrame(flushMove);
+    } else {
+      flushMove();
+    }
+  });
+  document.addEventListener("mouseup", function(){
+    if (!dragging) return;
+    dragging = false;
+    document.body.className = "";
+    if (movePoint) flushMove();
+    send({ t: "drop" });
+  });
+
+  // --- 滚轮缩放 / Ctrl+滚轮调透明度 ---
+  window.addEventListener("wheel", function(event){
+    if (event.preventDefault) event.preventDefault();
+    hideMenu();
+    if (event.ctrlKey) {
+      send({ t: "opacity", delta: event.deltaY > 0 ? -OPACITY_STEP : OPACITY_STEP });
+      return;
+    }
+    var factor = Math.exp(-event.deltaY * ZOOM_WHEEL_GAIN);
+    if (!isFinite(factor) || factor <= 0) return;
+    send({ t: "zoom", factor: clamp(factor, ZOOM_STEP_MIN, ZOOM_STEP_MAX) });
+  }, { passive: false });
+
+  // --- 双击 / Esc 关闭 ---
+  document.addEventListener("dblclick", function(event){
+    if (menu.contains(event.target)) return;
+    close();
+  });
+  document.addEventListener("keydown", function(event){
+    if (event.key === "Escape") { close(); return; }
+  });
+
+  // --- 右键菜单：复制图片 / 关闭 ---
+  document.addEventListener("contextmenu", function(event){
+    event.preventDefault();
+    var w = menu.offsetWidth || 96, h = menu.offsetHeight || 60;
+    var viewW = window.innerWidth || 0, viewH = window.innerHeight || 0;
+    menu.style.left = clamp(event.clientX, 0, Math.max(0, viewW - w - 4)) + "px";
+    menu.style.top = clamp(event.clientY, 0, Math.max(0, viewH - h - 4)) + "px";
+    menu.style.display = "flex";
+  });
+
+  // --- 悬停右上角微型操作栏（复制 / 关闭）+ 右键菜单项 ---
+  function bind(id, handler){
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("click", function(event){
+      if (event.stopPropagation) event.stopPropagation();
+      handler();
+    });
+  }
+  bind("copyBtn", copy);
+  bind("closeBtn", close);
+  bind("menuCopy", function(){ hideMenu(); copy(); });
+  bind("menuClose", function(){ hideMenu(); close(); });
+  if (shot) shot.addEventListener("dragstart", function(event){ event.preventDefault(); });
+})();
 </script></body></html>`;
 }

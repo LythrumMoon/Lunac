@@ -6,11 +6,18 @@ import {
   OVERLAY_BRIDGE_SENTINEL,
   OVERLAY_FRAME_CHANNEL,
   OVERLAY_WINDOW_KIND,
+  PIN_MAX_OPACITY,
+  PIN_MAX_SCALE,
+  PIN_MAX_SCREEN_RATIO,
+  PIN_MIN_OPACITY,
+  PIN_MIN_SCALE,
+  PIN_WINDOW_SENTINEL,
   SCREENSHOT_DELAY_MS,
   ScreenshotOverlayController,
   captureBytes,
   nativeHandleToDecimal,
   overlayHtml,
+  pinWindowHtml,
   previewHtml,
 } from "../src/main/screenshotOverlay";
 
@@ -441,6 +448,176 @@ describe("screenshot overlay main-process module", () => {
       cb();
     }
     expect(throttled).toEqual([true, true, false]);
+    controller.dispose();
+  });
+
+  it("Wave 4A: adds a Pin button that hands the annotated PNG to the main process", () => {
+    const html = overlayHtml({ mode: "region", png: "AAAA" });
+    // 工具栏底行新增「贴图」按钮，与「完成」并列。
+    expect(html).toContain("贴图");
+    expect(html).toContain("贴到桌面");
+    expect(html).toContain("onClick: pinSelection");
+    // 导出逻辑抽成 renderSelectionPng，完成 / 贴图共用同一份裁剪与标注绘制。
+    expect(html).toContain("function renderSelectionPng");
+    expect(html).toContain("function pinSelection");
+    expect(html).toContain('action: "pin"');
+    // console 哨兵分片同样带上 action：preload 桥缺失时贴图也能回传。
+    expect(html).toContain('action: payload.action || ""');
+    // 贴图沿用 preload 桥（`__lunacShotCommit`），不再引入第二条桥。
+    expect(html).toContain("__lunacShotCommit");
+  });
+
+  it("Wave 4A: pin window page wires drag, wheel zoom, Ctrl+wheel opacity, Esc/dblclick and copy", () => {
+    const html = pinWindowHtml(PNG_DATA_URL);
+    expect(html).toContain(PNG_DATA_URL);
+    expect(html).toContain(PIN_WINDOW_SENTINEL);
+    // 拖拽移动 / 滚轮缩放 / Ctrl+滚轮透明度 / 复制 / 关闭 全部走同一条哨兵通道。
+    for (const gesture of [
+      't: "grab"',
+      't: "move"',
+      't: "drop"',
+      't: "zoom"',
+      't: "opacity"',
+      't: "copy"',
+      't: "close"',
+    ]) {
+      expect(html).toContain(gesture);
+    }
+    expect(html).toContain('addEventListener("wheel"');
+    expect(html).toContain("event.ctrlKey");
+    expect(html).toContain('event.key === "Escape"');
+    expect(html).toContain('addEventListener("dblclick"');
+    expect(html).toContain('addEventListener("contextmenu"');
+    // 悬停右上角微型操作栏 + 右键菜单都提供「复制」「关闭」。
+    expect(html).toContain("复制图片");
+    expect(html).toContain("关闭");
+    expect(html).toContain("border-radius:10px");
+    // 透明圆角窗：不写任何散落的 hex，规则一律引用 CSS 变量。
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,6}\b/);
+    expect(html).toContain("var(--lunac-pin-surface)");
+    // 缩放 / 透明度 / 初始 80% 上限的边界常量。
+    expect(PIN_MIN_SCALE).toBe(0.3);
+    expect(PIN_MAX_SCALE).toBe(3);
+    expect(PIN_MIN_OPACITY).toBe(0.25);
+    expect(PIN_MAX_OPACITY).toBe(1);
+    expect(PIN_MAX_SCREEN_RATIO).toBe(0.8);
+  });
+
+  it("Wave 4A: routes a pin commit to the pin dependency instead of saving to disk", async () => {
+    const pinned: Array<{ dataUrl: string; width: number; height: number }> = [];
+    const saved: string[] = [];
+    const controller = new ScreenshotOverlayController({
+      root: "C:/tmp/root",
+      electron: {},
+      delayMs: SCREENSHOT_DELAY_MS,
+      previewMs: 0,
+      save: (_root, _data, _dir) => ({ ok: true, path: "C:/tmp/root/shot.png" }),
+      notify: (payload) => saved.push(payload.path),
+      pin: (dataUrl, width, height) => pinned.push({ dataUrl, width, height }),
+    });
+    const result = await controller.commitOverlay({
+      dataUrl: PNG_DATA_URL,
+      width: 240,
+      height: 160,
+      action: "pin",
+    });
+    expect(result).toBeNull();
+    expect(pinned).toEqual([{ dataUrl: PNG_DATA_URL, width: 240, height: 160 }]);
+    // 贴图不落盘、不进历史。
+    expect(saved).toHaveLength(0);
+    // 常规提交照旧落盘并广播。
+    const kept = await controller.commitOverlay({ dataUrl: PNG_DATA_URL, width: 10, height: 10 });
+    expect(kept?.path).toBe("C:/tmp/root/shot.png");
+    expect(saved).toHaveLength(1);
+    controller.dispose();
+  });
+
+  it("Wave 4A: accepts a pin action over the console sentinel fallback (whole + chunked)", async () => {
+    const listeners: Array<(...args: unknown[]) => void> = [];
+    const pinned: Array<{ width: number; height: number }> = [];
+    const saved: string[] = [];
+    class PinWindow {
+      webContents = {
+        on: (channel: string, listener: (...args: unknown[]) => void) => {
+          if (channel === "console-message") {
+            listeners.push(listener);
+          }
+        },
+        focus: () => {},
+      };
+      loadFile = () => Promise.resolve();
+      loadURL = () => Promise.resolve();
+      setAlwaysOnTop = () => {};
+      once = () => {};
+      on = () => {};
+      isDestroyed = () => false;
+      setBounds = () => {};
+      show = () => {};
+      focus = () => {};
+      destroy = () => {};
+    }
+    const controller = new ScreenshotOverlayController({
+      root: "C:/tmp/root",
+      electron: {
+        BrowserWindow: PinWindow as unknown as never,
+        screen: {
+          getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+          getDisplayNearestPoint: () => ({
+            id: 1,
+            bounds: { x: 0, y: 0, width: 100, height: 100 },
+            scaleFactor: 1,
+          }),
+        },
+        desktopCapturer: {
+          getSources: async () => [
+            { display_id: "1", thumbnail: { toDataURL: () => PNG_DATA_URL } },
+          ],
+        },
+      } as never,
+      delayMs: 0,
+      previewMs: 0,
+      save: (_root, _data, _dir) => ({ ok: true, path: "C:/tmp/root/shot.png" }),
+      notify: (payload) => saved.push(payload.path),
+      pin: (_dataUrl, width, height) => pinned.push({ width, height }),
+    });
+    const started = await controller.start("region", "ModuleData/screenshot/");
+    expect(started.ok).toBe(true);
+    expect(listeners.length).toBe(1);
+    // 整包哨兵带 action: "pin"。
+    listeners[0]!(
+      {},
+      1,
+      `${OVERLAY_BRIDGE_SENTINEL}${JSON.stringify({
+        dataUrl: PNG_DATA_URL,
+        width: 320,
+        height: 200,
+        action: "pin",
+      })}`,
+    );
+    await Promise.resolve();
+    // 分片哨兵同样把 action 传下去。
+    listeners[0]!(
+      {},
+      1,
+      `${OVERLAY_BRIDGE_SENTINEL}${JSON.stringify({
+        type: "chunk",
+        id: "pin-1",
+        index: 0,
+        total: 1,
+        data: PNG_DATA_URL,
+        width: 120,
+        height: 90,
+        ocr: false,
+        action: "pin",
+      })}`,
+    );
+    await Promise.resolve();
+    expect(pinned).toEqual([
+      { width: 320, height: 200 },
+      { width: 120, height: 90 },
+    ]);
+    // 贴图走哨兵也不落盘。
+    expect(saved).toHaveLength(0);
     controller.dispose();
   });
 });

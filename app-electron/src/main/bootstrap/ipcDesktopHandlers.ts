@@ -158,7 +158,13 @@ export function registerDesktopIpcHandlers(root: string): void {
     "lunac:screenshot-overlay-commit",
     async (
       _event,
-      payload?: { dataUrl?: unknown; width?: unknown; height?: unknown; ocr?: unknown },
+      payload?: {
+        dataUrl?: unknown;
+        width?: unknown;
+        height?: unknown;
+        ocr?: unknown;
+        action?: unknown;
+      },
     ): Promise<{ ok: boolean; path?: string }> => {
       if (!payload || typeof payload.dataUrl !== "string") {
         return { ok: false };
@@ -168,6 +174,8 @@ export function registerDesktopIpcHandlers(root: string): void {
         width: Number(payload.width ?? 0),
         height: Number(payload.height ?? 0),
         ocr: payload.ocr === true,
+        // Wave 4A：`pin` = 贴图（置顶浮窗），其余走常规落盘。
+        action: typeof payload.action === "string" ? payload.action : undefined,
       });
       return saved ? { ok: true, path: saved.path } : { ok: false };
     },

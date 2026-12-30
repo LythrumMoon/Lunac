@@ -93,6 +93,8 @@ declare global {
   interface LunacUnifiedUpdateSnapshot {
     release: LunacReleaseUpdateStatus;
     devSource: LunacSelfUpdateSnapshot | null;
+    /** 热更新与源码三态对齐状态机（主进程推导，渲染层只读展示）。 */
+    alignmentState?: "synced" | "local_ahead" | "remote_available";
   }
 
   interface LunacUpdateProgress {

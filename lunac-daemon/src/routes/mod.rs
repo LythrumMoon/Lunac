@@ -5,6 +5,7 @@
 //! root so integration tests can run against a temporary directory.
 
 pub mod agent;
+pub mod backup;
 pub mod chat;
 pub mod computer;
 pub mod core;
@@ -546,6 +547,9 @@ fn dispatch_scoped(
         ("POST", "/api/settings/auto-start") => settings::auto_start_set(body),
         ("GET", "/api/settings/hotkey") => settings::hotkey_get(root),
         ("POST", "/api/settings/hotkey") => settings::hotkey_set(root, body),
+        // Wave 5A：个人配置一键导出 / 安全导入恢复（默认排除含 API Key 的敏感文件）。
+        ("POST", "/api/settings/backup/export") => backup::export(root, body),
+        ("POST", "/api/settings/backup/import") => backup::import(root, body),
 
         ("GET", "/api/ai/settings") => settings::ai_snapshot(root),
         ("GET", "/api/ai/models") => settings::ai_models(root),
