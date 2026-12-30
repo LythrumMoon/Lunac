@@ -157,7 +157,7 @@ interface PetProactiveContext {
   windowInfo?: { processName?: string; title?: string };
   privacy: boolean;
   foregroundTitle: string;
-  /** 任务 1：同一 ROI 由 daemon WinRT OCR 读到的真实文字（≤ 260 字，空串=没有可读文字）。 */
+  /** 任务 1：同一 ROI 由 daemon WinRT OCR 读到的真实文字（≤ 700 字，空串=没有可读文字）。 */
   ocrExcerpt?: string;
 }
 
@@ -179,7 +179,7 @@ function buildProactiveCompanionPrompt(ctx: PetProactiveContext): string {
   }
   const processName = (ctx.windowInfo?.processName || "").trim();
   const windowTitle = (ctx.foregroundTitle || ctx.windowInfo?.title || "").trim();
-  const ocrExcerpt = (ctx.ocrExcerpt || "").trim().slice(0, 260);
+  const ocrExcerpt = (ctx.ocrExcerpt || "").trim().slice(0, 700);
   const contextBlock: string[] = ["<pet_context>"];
   if (processName) {
     contextBlock.push(`process: ${processName}`);
@@ -245,7 +245,7 @@ function proactiveRoiPhysicalRect(
 
 /**
  * 任务 1：同一 ROI 调 `POST /api/pet/context/capture` 取 daemon 的 WinRT OCR 文本。
- * 2.5s 超时；任何失败静默降级为空串（只按窗口标题 / 应用名回应）。
+ * 5s 超时；任何失败静默降级为空串（只按窗口标题 / 应用名回应）。
  */
 async function captureProactiveOcrExcerpt(
   handshake: DaemonHandshake,
@@ -255,7 +255,7 @@ async function captureProactiveOcrExcerpt(
     return "";
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2500);
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const response = await fetch(
       `http://127.0.0.1:${handshake.port}/api/pet/context/capture`,
@@ -289,7 +289,7 @@ async function captureProactiveOcrExcerpt(
         : typeof payload?.ocr_excerpt === "string"
           ? payload.ocr_excerpt
           : "";
-    return raw.replace(/\s+/g, " ").trim().slice(0, 260);
+    return raw.replace(/\s+/g, " ").trim().slice(0, 700);
   } catch {
     return "";
   } finally {

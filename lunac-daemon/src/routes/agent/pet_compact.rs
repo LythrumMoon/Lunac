@@ -21,8 +21,13 @@ const SUMMARY_LINE_CHARS: usize = 32;
 const SUMMARY_MAX_CHARS: usize = 600;
 /// 摘要消息的开头标记（幂等：重复折叠时先认出旧的摘要）。
 pub const PET_SUMMARY_MARKER: &str = "[更早对话摘要]";
+/// Track 3.2 · Layer 1：挂进会话级稳定上下文块的「近期剧情摘要」标题。
+pub const PET_PLOT_SUMMARY_MARKER: &str = "[近期剧情摘要]";
+/// Track 3.2 · Layer 1：`[近期剧情摘要]` 的字符上限（≤ 400 字，按字符计）。
+pub const PET_PLOT_SUMMARY_MAX_CHARS: usize = 400;
 
 /// 一次折叠的结果。
+#[allow(dead_code)] // `folded` / `before_tokens` / `after_tokens` 供日志与单测断言读取。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PetCompactOutcome {
     /// 折叠后的消息列表（摘要 + 最近 6 轮原文）。
@@ -120,6 +125,42 @@ fn round_starts(messages: &[Value]) -> Vec<usize> {
         starts.push(0);
     }
     starts
+}
+
+/// Track 3.2 · Layer 1：从历史里挑出**最新一条**压缩摘要正文，摊平空白后压到
+/// [`PET_PLOT_SUMMARY_MAX_CHARS`] 以内（返回的是正文，不含标记）。
+///
+/// 认的是 [`PET_SUMMARY_MARKER`] 开头的消息 —— 与 [`compact_pet_history`] 的落盘
+/// 口径同一个真相源；找不到 / 空正文返回 `None`。
+pub fn plot_summary_from_history(messages: &[Value]) -> Option<String> {
+    let raw = messages.iter().rev().find_map(|message| {
+        let text = content_text(message);
+        let trimmed = text.trim_start();
+        trimmed
+            .strip_prefix(PET_SUMMARY_MARKER)
+            .map(|body| body.trim().to_string())
+    })?;
+    let flat: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    Some(clamp_chars(&flat, PET_PLOT_SUMMARY_MAX_CHARS))
+}
+
+/// Track 3.2 · Layer 1：给会话级稳定上下文块产出的 `[近期剧情摘要]` 整段
+/// （含标记，正文 ≤ 400 字）。
+///
+/// `slot != "pet"` 或没有摘要时返回 `None`（主聊天 / 侧对话一个字节都不动）。
+/// 超过 24k tokens 时先走一次 [`compact_pet_history`] 拿到折后历史再取摘要，
+/// 未超预算时直接在原历史里找已有摘要。
+pub fn pet_plot_summary_block(slot: &str, messages: &[Value]) -> Option<String> {
+    if slot != "pet" {
+        return None;
+    }
+    let compacted = compact_pet_history(slot, messages).map(|outcome| outcome.messages);
+    let source = compacted.as_deref().unwrap_or(messages);
+    let summary = plot_summary_from_history(source)?;
+    Some(format!("{PET_PLOT_SUMMARY_MARKER}\n{summary}"))
 }
 
 /// 把旧消息折成一行摘要正文（不含标记，调用方拼）。
@@ -257,5 +298,28 @@ mod tests {
         assert_eq!(estimate_tokens("一二三四"), 2);
         let message = json!({ "role": "user", "content": "一二三四" });
         assert_eq!(message_tokens(&message), 2);
+    }
+
+    #[test]
+    fn plot_summary_is_clamped_to_400_chars_and_keeps_marker() {
+        let long = "剧情".repeat(500);
+        let messages = vec![json!({
+            "role": "user",
+            "content": format!("{PET_SUMMARY_MARKER}\n{long}"),
+        })];
+        let summary = plot_summary_from_history(&messages).expect("summary present");
+        assert!(summary.chars().count() <= PET_PLOT_SUMMARY_MAX_CHARS);
+        let block = pet_plot_summary_block("pet", &messages).expect("pet block");
+        assert!(block.starts_with(PET_PLOT_SUMMARY_MARKER));
+        let body = block.trim_start_matches(PET_PLOT_SUMMARY_MARKER).trim();
+        assert!(body.chars().count() <= PET_PLOT_SUMMARY_MAX_CHARS);
+        // 其它槽位一个字节都不动。
+        assert_eq!(pet_plot_summary_block("main", &messages), None);
+        assert_eq!(pet_plot_summary_block("side", &messages), None);
+        // 没有摘要 ⇒ None（不凭空造）。
+        assert_eq!(
+            plot_summary_from_history(&[json!({ "role": "user", "content": "你好" })]),
+            None
+        );
     }
 }

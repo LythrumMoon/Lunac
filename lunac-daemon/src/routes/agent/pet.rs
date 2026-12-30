@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// `routes/agent/pet_compact.rs` 收口进模块树：桌宠专属 24k 折叠与
+/// `[近期剧情摘要]` 提取都在那里（此前文件存在但没被任何模块声明，等于悬空死代码）。
+#[path = "pet_compact.rs"]
+mod pet_compact;
+
+/// Track 2.1：桌宠行动与交互协议（只在 `slot == "pet"` 生效）。
+///
+/// 1. 先行动再互动 —— 明确请求表情包 / 看屏 / 查资料 / 发文件时第一步就调工具，
+///    严禁空手拒绝或纯文字反问拖延；
+/// 2. 区分文字符号与图片贴纸 —— 禁文字 Emoji，但允许并鼓励 `StickerSearch`
+///    发图片贴纸 `![alt](url)`；
+/// 3. Galgame 分支选择 —— 真正需要用户 2–4 选一拍板时调 `AskUserQuestion` 弹
+///    `#galBranchBar`（纯情绪反问 / 调情不弹）。
+pub(super) const PET_ACTION_PROTOCOL: &str = "\
+[桌宠行动与交互协议 —— 本会话持续生效]
+1. 先行动再互动：用户明确请求表情包、看屏、查资料、发文件时，第一步必须直接调用对应工具（例如调用 StickerSearch 并用 ![alt](url) 把贴纸发到独立浮泡 #stickerPop），严禁空手拒绝或只用纯文字反问拖延；可以在完成动作的同时用人格口吻逗弄对方。
+2. 区分文字符号与图片贴纸：严禁在文字里使用 Emoji 符号，但允许并鼓励通过 StickerSearch 发送图片贴纸 ![alt](url)。
+3. Galgame 分支选择：真正需要用户在 2–4 个选项里拍板时（如挑选风格、决定下一步），调用 AskUserQuestion 弹出 #galBranchBar；纯情绪反问 / 调情不要弹。";
+
+/// Track 2.1 的协议文本（函数出口，便于调用方拼装与单测断言）。
+pub(super) fn pet_action_protocol() -> &'static str {
+    PET_ACTION_PROTOCOL
+}
+
 /// 桌宠槽位当前激活的人格 ID，按可信度依次取：
 /// 1. 请求体显式带上的 `personaId` / `persona_id`（前端 `galPersonaId()`）；
 /// 2. `state/pet/pet-state.json` 的 `persona.activePetPersonaId`；
@@ -64,16 +88,18 @@ pub(super) fn pet_persona_memory(root: &Path, persona_id: &str) -> Option<String
     }
 }
 
-/// Slice S3：把桌宠当前人格的设定拼成一段轻量指令前缀。
+/// 桌宠当前人格的两段素材：Layer 0 人格设定 + Layer 1 长期记忆正文。
+struct PetPersonaParts {
+    setting: String,
+    memory: Option<String>,
+}
+
+/// 解析桌宠当前人格：优先 `config/pet/personas.json`，未命中回退 `config/ai/personas.json`
+/// （`scope == pet / both`）；顺带读该人格的长期记忆 `state/pet-memory/<id>.md`。
 ///
-/// 只给 `slot == "pet"` 用 —— 主聊天槽位的 system prompt / 人格库一个字节都不动，
-/// 这样在桌宠控制台切换人格（如切到「绯华（狐仙母亲）」）后，下一句立刻按新人格口吻回复。
-///
-/// Slice H1a：人格来源优先是桌宠独立人格库 `config/pet/personas.json`（整份文件都是
-/// 桌宠人格，自定义人格只存在这里），未命中才回退旧的 `config/ai/personas.json`；
-/// 命中的人格还会带上它自己的长期记忆 `state/pet-memory/<id>.md`。
-/// 返回 `None` 表示既无设定也无记忆可注入（调用方按原样发送）。
-pub(super) fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
+/// `pet_persona_prefix`（人格 + 记忆合一）与 `pet_system_prompt`（分层挂载）共用这一个
+/// 解析出口 —— 人格来源 / 记忆开关只有一份真相源。
+fn pet_persona_parts(root: &Path, value: &Value) -> Option<PetPersonaParts> {
     let text_of = |item: &Value, key: &str| -> String {
         item.get(key)
             .and_then(Value::as_str)
@@ -139,7 +165,7 @@ pub(super) fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
         let address = text_of(&persona, "address");
         let reply_length = text_of(&persona, "replyLength");
         let role = text_of(&persona, "role");
-        lines.push("[桌宠对话人格设定 —— 仅本次桌宠回复生效]".to_string());
+        lines.push("[桌宠对话人格设定 —— 本会话持续生效]".to_string());
         if !name.is_empty() {
             lines.push(format!("人格名称：{name}"));
         }
@@ -156,6 +182,7 @@ pub(super) fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
     }
 
     // Slice H1a：该人格专属长期记忆。`memoryEnabled` 缺省为 true —— 只有显式 false 才跳过。
+    let mut memory: Option<String> = None;
     let memory_enabled = persona
         .get("memoryEnabled")
         .and_then(Value::as_bool)
@@ -169,11 +196,40 @@ pub(super) fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
                 id
             }
         };
-        if let Some(memory) = pet_persona_memory(root, &memory_id) {
-            lines.push(format!("[该人格专属长期记忆]\n{memory}"));
+        if let Some(loaded) = pet_persona_memory(root, &memory_id) {
+            memory = Some(loaded);
         }
     }
 
+    if lines.is_empty() && memory.is_none() {
+        None
+    } else {
+        Some(PetPersonaParts {
+            setting: lines.join("\n"),
+            memory,
+        })
+    }
+}
+
+/// Slice S3：把桌宠当前人格的设定 + 长期记忆拼成一段轻量指令前缀。
+///
+/// 只给 `slot == "pet"` 用 —— 主聊天槽位的 system prompt / 人格库一个字节都不动，
+/// 这样在桌宠控制台切换人格（如切到「绯华（狐仙母亲）」）后，下一句立刻按新人格口吻回复。
+/// 返回 `None` 表示既无设定也无记忆可注入（调用方按原样发送）。
+///
+/// Track 3.2：每轮 `user` 消息已不再重复粘贴这份前缀 —— 它改由
+/// [`pet_system_prompt`] 挂在会话级稳定上下文块里，仅在会话开始 / 人格或模型切换时
+/// 注入一次；本函数保留给旧调用方与单测做兼容出口。
+#[allow(dead_code)] // 兼容旧调用方的合一出口；会话级注入改走 `pet_system_prompt`。
+pub(super) fn pet_persona_prefix(root: &Path, value: &Value) -> Option<String> {
+    let parts = pet_persona_parts(root, value)?;
+    let mut lines: Vec<String> = Vec::new();
+    if !parts.setting.is_empty() {
+        lines.push(parts.setting);
+    }
+    if let Some(memory) = parts.memory {
+        lines.push(format!("[该人格专属长期记忆]\n{memory}"));
+    }
     if lines.is_empty() {
         None
     } else {
@@ -308,7 +364,7 @@ pub(super) fn pet_live2d_protocol(root: &Path) -> String {
     let params = pick_pet_params(&raw_params, MAX_PARAMS);
 
     let mut lines: Vec<String> = Vec::new();
-    lines.push("[Live2D 同步表演协议 —— 仅本次桌宠回复生效]".to_string());
+    lines.push("[Live2D 同步表演协议 —— 本会话持续生效]".to_string());
     lines.push(
         "回复或主动搭话时，可依当下情绪自然在句末附带 0-2 个表演标签；标签会被前端自动执行并隐藏，不要在正文里解释标签本身。"
             .to_string(),
@@ -347,6 +403,124 @@ pub(super) fn pet_live2d_protocol(root: &Path) -> String {
     lines.join("\n")
 }
 
+/// Track 3.2 · Layer 1：桌宠会话级稳定上下文里挂载的 `[近期剧情摘要]`（≤ 400 字）。
+///
+/// 请求体里带历史（`messages` / `history` / `petHistory`）时，用 `pet_compact`
+/// 的折叠 / 摘要出口提取最新一份；没带历史则返回 `None`（不凭空编造剧情）。
+fn pet_plot_summary(_root: &Path, value: &Value) -> Option<String> {
+    let history = value
+        .get("messages")
+        .or_else(|| value.get("history"))
+        .or_else(|| value.get("petHistory"))
+        .and_then(Value::as_array)?;
+    pet_compact::pet_plot_summary_block(agent::SLOT_PET, history)
+}
+
+/// Track 3.2 · Layer 0 + Layer 1：桌宠会话级稳定上下文块。
+///
+/// 结构（自上而下）：
+///   · Layer 0：人格设定 → 桌宠行动与交互协议（Track 2.1）→ Live2D 同步表演协议；
+///   · Layer 1：`[该人格专属长期记忆]`（`state/pet-memory/<id>.md`，≤ 1800 字）
+///     → `[近期剧情摘要]`（≤ 400 字，来自压缩产出）。
+///
+/// 只在会话开始（或人格 / 模型 / 会话切换）时随首轮 `user` 注入一次，之后由
+/// core-agent 进程内的 history 前缀继续携带 —— 每轮 `user` 气泡只保留真实输入，
+/// 不再重复粘贴整份人格与协议，KV Cache 的固定前缀得以保住。
+pub(super) fn pet_system_prompt(root: &Path, value: &Value) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(
+        "[桌宠会话级系统上下文 —— 整段会话持续生效，后续轮次不再重复]\n\
+         以下各层只在本轮粘贴一次；后续每轮只发真实对话内容。"
+            .to_string(),
+    );
+    let parts = pet_persona_parts(root, value);
+    // Layer 0：人格设定（长期记忆单独落到 Layer 1，清晰分层）。
+    if let Some(parts) = parts.as_ref() {
+        if !parts.setting.is_empty() {
+            sections.push(parts.setting.clone());
+        }
+    }
+    sections.push(pet_action_protocol().to_string());
+    sections.push(pet_live2d_protocol(root));
+    // Layer 1：长期记忆 + 近期剧情摘要。
+    if let Some(parts) = parts.as_ref() {
+        if let Some(memory) = parts.memory.as_ref() {
+            sections.push(format!("[该人格专属长期记忆]\n{memory}"));
+        }
+    }
+    if let Some(plot) = pet_plot_summary(root, value) {
+        sections.push(plot);
+    }
+    sections.join("\n\n")
+}
+
+/// 已注入过的会话级稳定块的键（slot → key）。key 变了（人格 / 模型 / 工具档 /
+/// 会话切换）或子进程重启时重新注入一次。
+static PET_SESSION_CONTEXT_KEYS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn pet_session_context_keys() -> &'static Mutex<HashMap<String, String>> {
+    PET_SESSION_CONTEXT_KEYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 清掉某槽位的会话块注入记录：`pet` 启动 / 停止 / 抢占后调用，下一轮重新注入。
+pub(super) fn reset_pet_session_context(slot: &str) {
+    if let Ok(mut guard) = pet_session_context_keys().lock() {
+        guard.remove(slot);
+    }
+}
+
+/// 会话级稳定块的刷新判据：会话 + 人格 + 模型 + 工具档位四要素的指纹。
+fn pet_session_context_key(root: &Path, value: &Value) -> String {
+    let persona = pet_active_persona_id(root, value);
+    let session = request_session_id(value).unwrap_or_default();
+    let profile = request_tool_profile(value).unwrap_or_default();
+    let model = value
+        .get("model")
+        .or_else(|| value.get("modelId"))
+        .or_else(|| value.get("model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lunac_core::pet::load_config(root).model);
+    format!("{session}|{persona}|{model}|{profile}")
+}
+
+/// 本槽位这次请求是否要带上会话级稳定块（带则记下新指纹）。
+fn take_pet_session_context_turn(root: &Path, slot: &str, value: &Value) -> bool {
+    let key = pet_session_context_key(root, value);
+    let Ok(mut guard) = pet_session_context_keys().lock() else {
+        return true;
+    };
+    if guard.get(slot).map(String::as_str) == Some(key.as_str()) {
+        return false;
+    }
+    guard.insert(slot.to_string(), key);
+    true
+}
+
+/// Track 3.2 · Layer 2：主动看屏 / 触摸触发轮的瞬时前缀标记。
+///
+/// 前端已带 `<pet_context>` / `<pet_event>` / `[PET_EVENT]` 时原样保留；只带
+/// `source` / `internal` 字段而没带标记时补上 `[桌宠主动看屏]` / `[桌宠触摸]`，
+/// 便于 `core-agent` 的 `LUNAC_PET_SLOT=1` 专属压缩器识别「只保留最近 1–2 轮」。
+pub(super) fn pet_transient_marker(value: &Value, prompt: &str) -> Option<&'static str> {
+    let trimmed = prompt.trim_start();
+    if trimmed.contains("<pet_context>")
+        || trimmed.contains("<pet_event>")
+        || trimmed.contains("[PET_EVENT]")
+        || trimmed.starts_with("[桌宠主动看屏]")
+        || trimmed.starts_with("[桌宠触摸]")
+    {
+        return None;
+    }
+    match super::pet_bootstrap::classify_pet_turn_source(value, prompt) {
+        "proactive" => Some("[桌宠主动看屏]"),
+        "touch" => Some("[桌宠触摸]"),
+        _ => None,
+    }
+}
+
 /// Build the `{"type":"user"}` line for a plain prompt request, applying the
 /// desktop pet's thinking-effort cap when the request is a pet chat turn.
 ///
@@ -355,16 +529,23 @@ pub(super) fn pet_live2d_protocol(root: &Path) -> String {
 /// and is carried as the per-turn `thinking` field core-agent already honours
 /// (`thinking_override_from`) — so the **main chat's model config is untouched**:
 /// the override is purely per-turn and scoped to this slot.
+///
+/// Track 3.2：桌宠槽的每轮 `user` 只保留真实输入（+ 主动看屏 / 触摸的瞬时标记）；
+/// 人格、行动协议、Live2D 协议、长期记忆与剧情摘要已改由 [`pet_system_prompt`]
+/// 在会话开始 / 人格或模型切换时注入一次，不再每轮重复粘贴。
 pub(super) fn pet_scoped_user_line(root: &Path, slot: &str, value: &Value, prompt: String) -> String {
-    // Slice S3：桌宠槽位先注入当前人格设定前缀，主聊天槽位保持原样。
+    // Slice S3：桌宠槽位的人格 / 协议 / 记忆改为会话级注入，主聊天槽位保持原样。
     let prompt = if slot == agent::SLOT_PET {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(prefix) = pet_persona_prefix(root, value) {
-            parts.push(prefix);
+        let mut content = prompt;
+        // Layer 2：主动看屏 / 触摸的瞬时前缀标记（必须在最前面）。
+        if let Some(marker) = pet_transient_marker(value, &content) {
+            content = format!("{marker}\n{content}");
         }
-        // Slice A：桌宠槽位末尾追加 Live2D 同步表演协议（动作 / 热键 / 参数标签）。
-        parts.push(pet_live2d_protocol(root));
-        format!("{}\n\n{prompt}", parts.join("\n\n"))
+        if take_pet_session_context_turn(root, slot, value) {
+            let block = pet_system_prompt(root, value);
+            content = format!("{block}\n\n{content}");
+        }
+        content
     } else {
         prompt
     };
@@ -390,4 +571,107 @@ pub(super) fn pet_scoped_user_line(root: &Path, slot: &str, value: &Value, promp
         }
     }
     line.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-daemon-pet-{tag}-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp root");
+        dir
+    }
+
+    fn write_persona(root: &Path, id: &str, prompt: &str) {
+        let dir = root.join("config").join("pet");
+        std::fs::create_dir_all(&dir).expect("persona dir");
+        let body = json!({
+            "personas": [{ "id": id, "name": "测试人格", "prompt": prompt, "memoryEnabled": true }],
+            "activePetId": id,
+        });
+        std::fs::write(dir.join("personas.json"), body.to_string()).expect("write personas");
+    }
+
+    #[test]
+    fn action_protocol_carries_the_three_track_2_1_rules() {
+        let text = pet_action_protocol();
+        assert!(text.contains("先行动再互动"));
+        assert!(text.contains("StickerSearch"));
+        assert!(text.contains("![alt](url)"));
+        assert!(text.contains("#stickerPop"));
+        assert!(text.contains("AskUserQuestion"));
+        assert!(text.contains("#galBranchBar"));
+        assert!(text.contains("Emoji"));
+    }
+
+    #[test]
+    fn session_block_is_injected_once_and_per_turn_user_only_keeps_real_input() {
+        let root = temp_root("session-block");
+        write_persona(&root, "fox", "你是狐仙母亲。");
+        let mem_dir = root.join("state").join("pet-memory");
+        std::fs::create_dir_all(&mem_dir).expect("memory dir");
+        std::fs::write(mem_dir.join("fox.md"), "用户怕冷。").expect("write memory");
+        let slot = agent::SLOT_PET;
+        reset_pet_session_context(slot);
+        let value = json!({ "personaId": "fox", "sessionId": "sess-1", "model": "m1" });
+        let first = pet_scoped_user_line(&root, slot, &value, "在吗".to_string());
+        let first_line: Value = serde_json::from_str(&first).expect("line JSON");
+        let first_text = first_line["message"]["content"].as_str().expect("content");
+        assert!(first_text.contains("你是狐仙母亲"), "{first_text}");
+        assert!(first_text.contains("[桌宠行动与交互协议"), "{first_text}");
+        assert!(first_text.contains("Live2D 同步表演协议"), "{first_text}");
+        assert!(
+            first_text.contains("[该人格专属长期记忆]\n用户怕冷。"),
+            "{first_text}"
+        );
+        assert!(first_text.ends_with("\n\n在吗"), "{first_text}");
+
+        // 第二轮（同会话 / 同人格 / 同模型）：只剩真实输入。
+        let second = pet_scoped_user_line(&root, slot, &value, "今天好累".to_string());
+        let second_line: Value = serde_json::from_str(&second).expect("line JSON");
+        assert_eq!(
+            second_line["message"]["content"].as_str(),
+            Some("今天好累")
+        );
+
+        // 换人格 / 换模型 ⇒ 刷新会话块。
+        let switched = json!({ "personaId": "other", "sessionId": "sess-1", "model": "m2" });
+        let third = pet_scoped_user_line(&root, slot, &switched, "换人了吗".to_string());
+        let third_line: Value = serde_json::from_str(&third).expect("line JSON");
+        assert!(third_line["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("桌宠会话级系统上下文"));
+        reset_pet_session_context(slot);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transient_markers_are_prefixed_only_when_missing() {
+        let proactive = json!({ "source": "proactive" });
+        assert_eq!(
+            pet_transient_marker(&proactive, "看看屏幕"),
+            Some("[桌宠主动看屏]")
+        );
+        assert_eq!(
+            pet_transient_marker(&json!({}), "<pet_context>\nwindow: x\n</pet_context>"),
+            None
+        );
+        let touch = json!({ "source": "touch" });
+        assert_eq!(pet_transient_marker(&touch, "摸摸头"), Some("[桌宠触摸]"));
+        assert_eq!(
+            pet_transient_marker(&json!({}), "[PET_EVENT]{\"kind\":\"tap\"}"),
+            None
+        );
+        assert_eq!(
+            pet_transient_marker(&json!({ "source": "manual" }), "在吗"),
+            None
+        );
+    }
 }

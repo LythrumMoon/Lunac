@@ -486,7 +486,7 @@ fn ocr_excerpt_cleans_dedupes_and_caps_chars() {
         "第二行：内容".to_string(),
     ];
     assert_eq!(clean_ocr_excerpt(&lines), "Hello world\n第二行：内容");
-    let capped = clean_ocr_excerpt(&["汉".repeat(400)]);
+    let capped = clean_ocr_excerpt(&["汉".repeat(CAPTURE_EXCERPT_MAX_CHARS + 100)]);
     assert_eq!(capped.chars().count(), CAPTURE_EXCERPT_MAX_CHARS);
 }
 
@@ -561,7 +561,10 @@ fn persona_suggestions_flow_add_dedupe_adopt_and_delete() {
     assert_eq!(value["ok"], true);
     let store: Value =
         serde_json::from_str(&std::fs::read_to_string(&personas_path).unwrap()).unwrap();
-    assert_eq!(store["personas"][0]["prompt"], "原有提示词\n被编辑后的建议");
+    assert_eq!(
+        store["personas"][0]["prompt"],
+        "原有提示词\n\n【偏好演进区】\n被编辑后的建议"
+    );
     assert_eq!(store["personas"][0]["name"], "温柔");
     assert_eq!(store["personas"][0]["builtin"], true);
     assert!(

@@ -438,9 +438,15 @@ pub(super) fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Re
 // ── 真看屏 ROI WinRT OCR（Slice S1a）──────────────────────────────
 
 /// 单次 ROI 识别摘录的字数上限（按 Unicode 标量计，喂给主动搭话够用且不烧上下文）。
-pub(super) const CAPTURE_EXCERPT_MAX_CHARS: usize = 260;
+pub(super) const CAPTURE_EXCERPT_MAX_CHARS: usize = 700;
 /// ROI 单边像素上限（与 `screenshot_native` 的坏参数护栏同口径）。
 pub(super) const CAPTURE_RECT_MAX_SIDE: i64 = 16_384;
+/// 大窗口截图裁掉的顶部比例（标题栏 / 菜单栏区域，仅高度足够时才裁）。
+const OCR_TOP_CROP_PERCENT: usize = 8;
+/// 允许裁顶部的最小截图高度（小窗裁掉标题栏会顺手裁没正文）。
+const OCR_TOP_CROP_MIN_HEIGHT: usize = 240;
+/// 送 WinRT OCR 前的长边像素上限（等比缩放，大幅降低识别耗时）。
+const OCR_MAX_LONG_SIDE: usize = 1600;
 
 /// 当前 unix 毫秒（建议池条目的 id / createdAtMs 用）。
 pub(super) fn unix_millis() -> u64 {
@@ -464,11 +470,32 @@ pub(super) fn parse_capture_rect_value(value: Option<&Value>) -> Option<(i32, i3
     Some((clamp_i32(coord("x")), clamp_i32(coord("y")), w as i32, h as i32))
 }
 
-/// OCR 行清洗：压缩空白、丢掉纯符号噪点、行级去重，最后截到字数上限。
+/// 顶部菜单 / 状态栏的单词级噪点：整行只有一个短 ASCII 词或纯数字百分比，
+/// 且出现在整屏 OCR 结果的前段。正文里成句的中文 / 多词行一律保留。
+fn is_top_menu_noise(line: &str, index: usize, total: usize) -> bool {
+    if !line.is_ascii() {
+        return false;
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() != 1 {
+        return false;
+    }
+    let compact = tokens[0];
+    let chars = compact.chars().count();
+    if chars > 16 {
+        return false;
+    }
+    let near_top = index < (total / 3).max(3);
+    near_top || chars <= 4
+}
+
+/// OCR 行清洗：压缩空白、丢掉纯符号噪点、过滤顶部菜单 / 状态栏的单词级噪点、
+/// 行级去重。超出字数上限时优先保留窗口主体中段与底部最新文本行，避免整段预算
+/// 被顶部菜单占满。
 pub(super) fn clean_ocr_excerpt(lines: &[String]) -> String {
     let mut kept: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    for raw in lines {
+    let total_lines = lines.len();
+    for (index, raw) in lines.iter().enumerate() {
         let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if line.is_empty() || !line.chars().any(|ch| ch.is_alphanumeric()) {
             continue;
@@ -476,16 +503,182 @@ pub(super) fn clean_ocr_excerpt(lines: &[String]) -> String {
         if kept.iter().any(|existing| existing == &line) {
             continue;
         }
-        total += line.chars().count();
+        if is_top_menu_noise(&line, index, total_lines) {
+            continue;
+        }
         kept.push(line);
-        if total >= CAPTURE_EXCERPT_MAX_CHARS {
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    let full = kept.join("\n");
+    if full.chars().count() <= CAPTURE_EXCERPT_MAX_CHARS {
+        return full;
+    }
+    // 超出预算：跳过顶部约四分之一（标题栏 / 菜单 / 工具栏区域），先把底部最新
+    // 文本行按预算的三分之二收进来，再用剩余额度补齐中段行，最后恢复原始顺序。
+    let skip_top = kept.len() / 4;
+    let mut picked: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    let bottom_budget = CAPTURE_EXCERPT_MAX_CHARS * 2 / 3;
+    for index in (skip_top..kept.len()).rev() {
+        let len = kept[index].chars().count() + usize::from(!picked.is_empty());
+        if used + len > bottom_budget && !picked.is_empty() {
             break;
         }
+        used += len;
+        picked.push(index);
     }
-    kept.join("\n")
+    for index in skip_top..kept.len() {
+        if picked.contains(&index) {
+            continue;
+        }
+        let len = kept[index].chars().count() + 1;
+        if used + len > CAPTURE_EXCERPT_MAX_CHARS {
+            break;
+        }
+        used += len;
+        picked.push(index);
+    }
+    picked.sort_unstable();
+    picked
+        .iter()
+        .map(|index| kept[*index].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
         .chars()
         .take(CAPTURE_EXCERPT_MAX_CHARS)
         .collect()
+}
+
+/// 解析出来的无压缩 BMP 视图（只读，不复制像素）。
+struct BmpView<'a> {
+    width: usize,
+    height: usize,
+    top_down: bool,
+    bpp: usize,
+    offset: usize,
+    stride: usize,
+    bytes: &'a [u8],
+}
+
+fn parse_bmp(bytes: &[u8]) -> Option<BmpView<'_>> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    if dib_size < 40 {
+        return None;
+    }
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let raw_height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+    let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+    if compression != 0 || width <= 0 || raw_height == 0 || (bpp != 24 && bpp != 32) {
+        return None;
+    }
+    let width = width as usize;
+    let height = raw_height.unsigned_abs() as usize;
+    let stride = ((width * bpp).div_ceil(32)) * 4;
+    let end = offset.checked_add(stride.checked_mul(height)?)?;
+    if end > bytes.len() {
+        return None;
+    }
+    Some(BmpView {
+        width,
+        height,
+        top_down: raw_height < 0,
+        bpp,
+        offset,
+        stride,
+        bytes,
+    })
+}
+
+fn bmp_pixel(view: &BmpView<'_>, x: usize, y: usize) -> [u8; 3] {
+    let row = if view.top_down { y } else { view.height - 1 - y };
+    let at = view.offset + row * view.stride + x * (view.bpp / 8);
+    [view.bytes[at], view.bytes[at + 1], view.bytes[at + 2]]
+}
+
+/// 把像素数组编码成 top-down 32-bit 无压缩 BMP（与 `screenshot_native` 同口径）。
+fn encode_bmp_32(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
+    let pixel_bytes = width * height * 4;
+    let file_len = 54 + pixel_bytes;
+    let mut out = Vec::with_capacity(file_len);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_len as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(pixels);
+    out
+}
+
+/// 送 OCR 前的预处理：大窗口截图裁掉顶部约 8%（标题栏 / 菜单栏），再把长边
+/// 等比缩放到 [`OCR_MAX_LONG_SIDE`] 以内；解析不了就原样返回。
+pub(super) fn prepare_ocr_bmp(bytes: &[u8]) -> Vec<u8> {
+    let Some(view) = parse_bmp(bytes) else {
+        return bytes.to_vec();
+    };
+    let crop_top = if view.height >= OCR_TOP_CROP_MIN_HEIGHT {
+        view.height * OCR_TOP_CROP_PERCENT / 100
+    } else {
+        0
+    };
+    let crop_height = view.height.saturating_sub(crop_top);
+    if crop_height == 0 {
+        return bytes.to_vec();
+    }
+    let long_side = view.width.max(crop_height);
+    let (dst_width, dst_height) = if long_side > OCR_MAX_LONG_SIDE {
+        let scale = OCR_MAX_LONG_SIDE as f64 / long_side as f64;
+        (
+            ((view.width as f64 * scale).round() as usize).max(1),
+            ((crop_height as f64 * scale).round() as usize).max(1),
+        )
+    } else {
+        (view.width, crop_height)
+    };
+    let mut pixels = vec![0u8; dst_width * dst_height * 4];
+    for dy in 0..dst_height {
+        let sy0 = crop_top + dy * crop_height / dst_height;
+        let sy1 = (crop_top + (dy + 1) * crop_height / dst_height)
+            .max(sy0 + 1)
+            .min(view.height);
+        for dx in 0..dst_width {
+            let sx0 = dx * view.width / dst_width;
+            let sx1 = ((dx + 1) * view.width / dst_width).max(sx0 + 1).min(view.width);
+            let (mut blue, mut green, mut red, mut count) = (0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let pixel = bmp_pixel(&view, sx, sy);
+                    blue += pixel[0] as u32;
+                    green += pixel[1] as u32;
+                    red += pixel[2] as u32;
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            let at = (dy * dst_width + dx) * 4;
+            pixels[at] = (blue / count) as u8;
+            pixels[at + 1] = (green / count) as u8;
+            pixels[at + 2] = (red / count) as u8;
+            pixels[at + 3] = 255;
+        }
+    }
+    encode_bmp_32(dst_width, dst_height, &pixels)
 }
 
 /// `POST /api/pet/context/capture` — 真看屏 ROI WinRT OCR 采集。
@@ -496,8 +689,10 @@ pub(super) fn clean_ocr_excerpt(lines: &[String]) -> String {
 /// 临时文件用完立刻删除。任何失败都静默回空摘录，绝不打断主动链路。
 pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
     let empty = || Response::ok(json!({ "ok": true, "ocrExcerpt": "", "charCount": 0 }));
+    let started = std::time::Instant::now();
     let payload = body_json(body).unwrap_or_else(|_| json!({}));
-    let target = match parse_capture_rect_value(payload.get("rect")) {
+    let rect = parse_capture_rect_value(payload.get("rect"));
+    let target = match rect {
         Some((x, y, w, h)) => {
             format!("/api/pet/context/capture?x={x}&y={y}&w={w}&h={h}")
         }
@@ -507,12 +702,13 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
     let Some(bmp) = captured.binary.filter(|bytes| !bytes.is_empty()) else {
         return empty();
     };
+    let prepared = prepare_ocr_bmp(&bmp);
     let tmp = std::env::temp_dir().join(format!(
         "lunac-pet-roi-{}-{}.bmp",
         std::process::id(),
         unix_millis()
     ));
-    if std::fs::write(&tmp, &bmp).is_err() {
+    if std::fs::write(&tmp, &prepared).is_err() {
         return empty();
     }
     let recognized = lunac_core::ocr::recognize_image(root, &tmp.display().to_string(), "chs");
@@ -522,6 +718,14 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
         Err(_) => String::new(),
     };
     let char_count = excerpt.chars().count();
+    let rect_label = match rect {
+        Some((x, y, w, h)) => format!("{w}x{h}+{x}+{y}"),
+        None => "auto".to_string(),
+    };
+    lunac_core::log::info(format!(
+        "[pet-context] rect={rect_label} elapsed_ms={} charCount={char_count}",
+        started.elapsed().as_millis()
+    ));
     Response::ok(json!({
         "ok": true,
         "ocrExcerpt": excerpt,
@@ -632,8 +836,9 @@ pub(super) fn persona_suggestions_add(root: &Path, body: &[u8]) -> Response {
 }
 
 /// `POST /api/pet/persona/suggestions/adopt` — 把建议文本（或用户编辑后的文本）安全
-/// 追加到 `config/pet/personas.json` 对应人格的 `prompt` 字段末尾（只改 `prompt`，
-/// 不动任何其他字段），并从待审池删除该条。
+/// 追加到 `config/pet/personas.json` 对应人格 `prompt` 的 `【偏好演进区】` 段落之下
+/// （没有该段就在末尾自动补全段落头；只改 `prompt`，不动任何其他字段），并从待审池
+/// 删除该条。
 pub(super) fn persona_suggestions_adopt(root: &Path, body: &[u8]) -> Response {
     let payload = match request_object(body) {
         Ok(map) => Value::Object(map),
@@ -718,11 +923,7 @@ pub(super) fn persona_suggestions_adopt(root: &Path, body: &[u8]) -> Response {
         .unwrap_or("")
         .trim_end()
         .to_string();
-    let merged_prompt = if previous.is_empty() {
-        suggestion
-    } else {
-        format!("{previous}\n{suggestion}")
-    };
+    let merged_prompt = merge_persona_suggestion(&previous, &suggestion);
     object.insert("prompt".to_string(), Value::String(merged_prompt.clone()));
     let Ok(text) = serde_json::to_string_pretty(&store) else {
         return Response::ok(json!({ "ok": false, "error": "序列化人格配置失败" }));
@@ -740,6 +941,34 @@ pub(super) fn persona_suggestions_adopt(root: &Path, body: &[u8]) -> Response {
         "prompt": merged_prompt,
         "suggestions": items,
     }))
+}
+
+/// 偏好演进区段头：自举建议统一有序追加到这一段之下，长期演进不会把提示词堆乱。
+const PREFERENCE_SECTION: &str = "【偏好演进区】";
+
+/// 把一条自举建议并入人格提示词：
+///   · 已有 `【偏好演进区】` 段 ⇒ 追加到该段末尾（若后面还有其它段则插在下一段之前）；
+///   · 没有该段 ⇒ 末尾补全 `\n\n【偏好演进区】\n` 再追加条目；
+///   · 原提示词为空 ⇒ 直接以该段开头。
+fn merge_persona_suggestion(previous: &str, suggestion: &str) -> String {
+    let previous = previous.trim_end();
+    if previous.is_empty() {
+        return format!("{PREFERENCE_SECTION}\n{suggestion}");
+    }
+    let Some(at) = previous.find(PREFERENCE_SECTION) else {
+        return format!("{previous}\n\n{PREFERENCE_SECTION}\n{suggestion}");
+    };
+    let section_start = at + PREFERENCE_SECTION.len();
+    let rest = &previous[section_start..];
+    match rest.find("\n【") {
+        Some(next) => {
+            let insert_at = section_start + next;
+            let head = previous[..insert_at].trim_end();
+            let tail = &previous[insert_at..];
+            format!("{head}\n{suggestion}{tail}")
+        }
+        None => format!("{previous}\n{suggestion}"),
+    }
 }
 
 /// `POST /api/pet/persona/suggestions/delete` — 从待审池物理删除该条。
@@ -832,7 +1061,10 @@ mod tests {
         let value: Value = serde_json::from_str(&adopted.body).unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(value["personaId"], "sharp");
-        assert_eq!(value["prompt"], "毒舌提示词\n回复时少一点说教");
+        assert_eq!(
+            value["prompt"],
+            "毒舌提示词\n\n【偏好演进区】\n回复时少一点说教"
+        );
 
         let store: Value =
             serde_json::from_str(&std::fs::read_to_string(&personas_path).unwrap()).unwrap();
@@ -840,7 +1072,10 @@ mod tests {
         let gentle = personas.iter().find(|p| p["id"] == "gentle").unwrap();
         let sharp = personas.iter().find(|p| p["id"] == "sharp").unwrap();
         assert_eq!(gentle["prompt"], "温柔提示词");
-        assert_eq!(sharp["prompt"], "毒舌提示词\n回复时少一点说教");
+        assert_eq!(
+            sharp["prompt"],
+            "毒舌提示词\n\n【偏好演进区】\n回复时少一点说教"
+        );
         // 待审池里该条被移除。
         assert!(load_persona_suggestions(&root).is_empty());
     }
@@ -878,6 +1113,46 @@ mod tests {
         let value: Value = serde_json::from_str(&adopted.body).unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(value["personaId"], "sharp");
-        assert_eq!(value["prompt"], "多给具体建议");
+        assert_eq!(value["prompt"], "【偏好演进区】\n多给具体建议");
+    }
+
+    #[test]
+    fn merge_persona_suggestion_appends_under_preference_section() {
+        let base = "【角色定位与关系】\n温柔\n【偏好演进区】\n";
+        assert_eq!(
+            merge_persona_suggestion(base, "第一条偏好"),
+            "【角色定位与关系】\n温柔\n【偏好演进区】\n第一条偏好"
+        );
+        // 段落后面还有别的段时，新条目仍插在偏好演进区末尾、下一段之前。
+        let middle = "【角色定位与关系】\n温柔\n【偏好演进区】\n第一条\n【表达纪律】\n纯中文";
+        assert_eq!(
+            merge_persona_suggestion(middle, "第二条"),
+            "【角色定位与关系】\n温柔\n【偏好演进区】\n第一条\n第二条\n【表达纪律】\n纯中文"
+        );
+        // 没有该段：自动补全段头。
+        assert_eq!(
+            merge_persona_suggestion("旧提示词", "新偏好"),
+            "旧提示词\n\n【偏好演进区】\n新偏好"
+        );
+    }
+
+    #[test]
+    fn prepare_ocr_bmp_crops_top_and_scales_long_side() {
+        let wide = encode_bmp_32(3200, 250, &vec![255u8; 3200 * 250 * 4]);
+        let prepared = prepare_ocr_bmp(&wide);
+        let view = parse_bmp(&prepared).expect("prepared bmp should parse");
+        assert_eq!(view.width, 1600);
+        // 裁掉顶部 8%（20px）再等比缩放：230 * 1600 / 3200 = 115。
+        assert_eq!(view.height, 115);
+        assert!(view.top_down);
+
+        // 高度不足 240 的小窗口不裁顶部；长边未超限也不缩放。
+        let small = encode_bmp_32(200, 100, &vec![200u8; 200 * 100 * 4]);
+        let prepared_small = prepare_ocr_bmp(&small);
+        let view = parse_bmp(&prepared_small).unwrap();
+        assert_eq!((view.width, view.height), (200, 100));
+
+        // 非 BMP 字节原样返回。
+        assert_eq!(prepare_ocr_bmp(b"not a bmp"), b"not a bmp".to_vec());
     }
 }

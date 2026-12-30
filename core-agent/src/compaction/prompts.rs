@@ -96,7 +96,8 @@ pub(crate) const SUMMARY_MIN_INPUT_CHARS: usize = 5_000;
 
 /// 高水位覆盖档的下限：可丢条数 / 渲染字数。
 ///
-/// CMD-131B：水位一旦到 `HIGH_WATERLINE_RATIO`，就**放弃「值不值得」的算计** ——
+/// CMD-131B：水位一旦到 `HIGH_WATERLINE_RATIO`（0.86，高于摘要水位 0.78），就**放弃
+/// 「值不值得」的算计** ——
 /// 「省一次调用」和「水位顶到 0.95 之后每轮都 400 或直接丢光历史」不是同一量级的
 /// 代价。但「放弃算计」不等于「什么都压」：`< 4` 条或 `< 1500` 字仍是纯噪音
 /// （那正是 CMD-069 实测事故的形态：丢 2 条、摘要回退 0 字，却把前缀缓存打到 0%）。
@@ -104,8 +105,12 @@ pub(crate) const SUMMARY_MIN_DROP_FLOOR_MSGS: usize = 4;
 
 pub(crate) const SUMMARY_MIN_DROP_FLOOR_CHARS: usize = 1_500;
 
-/// 高水位线：到这个水位就不再挑三拣四（`SUMMARY_RATIO` 是 0.85，`DROP_RATIO` 是 0.95）。
-pub(crate) const HIGH_WATERLINE_RATIO: f64 = 0.90;
+/// 高水位线：到这个水位就不再挑三拣四（Track 3.1 后锋位阶：
+/// `SUMMARY_RATIO` 0.78 → `HIGH_WATERLINE_RATIO` 0.86 → `DROP_RATIO` 0.88）。
+///
+/// 它必须落在 `SUMMARY_RATIO` 与 `DROP_RATIO` **之间**：高于 `DROP_RATIO` 就会被
+/// 紧急线（无条件压）完全遮蔽，噪音地板那一档永远到不了。
+pub(crate) const HIGH_WATERLINE_RATIO: f64 = 0.86;
 
 /// Batch V4-2：结构化 handoff 复位水位（65%）。到达后先钉一张确定性事实卡，
 /// 让后续真正的摘要/丢弃压缩有一个清晰的交接边界。

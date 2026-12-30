@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// Track 3.2：`pet` 槽子进程重启 / 会话切换时清掉「会话级稳定块已注入」记录，
+/// 让下一轮重新注入最新的人格 / 记忆 / 剧情摘要（每轮 `user` 只发真实输入）。
+///
+/// `LUNAC_PET_SLOT=1` 由 `lunac_core::agent::launch_spec_for_slot` 在 `slot == "pet"`
+/// 时显式注入子进程环境（见 `apply_slot_env`），daemon 侧不重复设，避免污染
+/// 主聊天 / 侧对话继承到的进程环境。
+fn reset_pet_session_context_when(slot: &str, fresh: bool) {
+    if fresh && slot == agent::SLOT_PET {
+        super::pet::reset_pet_session_context(slot);
+    }
+}
+
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
     let mut parts = rest.split('/');
     let head = parts.next().unwrap_or("");
@@ -116,10 +128,25 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             "slot": slot,
             "running": agent::running_slot(&slot),
         })),
-        ("POST", "start") => start_slot_route(root, &slot, body),
+        ("POST", "start") => {
+            // 冷启动或换会话 ⇒ 子进程带的是全新 history，会话级稳定块需要重新注入。
+            let requested = body_json(body)
+                .ok()
+                .and_then(|value| request_session_id(&value));
+            let switched = requested
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| {
+                    session_switched_slot(bound_session_id(&slot).as_deref(), id)
+                });
+            reset_pet_session_context_when(&slot, !agent::running_slot(&slot) || switched);
+            start_slot_route(root, &slot, body)
+        }
         // `interrupt` 是 `stop` 的同义动作（桌宠隐藏 / 退出时要停掉活跃会话）。
         ("POST", "stop") | ("POST", "interrupt") => {
             agent::stop_slot(&slot);
+            reset_pet_session_context_when(&slot, true);
             // A killed agent emits no terminal frame, so nothing else would
             // clear the row: without this the session stayed `running` in
             // `chat.db` and the history sidebar kept listing it as 运行中 after
@@ -191,6 +218,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 agent::stop_slot(&slot);
                 update_session_status(root, &slot, "completed");
             }
+            // 抢占后重起 / 未运行 ⇒ 早于 start_slot 记下「下一轮重新注入会话块」。
+            reset_pet_session_context_when(&slot, preempt || !agent::running_slot(&slot));
             if !agent::running_slot(&slot) {
                 if let Err(error) = agent::start_slot(root, &slot) {
                     return Response::error("500 Internal Server Error", error);
@@ -285,6 +314,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             }
             match agent::start_slot_resume(root, &slot, &resolved) {
                 Ok(()) => {
+                    reset_pet_session_context_when(&slot, true);
                     Response::ok(json!({
                         "ok": true,
                         "slot": slot,

@@ -9,6 +9,7 @@
 use super::*;
 
 mod budget;
+mod pet;
 mod prompts;
 mod types;
 mod layers;
@@ -22,6 +23,7 @@ mod conclusions;
 mod trace;
 
 pub(crate) use budget::*;
+pub(crate) use pet::*;
 pub(crate) use prompts::*;
 pub(crate) use types::*;
 pub(crate) use layers::*;

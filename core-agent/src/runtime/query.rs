@@ -183,7 +183,10 @@ pub(crate) fn run_query(
         "content": user_content,
     }));
 
-    let budget = max_context_tokens();
+    // Track 3.1：水位比 `ratio` 的分母是**有效输入预算**（总窗口先扣掉输出与系统提示词/
+    // 工具 Schema 的固定开销），不再直接用总窗口 —— 否则大工具输出会直接顶穿上游硬上限。
+    // 400 超窗后会下调运行时感知上限 ⇒ 这里用 `mut`，重试前重新取一次。
+    let mut budget = effective_input_budget();
 
     // 子代理的工具集：剔掉 `Agent`（防递归）与两件**必须有 MCP 桥才能跑**的工具。
     // 在循环外算一次：它被所有子代理复用，因此每个子代理的 `tools` 数组逐字节一致
@@ -471,6 +474,26 @@ pub(crate) fn run_query(
         // 绝不能原地改写 `history[0]`，否则会把前 200+ 条消息的 KV 前缀缓存打成 0%。
         let mut prefix_reset_this_round = false;
         let midturn_elide = midturn_elide_enabled();
+        // ── Track 3.2：桌宠槽专属 16k–24k 滚动压缩（`LUNAC_PET_SLOT=1`）────────
+        // 与主 AI 的水位逻辑完全分开：**只有桌宠槽**进这里，主 AI 会话逐字节不变。
+        // 判据是 history 自身的 CJK 感知体积 —— 桌宠大量轮次根本没有工具调用，
+        // `last_input` 常常还是上一轮的旧值。
+        if crate::pet_slot_enabled() {
+            let pet = pet_compact_history(history);
+            if pet.moved() {
+                base = adjust_pet_rollback_anchor(base, &pet);
+                log::info(format!(
+                    "桌宠滚动压缩：丢 {} 轮过旧瞬时感知（{} 条消息），折叠 {} 轮旧手动对话，\
+                     截断 {} 条超长正文；体积 {} → {} tokens",
+                    pet.dropped_transient_rounds,
+                    pet.dropped_messages,
+                    pet.folded_manual_rounds,
+                    pet.trimmed_messages,
+                    pet.tokens_before,
+                    pet.tokens_after
+                ));
+            }
+        }
         if measured > 0 {
             let ratio = measured as f64 / budget as f64;
             // Batch V4-2：65% 高水位先钉一张确定性 `<structured-handoff>` 事实卡
@@ -1312,6 +1335,16 @@ pub(crate) fn run_query(
                 fire_plain_hook("PreCompact", &tctx.cwd, json!({ "trigger": "force" }));
                 // 记忆候选抽取（S1 第二切片）：压缩事件同样触发一次；**只落账本**、不改压缩行为。
                 extract_candidates(history, tctx.memory_scope, question_seq);
+                // Track 3.1：上游仍报 400 超窗 ⇒ 自适应下调本会话的运行时感知窗口上限
+                // （触发体积 × 0.85，保底 16_000），后续轮次按新上限算水位，不再反复撞 400。
+                // 必须在 compress 之前：`compact_history` 与后续 round 的 `ratio` 都读它。
+                let triggered_tokens = cfg.last_input.get();
+                let adapted_limit = adapt_context_limit_after_overflow(triggered_tokens);
+                budget = effective_input_budget();
+                log::info(format!(
+                    "400 超窗自动重试：触发体积 {triggered_tokens} tokens ⇒ 本会话窗口上限\
+                     降为 {adapted_limit}（有效输入预算 {budget}）"
+                ));
                 let out = compact_history(history, Compact::Force, cfg.last_input.get());
                 base = adjust_rollback_anchor(base, &out);
                 // 兜底档也做「摘要 + 结论索引 + 重注入」—— 这一档丢弃量最大（连尾部都瘦），

@@ -75,9 +75,9 @@ pub(crate) fn droppable_summary_window(history: &[Value]) -> (usize, usize) {
 /// （那时不压可能直接 400，安全性优先）。
 ///
 /// CMD-131B：加了一档**高水位覆盖**。三档从上到下判：
-///   1. `ratio >= DROP_RATIO`（0.95）—— 紧急线，无条件压，不压就是 400；
-///   2. `ratio >= HIGH_WATERLINE_RATIO`（0.90）且过了噪音地板（4 条 / 1500 字）
-///      —— 压。理由是实测死锁：0.90 以上还继续算计「省一次调用」毫无意义，
+///   1. `ratio >= DROP_RATIO`（0.88）—— 紧急线，无条件压，不压就是 400；
+///   2. `ratio >= HIGH_WATERLINE_RATIO`（0.86）且过了噪音地板（4 条 / 1500 字）
+///      —— 压。理由是实测死锁：0.86 以上还继续算计「省一次调用」毫无意义，
 ///      因为水位不会自己降回去，每一轮都要重发同样大的前缀；
 ///   3. 其余 —— 回到 CMD-069 的算计（6 条 且 5000 字）。
 pub(crate) fn summary_compaction_worthwhile(

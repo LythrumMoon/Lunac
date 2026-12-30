@@ -11,19 +11,105 @@ pub(crate) const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 128_000;
 
 pub(crate) const MIN_CONTEXT_TOKENS: u64 = 8_000;
 
+// ── Track 3.1：有效输入预算（防超窗校准，2026-12）──────────────────────
+//
+// 压缩水位比 `ratio` 的分母不能直接用窗口总大小：一次请求里「输出 `max_tokens`」与
+// 「系统提示词 + 工具 Schema」都占同一份窗口，而它们**从不计入** `measured_tokens`
+// （那是上一轮实测的输入 token）。不扣掉这两块，水位算出来偏乐观 —— 一个超大工具
+// 输出进来就直接顶穿上游硬上限，撞 400。
+
+/// 给输出预留的余量（思考 + 答复 + 工具入参共用 `max_tokens`，见 `thinking_config`）。
+pub(crate) const RESERVED_OUTPUT_TOKENS: u64 = 8_192;
+
+/// 给系统提示词 + 工具 Schema 预留的固定占用（每轮请求都要带，与历史无关）。
+pub(crate) const RESERVED_PROMPT_SCHEMA_TOKENS: u64 = 6_000;
+
+/// 固定开销合计（8_192 + 6_000 = 14_192，落在 12k–16k 的设计区间内）。
+pub(crate) const EFFECTIVE_INPUT_OVERHEAD_TOKENS: u64 =
+    RESERVED_OUTPUT_TOKENS + RESERVED_PROMPT_SCHEMA_TOKENS;
+
+/// 有效输入预算的**安全下限**：极小窗口（如 `MIN_CONTEXT_TOKENS`）扣完成负会更糟 ——
+/// 预算为 0 的水位判据恒为「超限」，每轮都会压一次。
+pub(crate) const MIN_EFFECTIVE_INPUT_TOKENS: u64 = 8_000;
+
+/// 窗口总大小 → 有效输入预算（纯函数，便于单测）。
+///
+/// 扣掉 [`EFFECTIVE_INPUT_OVERHEAD_TOKENS`]，但预留不许把预算吃到下限以下
+/// （小窗口按可用空间收缩预留），并且结果永不低于 `min(下限, total / 2)`。
+pub(crate) fn effective_input_budget_for(total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    let floor = MIN_EFFECTIVE_INPUT_TOKENS.min(total / 2).max(1);
+    let overhead = EFFECTIVE_INPUT_OVERHEAD_TOKENS.min(total.saturating_sub(floor));
+    total.saturating_sub(overhead).max(floor)
+}
+
+/// 本会话当前的有效输入预算（压缩水位比 `ratio` 的分母）。
+pub(crate) fn effective_input_budget() -> u64 {
+    effective_input_budget_for(max_context_tokens())
+}
+
 /// 超过预算的该比例 → 先**无损瘦身**（可重取的大块 tool_result 换成占位串）。
 ///
 /// 水位定得高是刻意的：**每次压缩都会改变请求前缀，端点侧的 KV 缓存整段作废**。
 /// 压缩发生得越少，长会话的命中率越高 —— 详情见 docs/ai-spec.md §11 规则 23。
 pub(crate) const ELIDE_RATIO: f64 = 0.72;
 
-pub(crate) const DROP_RATIO: f64 = 0.95;
+/// 丢弃水位：Track 3.1 前移 0.95 → 0.88（保护 KV Cache —— 别等到贴着硬上限才动手）。
+pub(crate) const DROP_RATIO: f64 = 0.88;
 
 /// 摘要压缩水位：**瘦身之后**仍高于该比例才允许调一次模型做摘要（CMD-064）。
 ///
 /// 必须高于 `ELIDE_RATIO`：1–3 条短消息的丢弃不值得 20s 的摘要调用，而且摘要本身
 /// 会改写前缀、把缓存打到 0%。先瘦身能解决绝大多数超限，摘要只在真的压不下来时兜底。
-pub(crate) const SUMMARY_RATIO: f64 = 0.85;
+/// Track 3.1：前移 0.85 → 0.78（同样是为了别让前缀缓存撑到最后一刻才一起报废）。
+pub(crate) const SUMMARY_RATIO: f64 = 0.78;
+
+// ── Track 3.1：400 超窗自适应下调会话窗口上限 ─────────────────────────
+//
+// 上游仍报 400 context-length / token-limit 时说明我们的估算偏乐观。此时把本会话的
+// 运行时感知窗口上限下调到「触发体积 × 0.85」（保底 16_000），后续轮次按新上限算水位，
+// 不再反复撞 400。
+
+/// 下调时的保底窗口（再小就没有可用的对话空间了）。
+pub(crate) const OVERFLOW_DOWNGRADE_FLOOR_TOKENS: u64 = 16_000;
+
+/// 下调系数：触发 400 的实测体积再留 15% 余量。
+pub(crate) const OVERFLOW_DOWNGRADE_FACTOR: f64 = 0.85;
+
+/// 纯函数：把当前感知窗口上限 `current` 按触发 400 的实测体积下调。
+///
+/// `min(current, max(16_000, triggered_tokens * 0.85))`；`triggered_tokens == 0`
+/// （体积未知）时保持原值 —— 拿未知数去砍窗口只会把还宽裕的会话误砍成 16k。
+pub(crate) fn downgraded_context_limit(current: u64, triggered_tokens: u64) -> u64 {
+    if triggered_tokens == 0 {
+        return current;
+    }
+    let target = ((triggered_tokens as f64) * OVERFLOW_DOWNGRADE_FACTOR) as u64;
+    current.min(target.max(OVERFLOW_DOWNGRADE_FLOOR_TOKENS))
+}
+
+/// 用当前感知窗口上限算下调结果（**不写**全局，便于单测）。
+#[cfg(test)]
+pub(crate) fn lowered_context_limit(triggered_tokens: u64) -> u64 {
+    downgraded_context_limit(max_context_tokens(), triggered_tokens)
+}
+
+/// 400 超窗触发 `Compact::Force` 自动重试时调用：把本会话运行时感知窗口上限下调到
+/// [`downgraded_context_limit`] 的结果并返回新上限。
+pub(crate) fn adapt_context_limit_after_overflow(triggered_tokens: u64) -> u64 {
+    let current = max_context_tokens();
+    let next = downgraded_context_limit(current, triggered_tokens);
+    if next < current && next >= MIN_CONTEXT_TOKENS {
+        RUNTIME_MAX_CONTEXT.store(next, Ordering::Relaxed);
+        log::info(format!(
+            "400 超窗：本会话运行时窗口上限 {current} → {next}\
+             （触发体积 {triggered_tokens} × {OVERFLOW_DOWNGRADE_FACTOR}）"
+        ));
+    }
+    next
+}
 
 /// 距上次压缩之后至少要再长「预算 × 该比例」才允许第二次动历史（滞回）。
 ///

@@ -200,6 +200,10 @@ pub(super) fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String
         std::thread::spawn(move || {
             match synthesize_and_play_zipvoice(&root, &assets, &config, &text, token) {
                 Ok(path) => {
+                    if superseded(token) {
+                        crate::log::info("[pet-tts] ZipVoice 朗读被新语音抢占，已放弃收尾".to_string());
+                        return;
+                    }
                     crate::log::info(format!("[pet-tts] ZipVoice 已播放：{}", path.display()));
                     crate::pet::tts_done(true, "");
                 }
@@ -241,6 +245,10 @@ pub(super) fn speak_impl(root: &Path, text: &str, force_enabled: bool) -> String
     std::thread::spawn(
         move || match synthesize_and_play(&root, &config, &text, token) {
             Ok(path) => {
+                if superseded(token) {
+                    crate::log::info("[pet-tts] 朗读被新语音抢占，已放弃收尾".to_string());
+                    return;
+                }
                 crate::log::info(format!("[pet-tts] 已播放：{}", path.display()));
                 crate::pet::tts_done(true, "");
             }
@@ -722,11 +730,26 @@ pub(super) fn drive_mouth(envelope: &[f32], volume: f32, token: u64) {
     let _ = crate::pet::set_mouth_open(-1.0);
 }
 
+/// 真正开口的瞬间广播 `tts-start`（与 `tts-done` 同一条页面消息通道）：
+/// 前端据此按实测 WAV 时长对齐打字机、重算安全兜底并从此刻起算首尾句接力兜底。
+fn broadcast_tts_start(duration_ms: u64) {
+    let _ = crate::pet::send_page_message(serde_json::json!({
+        "type": "tts-start",
+        "durationMs": duration_ms,
+    }));
+}
+
 /// 用 rodio 播一段 WAV（一次性 sink，播完即弃；与音乐播放互不干扰）。
 ///
 /// 块 ⑤：`token` 是本轮朗读的代际号 —— 比对不过（已被新语音 / `stop_speaking` 抢占）
 /// 就**一声不出**直接放弃；播放期间把句柄登记进全局槽，好让别人能当场把它停掉。
-pub(super) fn play_wav(path: &Path, volume: f32, token: u64) -> Result<(), String> {
+/// `duration_ms` = 这一段 WAV 的实测播放时长（[`wav_duration_ms`]），随 `tts-start` 下发。
+pub(super) fn play_wav(
+    path: &Path,
+    volume: f32,
+    token: u64,
+    duration_ms: u64,
+) -> Result<(), String> {
     if superseded(token) {
         return Err(PREEMPTED.to_string());
     }
@@ -744,6 +767,11 @@ pub(super) fn play_wav(path: &Path, volume: f32, token: u64) -> Result<(), Strin
     }
     player.set_volume(volume.clamp(VOLUME_MIN, VOLUME_MAX));
     player.append(decoder);
+    // 音频已真正开始播放：此刻才广播 `tts-start`（被抢占则静默不发，免得旧句子
+    // 给前端发去一个迟到的新句子开始信号）。
+    if !superseded(token) {
+        broadcast_tts_start(duration_ms);
+    }
     player.sleep_until_end();
     unregister_player(&player);
     // 播到一半被掐掉（`stop()` 让 `sleep_until_end` 提前返回）同样算被抢占。
@@ -776,7 +804,7 @@ pub(super) fn play_wav_with_mouth(path: &Path, volume: f32, token: u64) -> Resul
             .spawn(move || drive_mouth(&envelope, volume, token));
         thread.ok()
     };
-    let played = play_wav(path, volume, token);
+    let played = play_wav(path, volume, token, real_ms);
     // 播放已结束：口型线程按墙钟自然收尾；这里只兜底一次「合嘴」。
     let _ = crate::pet::set_mouth_open(-1.0);
     if let Some(thread) = mouth {

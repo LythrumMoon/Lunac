@@ -75,15 +75,18 @@
             "瘦身水位必须低于摘要水位，否则摘要永远先跑（ELIDE_RATIO={ELIDE_RATIO}, SUMMARY_RATIO={SUMMARY_RATIO}）"
         );
         assert!(ELIDE_RATIO >= 0.70 && ELIDE_RATIO <= 0.75, "瘦身水位应在 0.72 附近");
-        assert_eq!(SUMMARY_RATIO, 0.85);
+        // Track 3.1：摘要 / 丢弃水位前移（0.85 → 0.78、0.95 → 0.88），保护 KV Cache。
+        assert_eq!(SUMMARY_RATIO, 0.78);
+        assert_eq!(DROP_RATIO, 0.88);
+        assert!(SUMMARY_RATIO < DROP_RATIO, "摘要水位必须低于丢弃水位");
         // 丢 1–3 条短消息绝不值得一次摘要调用。
         assert!(SUMMARY_MIN_DROPPED_MSGS >= 4);
         // CMD-131B：8_000 → 5_000。实测 12 条 / 5682 字被 8000 一直拦下。
         assert_eq!(SUMMARY_MIN_INPUT_CHARS, 5_000);
 
         let budget = 100_000f64;
-        // 0.80 预算：过瘦身水位、未过摘要水位 ⇒ 只瘦身、不调模型。
-        let measured = (budget * 0.80) as u64;
+        // 0.75 预算：过瘦身水位、未过摘要水位（0.78）⇒ 只瘦身、不调模型。
+        let measured = (budget * 0.75) as u64;
         let ratio = measured as f64 / budget;
         assert!(ratio > ELIDE_RATIO && ratio <= SUMMARY_RATIO);
 
@@ -107,18 +110,15 @@
         // 事故形态：2 条 / 0 字正文 ⇒ 跳过。
         assert!(!summary_compaction_worthwhile(2, 0, SUMMARY_RATIO));
         // 条数不够，正文再大也跳过（缓存作废与正文大小无关）。
-        // CMD-131B：这条只能在**高水位以下**验 —— 0.90 起进了覆盖档，5 条 / 50000 字
-        // 是「条数不多但正文很大」，那时该压（见 high_waterline_overrides_the_char_threshold）。
-        assert!(!summary_compaction_worthwhile(
-            5,
-            50_000,
-            HIGH_WATERLINE_RATIO - 0.01
-        ));
-        // CMD-131B：0.90 现在是高水位覆盖档，得降到它下面才能验「条数够、正文不够」。
+        // CMD-131B：这条只能在**高水位覆盖档以下**验 —— 0.86 起进了覆盖档，
+        // 5 条 / 50000 字是「条数不多但正文很大」，那时该压
+        // （见 high_waterline_overrides_the_char_threshold）。
+        assert!(!summary_compaction_worthwhile(5, 50_000, SUMMARY_RATIO));
+        // CMD-131B：高水位覆盖档下要降到它下面才能验「条数够、正文不够」。
         assert!(!summary_compaction_worthwhile(
             6,
             SUMMARY_MIN_INPUT_CHARS - 1,
-            HIGH_WATERLINE_RATIO - 0.01
+            SUMMARY_RATIO
         ));
         // 两个阈值同时满足才放行。
         assert!(summary_compaction_worthwhile(

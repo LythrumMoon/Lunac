@@ -525,6 +525,7 @@ function ttsSplitFirstSentence(text) {
   /// 把一段话交给后端朗读。`first` = 本轮首句（只有它同步打字机语速）。
   function galSpeakPost(part, seq, first) {
     if (!part) return;
+    var textLen = String(part).length;
     try {
       fetch(petChatUrl('/api/pet/voice/speak'), {
         method: 'POST',
@@ -535,16 +536,23 @@ function ttsSplitFirstSentence(text) {
           // 请求回来时回合已经换了 ⇒ 这段语音属于旧回合，时长直接丢弃。
           if (seq !== galCurrentTurnSeq()) return;
           if (!data || data.ok !== true) return;
+          // 排队成功即上锁：ZipVoice/GSV 合成要好几百毫秒到几秒，合成期间就先把
+          // `ttsSpeaking` 立起来冻住隐藏倒计时，兜底超时放宽到覆盖合成耗时。
+          if (data.queued === true) {
+            galState.ttsSpeaking = true;
+            galArmTtsCap(textLen);
+            galReconcileHide();
+          }
           var ms = Number(data.durationMs);
           if (!(ms > 0)) return;
           if (first && typeof window.__lunacPetSyncVoiceDuration === 'function') {
             window.__lunacPetSyncVoiceDuration(ms);
           }
-          if (first && ttsTailParts.length) galArmTtsTail(seq, ms);
         }).catch(function () {});
     } catch (e) {}
   }
-  /// 后半段的兜底定时器：估算时长 + 1.2s 还等不到 `tts-done` 就自己发。
+  /// 后半段的兜底定时器：从收到 `tts-start`（真正开口）起算 `durationMs + 1.2s`，
+  /// 还等不到 `tts-done` 就自己发下一段；合成期间绝不抢麦。
   function galArmTtsTail(seq, durationMs) {
     if (ttsTailTimer) { clearTimeout(ttsTailTimer); ttsTailTimer = 0; }
     var ms = Number(durationMs);
@@ -564,7 +572,7 @@ function ttsSplitFirstSentence(text) {
     if (!isFinite(turn) || turn <= 0) turn = galCurrentTurnSeq();
     if (turn !== galCurrentTurnSeq()) { ttsTailParts = []; return; }
     galSpeakPost(next, turn, false);
-    if (ttsTailParts.length) galArmTtsTail(turn, 0);
+    // 下一段的接力兜底等它自己的 `tts-start` 到达后再起算（见 `bubbleOn`）。
   }
   // 宿主收到 `tts-done`（一句播完）时由 `chat-bridge-a.js` 回调这里。
   window.__lunacPetGalTtsDone = function () { galSpeakTail(galCurrentTurnSeq()); };

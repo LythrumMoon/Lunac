@@ -62,10 +62,17 @@
     if (!galMeterEl || galMeterRaf) return;
     galMeterRaf = requestAnimationFrame(galMeterTick);
   }
-  /// 锁 2 安全上限兜底：`max(12000, 字数 × 450)`；收到静音指令时 `galReleaseTts()` 立即释放。
-  function galArmTtsCap(textLen) {
+  /// 锁 2 安全上限兜底：
+  ///   · 排队成功、还没收到 `tts-start`：`max(20000, 字数 × 550 + 8000)`，覆盖
+  ///     ZipVoice / GPT-SoVITS 的合成耗时；
+  ///   · 收到 `tts-start` 拿到实测 `durationMs`：重算为 `durationMs + 4000`。
+  /// 收到静音指令时 `galReleaseTts()` 立即释放。
+  function galArmTtsCap(textLen, durationMs) {
     if (galTtsTimer) { clearTimeout(galTtsTimer); galTtsTimer = 0; }
-    var ms = Math.max(12000, Math.round((Number(textLen) || 0) * 450));
+    var real = Number(durationMs);
+    var ms = (isFinite(real) && real > 0)
+      ? Math.round(real + 4000)
+      : Math.max(20000, Math.round((Number(textLen) || 0) * 550 + 8000));
     galTtsTimer = setTimeout(function () {
       galTtsTimer = 0;
       galState.ttsSpeaking = false;
@@ -192,19 +199,34 @@
     }
     if (m && typeof m === 'object' && String(m.type || '') === 'tts-start') {
       // Slice Z2：朗读开始 —— 正在打字的话贴合语音时长，并在朗读期间冻住自动隐藏。
-      // 切片 W3：锁 2 同时挂安全上限兜底定时器 `max(12000, 字数 × 450)`。
+      // 切片 W3：锁 2 按实测时长重算安全兜底 `durationMs + 4000`。
+      var ttsRealMs = Number(m.durationMs);
       galState.ttsSpeaking = true;
-      galArmTtsCap(galState.round.answer.length || String(galTextEl.textContent || '').length);
+      galArmTtsCap(
+        galState.round.answer.length || String(galTextEl.textContent || '').length,
+        ttsRealMs
+      );
       if (typeof window.__lunacPetMarkInteract === 'function') window.__lunacPetMarkInteract();
       galReconcileHide();
-      if (m.durationMs != null && typeof window.__lunacPetSyncVoiceDuration === 'function') {
-        window.__lunacPetSyncVoiceDuration(m.durationMs);
+      // 只有打字机还在推进时才需要按真实语音时长对齐语速。
+      if (isFinite(ttsRealMs) && ttsRealMs > 0 && galState.typing && galState.timer
+          && typeof window.__lunacPetSyncVoiceDuration === 'function') {
+        window.__lunacPetSyncVoiceDuration(ttsRealMs);
+      }
+      // 首尾句接力兜底改为从 `tts-start` 收到后起算，避免合成期间误触发抢麦。
+      if (ttsTailParts.length) {
+        galArmTtsTail(galCurrentTurnSeq(), ttsRealMs);
       }
       return;
     }
     if (m && typeof m === 'object' && String(m.type || '') === 'tts-done') {
+      if (ttsTailParts.length > 0) {
+        // 还有后续段要接力：保持 `ttsSpeaking = true`，下一段由
+        // `chat-bridge-a.js` 回调 `__lunacPetGalTtsDone` 送出。
+        return;
+      }
       galReleaseTts();
-      galReconcileHide();
+      galReconcileHide(2500);
       return;
     }
     galBaseBubbleOn(m);
