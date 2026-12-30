@@ -224,6 +224,10 @@ struct Session {
     path: PathBuf,
     /// 解码器报的总时长（毫秒）；`0` = 报不出来（没有 Xing 头的 mp3 就是这样）。
     duration_ms: u64,
+    /// 起播时用的数据根（[`rebind_output_device`] 重载 `.webm` / 调音配置要用）。
+    root: PathBuf,
+    /// 起播时是否挂了内嵌 `TuningSource`（重绑时按同一口径重建）。
+    follow_tuning: bool,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -320,6 +324,26 @@ fn open_audio_input(path: &Path) -> Result<(AudioInput, u64), String> {
 ///
 /// 必须走 builder 设上 `byte_len`：symphonia 靠这个才算得出总时长、才支持 seek
 /// （换成裸 `BufReader` 就没有）。小文件直接进内存 `Cursor`，大文件流式读盘。
+/// 按用户点的那一份路径打开解码器：`.webm` 先抽缓存 m4a，报错信息仍指向原始路径。
+fn open_track_decoder(
+    root: &Path,
+    requested: &Path,
+) -> Result<(Decoder<AudioInput>, u64), String> {
+    let decode_path = if is_webm_path(requested) {
+        webm_audio_cache(root, requested)?
+    } else {
+        requested.to_path_buf()
+    };
+    open_decoder(&decode_path).map_err(|e| {
+        if decode_path == requested {
+            e
+        } else {
+            // 报**用户点的那一份**，不要把缓存里的临时路径抛到界面上。
+            format!("解不开 {}：{e}", requested.display())
+        }
+    })
+}
+
 fn open_decoder(path: &Path) -> Result<(Decoder<AudioInput>, u64), String> {
     if !path.is_file() {
         return Err(format!("找不到这个文件：{}", path.display()));
@@ -796,19 +820,7 @@ impl<S: Source> Source for SoftLimitSource<S> {
 fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
     let requested = PathBuf::from(path);
     // `.webm` 的音轨 rodio 解不了 ⇒ 先抽成缓存 m4a；抽不出来直接拒播（报可读原因）。
-    let decode_path = if is_webm_path(&requested) {
-        webm_audio_cache(root, &requested)?
-    } else {
-        requested.clone()
-    };
-    let (decoder, duration_ms) = open_decoder(&decode_path).map_err(|e| {
-        if decode_path == requested {
-            e
-        } else {
-            // 报**用户点的那一份**，不要把缓存里的临时路径抛到界面上。
-            format!("解不开 {}：{e}", requested.display())
-        }
-    })?;
+    let (decoder, duration_ms) = open_track_decoder(root, &requested)?;
     // M-1：本地音乐默认走独立直通输出链 `Decoder → MusicLoudnessStage → Output`，
     // 不再默认串联内嵌 `TuningSource`（否则全局 DSP 模式下会被内嵌链 + 虚拟声卡
     // 全局链连砍两刀，调音页的负 `PREAMP` 也会把音乐插件的最大响度拉下去）。
@@ -853,9 +865,102 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
         player,
         path: requested,
         duration_ms,
+        root: root.to_path_buf(),
+        follow_tuning,
     });
     notify_player_event();
     Ok(dto_of(guard.as_ref()))
+}
+
+/// 重新绑定内置播放器的输出设备（按当前 Windows 默认输出设备重建 WASAPI 流）。
+///
+/// Windows 切换默认输出设备（例如全局 DSP 开启后切到 `CABLE In 16ch`、关闭后切回
+/// 物理声卡）不会迁移已打开的 WASAPI 流：旧流仍钉死在上一个设备上。本函数：
+///   - 空闲 / 已停止：释放旧的 `OutputStream` 句柄（下次 [`play`] 按最新默认设备重建），
+///     返回 `false`；
+///   - 正在播放 / 暂停：按最新默认设备重建输出流，重载同一首曲目并 seek 回原进度，
+///     恢复暂停状态与音量（音量 / 响度增益走原子量，天然保留），返回 `true`；
+///   - 任一步失败：保留旧会话（安全回退）并记录轻量诊断日志，绝不 panic。
+///
+/// 线程安全、幂等：整个判定与重建都在 `SESSION` 锁内完成，并发调用自动串行。
+pub fn rebind_output_device() -> bool {
+    let mut guard = match SESSION.lock() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("[player] rebind skipped: session lock poisoned ({error})");
+            return false;
+        }
+    };
+    let Some(session) = guard.as_ref() else {
+        return false;
+    };
+    if session.player.empty() {
+        // 空闲 / 已停止：直接释放旧输出流句柄，下次 play() 按最新默认设备重建。
+        *guard = None;
+        return false;
+    }
+    let path = session.path.clone();
+    let root = session.root.clone();
+    let follow_tuning = session.follow_tuning;
+    let position = session.player.get_pos();
+    let was_paused = session.player.is_paused();
+
+    // 先把新解码器与新输出流建起来：任何一步失败都保留旧会话（安全回退）。
+    let (decoder, duration_ms) = match open_track_decoder(&root, &path) {
+        Ok(opened) => opened,
+        Err(error) => {
+            eprintln!(
+                "[player] rebind kept old output: cannot reopen {} ({error})",
+                path.display()
+            );
+            return false;
+        }
+    };
+    let sink = match rodio::DeviceSinkBuilder::open_default_sink() {
+        Ok(mut sink) => {
+            sink.log_on_drop(false);
+            sink
+        }
+        Err(_) => {
+            eprintln!("[player] rebind kept old output: no default audio device available");
+            return false;
+        }
+    };
+    let player = rodio::Player::connect_new(sink.mixer());
+    if follow_tuning {
+        player.append(SoftLimitSource::new(TrackEndSource::new(
+            TuningSource::new(decoder, tuning::shared_handle(&root), root.clone()),
+        )));
+    } else {
+        player.append(SoftLimitSource::new(TrackEndSource::new(decoder)));
+    }
+    if !position.is_zero() {
+        if let Err(error) = player.try_seek(position) {
+            eprintln!(
+                "[player] rebind seek to {}ms failed: {error}",
+                position.as_millis()
+            );
+        }
+    }
+    if was_paused {
+        player.pause();
+    }
+    // 覆盖旧会话：旧 Player / 旧 OutputStream 在此 drop。
+    *guard = Some(Session {
+        sink,
+        player,
+        path,
+        duration_ms,
+        root,
+        follow_tuning,
+    });
+    drop(guard);
+    notify_player_event();
+    eprintln!(
+        "[player] rebound output device to current default (pos {}ms)",
+        position.as_millis()
+    );
+    true
 }
 
 // ── 实时测量要用的三个口（v1 `player::pause_for_probe` / `plain_buffer` /
@@ -1347,5 +1452,15 @@ mod tests {
         let _ = state.process(-3.0);
         state.reset();
         assert!((state.process(0.2) - 0.2).abs() < 1e-6);
+    }
+
+    /// 空闲态重绑：安全返回 false、不 panic，且幂等（连续调用同样安全）。
+    #[test]
+    fn rebind_output_device_is_safe_and_false_when_idle() {
+        if let Ok(mut guard) = SESSION.lock() {
+            *guard = None;
+        }
+        assert!(!rebind_output_device());
+        assert!(!rebind_output_device());
     }
 }

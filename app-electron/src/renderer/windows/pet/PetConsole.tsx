@@ -21,6 +21,7 @@ import { PetMotionTab } from "./console/PetMotionTab";
 import { PetProactiveTab } from "./console/PetProactiveTab";
 import { PetVoiceTab } from "./console/PetVoiceTab";
 import { PetPersonaHubTab } from "./console/PetPersonaHubTab";
+import { PetAccessoryTab } from "./console/PetAccessoryTab";
 import { PetPersonaTabBadge } from "./console/PetMemoryEvolutionTree";
 import { TopTransformPanel } from "./console/ui";
 import { usePetConsoleCtx } from "./console/usePetConsoleCtx";
@@ -82,6 +83,7 @@ export function PetConsole(props: PetConsoleProps) {
         {tab === "persona" ? <PetPersonaHubTab ctx={ctx} /> : null}
         {tab === "touch" ? <PetTouchZonePane onNotice={flash} /> : null}
         {tab === "ui" ? <PetUiSkinPane onNotice={flash} /> : null}
+        {tab === "accessory" ? <PetAccessoryTab onNotice={flash} /> : null}
       </div>
       {notice ? (
         <div className="lunac-pet-notice" role="status" data-error={noticeError ? "true" : "false"}>

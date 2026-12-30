@@ -104,6 +104,8 @@ pub fn set_mode(
         if let Err(error) = restore_default_output(root) {
             eprintln!("[global-audio] restore default output failed: {error}");
         }
+        // 默认输出已恢复物理声卡：内置播放器立刻迁回物理声卡继续出声。
+        rebind_player_output();
         // 用户主动关掉全局模式：桥不再由本进程托管。
         clear_bridge_owner(root);
         return Ok(status(root));
@@ -220,6 +222,7 @@ pub fn set_mode(
             if let Err(error) = restore_default_output(root) {
                 eprintln!("[global-audio] restore default output failed: {error}");
             }
+            rebind_player_output();
             return Err(GlobalAudioError::new(
                 "AUDIO_BRIDGE_FAILED",
                 format!("起桥线程失败：{e}"),
@@ -236,6 +239,7 @@ pub fn set_mode(
             if let Err(error) = restore_default_output(root) {
                 eprintln!("[global-audio] restore default output failed: {error}");
             }
+            rebind_player_output();
             return Err(GlobalAudioError::new("AUDIO_BRIDGE_FAILED", message));
         }
         Err(_) => {
@@ -244,6 +248,7 @@ pub fn set_mode(
             if let Err(error) = restore_default_output(root) {
                 eprintln!("[global-audio] restore default output failed: {error}");
             }
+            rebind_player_output();
             return Err(GlobalAudioError::new(
                 "AUDIO_BRIDGE_FAILED",
                 "打开全局音频流超时",
@@ -263,6 +268,7 @@ pub fn set_mode(
         if let Err(error) = restore_default_output(root) {
             eprintln!("[global-audio] restore default output failed: {error}");
         }
+        rebind_player_output();
         let mut rollback = load_config(root);
         rollback.audio_mode = previous_mode;
         let _ = save_config(root, &rollback);

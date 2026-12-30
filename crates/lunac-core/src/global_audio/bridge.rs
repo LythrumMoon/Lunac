@@ -209,6 +209,21 @@ pub(super) fn start_bridge(
     Ok((input_stream, output_stream))
 }
 
+/// 让内置播放器按当前默认输出设备重建 WASAPI 流。
+///
+/// 走一次性轻量线程：调用点可能在桥线程 / 端点守护线程里，绝不持着音频桥锁
+/// 去碰播放器的会话锁（避开任何锁顺序问题）。
+pub(super) fn rebind_player_output() {
+    let spawned = std::thread::Builder::new()
+        .name("lunac-player-rebind".to_string())
+        .spawn(|| {
+            crate::player::rebind_output_device();
+        });
+    if let Err(error) = spawned {
+        eprintln!("[global-audio] spawn player rebind thread failed: {error}");
+    }
+}
+
 /// 睡 `total`，但每 50ms 检查一次 stop；返回 false 表示期间用户要求停止。
 pub(super) fn sleep_interruptible(stop: &Arc<AtomicBool>, total: Duration) -> bool {
     let mut remaining = total;
@@ -256,6 +271,8 @@ pub(super) fn bridge_loop(
                 if !ready_sent {
                     let _ = ready.send(Ok(()));
                     ready_sent = true;
+                    // 默认输出已切到配对 CABLE：把内置播放器已打开的 WASAPI 流迁到新默认设备。
+                    rebind_player_output();
                 }
                 // 新流启动时记录采集回调基线：1.5s 后仍没涨说明 WASAPI 流没真正绑上。
                 let callbacks_at_start = telemetry.input_callbacks.load(Ordering::Relaxed);

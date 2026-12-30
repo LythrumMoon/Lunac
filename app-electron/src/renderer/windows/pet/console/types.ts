@@ -18,7 +18,8 @@ export type PetTab =
   | "persona"
   | "history"
   | "touch"
-  | "ui";
+  | "ui"
+  | "accessory";
 
 export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "debug", label: "调试" },
@@ -29,7 +30,45 @@ export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
   { id: "persona", label: "人格与对话" },
   { id: "touch", label: "触碰" },
   { id: "ui", label: "外观" },
+  { id: "accessory", label: "挂件" },
 ];
+
+/** 挂件的动态参数驱动规则（仅 Live2D 挂件生效）。 */
+export interface PetAccessoryDynamicRule {
+  paramId: string;
+  mode: "sine" | "followHead" | "followMouth" | "followMouse";
+  amplitude: number;
+  speed: number;
+}
+
+/** 主模型事件与挂件动作 / 表情的联动条目（仅 Live2D 挂件生效）。 */
+export interface PetAccessoryEventLink {
+  event: "touch" | "speak" | "motion";
+  motion?: string;
+  expression?: string;
+}
+
+/** 独立挂件：Live2D 模型或静态图片贴图。 */
+export interface PetAccessoryItem {
+  id: string;
+  name: string;
+  kind: "live2d" | "image";
+  path: string;
+  visible: boolean;
+  layer: "front" | "back";
+  anchor: "followMain" | "independent";
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  rotation: number;
+  opacity: number;
+  idleMotion?: string;
+  motions?: string[];
+  expressions?: string[];
+  params?: Record<string, number>;
+  dynamicRules?: PetAccessoryDynamicRule[];
+  eventLinks?: PetAccessoryEventLink[];
+}
 
 /** 切片 W5：「人格与对话」中枢内部的 4 个子页签。 */
 export type PetHubTab = "profile" | "history" | "memory" | "evolve";

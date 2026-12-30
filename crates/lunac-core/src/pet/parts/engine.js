@@ -101,13 +101,18 @@ function startBreath() {
   stopBreath();
   var img = $('img');
   function tick(now) {
-    // Slice H2：只有「纯图片模式」（`cfg.image` 且没有 `cfg.model`）才需要这条漂移
-    // 循环。Live2D 模式下这里没有任何活干 —— 直接停表（`rafId = 0` 且**不再**递归
-    // 调度下一帧），彻底掐掉一份全程空转的 requestAnimationFrame。
-    if (!cfg || cfg.model || !cfg.image) { rafId = 0; return; }
-    var wobble = Math.sin((now - t0) / 1400) * 3;
-    // translate 放在 scale 之前 ⇒ 位移是屏幕像素（与 v1 imgTransform 同口径）。
-    img.style.transform = 'translate(' + cfg.offsetX + 'px,' + (cfg.offsetY + wobble) + 'px) scale(' + cfg.scale + ')';
+    // Slice H2：只有「纯图片模式」（`cfg.image` 且没有 `cfg.model`）才需要漂移；
+    // 挂件的 dynamicRules 也复用这一条 rAF（**不新建**第二条循环）。
+    // 两者都不需要时直接停表（`rafId = 0` 且不再递归安排），零空转。
+    var drift = !!(cfg && !cfg.model && cfg.image);
+    var accFrame = accessoryNeedsFrame();
+    if (!drift && !accFrame) { rafId = 0; return; }
+    if (drift) {
+      var wobble = Math.sin((now - t0) / 1400) * 3;
+      // translate 放在 scale 之前 ⇒ 位移是屏幕像素（与 v1 imgTransform 同口径）。
+      img.style.transform = 'translate(' + cfg.offsetX + 'px,' + (cfg.offsetY + wobble) + 'px) scale(' + cfg.scale + ')';
+    }
+    if (accFrame) accessoryTick(now);
     rafId = requestAnimationFrame(tick);
   }
   rafId = requestAnimationFrame(tick);
@@ -341,6 +346,7 @@ async function mountModelNow(c, token) {
     modelReady = true;
     restoreAuthoritativeTransform(token);
     scheduleLoopResume();
+    accessoryEnsureLoop();
   });
 }
 
@@ -534,6 +540,8 @@ window.__lunacPetApplyIncremental = applyIncremental;function applyConfig(c) {
   $('img').style.display = 'none';
   $('empty').style.display = 'block';
   stopBreath();
+  // 主模型没了不代表挂件不用动：有 dynamicRules 就把共用那条 rAF 续回来。
+  accessoryEnsureLoop();
 }
 
 /**
@@ -727,3 +735,433 @@ function applyPins() {
     }
   }
 }
+
+// ── 独立挂件（Live2D 模型 / 静态贴图）──────────────────────────────
+// 挂件是**主模型之外的独立层**：`#l2d-back` 在主模型之下、`#l2d-front` 在其上，
+// 两层都是 `pointer-events: none` 的全铺层 ⇒ 点击 / 滚轮 / 拖拽照旧只落在主模型上。
+var accessories = {};
+var accessoryOrder = [];
+var accessoryMouse = { x: 0, y: 0 };
+var accessorySeq = 0;
+(function accessoryWireMouse() {
+  if (IS_CONSOLE) return;
+  window.addEventListener('pointermove', function (ev) {
+    var w = window.innerWidth || 1;
+    var h = window.innerHeight || 1;
+    accessoryMouse.x = Math.max(-1, Math.min(1, (ev.clientX / w) * 2 - 1));
+    accessoryMouse.y = Math.max(-1, Math.min(1, (ev.clientY / h) * 2 - 1));
+  }, { passive: true });
+})();
+
+function accessoryNum(value, fallback) {
+  var n = Number(value);
+  return isFinite(n) ? n : fallback;
+}
+function accessoryText(value) { return value == null ? '' : String(value).trim(); }
+
+/// 双层容器（幂等）：`#l2d-back` 插在 `#l2d` 之前，`#l2d-front` 插在它之后。
+function accessoryLayers() {
+  var l2d = $('l2d');
+  if (!l2d || !l2d.parentNode) return null;
+  var parent = l2d.parentNode;
+  var base = 0;
+  try {
+    var z = parseInt(window.getComputedStyle(l2d).zIndex, 10);
+    if (isFinite(z)) base = z;
+  } catch (e) {}
+  function ensure(id, zIndex, before) {
+    var el = $(id);
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = id;
+    el.style.position = 'absolute';
+    el.style.left = '0';
+    el.style.top = '0';
+    el.style.width = '100%';
+    el.style.height = '100%';
+    el.style.pointerEvents = 'none';
+    el.style.overflow = 'hidden';
+    el.style.zIndex = String(zIndex);
+    if (before) parent.insertBefore(el, l2d);
+    else parent.insertBefore(el, l2d.nextSibling);
+    return el;
+  }
+  return { back: ensure('l2d-back', base - 1, true), front: ensure('l2d-front', base + 1, false) };
+}
+
+/// 挂件根元素：一个铺满舞台的 div，位置 / 缩放 / 旋转全靠 CSS transform 落在这里
+/// （Live2D 句柄与 `<img>` 都按原始尺寸铺在里面，两种挂件行为完全一致）。
+function accessoryNode(entry) {
+  if (entry.node) return entry.node;
+  var node = document.createElement('div');
+  node.className = 'accessory l2d-accessory';
+  node.setAttribute('data-accessory-id', entry.id);
+  node.style.position = 'absolute';
+  node.style.left = '0';
+  node.style.top = '0';
+  node.style.width = '100%';
+  node.style.height = '100%';
+  node.style.pointerEvents = 'none';
+  node.style.transformOrigin = '50% 50%';
+  entry.node = node;
+  return node;
+}
+
+/// 按 `anchor` 算变换：`followMain` 跟主模型的缩放 / 偏移 / 旋转叠加，
+/// `independent` 只按自己的 offset/scale/rotation 在窗口里定位。
+function accessoryApplyStyle(entry) {
+  var item = entry.item || {};
+  var node = accessoryNode(entry);
+  var scale = accessoryNum(item.scale, 1);
+  if (scale <= 0) scale = 1;
+  var ox = accessoryNum(item.offsetX, 0);
+  var oy = accessoryNum(item.offsetY, 0);
+  var rotation = accessoryNum(item.rotation, 0);
+  if (accessoryText(item.anchor) !== 'independent' && cfg) {
+    var mainScale = accessoryNum(cfg.scale, 1);
+    if (mainScale <= 0) mainScale = 1;
+    ox += accessoryNum(cfg.offsetX, 0);
+    oy += accessoryNum(cfg.offsetY, 0);
+    rotation += accessoryNum(cfg.rotation, 0);
+    scale *= mainScale;
+  }
+  node.style.transform = 'translate(' + ox + 'px,' + oy + 'px) rotate(' + rotation +
+    'deg) scale(' + scale + ')';
+  node.style.opacity = String(Math.max(0, Math.min(1, accessoryNum(item.opacity, 1))));
+  node.style.display = item.visible === false ? 'none' : 'block';
+}
+
+/// 把挂件节点挂到对应层（`back` / `front`）。
+function accessoryHost(entry) {
+  var layers = accessoryLayers();
+  if (!layers) return null;
+  var host = accessoryText(entry.item && entry.item.layer) === 'back' ? layers.back : layers.front;
+  var node = accessoryNode(entry);
+  if (node.parentNode !== host) host.appendChild(node);
+  return host;
+}
+
+/// 卸掉已挂的资源（Live2D 句柄 / `<img>`），保留条目与节点。
+function accessoryTeardownMount(entry) {
+  entry.seq = ++accessorySeq;
+  entry.mounting = false;
+  if (entry.handle) { try { entry.handle.destroy(); } catch (e) {} }
+  entry.handle = null;
+  if (entry.img && entry.img.parentNode) entry.img.parentNode.removeChild(entry.img);
+  entry.img = null;
+  entry.mountedKind = '';
+  entry.mountedPath = '';
+}
+function accessoryDestroy(id) {
+  var entry = accessories[id];
+  if (!entry) return;
+  delete accessories[id];
+  accessoryTeardownMount(entry);
+  if (entry.node && entry.node.parentNode) entry.node.parentNode.removeChild(entry.node);
+  entry.node = null;
+}
+
+/// 挂件 Live2D 句柄沿用主模型那套限帧（互动 60 / 待机 30）：读 `interaction.js`
+/// 的同一份状态，不另立计时器。
+function accessoryCapFps(h) {
+  if (!h) return;
+  var idleMs = typeof PET_IDLE_FPS_MS === 'number' ? PET_IDLE_FPS_MS : 3000;
+  var lastAt = typeof petLastInteractAt === 'number' ? petLastInteractAt : 0;
+  var active = Date.now() - lastAt < idleMs;
+  var fps = active
+    ? (typeof PET_FPS_ACTIVE === 'number' ? PET_FPS_ACTIVE : 60)
+    : (typeof PET_FPS_IDLE === 'number' ? PET_FPS_IDLE : 30);
+  try {
+    if (typeof h.setMaxFps === 'function') { h.setMaxFps(fps); return; }
+    var tk = (h.app && h.app.ticker) || h.ticker || null;
+    if (tk) tk.maxFPS = fps;
+  } catch (e) {}
+}
+
+/// 动作 / 表情清单：统一成 `{ file, path, name }`（引擎只认 `file`）。
+function accessoryFileRefs(list) {
+  var out = [];
+  (Array.isArray(list) ? list : []).forEach(function (raw) {
+    if (!raw) return;
+    if (typeof raw === 'string') { out.push({ file: raw, path: raw, name: raw }); return; }
+    var file = accessoryText(raw.file || raw.path);
+    if (!file) return;
+    out.push({ file: file, path: file, name: accessoryText(raw.name) || file });
+  });
+  return out;
+}
+function accessoryFindIndex(entry, nameOrFile) {
+  var want = accessoryText(nameOrFile);
+  if (!want) return -1;
+  var refs = accessoryFileRefs(entry.item && entry.item.motions);
+  var lower = want.toLowerCase();
+  for (var i = 0; i < refs.length; i++) {
+    var ref = refs[i];
+    if (ref.name === want || ref.file === want || ref.path === want) return i;
+    if (ref.name.toLowerCase() === lower) return i;
+    if (ref.file.replace(/\\/g, '/').split('/').pop().toLowerCase() === lower) return i;
+  }
+  return -1;
+}
+
+/// 静态 `params` 与循环 `idleMotion`：句柄就绪后铺一遍。
+function accessoryApplyStatic(entry) {
+  var h = entry.handle;
+  if (!h) return;
+  var params = (entry.item && entry.item.params) || {};
+  for (var id in params) {
+    if (!Object.prototype.hasOwnProperty.call(params, id)) continue;
+    try { h.setParameter(id, accessoryNum(params[id], 0)); } catch (e) {}
+  }
+  var idle = accessoryText(entry.item && entry.item.idleMotion);
+  if (!idle) return;
+  var index = accessoryFindIndex(entry, idle);
+  if (index < 0) return;
+  try {
+    if (typeof h.playChain === 'function') {
+      h.playChain([{ index: index, ms: 3200, hardMs: 3800 }], true);
+    } else if (typeof h.playMotion === 'function') {
+      h.playMotion('Lunac', index, 0);
+    }
+  } catch (e) {}
+}
+
+function accessoryMountImage(entry, path) {
+  if (entry.mountedKind === 'image' && entry.mountedPath === path && entry.img) return;
+  accessoryTeardownMount(entry);
+  entry.mountedKind = 'image';
+  entry.mountedPath = path;
+  var img = document.createElement('img');
+  img.style.position = 'absolute';
+  img.style.left = '0';
+  img.style.top = '0';
+  img.style.width = '100%';
+  img.style.height = '100%';
+  img.style.objectFit = 'contain';
+  img.style.pointerEvents = 'none';
+  img.src = fsUrl(path);
+  entry.node.appendChild(img);
+  entry.img = img;
+}
+
+function accessoryMountLive2D(entry, path) {
+  if (entry.mountedKind === 'live2d' && entry.mountedPath === path
+      && (entry.handle || entry.mounting)) return;
+  accessoryTeardownMount(entry);
+  entry.mountedKind = 'live2d';
+  entry.mountedPath = path;
+  entry.mounting = true;
+  var seq = entry.seq;
+  var item = entry.item || {};
+  var extraMotions = accessoryFileRefs(item.motions);
+  var extraExpressions = accessoryFileRefs(item.expressions);
+  loadEngine().then(function (mod) {
+    if (entry.seq !== seq || !entry.node) return null;
+    return mod.mountLive2D(entry.node, {
+      modelPath: path,
+      // 自身缩放 / 偏移 / 旋转全部交给外层 CSS transform（见 accessoryApplyStyle）。
+      scale: 1,
+      offsetX: 0,
+      offsetY: 0,
+      rotation: 0,
+      extraMotions: extraMotions,
+      extraExpressions: extraExpressions,
+      idleMotions: [],
+      refStageW: 300,
+      refStageH: 400
+    }).then(function (h) {
+      if (entry.seq !== seq || !entry.node) {
+        try { h.destroy(); } catch (e) {}
+        return;
+      }
+      entry.handle = h;
+      entry.mounting = false;
+      accessoryCapFps(h);
+      accessoryApplyStatic(entry);
+      accessoryEnsureLoop();
+    });
+  }).catch(function () {
+    if (entry.seq === seq) entry.mounting = false;
+  });
+}
+
+/// 单条挂件：套层 + 套样式 + 按 `kind` 挂 / 换资源（同路径不重挂）。
+function accessoryApply(entry) {
+  var item = entry.item || {};
+  if (!accessoryHost(entry)) return;
+  accessoryApplyStyle(entry);
+  var path = accessoryText(item.path);
+  if (!path) { accessoryTeardownMount(entry); return; }
+  if (entry.kind === 'image') accessoryMountImage(entry, path);
+  else accessoryMountLive2D(entry, path);
+}
+
+// ── 动态联动：由 `startBreath` 那条 rAF 驱动（不新建循环）─────────
+function accessoryNeedsFrame() {
+  if (IS_CONSOLE) return false;
+  for (var id in accessories) {
+    if (!Object.prototype.hasOwnProperty.call(accessories, id)) continue;
+    var entry = accessories[id];
+    if (!entry || !entry.item || entry.item.visible === false) continue;
+    if (entry.kind !== 'live2d' || !entry.handle) continue;
+    var rules = entry.item.dynamicRules;
+    if (Array.isArray(rules) && rules.length) return true;
+  }
+  return false;
+}
+function accessoryMainParam(id) {
+  if (!handle) return 0;
+  try {
+    var value = Number(handle.getParameter(id));
+    return isFinite(value) ? value : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+function accessoryTick(now) {
+  var tSec = now / 1000;
+  var headX = accessoryMainParam('ParamAngleX') / 30;
+  var headY = accessoryMainParam('ParamAngleY') / 30;
+  var headZ = accessoryMainParam('ParamAngleZ') / 30;
+  var mouth = accessoryMainParam('ParamMouthOpenY');
+  for (var id in accessories) {
+    if (!Object.prototype.hasOwnProperty.call(accessories, id)) continue;
+    var entry = accessories[id];
+    if (!entry || !entry.item || entry.item.visible === false) continue;
+    if (entry.kind !== 'live2d' || !entry.handle) continue;
+    var rules = entry.item.dynamicRules;
+    if (!Array.isArray(rules)) continue;
+    for (var i = 0; i < rules.length; i++) {
+      var rule = rules[i] || {};
+      var paramId = accessoryText(rule.paramId);
+      if (!paramId) continue;
+      var mode = accessoryText(rule.mode) || 'sine';
+      var amp = accessoryNum(rule.amplitude, 10);
+      var speed = accessoryNum(rule.speed, 1);
+      var phase = accessoryNum(rule.phase, 0);
+      var value;
+      if (mode === 'followHead') {
+        var source = /Y$/i.test(paramId) ? headY : (/Z$/i.test(paramId) ? headZ : headX);
+        value = amp * source;
+      } else if (mode === 'followMouth') {
+        value = amp * mouth;
+      } else if (mode === 'followMouse') {
+        value = amp * (/Y$/i.test(paramId) ? accessoryMouse.y : accessoryMouse.x);
+      } else {
+        value = amp * Math.sin(tSec * speed * Math.PI * 2 + phase);
+      }
+      try { entry.handle.setParameter(paramId, value); } catch (e) {}
+    }
+  }
+}
+function accessoryEnsureLoop() {
+  if (IS_CONSOLE) return;
+  if (accessoryNeedsFrame()) startBreath();
+}
+
+// ── 对外：整表同步 / 单条调试 / 事件联动 ─────────────────────────
+window.__lunacPetSyncAccessories = function (list) {
+  if (IS_CONSOLE) return [];
+  var items = Array.isArray(list)
+    ? list
+    : ((list && Array.isArray(list.accessories)) ? list.accessories : []);
+  var seen = {};
+  var order = [];
+  items.forEach(function (raw) {
+    if (!raw || !raw.id) return;
+    var id = String(raw.id);
+    if (seen[id]) return;
+    seen[id] = true;
+    order.push(id);
+    var entry = accessories[id];
+    if (!entry) {
+      entry = accessories[id] = {
+        id: id, item: raw, kind: 'live2d', node: null, img: null, handle: null,
+        mountedKind: '', mountedPath: '', mounting: false, seq: 0
+      };
+    }
+    entry.item = raw;
+    entry.kind = accessoryText(raw.kind) === 'image' ? 'image' : 'live2d';
+    accessoryApply(entry);
+  });
+  Object.keys(accessories).forEach(function (id) {
+    if (!seen[id]) accessoryDestroy(id);
+  });
+  // 同层内顺序 = 列表顺序。
+  order.forEach(function (id) {
+    var entry = accessories[id];
+    if (entry && entry.node && entry.node.parentNode) entry.node.parentNode.appendChild(entry.node);
+  });
+  accessoryOrder = order;
+  accessoryEnsureLoop();
+  return order.slice();
+};
+
+window.__lunacPetTriggerAccessory = function (payload) {
+  if (IS_CONSOLE) return false;
+  var p = payload || {};
+  var id = accessoryText(p.id);
+  var targets = [];
+  if (id) {
+    if (accessories[id]) targets.push(accessories[id]);
+  } else {
+    Object.keys(accessories).forEach(function (key) { targets.push(accessories[key]); });
+  }
+  var touched = false;
+  targets.forEach(function (entry) {
+    if (!entry || entry.kind !== 'live2d' || !entry.handle) return;
+    var paramId = accessoryText(p.paramId);
+    if (paramId) {
+      try {
+        entry.handle.setParameter(paramId, accessoryNum(p.value, 0));
+        touched = true;
+      } catch (e) {}
+    }
+    var motion = accessoryText(p.motion);
+    if (motion) {
+      var index = accessoryFindIndex(entry, motion);
+      if (index >= 0) {
+        try {
+          if (typeof entry.handle.playMotion === 'function') entry.handle.playMotion('Lunac', index, 1);
+          else if (typeof entry.handle.playChain === 'function') entry.handle.playChain([{ index: index, ms: 2600 }], false);
+          touched = true;
+        } catch (e) {}
+      }
+    }
+    var expression = accessoryText(p.expression);
+    if (expression) {
+      try { entry.handle.setExpression(expression); touched = true; } catch (e) {}
+    }
+  });
+  return touched;
+};
+
+window.__lunacPetNotifyAccessoriesEvent = function (eventName) {
+  if (IS_CONSOLE) return;
+  var name = accessoryText(eventName).toLowerCase();
+  if (!name) return;
+  Object.keys(accessories).forEach(function (key) {
+    var entry = accessories[key];
+    if (!entry || entry.kind !== 'live2d' || !entry.handle || !entry.item) return;
+    var links = entry.item.eventLinks;
+    if (!Array.isArray(links)) return;
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i] || {};
+      if (accessoryText(link.event).toLowerCase() !== name) continue;
+      var motion = accessoryText(link.motion);
+      if (motion) {
+        var index = accessoryFindIndex(entry, motion);
+        if (index >= 0) {
+          try {
+            if (typeof entry.handle.playMotion === 'function') entry.handle.playMotion('Lunac', index, 1);
+            else if (typeof entry.handle.playChain === 'function') entry.handle.playChain([{ index: index, ms: 2600 }], false);
+          } catch (e) {}
+        }
+      }
+      var expression = accessoryText(link.expression);
+      if (expression) {
+        try { entry.handle.setExpression(expression); } catch (e) {}
+      }
+    }
+  });
+};

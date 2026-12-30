@@ -253,6 +253,10 @@ document.addEventListener('mousedown', function (ev) {
   if (ev.target && ev.target.closest && ev.target.closest('.lp3-radial')) return;
   // 菜单是宿主画的原生菜单，页面里没有可点的东西；这里只保证点舞台时不残留旧气泡计时。
   if (ev.target === stage && bubbleTimer) { bubbleClear(0); }
+  // 独立挂件：用户摸到舞台（= 触摸命中）⇒ 触发配了 `touch` 的挂件动作 / 表情。
+  if (ev.target === stage || (stage && stage.contains && stage.contains(ev.target))) {
+    petNotifyAccessories('touch');
+  }
 });
 
 // ── 对话栏（CMD-035 Item 1）：输入 → 宿主事件队列 → Dart 的 `_sendPetChat` ──
@@ -1047,12 +1051,59 @@ window.__lunacPetProactiveChat = function (text, opts) {
 /// 显示窗的页内消息分发。WebView2 走 `chrome.webview` 的 message 事件，
 /// Electron 走宿主 `executeJavaScript` 调的 `window.__lunacPetDispatchMessage`，
 /// 两条入口共用这一份实现（此前只有前者，Electron 显示窗收不到任何控制台消息）。
+// ── 独立挂件（Live2D 模型 / 静态贴图）：启动拉取 + 消息分发 + 事件联动 ──
+// 显示窗拿到主模型配置后拉一次 `GET /api/pet/accessories`，把已保存的挂件交给引擎层
+// （`__lunacPetSyncAccessories`）；之后的增删改全部走 `accessories-sync` 推送。
+var petAccessoriesLoaded = false;
+function petAccessoriesSync(list) {
+  try {
+    if (typeof window.__lunacPetSyncAccessories === 'function') {
+      window.__lunacPetSyncAccessories(list);
+    }
+  } catch (e) {}
+}
+function petNotifyAccessories(eventName) {
+  try {
+    if (typeof window.__lunacPetNotifyAccessoriesEvent === 'function') {
+      window.__lunacPetNotifyAccessoriesEvent(eventName);
+    }
+  } catch (e) {}
+}
+function petAccessoriesEnsureLoaded(force) {
+  if (IS_CONSOLE) return;
+  if (petAccessoriesLoaded && !force) return;
+  petAccessoriesLoaded = true;
+  try {
+    fetch(petChatUrl('/api/pet/accessories'), { cache: 'no-store' })
+      .then(function (res) { return res && res.ok ? res.json() : null; })
+      .then(function (payload) {
+        if (!payload || payload.ok === false) { petAccessoriesLoaded = false; return; }
+        petAccessoriesSync(payload.accessories || []);
+      })
+      .catch(function () { petAccessoriesLoaded = false; });
+  } catch (e) { petAccessoriesLoaded = false; }
+}
+
 function petHandleMessage(payload) {
   if (IS_CONSOLE) return;
   var m = payload;
   if (m && typeof m === 'object' && m.type === undefined && m.data !== undefined) m = m.data;
   if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { return; } }
   if (!m) return;
+  // 独立挂件：整表同步（保存 / 删除 / 重排）与单条试播（控制台调试）。
+  if (m.type === 'accessories-sync') {
+    petAccessoriesLoaded = true;
+    petAccessoriesSync(m.accessories || []);
+    return;
+  }
+  if (m.type === 'accessory-trigger') {
+    try {
+      if (typeof window.__lunacPetTriggerAccessory === 'function') {
+        window.__lunacPetTriggerAccessory(m);
+      }
+    } catch (e) {}
+    return;
+  }
   if (m.type === 'apply') {
     // CMD-061：动作 / 动作链 / 参数链 / 别名跟着 `apply.config` 一起来 —— 显示窗要用
     // 它们播链（`console-state` 只发给控制台，显示窗拿不到）。
@@ -1070,6 +1121,8 @@ function petHandleMessage(payload) {
     // 盘上「开着」的开关重新套回模型（`resumeEnabledHotkeys`）。
     if (Array.isArray(incoming.hotkeys)) CONS.hotkeys = incoming.hotkeys;
     applyConfig(incoming);
+    // 主模型配置到齐 ⇒ 自动拉一次挂件表（每个窗口只拉一次）。
+    petAccessoriesEnsureLoaded();
     return;
   }
   // Pet V4 切片 C-2：控制台「外观」页签保存并应用后宿主广播 `ui-skin-updated`
@@ -1125,7 +1178,7 @@ function petHandleMessage(payload) {
       || m.type === 'say-error' || m.type === 'say-media') { bubbleOn(m); return; }
   // Slice Z2：朗读开始 / 结束也要喂给 `#galBox`（语速同步 + 朗读期间不自动隐藏）。
   // `tts-done` 不提前 `return`，后面的合嘴逻辑仍要照常跑。
-  if (m.type === 'tts-start') { bubbleOn(m); return; }
+  if (m.type === 'tts-start') { petNotifyAccessories('speak'); bubbleOn(m); return; }
   if (m.type === 'tts-done') {
     bubbleOn(m);
     // 波次 2：首句先行合成的接力 —— 第一句播完才送后半段（后端是「新语音顶掉旧语音」）。
@@ -1178,6 +1231,7 @@ function petHandleMessage(payload) {
         handle.playMotion('Lunac', idx, 1);
       }
       petMarkInteract();
+      petNotifyAccessories('motion');
       post({ type: 'motion', ok: true });
     } catch (e) {
       post({ type: 'motion', ok: false, error: String((e && e.message) || e) });
@@ -1201,6 +1255,7 @@ function petHandleMessage(payload) {
     // 用一个递增的代号作废上一轮（重新播链时旧链必须停，否则两轮同时推进）。
     petMarkInteract();
     playChain(m.chain, !!m.loop, ++chainToken);
+    petNotifyAccessories('motion');
     return;
   }
   if (m.type === 'chain-stop') {

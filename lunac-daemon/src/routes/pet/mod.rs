@@ -393,6 +393,7 @@ fn status(root: &Path) -> Response {
 //
 // 本文件只保留共享小工具、`dispatch` 分发入口与对外再导出；
 // 各路由实现按域拆到下面三个子模块，对外仍走 `routes::pet::*`。
+mod accessory_routes;
 mod config_routes;
 mod proactive_routes;
 mod sticker_proxy;
@@ -401,6 +402,7 @@ mod voice_routes;
 #[cfg(test)]
 mod tests;
 
+use accessory_routes::*;
 use config_routes::*;
 use proactive_routes::*;
 use sticker_proxy::*;
@@ -439,6 +441,12 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "param-aliases") => aliases_get(root),
         ("POST", "param-aliases") => aliases_post(root, body),
         ("GET", "physics-outputs") => physics_outputs(root),
+
+        // 独立挂件（Live2D 模型 / 静态贴图）：持久化 + 目录扫描 + 实时派发。
+        ("GET", "accessories") => accessories_get(root),
+        ("POST", "accessories") => accessories_post(root, body),
+        ("POST", "accessories/scan") => accessories_scan(body),
+        ("POST", "accessories/trigger") => accessories_trigger(body),
 
         ("GET", "hotkeys") => hotkeys_get(root),
         ("POST", "hotkeys") => hotkeys_post(root, body),

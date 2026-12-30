@@ -397,9 +397,13 @@ pub(super) mod endpoint_watch {
         let default_is_cable = current_default_is_exact_cable(state.cable_16ch);
         if watchdog_switch_decision(default_is_cable) == WatchdogDecision::Switch {
             match switch_default_output_to_cable(state.cable_16ch) {
-                Ok(()) => eprintln!(
-                    "[global-audio] endpoint event: silently restored default output to paired CABLE device"
-                ),
+                Ok(()) => {
+                    eprintln!(
+                        "[global-audio] endpoint event: silently restored default output to paired CABLE device"
+                    );
+                    // 默认输出被拉回 CABLE：内置播放器也跟着迁到新默认设备。
+                    rebind_player_output();
+                }
                 Err(err) => {
                     eprintln!("[global-audio] endpoint event restore default output failed: {err}");
                     crate::pet_proactive::record_event("audio_disconnect", &err);
