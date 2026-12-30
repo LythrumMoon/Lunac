@@ -2,13 +2,9 @@
 
 use super::*;
 
-use std::path::{Path, PathBuf};
-use serde_json::{json, Value};
-use tuning_engine::voice_dsp::{
-    cosine_similarity, extract_embedding, DenoiseLevel, MicDspChain, MicDspConfig, VoiceFxPreset,
-    VoiceFxProcessor, VoiceprintGate, VoiceprintMode, VOICEPRINT_MIN_SNR_DB,
-    VOICEPRINT_MIN_SPEECH_SECS,
-};
+use std::path::PathBuf;
+use serde_json::json;
+use tuning_engine::voice_dsp::{DenoiseLevel, MicDspChain, MicDspConfig, VoiceFxProcessor};
 
 fn temp_root(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

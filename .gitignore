@@ -63,6 +63,12 @@ mingw64/
 /tools/
 # 本地模型
 local-models/
+# 本地 embedding 模型权重（BAAI/bge-small-zh-v1.5 等，体积大，绝不进 Git 源码树）
+# 由 scripts/fetch-bge-small-zh.ps1 按需下载到本地模型目录 / 安装包缓存。
+extensions/market/ai/models/embedding/**/*.onnx
+extensions/market/ai/models/embedding/**/*.onnx_data
+cache/models/
+*.onnx_data
 
 # ── 发布产物 ──────────────────────────────────────────────────
 release/

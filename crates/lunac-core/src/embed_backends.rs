@@ -152,6 +152,12 @@ impl EmbedBackendMode {
 
 }
 
+// 内置本地 bge-small-zh-v1.5 模型的目录优先级 / 兼容检查（独立子模块）。
+mod bge;
+pub use bge::{
+    clamp_max_tokens, compat_dim, BGE_SMALL_ZH_DIM, PREFERRED_EMBED_MODEL_ID,
+};
+
 // ── manifest.json（单文件多后端）─────────────────────────────────────
 
 /// `extensions/market/ai/models/embedding/manifest.json` 的兼容读取口径。
@@ -188,6 +194,12 @@ pub struct EmbeddingManifest {
     /// HuggingFace `tokenizer.json` 的相对路径（可选）。
     #[serde(default)]
     pub tokenizer: Option<String>,
+    /// 单条文本的 token 上限（`maxTokens` / `max_tokens`，可选）。
+    #[serde(default, alias = "maxTokens")]
+    pub max_tokens: Option<usize>,
+    /// 模型许可证（如 `MIT`，可选）。
+    #[serde(default)]
+    pub license: Option<String>,
     /// 同一个 manifest 里同时声明多个后端模型。
     #[serde(default)]
     pub models: Option<Vec<EmbeddingModelEntry>>,
@@ -330,13 +342,16 @@ fn stem_of(path: &Path) -> String {
         .to_string()
 }
 
-/// 扫描模型目录：manifest 声明的条目优先，其次按扩展名发现 `.onnx` / `.gguf`。
+/// 扫描模型目录：`bge-small-zh-v1.5/` 子目录最优先，其次 manifest 声明的条目，
+/// 最后按扩展名发现顶层 `.onnx` / `.gguf`。
 ///
 /// 同一个文件只出现一次（manifest 与 glob 去重）。
 pub fn discover_local_models(model_dir: &Path) -> Vec<DiscoveredModel> {
     let manifest = load_manifest(model_dir);
     let mut out: Vec<DiscoveredModel> = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
+
+    bge::push_preferred(model_dir, &mut out, &mut seen);
 
     let tokenizer_from = |raw: Option<&str>| -> Option<PathBuf> {
         let relative = safe_relative(raw?)?;
@@ -1882,6 +1897,7 @@ fn probe_onnx_cached(model_dir: &Path) -> Option<Arc<OnnxEmbedBackend>> {
 
     let models = discover_local_models(model_dir);
     let model = models.iter().find(|model| model.backend == "onnx")?;
+    bge::log_compat(model_dir, model);
     let tokenizer_path = model.tokenizer_path.clone()?;
     // `onnxruntime.dll` 只是可选加速器：缺失时用内置 `tract-onnx` 直接跑 `.onnx`。
     let dll = find_onnxruntime_dll(model_dir);

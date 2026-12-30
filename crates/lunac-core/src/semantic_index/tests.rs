@@ -982,3 +982,278 @@ fn metrics_expose_backends_memory_and_preserve_build_throughput() {
     assert!(after.index_build_chunks_per_sec > 0.0, "{after:?}");
     let _ = fs::remove_dir_all(&root);
 }
+
+// ── Track A：墨滴扩散语义检索精度升级 ─────────────────────────────
+
+/// 造一个只用于建图 / 扩散的合成块（向量恒定，方向门控恒为 1.0）。
+fn synthetic_entry(index: usize, path: &str) -> CachedChunkVec {
+    CachedChunkVec {
+        chunk_id: index as i64 + 1,
+        source_kind: 0,
+        model_slot: 0,
+        scale: 1.0,
+        dim: 4,
+        norm_sq: 1,
+        path_lower: path.to_string(),
+        data: vec![1, 0, 0, 0],
+    }
+}
+
+/// ① 高频泛符号（跨文件 DF ≥ 20）不建伪 `Calls` 边；稀有符号照旧建。
+#[test]
+fn generic_symbols_above_df_threshold_skip_calls_edges() {
+    let generic = fnv1a_64(b"new");
+    let rare = fnv1a_64(b"special_helper");
+    let mut entries: Vec<CachedChunkVec> = Vec::new();
+    let mut identifiers: Vec<Vec<u64>> = Vec::new();
+    let mut symbol_defs: HashMap<u64, Vec<u32>> = HashMap::new();
+    // 0 号块定义 `new`；1..25 号文件各自都在正文里用到了 `new`（DF = 25）。
+    for index in 0..25usize {
+        let path = format!("src/module_{index}.rs");
+        let content = if index == 0 {
+            "pub fn new() { let seed = 0; }".to_string()
+        } else {
+            format!("pub fn configure_{index}() {{ new(); }}")
+        };
+        entries.push(synthetic_entry(index, &path));
+        identifiers.push(identifier_hashes(&content));
+        if index == 0 {
+            symbol_defs.insert(generic, vec![0]);
+        }
+    }
+    // 稀有符号：只被一个文件引用（DF = 2），必须继续建 `Calls` 边。
+    entries.push(synthetic_entry(25, "src/rare_def.rs"));
+    identifiers.push(identifier_hashes("pub fn special_helper() { }"));
+    symbol_defs.insert(rare, vec![25]);
+    entries.push(synthetic_entry(26, "src/rare_caller.rs"));
+    identifiers.push(identifier_hashes("pub fn caller() { special_helper(); }"));
+
+    let empty: HashMap<u64, Vec<u32>> = HashMap::new();
+    let image_refs: Vec<Vec<u64>> = vec![Vec::new(); entries.len()];
+    let graph = build_adjacency_graph(
+        &entries,
+        &identifiers,
+        &symbol_defs,
+        &empty,
+        &empty,
+        &image_refs,
+    );
+
+    // DF 口径：`new` 出现在 25 个不同文件，`special_helper` 只出现在 2 个。
+    let mut by_path: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        by_path
+            .entry(entry.path_lower.as_str())
+            .or_default()
+            .push(index as u32);
+    }
+    let df = identifier_document_frequency(&by_path, &identifiers);
+    assert_eq!(df.get(&generic).copied(), Some(25));
+    assert_eq!(df.get(&rare).copied(), Some(2));
+
+    assert!(
+        graph.edges.iter().all(|list| list
+            .iter()
+            .all(|edge| edge.kind != EdgeKind::Calls || edge.to as usize != 0)),
+        "DF ≥ 20 的泛符号不得产生指向定义块的 Calls 边"
+    );
+    assert!(
+        graph.edges[0]
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Defines),
+        "泛符号的 Defines 边必须保留: {:?}",
+        graph.edges[0]
+    );
+    assert!(
+        graph.edges[26]
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Calls && edge.to as usize == 25),
+        "稀有符号的 Calls 边必须保留: {:?}",
+        graph.edges[26]
+    );
+}
+
+/// ② 度归一化后，高连接度枢纽不得压过专属业务实现块。
+#[test]
+fn hub_degree_normalization_keeps_dedicated_implementation_on_top() {
+    // 0 = 查询命中的种子；1 = 专属业务实现块（入度 1、无出边）；
+    // 2 = 枢纽块（出度 20、入度 21）；3..=22 是枢纽的 20 个邻居。
+    let mut edges: Vec<Vec<GraphEdge>> = vec![Vec::new(); 23];
+    edges[0].push(GraphEdge {
+        to: 1,
+        kind: EdgeKind::Calls,
+    });
+    edges[0].push(GraphEdge {
+        to: 2,
+        kind: EdgeKind::Calls,
+    });
+    for neighbour in 3..=22u32 {
+        edges[2].push(GraphEdge {
+            to: neighbour,
+            kind: EdgeKind::Calls,
+        });
+        edges[neighbour as usize].push(GraphEdge {
+            to: 2,
+            kind: EdgeKind::Defines,
+        });
+    }
+    let graph = AdjacencyGraph { edges };
+    assert_eq!(graph_in_degrees(&graph)[2], 21);
+
+    // 归一化因子本身：度=1 的专属边恰为 1.0，枢纽边衰减。
+    assert!((degree_normalization(0, 0) - 1.0).abs() < 1e-6);
+    assert!((degree_normalization(1, 1) - 1.0).abs() < 1e-6);
+    assert!(degree_normalization(20, 21) < degree_normalization(2, 1));
+
+    let paths: Vec<&str> = (0..23).map(|_| "synthetic").collect();
+    let mut entries = Vec::new();
+    let mut chunk_index: HashMap<i64, u32> = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        entries.push(synthetic_entry(index, path));
+        chunk_index.insert(index as i64 + 1, index as u32);
+    }
+    let cache = VecIndexCache {
+        version: (0, 0, 0, 0),
+        models: vec![mind_embed::BUILTIN_MODEL.to_string()],
+        entries,
+        postings: HashMap::new(),
+        doc_len: vec![1; paths.len()],
+        avg_dl: 1.0,
+        chunk_index,
+        graph,
+    };
+
+    let fused = vec![(1i64, 1.0f32)];
+    let anchors: HashMap<u8, QueryAnchor> = HashMap::new();
+    let (diffused, _) = spread_activation(&cache, &fused, &anchors, 2);
+    let energy = |index: u32| -> f32 {
+        diffused
+            .iter()
+            .find(|(node, _)| *node == index)
+            .map(|(_, value)| *value)
+            .unwrap_or(0.0)
+    };
+    assert!(energy(1) > 0.0, "专属实现块必须被扩散到: {diffused:?}");
+    assert!(
+        energy(1) > energy(2),
+        "枢纽块不得压过专属业务实现块: {diffused:?}"
+    );
+    assert!(
+        (3..=22u32).all(|node| energy(node) == 0.0),
+        "枢纽的 2 跳邻居必须被度归一化 + ε 剪掉: {diffused:?}"
+    );
+}
+
+/// ③ 查询形态分类：代码符号 / 路径查询与自然语言查询必须分开。
+#[test]
+fn query_shape_separates_code_symbols_from_natural_language() {
+    for query in [
+        "recover_audio_device",
+        "recoverAudioDevice",
+        "crates/lunac-core/src/semantic_index/search.rs",
+        "std::collections::HashMap",
+        "types.ts",
+    ] {
+        assert_eq!(
+            classify_query_shape(query),
+            QueryShape::Code,
+            "代码查询误判: {query}"
+        );
+    }
+    for query in [
+        "音频防爆音平滑",
+        "虚拟声卡提权报错怎么修",
+        "audio clipping glitch",
+    ] {
+        assert_eq!(
+            classify_query_shape(query),
+            QueryShape::Natural,
+            "自然语言查询误判: {query}"
+        );
+    }
+    for query in [
+        "handle_request 音频防爆音平滑",
+        "search.rs 报错修复",
+    ] {
+        assert_eq!(
+            classify_query_shape(query),
+            QueryShape::Mixed,
+            "混合查询误判: {query}"
+        );
+    }
+
+    // 权重与跳数随形态切换。
+    assert!(QueryShape::Code.bm25_weight() > QueryShape::Code.vec_weight());
+    assert_eq!(QueryShape::Code.diffusion_hops(), 1);
+    assert!(QueryShape::Natural.vec_weight() > QueryShape::Natural.bm25_weight());
+    assert_eq!(QueryShape::Natural.diffusion_hops(), DIFFUSION_DEFAULT_HOPS);
+    assert_eq!(QueryShape::Mixed.diffusion_hops(), DIFFUSION_DEFAULT_HOPS);
+    assert_eq!(
+        QueryShape::Mixed.bm25_weight(),
+        QueryShape::Mixed.vec_weight()
+    );
+}
+
+/// ④ 单文件增量更新：只重算变更文件，未变更文件复用缓存，且立即可检索。
+#[test]
+fn incremental_update_recomputes_only_the_changed_file() {
+    let root = temp_dir("incremental-file");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    write_file(
+        &workspace,
+        "src/alpha.rs",
+        "pub fn alpha_marker() {\n    // 未变更文件的专属标记\n}\n",
+    );
+    write_file(
+        &workspace,
+        "src/beta.rs",
+        "pub fn beta_marker() {\n    // 变更前的业务实现\n}\n",
+    );
+    index_workspace(&root, &workspace).expect("index");
+
+    // mtime 未变：直接复用，连切块都不做。
+    let reused = update_file_incremental(&root, &workspace, "src/alpha.rs").expect("reuse alpha");
+    assert_eq!(reused.files_skipped, 1, "{reused:?}");
+    assert_eq!(reused.chunks_indexed, 0, "{reused:?}");
+
+    // 改写一个文件（并把 mtime 顶到未来，避开秒粒度 mtime 快路径）。
+    let beta = workspace.join("src/beta.rs");
+    write_file(
+        &workspace,
+        "src/beta.rs",
+        "pub fn beta_marker() {\n    // 变更后的业务实现 incremental_refresh_token\n}\n",
+    );
+    let handle = fs::File::options().write(true).open(&beta).expect("open beta");
+    handle
+        .set_modified(SystemTime::now() + Duration::from_secs(120))
+        .expect("bump beta mtime");
+    drop(handle);
+
+    let updated = update_file_incremental(&root, &workspace, "src/beta.rs").expect("update beta");
+    assert_eq!(updated.files_indexed, 1, "{updated:?}");
+    assert!(updated.chunks_indexed >= 1, "{updated:?}");
+
+    // 立即可检索：新内容命中，未变更文件的内容仍在。
+    let hits = hybrid_search(&root, "incremental_refresh_token", 5, Some("code")).expect("search");
+    assert!(
+        hits.iter().any(|hit| hit.path.ends_with("beta.rs")),
+        "增量更新后新内容必须立刻可检索: {hits:?}"
+    );
+    let alpha = keyword_search(&root, "alpha_marker", 5, Some("code")).expect("alpha");
+    assert!(
+        alpha.iter().any(|hit| hit.path.ends_with("alpha.rs")),
+        "未变更文件的内容不得被清掉: {alpha:?}"
+    );
+
+    // 内容哈希门禁：只改 mtime、内容没变 → 只刷新 mtime，不重新嵌入。
+    let handle = fs::File::options().write(true).open(&beta).expect("reopen beta");
+    handle
+        .set_modified(SystemTime::now() + Duration::from_secs(600))
+        .expect("bump beta mtime again");
+    drop(handle);
+    let unchanged = update_file_incremental(&root, &workspace, "src/beta.rs").expect("hash gate");
+    assert_eq!(unchanged.files_skipped, 1, "{unchanged:?}");
+    assert_eq!(unchanged.chunks_indexed, 0, "{unchanged:?}");
+    let _ = fs::remove_dir_all(&root);
+}

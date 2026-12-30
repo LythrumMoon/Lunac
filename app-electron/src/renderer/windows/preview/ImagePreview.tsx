@@ -12,6 +12,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { daemonPostJson } from "../../api/daemonBridge";
+import { RegionCommentOverlay } from "./RegionCommentOverlay";
+import {
+  add as addComment,
+  focus as focusComment,
+  remove as removeComment,
+  stageCommentCrop,
+  update as updateComment,
+  useCommentQueue,
+  useFocusedCommentId,
+  type PreviewComment,
+} from "./commentQueue";
 
 /** Extensions the native viewer claims; everything else keeps Monaco. */
 const IMAGE_EXTENSIONS = [
@@ -96,6 +107,76 @@ interface ImagePreviewPayload {
   size?: number;
 }
 
+/** 从 data URL 载入一张可绘制到 canvas 的图片；失败返回 `null`。 */
+function loadDrawableImage(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    if (typeof Image === "undefined" || !src) {
+      resolve(null);
+      return;
+    }
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => resolve(null);
+    image.src = src;
+  });
+}
+
+/**
+ * 按归一化选区从原图裁出局部 PNG（data URL）。
+ *
+ * 裁切永远针对**原图**的自然像素，而不是屏幕上的缩放尺寸，所以 50% / 400%
+ * 缩放下裁出来的局部图与框选区域完全一致。任何一步不可用（无 canvas、跨域
+ * 污染、解码失败）都返回 `""`，由调用方降级为“只发位置 + 正文”。
+ */
+export async function cropImageRegionToDataUrl(
+  src: string,
+  normRect: { x: number; y: number; w: number; h: number },
+  natural: { width: number; height: number } | null,
+): Promise<string> {
+  try {
+    const image = await loadDrawableImage(src);
+    if (!image) {
+      return "";
+    }
+    const sourceWidth = image.naturalWidth || natural?.width || 0;
+    const sourceHeight = image.naturalHeight || natural?.height || 0;
+    if (sourceWidth <= 0 || sourceHeight <= 0) {
+      return "";
+    }
+    const clamp = (value: number) => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
+    const sx = Math.round(clamp(normRect.x) * sourceWidth);
+    const sy = Math.round(clamp(normRect.y) * sourceHeight);
+    const sw = Math.max(1, Math.round(clamp(normRect.w) * sourceWidth));
+    const sh = Math.max(1, Math.round(clamp(normRect.h) * sourceHeight));
+    if (typeof document === "undefined") {
+      return "";
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.min(sw, sourceWidth - sx || sw));
+    canvas.height = Math.max(1, Math.min(sh, sourceHeight - sy || sh));
+    const context = canvas.getContext("2d");
+    if (!context) {
+      return "";
+    }
+    context.drawImage(
+      image,
+      sx,
+      sy,
+      Math.min(sw, sourceWidth - sx || sw),
+      Math.min(sh, sourceHeight - sy || sh),
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+    const url = canvas.toDataURL("image/png");
+    return url.startsWith("data:image/png") ? url : "";
+  } catch (error) {
+    console.warn("[preview] 裁剪局部图失败", error);
+    return "";
+  }
+}
+
 type ReadFilePreview = (path: string) => Promise<ImagePreviewPayload | null>;
 
 function bridgeHost(): { readFilePreview?: ReadFilePreview } | undefined {
@@ -125,6 +206,9 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
   const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
   const [zoom, setZoom] = useState(1);
   const [fit, setFit] = useState(true);
+  const [commentMode, setCommentMode] = useState(false);
+  const comments = useCommentQueue();
+  const focusedCommentId = useFocusedCommentId();
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState<{ width: number; height: number }>({
     width: 0,
@@ -227,6 +311,40 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
     void daemonPostJson("/api/core/fs/reveal", { path }).catch(() => {});
   };
 
+  /** 本图片上的全部批注，序号沿用全局队列顺序（与输入框列表一致）。 */
+  const imageComments = useMemo(
+    () =>
+      comments
+        .map((comment, index) => ({ comment, index: index + 1 }))
+        .filter(
+          (item): item is { comment: PreviewComment; index: number } =>
+            item.comment.kind === "image" && item.comment.sourcePathOrUrl === path,
+        ),
+    [comments, path],
+  );
+
+  const handleCreateComment = useCallback(
+    async ({
+      normRect,
+      text,
+    }: {
+      normRect: { x: number; y: number; w: number; h: number };
+      text: string;
+    }) => {
+      const src = state.status === "ready" ? state.src : "";
+      const dataUrl = src ? await cropImageRegionToDataUrl(src, normRect, natural) : "";
+      const cropImagePath = dataUrl ? await stageCommentCrop(dataUrl) : "";
+      addComment({
+        kind: "image",
+        sourcePathOrUrl: path,
+        normRect,
+        cropImagePath,
+        text,
+      });
+    },
+    [natural, path, state],
+  );
+
   const ready = state.status === "ready";
   const displayWidth = natural ? Math.max(1, Math.round(natural.width * effectiveZoom)) : 0;
   const displayHeight = natural ? Math.max(1, Math.round(natural.height * effectiveZoom)) : 0;
@@ -246,6 +364,19 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
           {natural ? `${natural.width} × ${natural.height}` : ""}
         </span>
         <span className="lunac-image-preview__spacer" />
+        <button
+          type="button"
+          className="lunac-image-preview__button"
+          aria-label="框选批注"
+          title="框选批注"
+          aria-pressed={commentMode}
+          data-active={commentMode ? "true" : "false"}
+          data-testid="image-preview-comment-toggle"
+          disabled={!ready}
+          onClick={() => setCommentMode((open) => !open)}
+        >
+          框选批注
+        </button>
         <div className="lunac-image-preview__zoom" role="group" aria-label="缩放">
           <button
             type="button"
@@ -328,23 +459,45 @@ export function ImagePreview({ path, className }: ImagePreviewProps) {
           </div>
         ) : null}
         {ready ? (
-          <img
-            className="lunac-image-preview__image"
-            data-testid="image-preview-image"
-            src={state.src}
-            alt={imageFileName(path)}
-            draggable={false}
-            style={
-              natural ? { width: `${displayWidth}px`, height: `${displayHeight}px` } : undefined
-            }
-            onLoad={(event) => {
-              const image = event.currentTarget;
-              if (image.naturalWidth > 0 && image.naturalHeight > 0) {
-                setNatural({ width: image.naturalWidth, height: image.naturalHeight });
+          <div
+            className="lunac-image-preview__stage"
+            data-testid="image-preview-stage"
+            style={{ position: "relative", display: "inline-flex", flex: "0 0 auto" }}
+          >
+            <img
+              className="lunac-image-preview__image"
+              data-testid="image-preview-image"
+              src={state.src}
+              alt={imageFileName(path)}
+              draggable={false}
+              style={
+                natural ? { width: `${displayWidth}px`, height: `${displayHeight}px` } : undefined
               }
-            }}
-            onError={() => setState({ status: "error", message: "无法解码这张图片" })}
-          />
+              onLoad={(event) => {
+                const image = event.currentTarget;
+                if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+                  setNatural({ width: image.naturalWidth, height: image.naturalHeight });
+                }
+              }}
+              onError={() => setState({ status: "error", message: "无法解码这张图片" })}
+            />
+            {commentMode ? (
+              <RegionCommentOverlay
+                data-testid="image-comment-overlay"
+                markers={imageComments.map(({ comment, index }) => ({
+                  id: comment.id,
+                  index,
+                  normRect: comment.normRect,
+                  text: comment.text,
+                  focused: focusedCommentId === comment.id,
+                }))}
+                onCreate={handleCreateComment}
+                onEdit={(id, text) => updateComment(id, { text })}
+                onRemove={(id) => removeComment(id)}
+                onSelectMarker={(id) => focusComment(id)}
+              />
+            ) : null}
+          </div>
         ) : null}
       </div>
     </section>

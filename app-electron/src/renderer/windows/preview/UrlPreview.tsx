@@ -11,6 +11,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Webview, hasElectronHost, normalizeAddress } from "./ComputerUsePanel";
 import { isExternalBrowserUrl, openUrlInSystemBrowser } from "../../utils/systemBrowser";
+import { RegionCommentOverlay } from "./RegionCommentOverlay";
+import {
+  COMMENT_DOM_TEXT_MAX,
+  add as addComment,
+  focus as focusComment,
+  remove as removeComment,
+  stageCommentCrop,
+  update as updateComment,
+  useCommentQueue,
+  useFocusedCommentId,
+  type PreviewComment,
+} from "./commentQueue";
+
+/** `webview.capturePage(rect)` 返回的 NativeImage 子集。 */
+type CapturedNativeImage = { toDataURL?: () => string };
 
 /** webview 宿主上用到的导航方法（Electron WebviewTag 的子集）。 */
 type UrlWebviewElement = HTMLElement & {
@@ -21,7 +36,93 @@ type UrlWebviewElement = HTMLElement & {
   canGoBack?: () => boolean;
   canGoForward?: () => boolean;
   getURL?: () => string;
+  /** 按客页视口 CSS 像素截局部图（原生 `capturePage`）。 */
+  capturePage?: (rect?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }) => Promise<CapturedNativeImage | null>;
+  /** 只读执行客页脚本（读取框选中心的元素摘要）。 */
+  executeJavaScript?: (code: string) => Promise<unknown>;
 };
+
+/**
+ * 框选中心元素摘要的**纯只读**探针：只读 `elementFromPoint` + `textContent`，
+ * 不写 DOM、不改样式。坐标先夹到整数再拼入，不传任何宿主数据给客页。
+ */
+export function buildRegionProbeScript(cx: number, cy: number): string {
+  const x = Math.round(Number.isFinite(cx) ? cx : 0);
+  const y = Math.round(Number.isFinite(cy) ? cy : 0);
+  return (
+    "(function(){try{" +
+    `var el=document.elementFromPoint(${x},${y});` +
+    "if(!el)return null;" +
+    'var t=String(el.textContent||"").replace(/\\s+/g," ").trim().slice(0,120);' +
+    "return{" +
+    'tag:el.tagName?String(el.tagName).toLowerCase():"",' +
+    'id:el.id?String(el.id):"",' +
+    'className:typeof el.className==="string"?el.className.slice(0,120):"",' +
+    "text:t};" +
+    "}catch(e){return null;}})()"
+  );
+}
+
+/** 客页返回值 -> 结构化 DOM 摘要；形状不对或全空时返回 `undefined`。 */
+export function normalizeDomSummary(raw: unknown): PreviewComment["domSummary"] | undefined {
+  if (!raw || typeof raw !== "object") {
+    return undefined;
+  }
+  const source = raw as { tag?: unknown; id?: unknown; className?: unknown; text?: unknown };
+  const text = (value: unknown, max: number) =>
+    typeof value === "string" ? value.trim().slice(0, max) : "";
+  const summary = {
+    tag: text(source.tag, 40).toLowerCase(),
+    id: text(source.id, 80),
+    className: text(source.className, 120),
+    text: text(source.text, COMMENT_DOM_TEXT_MAX),
+  };
+  return summary.tag || summary.id || summary.className || summary.text ? summary : undefined;
+}
+
+/** 只读读取框选中心的元素摘要；页面未就绪 / 被限制时静默降级为 `undefined`。 */
+async function readRegionElementSummary(
+  view: UrlWebviewElement,
+  cx: number,
+  cy: number,
+): Promise<PreviewComment["domSummary"] | undefined> {
+  if (typeof view.executeJavaScript !== "function") {
+    return undefined;
+  }
+  try {
+    return normalizeDomSummary(await view.executeJavaScript(buildRegionProbeScript(cx, cy)));
+  } catch {
+    return undefined;
+  }
+}
+
+/** 截取 `pixelRect` 对应的局部画面；没有原生 `capturePage` 时返回 `""`。 */
+async function captureRegionDataUrl(
+  view: UrlWebviewElement,
+  pixelRect: { x: number; y: number; w: number; h: number },
+): Promise<string> {
+  if (typeof view.capturePage !== "function") {
+    return "";
+  }
+  try {
+    const image = await view.capturePage({
+      x: Math.max(0, Math.round(pixelRect.x)),
+      y: Math.max(0, Math.round(pixelRect.y)),
+      width: Math.max(1, Math.round(pixelRect.w)),
+      height: Math.max(1, Math.round(pixelRect.h)),
+    });
+    const dataUrl = image && typeof image.toDataURL === "function" ? image.toDataURL() : "";
+    return dataUrl.startsWith("data:image/") ? dataUrl : "";
+  } catch (error) {
+    console.warn("[preview] 网页局部截图失败", error);
+    return "";
+  }
+}
 
 /** 只有 http / https 能进内嵌浏览；解析失败的输入也算不安全。 */
 export function isBrowsableUrl(raw: string): boolean {
@@ -62,6 +163,9 @@ export function UrlPreview({ url, onNavigate, className }: UrlPreviewProps) {
   const [rejected, setRejected] = useState("");
   const [canBack, setCanBack] = useState(false);
   const [canForward, setCanForward] = useState(false);
+  const [commentMode, setCommentMode] = useState(false);
+  const comments = useCommentQueue();
+  const focusedCommentId = useFocusedCommentId();
 
   useEffect(() => {
     setAddress(url);
@@ -133,6 +237,52 @@ export function UrlPreview({ url, onNavigate, className }: UrlPreviewProps) {
     syncHistory();
   };
 
+  /** 批注归属的地址：跟当前实际页面走，而不是只认原始 `src`。 */
+  const commentSource = live || url;
+
+  const pageComments = useMemo(
+    () =>
+      comments
+        .map((comment, index) => ({ comment, index: index + 1 }))
+        .filter(
+          (item): item is { comment: PreviewComment; index: number } =>
+            item.comment.kind === "browser" && item.comment.sourcePathOrUrl === commentSource,
+        ),
+    [commentSource, comments],
+  );
+
+  const handleCreateComment = useCallback(
+    async ({
+      normRect,
+      pixelRect,
+      text,
+    }: {
+      normRect: { x: number; y: number; w: number; h: number };
+      pixelRect: { x: number; y: number; w: number; h: number };
+      text: string;
+    }) => {
+      const view = viewRef.current;
+      const dataUrl = view ? await captureRegionDataUrl(view, pixelRect) : "";
+      const cropImagePath = dataUrl ? await stageCommentCrop(dataUrl) : "";
+      const domSummary = view
+        ? await readRegionElementSummary(
+            view,
+            pixelRect.x + pixelRect.w / 2,
+            pixelRect.y + pixelRect.h / 2,
+          )
+        : undefined;
+      addComment({
+        kind: "browser",
+        sourcePathOrUrl: commentSource,
+        normRect,
+        cropImagePath,
+        domSummary,
+        text,
+      });
+    },
+    [commentSource],
+  );
+
   return (
     <section
       className={className ? `lunac-url-preview ${className}` : "lunac-url-preview"}
@@ -200,6 +350,19 @@ export function UrlPreview({ url, onNavigate, className }: UrlPreviewProps) {
         <button
           type="button"
           className="lunac-url-preview__nav-button"
+          title="框选批注"
+          aria-label="框选批注"
+          aria-pressed={commentMode}
+          data-active={commentMode ? "true" : "false"}
+          data-testid="url-preview-comment-toggle"
+          disabled={!shown}
+          onClick={() => setCommentMode((open) => !open)}
+        >
+          框选批注
+        </button>
+        <button
+          type="button"
+          className="lunac-url-preview__nav-button"
           title="在系统浏览器打开"
           aria-label="在系统浏览器打开"
           data-testid="url-preview-external"
@@ -226,12 +389,41 @@ export function UrlPreview({ url, onNavigate, className }: UrlPreviewProps) {
             这个地址不是 http(s) 网页，已拒绝加载
           </div>
         ) : shown ? (
-          <Webview
-            ref={viewRef}
-            className="lunac-url-preview__webview"
-            src={shown}
-            partition="persist:lunac-url-preview"
-          />
+          <div
+            className="lunac-url-preview__stage"
+            data-testid="url-preview-stage"
+            style={{
+              position: "relative",
+              display: "flex",
+              flex: "1 1 auto",
+              minHeight: 0,
+              alignSelf: "stretch",
+            }}
+          >
+            <Webview
+              ref={viewRef}
+              className="lunac-url-preview__webview"
+              src={shown}
+              partition="persist:lunac-url-preview"
+            />
+            {commentMode ? (
+              <RegionCommentOverlay
+                data-testid="url-comment-overlay"
+                hint="拖拽框选网页区域以添加批注"
+                markers={pageComments.map(({ comment, index }) => ({
+                  id: comment.id,
+                  index,
+                  normRect: comment.normRect,
+                  text: comment.text,
+                  focused: focusedCommentId === comment.id,
+                }))}
+                onCreate={handleCreateComment}
+                onEdit={(id, text) => updateComment(id, { text })}
+                onRemove={(id) => removeComment(id)}
+                onSelectMarker={(id) => focusComment(id)}
+              />
+            ) : null}
+          </div>
         ) : (
           <div className="lunac-url-preview__notice" data-testid="url-preview-fallback">
             <span>当前环境无法内嵌网页，可在系统浏览器打开。</span>

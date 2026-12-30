@@ -35,11 +35,13 @@ pub fn hybrid_search(
     }
     let expanded = expand_query(query);
     let candidates = (limit * CANDIDATE_MULTIPLIER).max(MIN_CANDIDATES);
+    // 查询形态自适应：代码符号查询加重 BM25、自然语言加重向量。
+    let shape = classify_query_shape(query);
     let cache = vector_cache(root)?;
     // 词法路：纯内存 BM25，不再逐查询扫 SQLite FTS5 trigram。
     let lexical = bm25_search_ram(&cache, &expanded, source, limit);
 
-    let mut rankings: Vec<Vec<(i64, f32)>> = Vec::new();
+    let mut rankings: Vec<(f32, Vec<(i64, f32)>)> = Vec::new();
     let mut vec_rank_map: HashMap<i64, usize> = HashMap::new();
     let query_vectors = embedder.query_vectors(&expanded);
     for (model, vector) in &query_vectors {
@@ -50,25 +52,26 @@ pub fn hybrid_search(
         for (index, (chunk_id, _score)) in ranking.iter().enumerate() {
             vec_rank_map.entry(*chunk_id).or_insert(index + 1);
         }
-        rankings.push(ranking);
+        rankings.push((shape.vec_weight(), ranking));
     }
     let lexical_ranking: Vec<(i64, f32)> = lexical
         .iter()
         .enumerate()
         .map(|(index, chunk_id)| (*chunk_id, 1.0 / (index as f32 + 1.0)))
         .collect();
-    rankings.push(lexical_ranking);
+    rankings.push((shape.bm25_weight(), lexical_ranking));
 
-    // 种子能量 E^(0)：int8 点积 + 内存 Okapi BM25 经 RRF 融合后的排名。
-    let fused = embed_backends::rrf_fuse_many(&rankings, RRF_K);
+    // 种子能量 E^(0)：int8 点积 + 内存 Okapi BM25 经带权 RRF 融合后的排名。
+    let fused = rrf_fuse_weighted(&rankings, RRF_K);
     let bm25_rank = rank_map(lexical.iter().copied());
-    // 墨滴扩散：从 top-N 种子沿类型门控稀疏图播撒默认 2 跳能量（可调 0~3）。
+    // 墨滴扩散：跳数按查询形态自适应（精确代码查询只扩散 1 跳）。
     // `LUNAC_SEMANTIC_DIFFUSION_HOPS=0` 时整段跳过，纯走 BM25 + 向量 RRF（A/B 对照用）。
     let anchors = collect_anchors(&cache, &query_vectors);
-    let (diffused, diffusion_latency_ms) = if diffusion_hops() == 0 {
+    let hops = effective_diffusion_hops(shape);
+    let (diffused, diffusion_latency_ms) = if hops == 0 {
         (Vec::new(), 0.0)
     } else {
-        spread_activation(&cache, &fused, &anchors)
+        spread_activation(&cache, &fused, &anchors, hops)
     };
     record_diffusion_latency(diffusion_latency_ms);
     let ranked = combine_seed_and_diffusion(&cache, &fused, &diffused, source, limit);
@@ -233,4 +236,291 @@ pub(super) fn is_cjk(ch: char) -> bool {
         ch as u32,
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
     )
+}
+
+// ── 查询形态自适应权重 ──────────────────────────────────────────────
+
+/// 查询形态：决定 BM25 / 向量两路的 RRF 融合权重与墨滴扩散跳数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueryShape {
+    /// 精确代码查询：`snake_case` / `camelCase` / `::` / 路径 / `xxx.rs` 这类符号或路径片段。
+    Code,
+    /// 纯自然语言描述查询（中文句子 / 普通英文短语）。
+    Natural,
+    /// 代码符号与自然语言混写。
+    Mixed,
+}
+
+/// 精确代码查询的 BM25 融合权重：符号 / 路径查询靠字面命中，向量路只能稀释它。
+const CODE_QUERY_BM25_WEIGHT: f32 = 1.35;
+/// 精确代码查询的向量融合权重。
+const CODE_QUERY_VEC_WEIGHT: f32 = 0.75;
+/// 自然语言查询的 BM25 融合权重：词面往往不重合，主要靠向量语义。
+const NATURAL_QUERY_BM25_WEIGHT: f32 = 0.85;
+/// 自然语言查询的向量融合权重。
+const NATURAL_QUERY_VEC_WEIGHT: f32 = 1.25;
+/// 混合查询保持两路均衡。
+const BALANCED_QUERY_WEIGHT: f32 = 1.0;
+/// 精确代码查询只扩散 1 跳：字面命中的种子已经够准，2 跳只会带进噪声。
+const CODE_QUERY_DIFFUSION_HOPS: usize = 1;
+
+impl QueryShape {
+    /// BM25 路的 RRF 融合权重。
+    pub(super) fn bm25_weight(self) -> f32 {
+        match self {
+            QueryShape::Code => CODE_QUERY_BM25_WEIGHT,
+            QueryShape::Natural => NATURAL_QUERY_BM25_WEIGHT,
+            QueryShape::Mixed => BALANCED_QUERY_WEIGHT,
+        }
+    }
+
+    /// 向量路的 RRF 融合权重。
+    pub(super) fn vec_weight(self) -> f32 {
+        match self {
+            QueryShape::Code => CODE_QUERY_VEC_WEIGHT,
+            QueryShape::Natural => NATURAL_QUERY_VEC_WEIGHT,
+            QueryShape::Mixed => BALANCED_QUERY_WEIGHT,
+        }
+    }
+
+    /// 该形态下的墨滴扩散跳数（0 = 关闭扩散）。
+    pub(super) fn diffusion_hops(self) -> usize {
+        match self {
+            QueryShape::Code => CODE_QUERY_DIFFUSION_HOPS,
+            QueryShape::Natural | QueryShape::Mixed => DIFFUSION_DEFAULT_HOPS,
+        }
+    }
+}
+
+/// 纯函数：把一个查询分成「精确代码 / 自然语言 / 混合」三种形态。
+///
+/// 只看**词形**，不看语义：
+///   · 代码词：`::`、`/`、`\`、`()`、`->`、`=>`、路径式 `.ext`、`snake_case`、`camelCase`；
+///   · 自然语言词：含 CJK 字符，或全小写纯字母词（`audio` / `clipping`）。
+/// 一个代码词都没有 → 自然语言；只有代码词 → 精确代码；两者都有 → 混合。
+pub(super) fn classify_query_shape(query: &str) -> QueryShape {
+    let mut code_words = 0usize;
+    let mut natural_words = 0usize;
+    for word in query.split_whitespace() {
+        if is_code_word(word) {
+            code_words += 1;
+        } else if word.chars().any(is_cjk) || is_natural_word(word) {
+            natural_words += 1;
+        }
+    }
+    if code_words == 0 {
+        QueryShape::Natural
+    } else if natural_words == 0 {
+        QueryShape::Code
+    } else {
+        QueryShape::Mixed
+    }
+}
+
+/// 单词是否像代码符号 / 路径片段。
+fn is_code_word(word: &str) -> bool {
+    if word.contains("::")
+        || word.contains('/')
+        || word.contains('\\')
+        || word.contains('(')
+        || word.contains(')')
+        || word.contains("->")
+        || word.contains("=>")
+    {
+        return true;
+    }
+    // 路径式扩展名（`search.rs` / `types.ts`）：点后面必须是纯字母，避开 `0.75`。
+    if let Some((head, ext)) = word.trim_end_matches('.').rsplit_once('.') {
+        if !head.is_empty() && !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            return true;
+        }
+    }
+    // `snake_case`。
+    if word.len() >= 3 && word.contains('_') && word.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        return true;
+    }
+    // `camelCase` / `PascalCase`：小写字母后紧跟大写字母。
+    word.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+}
+
+/// 单词是否是普通自然语言词（全小写纯字母、至少两个字符）。
+fn is_natural_word(word: &str) -> bool {
+    word.len() >= 2 && word.chars().all(|ch| ch.is_ascii_lowercase())
+}
+
+/// 本次查询实际使用的扩散跳数。
+///
+/// `LUNAC_SEMANTIC_DIFFUSION_HOPS` 有合法取值时以它为准（A/B 对照），否则按查询形态：
+/// 精确代码查询 1 跳，自然语言 / 混合 2 跳。
+pub(super) fn effective_diffusion_hops(shape: QueryShape) -> usize {
+    let override_value = std::env::var("LUNAC_SEMANTIC_DIFFUSION_HOPS").ok();
+    match override_value
+        .as_deref()
+        .map(|value| value.trim().parse::<usize>())
+    {
+        Some(Ok(_)) => diffusion_hops(),
+        _ => shape.diffusion_hops(),
+    }
+}
+
+/// 带权 RRF 融合：`score = Σ weight_i / (k + rank_i)`（`rank` 从 1 开始）。
+///
+/// 与 [`embed_backends::rrf_fuse_many`] 逐位同口径（每路权重都是 1.0 时结果完全一致），
+/// 只是多了一层「按查询形形态给 BM25 / 向量两路不同权重」。
+pub(super) fn rrf_fuse_weighted(rankings: &[(f32, Vec<(i64, f32)>)], k: f32) -> Vec<(i64, f32)> {
+    let k = if k.is_finite() && k > 0.0 { k } else { 60.0 };
+    let mut scores: HashMap<i64, f64> = HashMap::new();
+    for (weight, ranking) in rankings {
+        let weight = f64::from(*weight);
+        let mut ordered: Vec<&(i64, f32)> = ranking.iter().collect();
+        ordered.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        for (index, (key, _score)) in ordered.iter().enumerate() {
+            *scores.entry(*key).or_insert(0.0) += weight / (f64::from(k) + index as f64 + 1.0);
+        }
+    }
+    let mut fused: Vec<(i64, f32)> = scores
+        .into_iter()
+        .map(|(key, score)| (key, score as f32))
+        .collect();
+    fused.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    fused
+}
+
+// ── 单文件级增量更新 ────────────────────────────────────────────────
+
+/// 单文件级增量更新：只重算 `rel_path` 这一个文件的 chunk、向量与邻接边。
+///
+/// 门禁顺序（沿用 `index_workspace` 的 mtime 口径，再补一层内容哈希）：
+///   1. `mtime` 与 `semantic_files` 记录一致 → 直接复用，连切块都不做；
+///   2. `mtime` 变了但 chunk 正文的 SHA-256 与库里一致（格式化 / 重新保存）→ 只刷新
+///      mtime，不重新嵌入；
+///   3. 内容真的变了 → 只删这一个文件的旧块、只嵌入它的新块；它的邻接边由
+///      [`add_file_edges`] 按文件局部重建，未变更文件一个字节都不动（无需全量 reindex）。
+///
+/// 返回的 [`IndexReport`] 里 `files_skipped == 1` 表示命中复用。
+#[allow(dead_code)]
+pub fn update_file_incremental(
+    root: &Path,
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<IndexReport, String> {
+    let started = Instant::now();
+    let rel = rel_path.replace('\\', "/");
+    let path = workspace.join(&rel);
+    let mut report = IndexReport::default();
+    let meta = fs::metadata(&path).map_err(|error| format!("读取待更新文件失败: {error}"))?;
+    let mtime = mtime_secs(&meta);
+    let mut conn = open_store(root)?;
+    if indexed_mtime(&conn, "code", &rel) == Some(mtime) {
+        report.files_skipped = 1;
+        report.finish(started);
+        return Ok(report);
+    }
+    let chunks = chunk_source_file(&path, &rel)?;
+    if stored_file_content_hash(&conn, "code", &rel)? == Some(chunks_content_hash(&chunks)) {
+        // 内容哈希未变：只把 mtime 对齐，块与向量继续复用库里 / 缓存里的那一份。
+        conn.execute(
+            "INSERT OR REPLACE INTO semantic_files(path, source_kind, mtime_secs) \
+             VALUES(?1, 'code', ?2)",
+            params![rel, mtime],
+        )
+        .map_err(|error| format!("更新语义索引进度失败: {error}"))?;
+        report.files_skipped = 1;
+        report.finish(started);
+        return Ok(report);
+    }
+    let embedder = HybridEmbedder::from_root(root);
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("开始增量更新事务失败: {error}"))?;
+    tx.execute(
+        "DELETE FROM semantic_chunks WHERE source_kind = 'code' AND path = ?1",
+        params![rel],
+    )
+    .map_err(|error| format!("清理旧语义分块失败: {error}"))?;
+    for chunk in &chunks {
+        insert_chunk(&tx, "code", chunk, mtime, &embedder)?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO semantic_files(path, source_kind, mtime_secs) VALUES(?1, 'code', ?2)",
+        params![rel, mtime],
+    )
+    .map_err(|error| format!("更新语义索引进度失败: {error}"))?;
+    tx.commit()
+        .map_err(|error| format!("提交增量更新事务失败: {error}"))?;
+    report.chunks_indexed = chunks.len();
+    report.files_indexed = 1;
+    report.finish(started);
+    // 只作废常驻缓存（下次查询从库里重载，未变更文件的向量直接复用）；
+    // 不做任何全量 reindex。
+    invalidate_vector_cache(root);
+    Ok(report)
+}
+
+/// 一组 chunk 的内容哈希（SHA-256 十六进制）：`symbol` + 正文全部参与。
+pub(super) fn chunks_content_hash(chunks: &[CodeChunk]) -> String {
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk.symbol.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(chunk.content.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex_digest(&hasher.finalize())
+}
+
+/// 库里某个 `source_kind` + `path` 现有块的内容哈希；一行都没有时返回 `None`。
+pub(super) fn stored_file_content_hash(
+    conn: &Connection,
+    source_kind: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT symbol, content FROM semantic_chunks \
+             WHERE source_kind = ?1 AND path = ?2 ORDER BY start_line, symbol",
+        )
+        .map_err(|error| format!("准备内容哈希回查失败: {error}"))?;
+    let rows = stmt
+        .query_map(params![source_kind, path], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("执行内容哈希回查失败: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut found = false;
+    for row in rows {
+        let (symbol, content) = row.map_err(|error| format!("读取内容哈希失败: {error}"))?;
+        found = true;
+        hasher.update(symbol.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(content.as_bytes());
+        hasher.update([0u8]);
+    }
+    if !found {
+        return Ok(None);
+    }
+    Ok(Some(hex_digest(&hasher.finalize())))
+}
+
+/// 字节摘要 → 小写十六进制。
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }

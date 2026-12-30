@@ -175,17 +175,13 @@ export async function stopAudioEngineGracefully(handover: boolean): Promise<void
   await engine.stopGraceful({ handover });
 }
 
-/**
- * D3: 启动期是否该拉起音频引擎：`config/tuning/tuning.json` 的 `enabled === true`
- * （全局调音开着）且 `config/tuning/global_audio.json` 的 `audioMode === "global"`
- * （已配置全局音频模式）两者兼备才拉；否则启动阶段一个进程都不多花。
- * 读不到 / 读坏了都按「不拉」处理。
- */
-export function audioEngineWantedOnBoot(root: string): boolean {
-  let dspEnabled = false;
+/** 读 `config/tuning/<file>` 里的 `enabled === true`（缺文件 / 读坏都按 false）。 */
+function tuningFlagEnabled(root: string, file: string): boolean {
   try {
     const parsed: unknown = JSON.parse(
-      fs.readFileSync(path.join(root, "config", "tuning", "tuning.json"), "utf8").replace(/^\uFEFF/, ""),
+      fs
+        .readFileSync(path.join(root, "config", "tuning", file), "utf8")
+        .replace(/^\uFEFF/, ""),
     );
     const record =
       parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
@@ -193,11 +189,26 @@ export function audioEngineWantedOnBoot(root: string): boolean {
       record.data && typeof record.data === "object"
         ? (record.data as Record<string, unknown>).enabled
         : undefined;
-    dspEnabled = (record.enabled ?? nested) === true;
+    return (record.enabled ?? nested) === true;
   } catch {
     return false;
   }
-  if (!dspEnabled) {
+}
+
+/**
+ * D3: 启动期是否该拉起音频引擎：`config/tuning/tuning.json` 的 `enabled === true`
+ * （全局调音开着）且 `config/tuning/global_audio.json` 的 `audioMode === "global"`
+ * （已配置全局音频模式）两者兼备才拉；否则启动阶段一个进程都不多花。
+ * 例外（P0-1）：`config/tuning/mic_pipeline.json` 的 `enabled === true`（独立麦克风
+ * 管线已开启）时无条件拉起 —— 音频引擎谁也不拉就没人在跑麦，开机即断麦。
+ * 读不到 / 读坏了都按「不拉」处理。
+ */
+export function audioEngineWantedOnBoot(root: string): boolean {
+  // 独立麦克风管线开启时，开机也要按需拉起音频引擎。
+  if (tuningFlagEnabled(root, "mic_pipeline.json")) {
+    return true;
+  }
+  if (!tuningFlagEnabled(root, "tuning.json")) {
     return false;
   }
   try {

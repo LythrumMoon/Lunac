@@ -14,7 +14,11 @@ param(
   [switch]$RendererOnly,
   [switch]$DaemonOnly,
   # 强制重打主壳暂存（resources\app.asar.staging）：即使主壳源码看起来没变。
-  [switch]$IncludeAsar
+  [switch]$IncludeAsar,
+  # 本地缓存的 bge-small-zh-v1.5 模型目录（含 model.onnx/model_quantized.onnx +
+  # tokenizer.json）；为空时探测仓库内 extensions\market\ai\models\embedding\。
+  # 缓存目录不存在则静默跳过，绝不阻断热推。
+  [string]$EmbeddingModelSource = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -529,6 +533,69 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot ".git")) {
     Move-Item -LiteralPath $configTmp -Destination $configPath -Force
     $summary.Add("自更新记录 -> $configPath (commit=$deployedCommit)")
   }
+}
+
+# 本地内置 embedding 模型（BAAI/bge-small-zh-v1.5，MIT）：仅当本地已缓存模型
+# 目录时按需同步到 <TargetDir>\extensions\market\ai\models\embedding\bge-small-zh-v1.5\。
+# 缺席 / 不完整时静默跳过，不阻断热推；权重不进 Git（见 .gitignore）。
+try {
+  $embedModelId = "bge-small-zh-v1.5"
+  $embedRel = "extensions\market\ai\models\embedding\$embedModelId"
+  $embedSource = $EmbeddingModelSource
+  if ([string]::IsNullOrWhiteSpace($embedSource)) {
+    $embedSource = Join-Path $repoRoot $embedRel
+  }
+  $embedTarget = Join-Path $TargetDir $embedRel
+  $sourceFull = if (Test-Path -LiteralPath $embedSource -PathType Container) {
+    (Get-Item -LiteralPath $embedSource).FullName.TrimEnd('\')
+  } else { "" }
+  $targetFull = [IO.Path]::GetFullPath($embedTarget).TrimEnd('\')
+  if ($sourceFull -and ($sourceFull.ToLowerInvariant() -ne $targetFull.ToLowerInvariant())) {
+    $tokenizer = Join-Path $sourceFull "tokenizer.json"
+    $weights = @("model.onnx", "model_quantized.onnx") |
+      ForEach-Object { Join-Path $sourceFull $_ } |
+      Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+      Select-Object -First 1
+    if ($weights -and (Test-Path -LiteralPath $tokenizer -PathType Leaf)) {
+      New-Item -ItemType Directory -Path $embedTarget -Force | Out-Null
+      $copied = 0
+      foreach ($src in @($weights, $tokenizer, (Join-Path $sourceFull "manifest.json"))) {
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+        $dst = Join-Path $embedTarget (Split-Path -Leaf $src)
+        $needCopy = -not (Test-Path -LiteralPath $dst -PathType Leaf)
+        if (-not $needCopy) {
+          $a = Get-Item -LiteralPath $src
+          $b = Get-Item -LiteralPath $dst
+          $needCopy = ($a.Length -ne $b.Length) -or ($a.LastWriteTimeUtc -gt $b.LastWriteTimeUtc)
+        }
+        if ($needCopy) {
+          Copy-Item -LiteralPath $src -Destination $dst -Force
+          $copied++
+        }
+      }
+      # 许可证随模型一起落地。
+      $licenseSrc = Join-Path $repoRoot "licenses\$embedModelId\LICENSE"
+      if (Test-Path -LiteralPath $licenseSrc -PathType Leaf) {
+        $licenseDir = Join-Path $TargetDir "licenses\$embedModelId"
+        New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
+        $licenseDst = Join-Path $licenseDir "LICENSE"
+        if (-not (Test-Path -LiteralPath $licenseDst -PathType Leaf)) {
+          Copy-Item -LiteralPath $licenseSrc -Destination $licenseDst -Force
+        }
+      }
+      if ($copied -gt 0) {
+        $summary.Add("Embedding 模型 -> $embedTarget ($copied 个文件)")
+      } else {
+        Write-Host "[hot-deploy] Embedding 模型已是最新：$embedTarget" -ForegroundColor DarkGray
+      }
+    } else {
+      Write-Host "[hot-deploy] Embedding 模型缓存不完整（缺权重或 tokenizer.json），跳过同步" -ForegroundColor DarkGray
+    }
+  } else {
+    Write-Host "[hot-deploy] 未发现本地 Embedding 模型缓存，跳过模型同步" -ForegroundColor DarkGray
+  }
+} catch {
+  Write-Host "[hot-deploy] Embedding 模型同步失败（已忽略）：$($_.Exception.Message)" -ForegroundColor Yellow
 }
 
 Write-Host ""

@@ -1,0 +1,12 @@
+{
+  "id": "bge-small-zh-v1.5",
+  "license": "MIT",
+  "optional": true,
+  "modelSource": "extensions/market/ai/models/embedding/bge-small-zh-v1.5",
+  "targetDir": "extensions/market/ai/models/embedding/bge-small-zh-v1.5",
+  "licenseSource": "licenses/bge-small-zh-v1.5/LICENSE",
+  "targetLicense": "licenses/bge-small-zh-v1.5/LICENSE",
+  "weightCandidates": ["model.onnx", "model_quantized.onnx"],
+  "requiredFiles": ["tokenizer.json"],
+  "optionalFiles": ["manifest.json"]
+}

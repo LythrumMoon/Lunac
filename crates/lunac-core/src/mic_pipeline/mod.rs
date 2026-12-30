@@ -69,6 +69,15 @@ pub use voiceprint::{
     VoiceprintConfig, VoiceprintStore,
 };
 
+/// 实时麦道（独立麦克风管线）是否正在运行。
+///
+/// 只读遥测里的运行态原子位：给宿主（`lunac-audio.exe` 的空闲看门狗）判定
+/// 「现在能不能休眠」用 —— 单独开着麦克风时绝不因为「没在放音乐、没开全局调音」
+/// 就把音频引擎杀掉断麦。
+pub fn is_running() -> bool {
+    telemetry().running.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 // ── 路径 / 通用 JSON 读写 ────────────────────────────────────────────
 
 fn spatial_path(root: &Path) -> PathBuf {

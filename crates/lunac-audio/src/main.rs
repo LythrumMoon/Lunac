@@ -834,11 +834,15 @@ fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io::Res
     if request.method == "GET" && path == "/api/audio/idle" {
         let playing = music_playing(root);
         let dsp = dsp_enabled(root);
+        // P0-1：独立麦克风管线正在跑（单独开麦 / 听着变声试听）时也必须算「忙」，
+        // 否则 30 秒后空闲看门狗会把 lunac-audio 杀掉，麦直接断。
+        let mic_running = lunac_core::mic_pipeline::is_running();
         let body = json!({
             "ok": true,
-            "idle": !playing && !dsp,
+            "idle": !playing && !dsp && !mic_running,
             "playing": playing,
             "dspEnabled": dsp,
+            "micRunning": mic_running,
         })
         .to_string();
         write_response(&mut stream, "200 OK", &body)?;

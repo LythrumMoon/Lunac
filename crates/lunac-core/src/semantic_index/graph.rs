@@ -202,6 +202,112 @@ pub(super) fn is_image_file_name(name: &[u8]) -> bool {
         .any(|item| item.as_bytes().eq_ignore_ascii_case(ext))
 }
 
+/// 通用泛标识符的跨文件文档频率阈值：DF ≥ 20 的标识符（`new` / `init` / `run` /
+/// `state` / `handle` / `get` / `set` / `default` 这类泛名）不建伪 `Calls` 边。
+///
+/// 这类符号几乎每个文件都在用，`Calls` 边只会把扩散能量摊到与查询无关的
+/// 「谁都在调」的块上，还会挤占每节点有限的出边配额；`Defines` / `Imports` /
+/// `ImageRef` 的口径保持不变。
+pub(super) const GRAPH_GENERIC_SYMBOL_DF: u32 = 20;
+
+/// 每个 ASCII 标识符在多少个**不同文件**里出现过（文档频率 DF）。
+///
+/// 按小写路径分组后每个文件只累加一次：同一文件里出现 100 次也只算 1，
+/// 所以阈值衡量的是「这个符号有多泛」，而不是「它被写了几遍」。
+pub(super) fn identifier_document_frequency(
+    by_path: &HashMap<&str, Vec<u32>>,
+    identifiers: &[Vec<u64>],
+) -> HashMap<u64, u32> {
+    let mut df: HashMap<u64, u32> = HashMap::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for group in by_path.values() {
+        seen.clear();
+        for &index in group {
+            let Some(ids) = identifiers.get(index as usize) else {
+                continue;
+            };
+            seen.extend(ids.iter().copied());
+        }
+        for id in &seen {
+            *df.entry(*id).or_insert(0) += 1;
+        }
+    }
+    df
+}
+
+/// 单个文件的稀疏边：`same_file` 相邻块 + 正文标识符 ↔ 符号定义 / 文件 stem
+/// （`calls` / `defines` / `imports`）+ 代码正文里的图像文件名引用（`image_ref`）。
+///
+/// 只处理 `group` 这个文件自己的块，其它文件的边完全不受影响 —— 全量建图与
+/// 单文件增量更新共用同一条路径，所以增量更新时「重算变更文件的邻接边」就是
+/// 拿新的块下标再调一次本函数。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn add_file_edges(
+    graph: &mut AdjacencyGraph,
+    group: &[u32],
+    identifiers: &[Vec<u64>],
+    symbol_defs: &HashMap<u64, Vec<u32>>,
+    file_stems: &HashMap<u64, Vec<u32>>,
+    file_names: &HashMap<u64, Vec<u32>>,
+    image_refs: &[Vec<u64>],
+    symbol_df: &HashMap<u64, u32>,
+) {
+    // ── same_file：同文件的相邻块双向连接 ──
+    for pair in group.windows(2) {
+        let left = pair[0] as usize;
+        let right = pair[1] as usize;
+        graph.push(left, right, EdgeKind::SameFile);
+        graph.push(right, left, EdgeKind::SameFile);
+    }
+
+    for &index in group {
+        let index = index as usize;
+        // ── calls / defines / imports：正文标识符 ↔ 符号定义 / 文件 stem ──
+        if let Some(ids) = identifiers.get(index) {
+            for id in ids {
+                let generic = symbol_df.get(id).copied().unwrap_or(0) >= GRAPH_GENERIC_SYMBOL_DF;
+                if let Some(defs) = symbol_defs.get(id) {
+                    for &def in defs {
+                        let def = def as usize;
+                        if def == index {
+                            continue;
+                        }
+                        // 泛标识符（DF ≥ 阈值）不建伪 `Calls`，只保留 `Defines`。
+                        if !generic {
+                            graph.push(index, def, EdgeKind::Calls);
+                        }
+                        graph.push(def, index, EdgeKind::Defines);
+                    }
+                }
+                if let Some(targets) = file_stems.get(id) {
+                    for &target in targets {
+                        let target = target as usize;
+                        if target != index {
+                            graph.push(index, target, EdgeKind::Imports);
+                        }
+                    }
+                }
+            }
+        }
+        // ── image_ref：代码块正文里出现了已索引图像的文件名（双向） ──
+        if let Some(refs) = image_refs.get(index) {
+            for hash in refs {
+                let Some(targets) = file_names.get(hash) else {
+                    continue;
+                };
+                for &target in targets {
+                    let target = target as usize;
+                    if target == index {
+                        continue;
+                    }
+                    graph.push(index, target, EdgeKind::ImageRef);
+                    graph.push(target, index, EdgeKind::ImageRef);
+                }
+            }
+        }
+    }
+}
+
 /// 在缓存加载时构建轻量稀疏双层邻接图：
 ///
 ///   · `same_file`：同一路径的相邻块双向连接；
@@ -219,7 +325,7 @@ pub(super) fn build_adjacency_graph(
 ) -> AdjacencyGraph {
     let mut graph = AdjacencyGraph::new(entries.len());
 
-    // ── same_file：按小写路径分组，连接相邻块（双方向） ──
+    // ── 按小写路径分组：same_file 与跨文件的 calls / defines / imports / image_ref ──
     let mut by_path: HashMap<&str, Vec<u32>> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         by_path
@@ -227,54 +333,19 @@ pub(super) fn build_adjacency_graph(
             .or_default()
             .push(index as u32);
     }
+    // 建 calls 边之前先算跨文件 DF：DF ≥ GRAPH_GENERIC_SYMBOL_DF 的泛标识符过滤掉。
+    let symbol_df = identifier_document_frequency(&by_path, identifiers);
     for group in by_path.values() {
-        for pair in group.windows(2) {
-            let left = pair[0] as usize;
-            let right = pair[1] as usize;
-            graph.push(left, right, EdgeKind::SameFile);
-            graph.push(right, left, EdgeKind::SameFile);
-        }
-    }
-
-    // ── calls / defines / imports：正文标识符 ↔ 符号定义 / 文件 stem ──
-    for (index, ids) in identifiers.iter().enumerate() {
-        for id in ids {
-            if let Some(defs) = symbol_defs.get(id) {
-                for &def in defs {
-                    let def = def as usize;
-                    if def == index {
-                        continue;
-                    }
-                    graph.push(index, def, EdgeKind::Calls);
-                    graph.push(def, index, EdgeKind::Defines);
-                }
-            }
-            if let Some(targets) = file_stems.get(id) {
-                for &target in targets {
-                    let target = target as usize;
-                    if target != index {
-                        graph.push(index, target, EdgeKind::Imports);
-                    }
-                }
-            }
-        }
-    }
-
-    // ── image_ref：代码块正文里出现了已索引图像的文件名（双向） ──
-    for (index, refs) in image_refs.iter().enumerate() {
-        for hash in refs {
-            let Some(targets) = file_names.get(hash) else {
-                continue;
-            };
-            for &target in targets {
-                let target = target as usize;
-                if target == index {
-                    continue;
-                }
-                graph.push(index, target, EdgeKind::ImageRef);
-                graph.push(target, index, EdgeKind::ImageRef);
-            }
-        }
+        add_file_edges(
+            &mut graph,
+            group,
+            identifiers,
+            symbol_defs,
+            file_stems,
+            file_names,
+            image_refs,
+            &symbol_df,
+        );
     }
 
     // ── memory_link / semantic_nn：memory 块的确定性 top-M 近邻 ──

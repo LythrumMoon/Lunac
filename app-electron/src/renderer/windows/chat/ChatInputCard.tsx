@@ -43,6 +43,7 @@ import {
   attachmentsFromFiles,
   filesFromClipboard,
   groupAttachmentsByCategory,
+  readLocalImagePreview,
   revealAttachmentInFileManager,
   validateAttachmentSizes,
 } from "./composer/attachments";
@@ -61,7 +62,16 @@ import {
   replaceInlineReference,
   splitInlineReferences,
   turnUsageTotal,
+  type InputAttachment,
 } from "./composer/types";
+import {
+  clear as clearComments,
+  composeCommentsPrompt,
+  focus as focusComment,
+  remove as removeComment,
+  useCommentQueue,
+  type PreviewComment,
+} from "../preview/commentQueue";
 import { DEFAULT_CONTEXT_LIMIT, contextUsagePercent } from "./composer/usageFormat";
 
 // 斜杠指令的光标判定、令牌识别与胶囊芯片渲染都在独立子模块
@@ -155,6 +165,9 @@ export function ChatInputCard({
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   /** Batch 5：被大小校验拦下时的轻量提示文案（不阻塞已有附件）。 */
   const [attachNotice, setAttachNotice] = useState("");
+  /** Track C：预览工作区框选批注队列（图片 / 网页共用同一份）。 */
+  const comments = useCommentQueue();
+  const [commentsOpen, setCommentsOpen] = useState(false);
   /** Batch 5：同类型多附件 → 按类别分组，组内 >1 渲染成叠卡。 */
   const attachmentGroups = useMemo(() => groupAttachmentsByCategory(attachments), [attachments]);
   const reveal = useCallback(
@@ -327,14 +340,48 @@ export function ChatInputCard({
     Math.trunc((contextUsage ?? tokenUsage)?.limit ?? DEFAULT_CONTEXT_LIMIT),
   );
   // Batch 2B：仅带引用胶囊或仅带附件也能发送（侧对话与主对话一致）。
+  // Track C：仅有待发送批注时也能发（正文由批注消息块构成）。
   const canSend =
-    value.trim().length > 0 || quotes.length > 0 || commands.length > 0 || attachments.length > 0;
+    value.trim().length > 0 ||
+    quotes.length > 0 ||
+    commands.length > 0 ||
+    attachments.length > 0 ||
+    comments.length > 0;
 
   const send = () => {
     if (!canSend) {
       return;
     }
-    onSend?.(composeOutgoingMessage(value, quotes, commands));
+    const composed = composeOutgoingMessage(value, quotes, commands);
+    const queued = comments;
+    if (queued.length === 0) {
+      onSend?.(composed);
+      return;
+    }
+    const { imagePaths, text } = composeCommentsPrompt(queued);
+    const message = composed ? `${composed}\n\n${text}` : text;
+    const existing = new Set(attachments.map((item) => item.path));
+    const stamp = Date.now();
+    const crops: InputAttachment[] = imagePaths
+      .filter((cropPath) => !existing.has(cropPath))
+      .map((cropPath, index) => ({
+        id: `comment-crop-${stamp}-${index}`,
+        path: cropPath,
+        name: cropPath.split(/[\\/]/).pop() || cropPath,
+        mime: "image/png",
+      }));
+    if (crops.length > 0 && onAttachFiles) {
+      onAttachFiles(crops);
+      // 附件是父级 state：先入列，等这一轮渲染把新附件写进 `attachmentsRef`
+      // 后再发，否则本轮 turn 的图片清单里会少掉批注局部图。
+      window.setTimeout(() => {
+        onSend?.(message);
+        clearComments();
+      }, 0);
+      return;
+    }
+    onSend?.(message);
+    clearComments();
   };
 
   const closeAll = () => {
@@ -525,6 +572,159 @@ export function ChatInputCard({
           />
         )}
       </div>
+
+      {comments.length > 0 ? (
+        <div
+          className="lunac-input-card__comments"
+          data-testid="composer-comments"
+          style={{
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            padding: "6px 10px 0",
+          }}
+        >
+          <button
+            type="button"
+            className="lunac-input-card__comment-capsule"
+            data-testid="composer-comments-toggle"
+            aria-expanded={commentsOpen}
+            onClick={() => setCommentsOpen((open) => !open)}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
+              padding: "3px 10px",
+              border: "1px solid rgba(var(--lunac-accent-rgb), 0.45)",
+              borderRadius: "999px",
+              background: commentsOpen
+                ? "rgba(var(--lunac-accent-rgb), 0.18)"
+                : "rgba(var(--lunac-accent-rgb), 0.1)",
+              color: "var(--lunac-text)",
+              fontSize: "11.5px",
+              lineHeight: 1.4,
+              cursor: "pointer",
+            }}
+          >
+            {`${comments.length} Comments`}
+          </button>
+          {commentsOpen ? (
+            <div
+              className="lunac-input-card__comment-panel"
+              role="dialog"
+              aria-label="待发送批注"
+              data-testid="composer-comments-panel"
+              style={{
+                position: "absolute",
+                left: "10px",
+                top: "calc(100% + 4px)",
+                zIndex: 30,
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                width: "320px",
+                maxHeight: "280px",
+                overflowY: "auto",
+                padding: "6px",
+                border: "1px solid var(--lunac-border)",
+                borderRadius: "var(--lunac-radius-sm)",
+                background: "var(--lunac-surface-raised)",
+                boxShadow: "0 16px 32px -22px rgba(var(--lunac-accent-rgb), 0.9)",
+              }}
+            >
+              {comments.map((comment, index) => (
+                <div
+                  key={comment.id}
+                  data-testid={`composer-comment-${index + 1}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: "8px",
+                    padding: "4px",
+                    border: "1px solid var(--lunac-border)",
+                    borderRadius: "var(--lunac-radius-sm)",
+                    background: "var(--lunac-surface)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid={`composer-comment-jump-${index + 1}`}
+                    aria-label={`跳转到批注 ${index + 1}`}
+                    onClick={() => {
+                      focusComment(comment.id);
+                      setCommentsOpen(false);
+                    }}
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: "8px",
+                      flex: "1 1 auto",
+                      minWidth: 0,
+                      padding: 0,
+                      border: "none",
+                      background: "transparent",
+                      color: "inherit",
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <CommentThumb path={comment.cropImagePath} />
+                    <span
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "2px",
+                        minWidth: 0,
+                      }}
+                    >
+                      <span
+                        title={comment.sourcePathOrUrl}
+                        style={{
+                          overflow: "hidden",
+                          color: "var(--lunac-text-dim)",
+                          fontSize: "11px",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {`${index + 1}. ${commentSourceLabel(comment)}`}
+                      </span>
+                      <span
+                        style={{
+                          color: "var(--lunac-text)",
+                          fontSize: "12px",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {comment.text || "（无正文）"}
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`composer-comment-remove-${index + 1}`}
+                    aria-label={`删除批注 ${index + 1}`}
+                    onClick={() => removeComment(comment.id)}
+                    style={{
+                      flex: "0 0 auto",
+                      padding: "2px 8px",
+                      border: "1px solid var(--lunac-border)",
+                      borderRadius: "999px",
+                      background: "transparent",
+                      color: "var(--lunac-text-dim)",
+                      fontSize: "11px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <ComposerChips
         quotes={quotes}
@@ -807,5 +1007,93 @@ export function ChatInputCard({
         />
       ) : null}
     </section>
+  );
+}
+
+/** 批注来源标签：图片看文件名，网页看域名。 */
+export function commentSourceLabel(comment: PreviewComment): string {
+  const source = comment.sourcePathOrUrl ?? "";
+  if (comment.kind === "browser") {
+    try {
+      return new URL(source).host || source;
+    } catch {
+      return source || "网页";
+    }
+  }
+  const normalized = source.replace(/\\/g, "/");
+  return normalized.slice(normalized.lastIndexOf("/") + 1) || source || "图片";
+}
+
+/** 批注局部图缩略图：先走零拷贝预览通道，读不到就退回纯文字占位。 */
+function CommentThumb({ path }: { path: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const target = (path ?? "").trim();
+    if (!target) {
+      setSrc(null);
+      return () => {
+        alive = false;
+      };
+    }
+    void readLocalImagePreview(target).then((value) => {
+      if (alive) {
+        setSrc(value);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [path]);
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt=""
+        data-testid="composer-comment-thumb"
+        style={{
+          flex: "0 0 auto",
+          width: "36px",
+          height: "36px",
+          objectFit: "cover",
+          border: "1px solid var(--lunac-border)",
+          borderRadius: "var(--lunac-radius-sm)",
+        }}
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="composer-comment-thumb-placeholder"
+      style={{
+        flex: "0 0 auto",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        width: "36px",
+        height: "36px",
+        border: "1px solid var(--lunac-border)",
+        borderRadius: "var(--lunac-radius-sm)",
+        background: "var(--lunac-surface-raised)",
+        color: "var(--lunac-text-muted)",
+        fontSize: "11px",
+      }}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="3" y="4" width="18" height="16" rx="2" />
+        <path d="M3 15l5-5 4 4 3-3 6 6" />
+      </svg>
+    </span>
   );
 }
