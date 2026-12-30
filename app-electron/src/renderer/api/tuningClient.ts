@@ -108,6 +108,8 @@ export function normalizeGlobalAudioStatus(raw: unknown): GlobalAudioStatus {
     underrunCount: optionalNumber(status.underrunCount ?? status.underrun_count),
     inputSampleRate: optionalNumber(status.inputSampleRate ?? status.input_sample_rate),
     outputSampleRate: optionalNumber(status.outputSampleRate ?? status.output_sample_rate),
+    inputChannels: optionalNumber(status.inputChannels ?? status.input_channels),
+    outputChannels: optionalNumber(status.outputChannels ?? status.output_channels),
   };
 }
 

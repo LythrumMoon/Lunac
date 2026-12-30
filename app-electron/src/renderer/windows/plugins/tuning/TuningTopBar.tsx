@@ -1,7 +1,7 @@
 /** 调音台视图分区（结构拆分自 TuningWindow.tsx）。 */
 
 import { TUNING_SUB_TABS } from "./adapter";
-import { friendlyDeviceName } from "./model";
+import { friendlyDeviceName, readGlobalChannels } from "./model";
 import { BUFFER_PROFILES } from "./types";
 
 import type { TuningPaneContext } from "./context";
@@ -26,6 +26,18 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
     subTab,
     switchGlobalOutput,
   } = ctx;
+
+  // 16ch 虚拟声卡的录制端（CABLE Output）在 Windows 里默认可能还是 2 声道，
+  // 这时 7.1 采集拿不到 8 声道，给一行轻量提示引导用户去系统里改。
+  const cableInputIs16ch = (globalStatus?.cableInputName ?? "")
+    .toLowerCase()
+    .includes("16ch");
+  const cableHint =
+    audioMode === "global" &&
+    cableInputIs16ch &&
+    readGlobalChannels(globalStatus).inputChannels === 2
+      ? "（录制端 CABLE Output 当前为 2ch，如需 7.1 请在 Windows 声音→录制中改为 8 通道）"
+      : null;
 
   return (
     <>
@@ -121,6 +133,14 @@ export function TuningTopBar({ ctx }: { ctx: TuningPaneContext }) {
               } · 回采 ${friendlyDeviceName(globalStatus?.cableOutputName) || "CABLE Output"}`
             : "Lunac 播放器 · 内部 DSP"}
         </span>
+        {cableHint ? (
+          <span
+            className="lunac-tuning__mode-hint"
+            data-testid="tuning-cable-channel-hint"
+          >
+            {cableHint}
+          </span>
+        ) : null}
         {audioMode === "global" && physicalOutputs.length > 0 ? (
           <>
             <div

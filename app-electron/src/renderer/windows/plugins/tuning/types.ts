@@ -44,6 +44,8 @@ export interface GlobalAudioStatus {
   underrunCount?: number;
   inputSampleRate?: number;
   outputSampleRate?: number;
+  inputChannels?: number;
+  outputChannels?: number;
 }
 
 /** One row of the headphone-FR prediction (`POST /api/tuning/fr-predict`). */

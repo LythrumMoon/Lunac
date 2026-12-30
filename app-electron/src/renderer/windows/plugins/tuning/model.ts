@@ -1,4 +1,4 @@
-import { DEFAULT_FILTER_FREQS, DEFAULT_LIMITER, DEFAULT_LOUDNESS, DEFAULT_SUB_BASS, DEFAULT_TUBE_WARMTH, type TuningFilter, type TuningKind, type TuningMeter, type TuningPreset, type TuningState } from "./types";
+import { DEFAULT_FILTER_FREQS, DEFAULT_LIMITER, DEFAULT_LOUDNESS, DEFAULT_SUB_BASS, DEFAULT_TUBE_WARMTH, type GlobalAudioStatus, type TuningFilter, type TuningKind, type TuningMeter, type TuningPreset, type TuningState } from "./types";
 
 export const MAX_BANDS = 32;
 export const MIN_FREQ = 20;
@@ -11,23 +11,71 @@ export const MAX_DELAY = 5_000;
  * 以前这里把「没量到」写成 `48.0 kHz · 2 ch`，看上去像实测值，用户按它选缓冲
  * 或排障就会被骗。
  */
-export function formatEngineFormat(sampleRate?: number | null, channels?: number | null): string {
+/** 声道数归一：只接受正数，其余一律当「没量到」。 */
+function positiveChannelCount(value?: number | null): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : null;
+}
+
+/**
+ * `channels` 是采集（输入）声道数，`outputChannels` 是播放（输出）声道数。
+ *
+ * 两者都拿到且不相等时显示 `96.0 kHz · 8→2 ch`（8 声道采集经虚拟声卡混成 2 声道
+ * 播放）；否则退回单一声道数 `96.0 kHz · 2 ch`。只传两个参数的老调用方行为不变。
+ */
+export function formatEngineFormat(
+  sampleRate?: number | null,
+  channels?: number | null,
+  outputChannels?: number | null,
+): string {
   const rate =
     typeof sampleRate === "number" && Number.isFinite(sampleRate) && sampleRate > 0
       ? sampleRate
       : null;
-  const count =
-    typeof channels === "number" && Number.isFinite(channels) && channels > 0
-      ? Math.round(channels)
-      : null;
+  const count = positiveChannelCount(channels);
+  const outputCount = positiveChannelCount(outputChannels);
   const parts: string[] = [];
   if (rate !== null) {
     parts.push(`${(rate / 1_000).toFixed(1)} kHz`);
   }
-  if (count !== null) {
-    parts.push(`${count} ch`);
+  if (count !== null && outputCount !== null && count !== outputCount) {
+    parts.push(`${count}→${outputCount} ch`);
+  } else {
+    const single = count ?? outputCount;
+    if (single !== null) {
+      parts.push(`${single} ch`);
+    }
   }
   return parts.length > 0 ? parts.join(" · ") : "—";
+}
+
+export interface GlobalStreamChannels {
+  inputChannels?: number;
+  outputChannels?: number;
+}
+
+/**
+ * 全局路由的真实流声道数（采集端 / 播放端）。
+ *
+ * daemon 会在 `GET /api/tuning/global/status` 里回传 `inputChannels` /
+ * `outputChannels`，但 `GlobalAudioStatus` 类型还没声明这两个字段，这里做一次
+ * 容错读取：拿不到就是 `undefined`，绝不假造 2 ch。
+ */
+export function readGlobalChannels(
+  status: GlobalAudioStatus | null | undefined,
+): GlobalStreamChannels {
+  const source = status as unknown as Record<string, unknown> | null | undefined;
+  const read = (value: unknown): number | undefined => {
+    const parsed =
+      typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
+    const count = positiveChannelCount(parsed);
+    return count === null ? undefined : count;
+  };
+  return {
+    inputChannels: read(source?.inputChannels ?? source?.input_channels),
+    outputChannels: read(source?.outputChannels ?? source?.output_channels),
+  };
 }
 
 /**

@@ -24,7 +24,7 @@ import { EffectsPanel } from "./tuning/EffectsPanel";
 import { LiveMeter } from "./tuning/LiveMeter";
 import { ResponseGraph } from "./tuning/ResponseGraph";
 import { type TuningWindowProps } from "./tuning/contract";
-import { formatDownloadSpeed, formatEngineFormat, formatMegabytes, isVirtualOutputName } from "./tuning/model";
+import { formatDownloadSpeed, formatEngineFormat, formatMegabytes, isVirtualOutputName, readGlobalChannels } from "./tuning/model";
 import { type BufferProfile } from "./tuning/types";
 
 import { useTuningConsole } from "./tuning/useTuningConsole";
@@ -74,6 +74,7 @@ export function TuningWindow(props: TuningWindowProps) {
     activeStudioApi,
     applyEapoImport,
     audioApi,
+    audioMode,
     audioModeRef,
     backendResponse,
     cancelDownload,
@@ -126,9 +127,14 @@ export function TuningWindow(props: TuningWindowProps) {
       globalStatus?.inputSampleRate ||
       backendResponse?.sampleRate ||
       probe?.sampleRate;
-    const channels = backendResponse?.channels ?? probe?.channels;
-    return formatEngineFormat(sampleRate, channels);
-  }, [backendResponse, probe, globalStatus]);
+    // 全局路由下 daemon 会同时报采集端（虚拟声卡录制）与播放端声道数：
+    // 8 声道采集经混音写成 2 声道播放时显示 `96.0 kHz · 8→2 ch`。
+    const { inputChannels, outputChannels } =
+      audioMode === "global" ? readGlobalChannels(globalStatus) : {};
+    const channels =
+      inputChannels || outputChannels || backendResponse?.channels || probe?.channels;
+    return formatEngineFormat(sampleRate, channels, outputChannels);
+  }, [audioMode, backendResponse, probe, globalStatus]);
 
   const statusLabel =
     status === "online" ? "实时" : status === "loading" ? "连接中" : "离线预览";
