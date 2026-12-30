@@ -7,11 +7,12 @@
  * the slot socket, the derived active-file set and the JSX.
  */
 
-import { Suspense, useCallback, useEffect, useMemo, useRef } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { Dispatch, SetStateAction } from "react";
 
 import { agentWsUrl } from "../../api/daemonClient";
 import { buildUniversalSearchItems } from "../../components/UniversalSearch";
+import type { UniversalSearchItem } from "../../components/UniversalSearch";
 import type { ChatSessionMeta } from "../../stores/chatStore";
 import { ChatWindow } from "../chat/ChatWindow";
 import {
@@ -61,7 +62,7 @@ export function ChatHost() {
     attachmentsRef, autoOpenPreviewRef, autoResumedRunIdsRef, auxRunningIds, bindSessionSlot,
     boundAnyRef, client, contextChars, coreModeRef, coreSwitchNotice,
     coreSwitchTimerRef, dismissedRunIds, eventQueuesRef, filePickerOpen, finalizeTurn,
-    handshake, midTurnSaveRef, models, openSideChatWithQuote, personas,
+    handshake, midTurnSaveRef, models, openSideChatSession, openSideChatWithQuote, personas,
     pinned, projectPickerOpen, recentlyEndedRef, respondToApprovalRef, restoreSessionTurnsRef,
     resumingRun, rewindTarget, runModeRef, running, runningSessionIds,
     runningSessionIdsRef, selfUpdateCheckRef, sessionBySlotRef, sessionSeqRef, sessions,
@@ -277,16 +278,45 @@ export function ChatHost() {
     turns, turnsBySessionRef, workspacePath, writeTurns,
   });
 
-  const searchItems = useMemo(
-    () =>
-      buildUniversalSearchItems({
-        sessions: sessions.map((session) => ({
-          id: session.id,
-          title: session.title,
-          workspace: session.workspace,
-        })),
-      }),
-    [sessions],
+  // 侧对话列表随 controller 变化，搜索索引必须跟着它实时更新。
+  const sideSnapshot = useSyncExternalStore(sideController.subscribe, sideController.getSnapshot);
+  const searchItems = useMemo(() => {
+    const sideChats = sideSnapshot.sessions.map((session) => {
+      // 来源标题优先取会话栏的真实标题（`displaySessions`），与侧对话里记的旧值兜底。
+      const sourceTitle =
+        (session.sourceSessionId
+          ? displaySessions.find((entry) => entry.id === session.sourceSessionId)?.title
+          : undefined) ??
+        session.sourceSessionTitle;
+      return {
+        id: session.id,
+        title: session.title,
+        ...(sourceTitle ? { sourceSessionTitle: sourceTitle } : {}),
+        ...(session.tags && session.tags.length > 0 ? { tags: session.tags } : {}),
+      };
+    });
+    return buildUniversalSearchItems({
+      // 标题一律取会话栏用的 `displaySessions`，不再回落到 `chat.db` 里的原始标题。
+      sessions: displaySessions.map((session) => ({
+        id: session.id,
+        title: session.title,
+        workspace: session.workspace,
+      })),
+      sideChats,
+    });
+  }, [displaySessions, sideSnapshot]);
+
+  /** 全局搜索里点中一条侧对话：直接聚焦到那条会话并展开预览面板。 */
+  const handleSearchSelect = useCallback(
+    (item: UniversalSearchItem) => {
+      if (item.source === "side-chat" && item.sideChatId) {
+        sideController.selectSession(item.sideChatId);
+        openSideChatSession(item.sideChatId);
+        return;
+      }
+      onSearchSelect(item);
+    },
+    [onSearchSelect, openSideChatSession, sideController],
   );
 
   return (
@@ -374,7 +404,7 @@ export function ChatHost() {
           },
         }}
         searchItems={searchItems}
-        onSearchSelect={onSearchSelect}
+        onSearchSelect={handleSearchSelect}
         advisoryStore={advisoryStore}
         onAskAi={(text) =>
           setValue((current) => (current.trim() ? `${current}\n${text}` : text))

@@ -41,6 +41,8 @@ export interface UniversalSearchSideChat {
   id: string;
   title: string;
   sourceSessionTitle?: string;
+  /** User labels attached to the side chat; matched as search keywords. */
+  tags?: readonly string[];
 }
 
 export interface UniversalSearchSession {
@@ -176,15 +178,18 @@ export function buildUniversalSearchItems(
     if (!title) {
       continue;
     }
+    const tags = (sideChat.tags ?? []).map((tag) => tag.trim()).filter(Boolean);
+    const tagLine = tags.map((tag) => `#${tag}`).join(" ");
+    const origin = sideChat.sourceSessionTitle
+      ? `来自：${sideChat.sourceSessionTitle}`
+      : "侧对话";
     push({
       id: `side-chat:${sideChat.id}`,
       source: "side-chat",
       title,
-      subtitle: sideChat.sourceSessionTitle
-        ? `来自：${sideChat.sourceSessionTitle}`
-        : "侧对话",
+      subtitle: tagLine ? `${origin} · ${tagLine}` : origin,
       sideChatId: sideChat.id,
-      keywords: "侧对话 旁问 side chat",
+      keywords: ["侧对话 旁问 side chat", ...tags].join(" "),
     });
   }
 
@@ -456,7 +461,7 @@ export function UniversalSearch({
             role="combobox"
             aria-label="全局搜索输入"
             aria-expanded="true"
-            aria-controls="lunac-universal-search-results"
+            aria-controls="universal-search-results"
             aria-autocomplete="list"
             placeholder={placeholder}
             value={query}
@@ -480,7 +485,7 @@ export function UniversalSearch({
           <kbd className="lunac-universal-search__hint">Esc</kbd>
         </div>
         <ul
-          id="lunac-universal-search-results"
+          id="universal-search-results"
           role="listbox"
           aria-label="搜索结果"
           className="lunac-universal-search__results"

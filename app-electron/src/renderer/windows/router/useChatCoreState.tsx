@@ -61,6 +61,7 @@ export interface useChatCoreStateResult {
   handshake: DaemonHandshake | null;
   midTurnSaveRef: RefObject<Map<string, ReturnType<typeof setTimeout>>>;
   models: ModelProfile[];
+  openSideChatSession: (sessionId: string) => void;
   openSideChatWithQuote: (text: string) => void;
   personas: PersonaEntry[];
   pinned: boolean;
@@ -276,6 +277,18 @@ export function useChatCoreState({
     });
   }
   const sideController = sideControllerRef.current;
+  /** Global search: focus one existing side chat and open its preview tab. */
+  const openSideChatSession = useCallback((sessionId: string) => {
+    const target = sessionId.trim();
+    if (!target) {
+      return;
+    }
+    sideControllerRef.current?.selectSession(target);
+    sideChatNonce.current += 1;
+    setSideChatRequest({ nonce: sideChatNonce.current, sessionId: target });
+    setSideChatOpen(true);
+    setPreviewOpen(true);
+  }, []);
   const runningSessionIdsRef = useRef<string[]>(runningSessionIds);
   runningSessionIdsRef.current = runningSessionIds;
   const stoppedSessionIdsRef = useRef<Set<string>>(new Set());
@@ -394,5 +407,5 @@ export function useChatCoreState({
     (coreMode === "heavy_core" ? "heavy_core" : "clean_core");
   const activeSessionMeta = sessions.find((session) => session.id === activeSessionId);
 
-  return { activeCoreMode, activeModelId, activeModelProfile, activePersonaId, activePetId, activeSessionId, activeSessionIdRef, activeSessionMeta, activeSlot, advisoryStore, aiSettingsOpen, aiSettingsTab, approvalAllowlistRef, approvalRequests, approvalRequestsRef, attachmentsRef, autoOpenPreviewRef, autoResumedRunIdsRef, auxRunningIds, bindSessionSlot, boundAnyRef, client, contextChars, coreModeRef, coreSwitchNotice, coreSwitchTimerRef, dismissedRunIds, eventQueuesRef, filePickerOpen, finalizeTurn, handshake, midTurnSaveRef, models, openSideChatWithQuote, personas, pinned, projectPickerOpen, recentlyEndedRef, respondToApprovalRef, restoreSessionTurnsRef, resumingRun, rewindTarget, runModeRef, running, runningSessionIds, runningSessionIdsRef, selfUpdateCheckRef, sessionBySlotRef, sessionSeqRef, sessions, setActiveModelId, setActivePersonaId, setActivePetId, setActiveSessionId, setAiSettingsOpen, setAiSettingsTab, setApprovalRequests, setAttachments, setAuxRunningIds, setContextChars, setCoreSwitchNotice, setDismissedRunIds, setFilePickerOpen, setModels, setPersonas, setPinned, setProjectPickerOpen, setResumingRun, setRewindTarget, setRunMode, setRunningSessionIds, setSessionRunning, setSessionTurns, setSessions, setSidebarOpen, setThinkingEffort, setTodos, setTokenUsage, setToolProfiles, setValue, setWorkspacePath, sideBoundKeyRef, sideChatOpen, sideChatRequest, sideController, sidebarOpen, slotBySessionRef, slotForSession, stoppedSessionIdsRef, thinkingEffort, thinkingStartedRef, todos, tokenUsage, toolProfiles, turnFileTouchedRef, turns, turnsBySessionRef, value, workspacePath, writeTurns, wsBySlotRef };
+  return { activeCoreMode, activeModelId, activeModelProfile, activePersonaId, activePetId, activeSessionId, activeSessionIdRef, activeSessionMeta, activeSlot, advisoryStore, aiSettingsOpen, aiSettingsTab, approvalAllowlistRef, approvalRequests, approvalRequestsRef, attachmentsRef, autoOpenPreviewRef, autoResumedRunIdsRef, auxRunningIds, bindSessionSlot, boundAnyRef, client, contextChars, coreModeRef, coreSwitchNotice, coreSwitchTimerRef, dismissedRunIds, eventQueuesRef, filePickerOpen, finalizeTurn, handshake, midTurnSaveRef, models, openSideChatSession, openSideChatWithQuote, personas, pinned, projectPickerOpen, recentlyEndedRef, respondToApprovalRef, restoreSessionTurnsRef, resumingRun, rewindTarget, runModeRef, running, runningSessionIds, runningSessionIdsRef, selfUpdateCheckRef, sessionBySlotRef, sessionSeqRef, sessions, setActiveModelId, setActivePersonaId, setActivePetId, setActiveSessionId, setAiSettingsOpen, setAiSettingsTab, setApprovalRequests, setAttachments, setAuxRunningIds, setContextChars, setCoreSwitchNotice, setDismissedRunIds, setFilePickerOpen, setModels, setPersonas, setPinned, setProjectPickerOpen, setResumingRun, setRewindTarget, setRunMode, setRunningSessionIds, setSessionRunning, setSessionTurns, setSessions, setSidebarOpen, setThinkingEffort, setTodos, setTokenUsage, setToolProfiles, setValue, setWorkspacePath, sideBoundKeyRef, sideChatOpen, sideChatRequest, sideController, sidebarOpen, slotBySessionRef, slotForSession, stoppedSessionIdsRef, thinkingEffort, thinkingStartedRef, todos, tokenUsage, toolProfiles, turnFileTouchedRef, turns, turnsBySessionRef, value, workspacePath, writeTurns, wsBySlotRef };
 }

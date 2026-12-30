@@ -46,6 +46,8 @@ export interface SideChatSession {
   sourceSessionId?: string;
   sourceSessionTitle?: string;
   modelId?: string;
+  /** User labels; absent in older saves, treated as an empty list. */
+  tags?: string[];
   messages: SideChatMessage[];
   createdAt: number;
   updatedAt: number;
@@ -54,7 +56,9 @@ export interface SideChatSession {
 export interface SideChatSessionSummary {
   id: string;
   title: string;
+  sourceSessionId?: string;
   sourceSessionTitle?: string;
+  tags?: string[];
   updatedAt: number;
 }
 
@@ -70,6 +74,7 @@ export interface SideChatSnapshot {
   sourceSessionId?: string;
   sourceSessionTitle?: string;
   modelId?: string;
+  tags: string[];
   sessions: SideChatSessionSummary[];
   mainContextCount: number;
 }
@@ -101,8 +106,39 @@ const SIDE_CHAT_MAX_MESSAGES = 40;
 const SIDE_CHAT_MAX_MESSAGE_CHARS = 8_000;
 const SIDE_CHAT_MAX_SESSIONS = 20;
 const SIDE_CHAT_TITLE_CHARS = 24;
+/** Caps for the per-session tag list (mirrored to localStorage). */
+const SIDE_CHAT_MAX_TAGS = 8;
+const SIDE_CHAT_TAG_CHARS = 16;
 /** Monotonic suffix for attachment ids (two picks in the same ms must differ). */
 let attachmentSeq = 0;
+
+/** Trim / de-dupe / clip one tag; empty means "not a valid tag". */
+function normalizeTag(raw: string): string {
+  const cleaned = (raw ?? "").replace(/^#+/, "").trim();
+  return cleaned.length > SIDE_CHAT_TAG_CHARS
+    ? safeHead(cleaned, SIDE_CHAT_TAG_CHARS).trim()
+    : cleaned;
+}
+
+function normalizeTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      continue;
+    }
+    const tag = normalizeTag(item);
+    if (tag && !out.includes(tag)) {
+      out.push(tag);
+    }
+    if (out.length >= SIDE_CHAT_MAX_TAGS) {
+      break;
+    }
+  }
+  return out;
+}
 
 function newSideChatId(): string {
   return `sc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -150,6 +186,28 @@ function sideChatSessionTitle(messages: readonly SideChatMessage[]): string {
     return SIDE_CHAT_DEFAULT_TITLE;
   }
   return clipSessionTitle(titled, SIDE_CHAT_TITLE_CHARS) || SIDE_CHAT_DEFAULT_TITLE;
+}
+
+/**
+ * Old saves (and sessions created before the first send) can still carry the
+ * default/blank title while already holding a user question: derive the same
+ * readable summary the live send path produces, so the drawer and the global
+ * search never show `新侧对话` next to a conversation that has content.
+ */
+function repairSideChatTitle(session: SideChatSession): boolean {
+  const current = (session.title ?? "").trim();
+  if (current && current !== SIDE_CHAT_DEFAULT_TITLE) {
+    return false;
+  }
+  if (!session.messages.some((message) => message.mine && message.text.trim().length > 0)) {
+    return false;
+  }
+  const derived = sideChatSessionTitle(session.messages);
+  if (!derived || derived === SIDE_CHAT_DEFAULT_TITLE) {
+    return false;
+  }
+  session.title = derived;
+  return true;
 }
 
 function normalizeMessages(raw: unknown): SideChatMessage[] {
@@ -216,6 +274,7 @@ function makeSession(
   const session: SideChatSession = {
     id: patch.id || newSideChatId(),
     title: patch.title?.trim() || SIDE_CHAT_DEFAULT_TITLE,
+    tags: normalizeTags(patch.tags),
     messages: patch.messages ?? [],
     createdAt: patch.createdAt ?? now,
     updatedAt: patch.updatedAt ?? now,
@@ -258,6 +317,7 @@ function readStoredSessions(): SideChatSession[] {
           sourceSessionTitle:
             typeof item.sourceSessionTitle === "string" ? item.sourceSessionTitle : undefined,
           modelId: typeof item.modelId === "string" ? item.modelId : undefined,
+          tags: normalizeTags(item.tags),
           messages: normalizeMessages(item.messages),
           createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
           updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
@@ -276,6 +336,7 @@ function serializeSessions(sessions: readonly SideChatSession[]): unknown[] {
     ...(session.sourceSessionId ? { sourceSessionId: session.sourceSessionId } : {}),
     ...(session.sourceSessionTitle ? { sourceSessionTitle: session.sourceSessionTitle } : {}),
     ...(session.modelId ? { modelId: session.modelId } : {}),
+    ...(session.tags && session.tags.length > 0 ? { tags: session.tags } : {}),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     messages: session.messages.slice(-SIDE_CHAT_MAX_MESSAGES).map((message) => ({
@@ -316,6 +377,7 @@ function writeStoredSessions(sessions: readonly SideChatSession[]): void {
 function cloneSession(session: SideChatSession): SideChatSession {
   return {
     ...session,
+    tags: [...(session.tags ?? [])],
     messages: session.messages.map((message) => ({ ...message })),
   };
 }
@@ -421,6 +483,10 @@ export class SideChatController {
     if (this.sessions.length === 0) {
       this.sessions = [makeSession()];
     }
+    // 旧存档里「已有首轮提问却仍叫默认标题」的会话，这里一次性补上可读标题。
+    if (this.sessions.some((session) => repairSideChatTitle(session))) {
+      this.persist();
+    }
     this.activeId = this.sessions[0].id;
     this.snapshot = this.buildSnapshot();
   }
@@ -514,6 +580,38 @@ export class SideChatController {
     return true;
   }
 
+  /** Attach one label to a side chat; trimmed, de-duped, capped, persisted. */
+  addTag(sessionId: string, tag: string): boolean {
+    const session = this.byId(sessionId);
+    const next = normalizeTag(tag);
+    if (!session || !next) {
+      return false;
+    }
+    const current = session.tags ?? [];
+    if (current.includes(next) || current.length >= SIDE_CHAT_MAX_TAGS) {
+      return false;
+    }
+    session.tags = [...current, next];
+    session.updatedAt = Date.now();
+    this.persist();
+    this.commit();
+    return true;
+  }
+
+  /** Drop one label from a side chat; unknown labels are a no-op. */
+  removeTag(sessionId: string, tag: string): void {
+    const session = this.byId(sessionId);
+    const current = session?.tags ?? [];
+    const next = normalizeTag(tag);
+    if (!session || !next || !current.includes(next)) {
+      return;
+    }
+    session.tags = current.filter((item) => item !== next);
+    session.updatedAt = Date.now();
+    this.persist();
+    this.commit();
+  }
+
   /** Model for the active side chat only — the main chat is never touched. */
   setModel(modelId: string): void {
     const session = this.active();
@@ -596,11 +694,17 @@ export class SideChatController {
       },
     ];
     // 首条消息即总结标题（去附件噪音 + 意图关键词），与主对话标题规则一致。
+    const currentTitle = (session.title ?? "").trim();
     if (
       !this.lockedTitles.has(session.id) &&
-      (session.messages.length === 1 || session.title === SIDE_CHAT_DEFAULT_TITLE)
+      (session.messages.length === 1 ||
+        !currentTitle ||
+        currentTitle === SIDE_CHAT_DEFAULT_TITLE)
     ) {
-      session.title = sideChatTitle(body || files?.[0]?.name || "");
+      const derived = sideChatTitle(body || files?.[0]?.name || "");
+      if (derived) {
+        session.title = derived;
+      }
     }
     session.updatedAt = Date.now();
     this.persist();
@@ -768,10 +872,13 @@ export class SideChatController {
       sourceSessionId: session.sourceSessionId,
       sourceSessionTitle: session.sourceSessionTitle,
       modelId: session.modelId,
+      tags: [...(session.tags ?? [])],
       sessions: this.sessions.map((item) => ({
         id: item.id,
         title: item.title,
+        sourceSessionId: item.sourceSessionId,
         sourceSessionTitle: item.sourceSessionTitle,
+        tags: [...(item.tags ?? [])],
         updatedAt: item.updatedAt,
       })),
       mainContextCount: this.contextSnapshot?.()?.messages.length ?? 0,
@@ -886,6 +993,9 @@ export function SideChatDrawer({
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<SideChatAttachment[]>([]);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+  /** Inline tag composer for the active side chat (no modal, no menu). */
+  const [tagInputOpen, setTagInputOpen] = useState(false);
+  const [tagInput, setTagInput] = useState("");
   /**
    * Batch 2B：主对话引用 / 选区摘录不再塞进输入框正文，改为进主对话同款蓝色
    * 引用胶囊（`QuoteChip`），随会话草稿一起保存 / 恢复。
@@ -924,6 +1034,8 @@ export function SideChatDrawer({
     setQuotes(next ? next.quotes : []);
     // 换会话后旧弹层指向的是另一条会话，必须收起。
     setSessionMenuOpen(false);
+    setTagInput("");
+    setTagInputOpen(false);
   }, [snapshot.activeSessionId]);
 
   useEffect(() => {
@@ -988,6 +1100,15 @@ export function SideChatDrawer({
       setAttachments([]);
       setQuotes([]);
     }
+  };
+
+  const commitTag = () => {
+    const tag = normalizeTag(tagInput);
+    if (tag) {
+      controller.addTag(snapshot.activeSessionId, tag);
+    }
+    setTagInput("");
+    setTagInputOpen(false);
   };
 
   const toSideAttachment = (attachment: InputAttachment): SideChatAttachment => {
@@ -1066,6 +1187,57 @@ export function SideChatDrawer({
                 ))}
               </div>
             ) : null}
+          </div>
+          <div className="lunac-side-chat__attachments" aria-label="侧对话标签">
+            {snapshot.tags.map((tag) => (
+              <span key={tag} className="lunac-side-chat__file-chip">
+                <span>{`#${tag}`}</span>
+                <button
+                  type="button"
+                  className="lunac-side-chat__tool"
+                  aria-label={`移除标签 ${tag}`}
+                  title={`移除标签 ${tag}`}
+                  onClick={() => controller.removeTag(snapshot.activeSessionId, tag)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            {tagInputOpen ? (
+              <span className="lunac-side-chat__composer">
+                <input
+                  className="lunac-side-chat__input"
+                  value={tagInput}
+                  autoFocus
+                  placeholder="标签名，回车添加"
+                  aria-label="添加侧对话标签"
+                  maxLength={SIDE_CHAT_TAG_CHARS}
+                  onChange={(event) => setTagInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitTag();
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setTagInput("");
+                      setTagInputOpen(false);
+                    }
+                  }}
+                  onBlur={commitTag}
+                />
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="lunac-side-chat__tool"
+                aria-label="添加标签"
+                title="添加标签"
+                onClick={() => setTagInputOpen(true)}
+              >
+                + 标签
+              </button>
+            )}
           </div>
         </div>
         <div className="lunac-side-chat__tools">
