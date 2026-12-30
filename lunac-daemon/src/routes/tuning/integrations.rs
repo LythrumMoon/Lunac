@@ -94,6 +94,38 @@ pub(super) fn mic_sessions(root: &Path) -> Response {
     Response::ok(core_mic::list_audio_sessions(root))
 }
 
+/// `POST /api/tuning/mic/app-mix`：按应用（PID）开关 + 独立音量混入（Wave 3A）。
+/// 注册表是进程级内存态（不落盘），启用时会尽力拉起 Process Loopback 捕获；
+/// 不支持 / 无权限时降级为 `captureMode: "fallback"`。
+pub(super) fn mic_app_mix(body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let pid = value
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid != 0)
+        .map(|pid| pid.min(u32::MAX as u64) as u32);
+    let Some(pid) = pid else {
+        return Response::error("400 Bad Request", "pid is required");
+    };
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let volume = value
+        .get("volume")
+        .and_then(Value::as_f64)
+        .map(|volume| volume as f32)
+        .unwrap_or(core_mic::DEFAULT_APP_MIX_VOLUME);
+    Response::ok(core_mic::set_app_mix(pid, name, enabled, volume))
+}
+
 /// `POST /api/tuning/soundboard/update`：按 `id` 实时更新片段的
 /// `gainDb` / `sendToMic` / `monitorLocal`（正在播放的片段立刻生效）。
 pub(super) fn soundboard_update(root: &Path, body: &[u8]) -> Response {

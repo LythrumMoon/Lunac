@@ -21,6 +21,12 @@ import {
 } from "../../api/daemonBridge";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 import {
+  micMixerApi,
+  type MicAppMixPayload,
+  type MicMixerApp,
+  type MicSessions,
+} from "../../api/tuningClient";
+import {
   SOUNDBOARD_GAIN_MAX,
   SOUNDBOARD_GAIN_MIN,
   normalizeGameVoiceMode,
@@ -72,6 +78,28 @@ function loadEntries(path: string): Promise<FilePickerListing> {
 
 /** 单条音源的实时混音字段，对应 `POST /api/tuning/soundboard/update`。 */
 type ClipMixPatch = Partial<Pick<SoundboardClip, "gainDb" | "sendToMic" | "monitorLocal">>;
+
+/** 语音音量合成器（运行中应用音源）的读写接口；宿主未注入时退回 daemon bridge。 */
+type MicMixerClient = {
+  getMicSessions?: () => Promise<MicSessions>;
+  setMicAppMix?: (payload: MicAppMixPayload) => Promise<MicSessions | null>;
+};
+
+/** 应用独立音量滑块的百分比范围（`0%–150%`），与 daemon 的 0.0-1.5 比例对应。 */
+const APP_MIX_MIN = 0;
+const APP_MIX_MAX = 150;
+
+/** 纯净隔离模式下给应用音量控件的温和提示。 */
+const ISOLATED_APP_HINT = "当前为纯净隔离模式，切换左侧“音源混音”后生效";
+
+function mixPercent(ratio: number | undefined): number {
+  const value = typeof ratio === "number" && Number.isFinite(ratio) ? ratio : 1;
+  return Math.max(APP_MIX_MIN, Math.min(APP_MIX_MAX, Math.round(value * 100)));
+}
+
+function readMixerClient(api: typeof audioStudioApi): MicMixerClient {
+  return api as typeof audioStudioApi & Partial<MicMixerClient>;
+}
 
 /** 实时写入单条音源的增益 / 路由开关（音量合成器滑块拖动即生效）。 */
 async function postSoundboardUpdate(clipId: string, patch: ClipMixPatch): Promise<void> {
@@ -253,6 +281,29 @@ const MIXER_ROUTE_STYLE: CSSProperties = {
 };
 const HOTKEY_INPUT_STYLE: CSSProperties = { ...PAD_INPUT_STYLE, width: 76 };
 
+/** 「运行中应用音源」子区：与上方音效列表用一条发丝线分开，不另起卡片。 */
+const APP_SECTION_STYLE: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 6,
+  minWidth: 0,
+  paddingTop: 8,
+  borderTop: "var(--lunac-border-width) solid var(--lunac-border)",
+};
+const APP_SECTION_ACTIONS_STYLE: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 6,
+  minWidth: 0,
+};
+const APP_SOURCE_STYLE: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 2,
+  flex: "0 1 170px",
+  minWidth: 120,
+};
+
 /** Capsule preset pill in the compact grid; highlight reads the accent token. */
 function pillStyle(active: boolean): CSSProperties {
   return {
@@ -315,6 +366,10 @@ export function SoundboardVoiceFxPane({
   const [gameVoiceMode, setGameVoiceMode] = useState<GameVoiceMode>(
     gameVoiceModeProp ?? "isolated",
   );
+  const [apps, setApps] = useState<MicMixerApp[]>([]);
+  const [appsLoading, setAppsLoading] = useState(true);
+  const [appsError, setAppsError] = useState<string | null>(null);
+  const [appsRefreshToken, setAppsRefreshToken] = useState(0);
 
   useEffect(() => {
     if (configProp) {
@@ -398,6 +453,37 @@ export function SoundboardVoiceFxPane({
     };
   }, [api, configProp]);
 
+  // 运行中应用音源：首屏读一次 `GET /api/tuning/mic/sessions`，「刷新」按钮靠 token 重跑。
+  useEffect(() => {
+    let active = true;
+    const mixer = readMixerClient(api);
+    const load = mixer.getMicSessions ?? micMixerApi.getMicSessions;
+    setAppsLoading(true);
+    load()
+      .then(
+        (sessions) => {
+          if (!active) {
+            return;
+          }
+          setApps(sessions.activeApps);
+          setAppsError(null);
+        },
+        () => {
+          if (active) {
+            setAppsError("读取运行中应用音源失败，请确认守护进程在线后重试。");
+          }
+        },
+      )
+      .finally(() => {
+        if (active) {
+          setAppsLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, appsRefreshToken]);
+
   const patchClip = useCallback(
     async (clip: SoundboardClip, patch: Partial<SoundboardClip>) => {
       setClips((current) =>
@@ -432,6 +518,36 @@ export function SoundboardVoiceFxPane({
       setBusy(false);
     }
   }, [api]);
+
+  /** 音量合成器里的应用音源：先乐观更新，再打到 `POST /api/tuning/mic/app-mix`。 */
+  const applyAppMix = useCallback(
+    async (app: MicMixerApp, patch: { enabled?: boolean; volume?: number }) => {
+      const enabled = patch.enabled ?? app.mixEnabled ?? false;
+      const volume = patch.volume ?? app.mixVolume ?? 1;
+      setApps((current) =>
+        current.map((item) =>
+          item.pid === app.pid ? { ...item, mixEnabled: enabled, mixVolume: volume } : item,
+        ),
+      );
+      setBusy(true);
+      try {
+        const mixer = readMixerClient(api);
+        const write = mixer.setMicAppMix ?? micMixerApi.setMicAppMix;
+        const sessions = await write({ pid: app.pid, name: app.name, enabled, volume });
+        if (sessions) {
+          setApps(sessions.activeApps);
+        }
+        setAppsError(null);
+      } catch {
+        // 失败时以 daemon 的会话表为准，避免界面留着没生效的值。
+        setAppsRefreshToken((token) => token + 1);
+        setAppsError("音源混音设置未生效，请确认守护进程在线后重试。");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api],
+  );
 
   const handleAdd = useCallback(
     async (path: string) => {
@@ -532,6 +648,7 @@ export function SoundboardVoiceFxPane({
   );
 
   const activePresetLabel = presets.find((item) => item.id === fx.preset)?.label ?? fx.preset;
+  const isolatedAppHint = gameVoiceMode === "isolated" ? ISOLATED_APP_HINT : null;
 
   return (
     <section
@@ -748,6 +865,132 @@ export function SoundboardVoiceFxPane({
         <div className="lunac-audio-studio__section-head" style={SECTION_HEAD_STYLE}>
           <span className="lunac-audio-studio__card-title">语音音源合成器</span>
           <span className="lunac-audio-studio__card-meta">{clips.length} 个音源</span>
+        </div>
+
+        {/* 子区：运行中应用音源（真正的系统音量合成器） */}
+        <div style={APP_SECTION_STYLE}>
+          <div className="lunac-audio-studio__section-head" style={SECTION_HEAD_STYLE}>
+            <span className="lunac-audio-studio__card-title">运行中应用音源</span>
+            <span style={APP_SECTION_ACTIONS_STYLE}>
+              <span className="lunac-audio-studio__card-meta">{apps.length} 个应用</span>
+              <button
+                type="button"
+                className="lunac-audio-studio__button lunac-audio-studio__button--compact"
+                aria-label="刷新运行中应用音源"
+                disabled={appsLoading}
+                onClick={() => setAppsRefreshToken((token) => token + 1)}
+              >
+                刷新
+              </button>
+            </span>
+          </div>
+
+          {isolatedAppHint ? (
+            <p
+              className="lunac-audio-studio__hint"
+              data-testid="tuning-mixer-apps-isolated-hint"
+              role="status"
+            >
+              {isolatedAppHint}。
+            </p>
+          ) : null}
+
+          {appsError ? (
+            <p className="lunac-audio-studio__error" role="alert">
+              {appsError}
+            </p>
+          ) : null}
+
+          {appsLoading ? (
+            <p className="lunac-audio-studio__hint" role="status">
+              正在读取运行中应用…
+            </p>
+          ) : apps.length === 0 ? (
+            <p className="lunac-audio-studio__hint">
+              还没有捕获到正在发声的应用：先播放音乐或视频，再点「刷新」。
+            </p>
+          ) : (
+            <div className="lunac-audio-studio__clip-grid">
+              {apps.map((app) => {
+                const percent = mixPercent(app.mixVolume);
+                const mixed = app.mixEnabled === true;
+                return (
+                  <article
+                    key={app.pid}
+                    className="lunac-audio-studio__clip"
+                    style={MIXER_ROW_STYLE}
+                  >
+                    <div style={APP_SOURCE_STYLE}>
+                      <span style={PAD_NAME_STYLE} title={app.name}>
+                        {app.name}
+                      </span>
+                      <span style={PAD_META_STYLE}>PID {app.pid}</span>
+                    </div>
+
+                    <div style={MIXER_FADER_STYLE}>
+                      <div style={SLIDER_HEAD_STYLE}>
+                        <label
+                          className="lunac-audio-studio__field-label"
+                          htmlFor={`lunac-app-mix-${app.pid}`}
+                        >
+                          音量
+                        </label>
+                        <span className="lunac-audio-studio__field-value">{percent}%</span>
+                      </div>
+                      <input
+                        id={`lunac-app-mix-${app.pid}`}
+                        className="lunac-audio-studio__range"
+                        style={COMPACT_RANGE_STYLE}
+                        type="range"
+                        min={APP_MIX_MIN}
+                        max={APP_MIX_MAX}
+                        step={1}
+                        value={percent}
+                        aria-label={`${app.name} 音量`}
+                        aria-valuetext={`${percent}%`}
+                        title={isolatedAppHint ?? `${app.name} 独立音量（0%-150%）`}
+                        disabled={busy}
+                        onChange={(event) => {
+                          const next = Number(event.currentTarget.value) / 100;
+                          setApps((current) =>
+                            current.map((item) =>
+                              item.pid === app.pid ? { ...item, mixVolume: next } : item,
+                            ),
+                          );
+                        }}
+                        onPointerUp={(event) => {
+                          void applyAppMix(app, {
+                            volume: Number(event.currentTarget.value) / 100,
+                          });
+                        }}
+                        onKeyUp={(event) => {
+                          void applyAppMix(app, {
+                            volume: Number(event.currentTarget.value) / 100,
+                          });
+                        }}
+                      />
+                    </div>
+
+                    <div style={MIXER_ROUTE_STYLE}>
+                      <button
+                        type="button"
+                        className="lunac-audio-studio__chip"
+                        role="switch"
+                        aria-checked={mixed}
+                        aria-label={`${app.name} 混入语音`}
+                        title={isolatedAppHint ?? "混入语音：打开后这个应用的声音会混进游戏语音"}
+                        style={padChipStyle(mixed)}
+                        disabled={busy}
+                        onClick={() => void applyAppMix(app, { enabled: !mixed })}
+                      >
+                        混入语音
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {loading ? (

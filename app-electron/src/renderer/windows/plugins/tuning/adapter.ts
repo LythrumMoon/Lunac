@@ -1,5 +1,5 @@
 import { type ComponentType } from "react";
-import { globalAudioApi } from "../../../api/tuningClient";
+import { globalAudioApi, micMixerApi } from "../../../api/tuningClient";
 import { loadDaemonPickerEntries } from "../../../api/daemonBridge";
 import { audioStudioApi, type AudioStudioApi } from "../../../api/audioStudioClient";
 import { FilePickerModal, type FilePickerListing, type FilePickerModalProps } from "../../chat/FilePickerModal";
@@ -168,7 +168,11 @@ export function writeDismissedAlerts(signatures: string[]): void {
   }
 }
 
+/** A1-A4 音频工作室客户端 + 语音音量合成器（`/api/tuning/mic/sessions` / `app-mix`）。 */
+export type TuningStudioApi = AudioStudioApi & typeof micMixerApi;
+
 /** Merge an injected A1-A4 adapter over the real daemon client. */
-export function resolveStudioApi(override?: Partial<AudioStudioApi>): AudioStudioApi {
-  return override ? { ...audioStudioApi, ...override } : audioStudioApi;
+export function resolveStudioApi(override?: Partial<TuningStudioApi>): TuningStudioApi {
+  const base: TuningStudioApi = { ...audioStudioApi, ...micMixerApi };
+  return override ? { ...base, ...override } : base;
 }

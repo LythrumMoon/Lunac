@@ -227,6 +227,11 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
         //   · `mixer` ⇒ 按 `clip_gain × mixer_master_volume` 混入并软限幅。
         let mix_gain = apply_game_voice_mode(&game_voice_mode, mixer_master_volume);
         let (in_db, out_db) = process_mic_pcm(root, &mut chunk, &mut dsp, &mut fx, mix_gain, hook);
+        // Wave 3A：只有 `mixer`（音源混音）才把注册的活跃应用按各自音量混进来；
+        // `isolated`（纯净隔离）彻底跳过 —— 队友绝对听不到任何应用 / 游戏声。
+        if game_voice_mode == GAME_VOICE_MODE_MIXER {
+            mix_active_apps_into(&mut chunk, mixer_master_volume);
+        }
         in_level = smooth_level(in_level, in_db);
         out_level = smooth_level(out_level, out_db);
         publish_mic_levels(

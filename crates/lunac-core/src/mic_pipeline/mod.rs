@@ -22,6 +22,7 @@
 //   · `telemetry`   —— 实时麦道的遥测 / 版本号共享状态；
 //   · `engine_io`   —— 实时麦道的队列 / 重采样 / 设备解析 / 流构造；
 //   · `engine_loop` —— 实时麦道处理循环与引擎线程生命周期；
+//   · `app_loopback` —— Wave 3A 按应用（PID）混音注册表 + Process Loopback 捕获骨架；
 //   · `tests`       —— 原 `mod tests` 全量单测。
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ use serde_json::{json, Value};
 
 // ── 子模块 ─────────────────────────────────────────────────────────
 
+mod app_loopback;
 mod engine_io;
 mod engine_loop;
 mod mic_config;
@@ -63,6 +65,10 @@ pub use soundboard::{
     add_soundboard_clip, delete_soundboard_clip, effective_mix_linear, mix_soundboard_into,
     play_soundboard_clip, set_clip_mix_volume, soundboard_clips, stop_soundboard,
     update_soundboard_clip, SoundboardClip,
+};
+pub use app_loopback::{
+    list_app_mix_targets, mix_active_apps_into, push_app_pcm, set_app_mix, AppMixTarget,
+    CAPTURE_MODE_FALLBACK, CAPTURE_MODE_LOOPBACK, DEFAULT_APP_MIX_VOLUME, MAX_APP_MIX_VOLUME,
 };
 pub use spatial::{load_spatial, set_spatial_config, spatial_presets};
 pub use voice_fx::{load_voice_fx, set_voice_fx_config, voice_fx_presets, VoiceFxConfig};
@@ -215,7 +221,9 @@ pub fn list_audio_sessions(root: &Path) -> Value {
     let mode = normalize_game_voice_mode(&config.game_voice_mode);
     let master = config.mixer_master_volume;
     let clips = session_clips_value(root);
-    let apps = active_audio_apps();
+    let mut apps = active_audio_apps();
+    // Wave 3A：把注册表里的每应用开关 / 独立音量 / 捕获模式并进 activeApps。
+    app_loopback::merge_session_app_mix(&mut apps);
     let mut value = json!({
         "ok": true,
         "gameVoiceMode": mode.as_str(),

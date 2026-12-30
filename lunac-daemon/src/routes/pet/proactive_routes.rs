@@ -933,6 +933,212 @@ pub(super) fn write_vision_jpeg(root: &Path, bmp: &[u8]) -> String {
     target.to_string_lossy().to_string()
 }
 
+// ── Wave 2A：64-bit 视觉哈希（dHash）防抖 ─────────────────────────
+
+/// 9×8 灰度网格的取样边长：9 列相邻差分 → 每行 8 bit × 8 行 = 64 bit。
+pub(crate) const DHASH_GRID_WIDTH: usize = 9;
+/// 9×8 灰度网格的行数。
+pub(crate) const DHASH_GRID_HEIGHT: usize = 8;
+/// 汉明距离 `<=` 该阈值视为「同一幅画面」（编码噪声 / 光标闪动容忍）。
+pub(crate) const DHASH_UNCHANGED_MAX_DISTANCE: u32 = 4;
+/// 首帧没有「上一帧」可比较，汉明距离固定报 64（`u64` 位数上限）。
+pub(crate) const DHASH_FIRST_FRAME_DISTANCE: u32 = 64;
+
+/// 8×8 差分哈希：逐行比较相邻灰度（`luma[y*9 + x] > luma[y*9 + x + 1]` 置位），
+/// 按 `y*8 + x` 升序填进 64 位指纹。纯函数，越界索引一律按 0 处理，绝不 panic。
+pub(crate) fn compute_dhash_from_luma(luma_9x8: &[u8]) -> u64 {
+    let mut hash = 0u64;
+    for y in 0..DHASH_GRID_HEIGHT {
+        for x in 0..DHASH_GRID_HEIGHT {
+            let at = y * DHASH_GRID_WIDTH + x;
+            let left = luma_9x8.get(at).copied().unwrap_or(0);
+            let right = luma_9x8.get(at + 1).copied().unwrap_or(0);
+            if left > right {
+                hash |= 1u64 << (y * DHASH_GRID_HEIGHT + x);
+            }
+        }
+    }
+    hash
+}
+
+/// 两个 64-bit 指纹的汉明距离（不同 bit 的个数，0..=64）。
+pub(crate) fn hamming_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// 把整帧 BMP 采样成 9×8 灰度网格：每格取该区域像素的平均 BT.601 亮度。
+/// 区域边界做 `.min(..)` 夹紧，退化尺寸（1 像素宽等）也不会越界。
+fn sample_luma_9x8(view: &BmpView<'_>) -> [u8; DHASH_GRID_WIDTH * DHASH_GRID_HEIGHT] {
+    let mut luma = [0u8; DHASH_GRID_WIDTH * DHASH_GRID_HEIGHT];
+    if view.width == 0 || view.height == 0 {
+        return luma;
+    }
+    for gy in 0..DHASH_GRID_HEIGHT {
+        let sy0 = gy * view.height / DHASH_GRID_HEIGHT;
+        let sy1 = ((gy + 1) * view.height / DHASH_GRID_HEIGHT)
+            .max(sy0 + 1)
+            .min(view.height);
+        for gx in 0..DHASH_GRID_WIDTH {
+            let sx0 = gx * view.width / DHASH_GRID_WIDTH;
+            let sx1 = ((gx + 1) * view.width / DHASH_GRID_WIDTH)
+                .max(sx0 + 1)
+                .min(view.width);
+            let (mut sum, mut count) = (0u32, 0u32);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let pixel = bmp_pixel(view, sx, sy);
+                    sum += (pixel[2] as u32 * 299 + pixel[1] as u32 * 587 + pixel[0] as u32 * 114)
+                        / 1000;
+                    count += 1;
+                }
+            }
+            luma[gy * DHASH_GRID_WIDTH + gx] = if count == 0 { 0 } else { (sum / count) as u8 };
+        }
+    }
+    luma
+}
+
+/// 整帧 BMP 的 64-bit dHash 指纹（解析不了就回 0）。
+fn screen_frame_hash(bmp: &[u8]) -> u64 {
+    let Some(view) = parse_bmp(bmp) else {
+        return 0;
+    };
+    compute_dhash_from_luma(&sample_luma_9x8(&view))
+}
+
+/// 上一次看屏帧的状态（进程内，线程安全）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LastScreenFrame {
+    /// 上一帧的 64-bit dHash。
+    pub(crate) hash: u64,
+    /// 上一帧的前台窗口标题（标题变了也算画面变了）。
+    pub(crate) window_title: String,
+    /// 连续静止次数（画面变化时清零）。
+    pub(crate) static_streak: u32,
+}
+
+/// 一帧的防抖判定结果（直接映射到 `/api/pet/context/capture` 的响应字段）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenDebounce {
+    /// 本帧指纹的 16 进制字符串（16 位小写）。
+    pub(crate) screen_hash: String,
+    /// 与上一帧的汉明距离（首帧为 64）。
+    pub(crate) hamming_distance: u32,
+    /// 汉明距离 `<= 4` 且前台窗口标题未变 → `true`。
+    pub(crate) screen_unchanged: bool,
+    /// 连续静止次数（本帧变化则为 0）。
+    pub(crate) static_streak: u32,
+}
+
+/// 纯函数防抖判定：给定上一帧状态与本帧（指纹 + 窗口标题）算判定结果。
+fn evaluate_screen_frame(
+    previous: Option<&LastScreenFrame>,
+    hash: u64,
+    window_title: &str,
+) -> ScreenDebounce {
+    let Some(previous) = previous else {
+        return ScreenDebounce {
+            screen_hash: format!("{hash:016x}"),
+            hamming_distance: DHASH_FIRST_FRAME_DISTANCE,
+            screen_unchanged: false,
+            static_streak: 0,
+        };
+    };
+    let distance = hamming_distance(previous.hash, hash);
+    let unchanged =
+        distance <= DHASH_UNCHANGED_MAX_DISTANCE && previous.window_title == window_title;
+    ScreenDebounce {
+        screen_hash: format!("{hash:016x}"),
+        hamming_distance: distance,
+        screen_unchanged: unchanged,
+        static_streak: if unchanged {
+            previous.static_streak.saturating_add(1)
+        } else {
+            0
+        },
+    }
+}
+
+/// 进程内「上一帧」槽：锁中毒也照常恢复（`into_inner`），绝不 panic。
+static LAST_SCREEN_FRAME: std::sync::OnceLock<std::sync::Mutex<Option<LastScreenFrame>>> =
+    std::sync::OnceLock::new();
+
+fn last_screen_frame() -> &'static std::sync::Mutex<Option<LastScreenFrame>> {
+    LAST_SCREEN_FRAME.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 用本帧更新防抖状态（原子：判定 + 写回在同一把锁里），返回本帧判定结果。
+fn update_screen_debounce(hash: u64, window_title: &str) -> ScreenDebounce {
+    let slot = last_screen_frame();
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let verdict = evaluate_screen_frame(guard.as_ref(), hash, window_title);
+    *guard = Some(LastScreenFrame {
+        hash,
+        window_title: window_title.to_string(),
+        static_streak: verdict.static_streak,
+    });
+    verdict
+}
+
+/// 前台窗口标题：复用 `screenshot_native` 的原生窗口枚举（真实 Z-order 首位即前台）。
+/// 拿不到（非 Windows / 解析失败）一律回空串，绝不影响看屏主链路。
+fn foreground_window_title(root: &Path) -> String {
+    let response = super::super::screenshot_native::dispatch(
+        root,
+        "GET",
+        "windows",
+        "/api/pet/context/capture",
+        &[],
+    );
+    let Ok(parsed) = serde_json::from_str::<Value>(&response.body) else {
+        return String::new();
+    };
+    parsed
+        .get("windows")
+        .and_then(Value::as_array)
+        .and_then(|windows| windows.first())
+        .and_then(|window| window.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 崩溃隔离护栏：把可能 panic 的底层调用（抓屏 / JPEG 编码 / OCR）关进
+/// `catch_unwind`，异常只回 `Err(结构化消息)`，绝不向上传播拖垮 `lunac-daemon`。
+fn panic_guard<T>(what: &str, run: impl FnOnce() -> T) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            let message = format!("{what} panicked: {detail}");
+            lunac_core::log::error(format!("[pet-context] {message}"));
+            Err(message)
+        }
+    }
+}
+
+/// 看屏链路的失败兜底：结构化错误 JSON（绝不 panic，也绝不空响应体）。
+fn context_capture_error(message: &str) -> Response {
+    Response::ok(json!({
+        "ok": false,
+        "error": message,
+        "ocrExcerpt": "",
+        "charCount": 0,
+        "imagePath": "",
+        "screenHash": "",
+        "hammingDistance": DHASH_FIRST_FRAME_DISTANCE,
+        "screenUnchanged": false,
+        "staticStreak": 0,
+    }))
+}
+
 /// `POST /api/pet/context/capture` — 真看屏 ROI WinRT OCR 采集。
 ///
 /// 请求体可带 `{ "rect": { "x", "y", "w", "h" } }`（物理像素，缺省取光标所在显示器）。
@@ -940,8 +1146,25 @@ pub(super) fn write_vision_jpeg(root: &Path, bmp: &[u8]) -> String {
 /// BMP 落临时文件后交给 `lunac_core::ocr::recognize_image`（本地 WinRT，0 Token），
 /// 临时文件用完立刻删除。任何失败都静默回空摘录，绝不打断主动链路。
 pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
-    let empty =
-        || Response::ok(json!({ "ok": true, "ocrExcerpt": "", "charCount": 0, "imagePath": "" }));
+    match panic_guard("context_capture", || context_capture_inner(root, body)) {
+        Ok(response) => response,
+        Err(message) => context_capture_error(&message),
+    }
+}
+
+fn context_capture_inner(root: &Path, body: &[u8]) -> Response {
+    let empty = || {
+        Response::ok(json!({
+            "ok": true,
+            "ocrExcerpt": "",
+            "charCount": 0,
+            "imagePath": "",
+            "screenHash": "",
+            "hammingDistance": DHASH_FIRST_FRAME_DISTANCE,
+            "screenUnchanged": false,
+            "staticStreak": 0,
+        }))
+    };
     let started = std::time::Instant::now();
     let payload = body_json(body).unwrap_or_else(|_| json!({}));
     let rect = parse_capture_rect_value(payload.get("rect"));
@@ -951,13 +1174,32 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
         }
         None => "/api/pet/context/capture".to_string(),
     };
-    let captured = super::super::screenshot_native::dispatch(root, "GET", "capture", &target, &[]);
+    let captured = match panic_guard("screenshot capture", || {
+        super::super::screenshot_native::dispatch(root, "GET", "capture", &target, &[])
+    }) {
+        Ok(response) => response,
+        Err(message) => return context_capture_error(&message),
+    };
     let Some(bmp) = captured.binary.filter(|bytes| !bytes.is_empty()) else {
         return empty();
     };
+    // Wave 2A：64-bit 视觉哈希防抖 —— 静止画面重复抓屏时把判定结果一并带回去。
+    let frame_hash = match panic_guard("dhash", || screen_frame_hash(&bmp)) {
+        Ok(hash) => hash,
+        Err(message) => return context_capture_error(&message),
+    };
+    let window_title =
+        panic_guard("foreground title", || foreground_window_title(root)).unwrap_or_default();
+    let debounce = update_screen_debounce(frame_hash, &window_title);
     // Track B：同一帧顺手产出轻量多模态 JPEG（失败回空串，OCR 照常跑）。
-    let image_path = write_vision_jpeg(root, &bmp);
-    let prepared = prepare_ocr_bmp(&bmp);
+    let image_path = match panic_guard("vision jpeg", || write_vision_jpeg(root, &bmp)) {
+        Ok(path) => path,
+        Err(_) => String::new(),
+    };
+    let prepared = match panic_guard("ocr bmp", || prepare_ocr_bmp(&bmp)) {
+        Ok(prepared) => prepared,
+        Err(message) => return context_capture_error(&message),
+    };
     let tmp = std::env::temp_dir().join(format!(
         "lunac-pet-roi-{}-{}.bmp",
         std::process::id(),
@@ -966,7 +1208,15 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
     if std::fs::write(&tmp, &prepared).is_err() {
         return empty();
     }
-    let recognized = lunac_core::ocr::recognize_image(root, &tmp.display().to_string(), "chs");
+    let recognized = match panic_guard("ocr", || {
+        lunac_core::ocr::recognize_image(root, &tmp.display().to_string(), "chs")
+    }) {
+        Ok(result) => result,
+        Err(message) => {
+            let _ = std::fs::remove_file(&tmp);
+            return context_capture_error(&message);
+        }
+    };
     let _ = std::fs::remove_file(&tmp);
     let excerpt = match recognized {
         Ok(lines) => clean_ocr_excerpt(&lines),
@@ -978,14 +1228,20 @@ pub(super) fn context_capture(root: &Path, body: &[u8]) -> Response {
         None => "auto".to_string(),
     };
     lunac_core::log::info(format!(
-        "[pet-context] rect={rect_label} elapsed_ms={} charCount={char_count}",
-        started.elapsed().as_millis()
+        "[pet-context] rect={rect_label} elapsed_ms={} charCount={char_count} hamming={} staticStreak={}",
+        started.elapsed().as_millis(),
+        debounce.hamming_distance,
+        debounce.static_streak
     ));
     Response::ok(json!({
         "ok": true,
         "ocrExcerpt": excerpt,
         "charCount": char_count,
         "imagePath": image_path,
+        "screenHash": debounce.screen_hash,
+        "hammingDistance": debounce.hamming_distance,
+        "screenUnchanged": debounce.screen_unchanged,
+        "staticStreak": debounce.static_streak,
     }))
 }
 
@@ -1451,5 +1707,163 @@ mod tests {
         // 解析不了 / 空字节：返回空串，绝不 panic。
         assert_eq!(write_vision_jpeg(&root, b"not a bmp"), "");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── Wave 2A：64-bit 视觉哈希（dHash）防抖 ─────────────────────
+
+    /// 9×8 灰度网格：每行自左向右递减（左亮右暗）→ 64 位全置 1。
+    fn decreasing_luma() -> Vec<u8> {
+        let mut luma = vec![0u8; DHASH_GRID_WIDTH * DHASH_GRID_HEIGHT];
+        for y in 0..DHASH_GRID_HEIGHT {
+            for x in 0..DHASH_GRID_WIDTH {
+                luma[y * DHASH_GRID_WIDTH + x] = (200 - x * 20) as u8;
+            }
+        }
+        luma
+    }
+
+    #[test]
+    fn dhash_matches_identical_frames_and_flags_them_unchanged() {
+        let luma = decreasing_luma();
+        let hash = compute_dhash_from_luma(&luma);
+        assert_eq!(hash, u64::MAX, "左亮右暗的每一行都该置位");
+        assert_eq!(hamming_distance(hash, hash), 0);
+
+        // 首帧：没有「上一帧」可比较，汉明距离报 64，不算静止。
+        let first = evaluate_screen_frame(None, hash, "VS Code");
+        assert_eq!(first.screen_hash, "ffffffffffffffff");
+        assert_eq!(first.hamming_distance, DHASH_FIRST_FRAME_DISTANCE);
+        assert!(!first.screen_unchanged);
+        assert_eq!(first.static_streak, 0);
+
+        // 同一画面重复看屏：距离 0 → screenUnchanged == true，静止计数递增。
+        let previous = LastScreenFrame {
+            hash,
+            window_title: "VS Code".to_string(),
+            static_streak: 0,
+        };
+        let second = evaluate_screen_frame(Some(&previous), hash, "VS Code");
+        assert_eq!(second.hamming_distance, 0);
+        assert!(second.screen_unchanged);
+        assert_eq!(second.static_streak, 1);
+        let third = evaluate_screen_frame(
+            Some(&LastScreenFrame {
+                hash,
+                window_title: "VS Code".to_string(),
+                static_streak: second.static_streak,
+            }),
+            hash,
+            "VS Code",
+        );
+        assert_eq!(third.static_streak, 2);
+    }
+
+    #[test]
+    fn dhash_tolerates_small_noise_but_flags_a_real_screen_switch() {
+        let base = decreasing_luma();
+        let base_hash = compute_dhash_from_luma(&base);
+        let previous = LastScreenFrame {
+            hash: base_hash,
+            window_title: "Chrome".to_string(),
+            static_streak: 3,
+        };
+
+        // 轻微变化（两格亮度漂移）：汉明距离 <= 4，仍判为静止，计数继续累加。
+        let mut nudged = base.clone();
+        nudged[8] = 100;
+        nudged[DHASH_GRID_WIDTH + 8] = 100;
+        let nudged_hash = compute_dhash_from_luma(&nudged);
+        let distance = hamming_distance(base_hash, nudged_hash);
+        assert!(
+            (1..=DHASH_UNCHANGED_MAX_DISTANCE).contains(&distance),
+            "轻微变化 distance={distance}"
+        );
+        let slight = evaluate_screen_frame(Some(&previous), nudged_hash, "Chrome");
+        assert!(slight.screen_unchanged);
+        assert_eq!(slight.static_streak, 4);
+
+        // 明显切屏（每行灰度反差全部翻转）：汉明距离 > 10，静止计数清零。
+        let mut switched = vec![0u8; DHASH_GRID_WIDTH * DHASH_GRID_HEIGHT];
+        for y in 0..DHASH_GRID_HEIGHT {
+            for x in 0..DHASH_GRID_WIDTH {
+                switched[y * DHASH_GRID_WIDTH + x] = (40 + x * 20) as u8;
+            }
+        }
+        let switched_hash = compute_dhash_from_luma(&switched);
+        let distance = hamming_distance(base_hash, switched_hash);
+        assert!(distance > 10, "明显切屏 distance={distance}");
+        let cut = evaluate_screen_frame(Some(&previous), switched_hash, "Chrome");
+        assert!(!cut.screen_unchanged);
+        assert_eq!(cut.static_streak, 0);
+    }
+
+    #[test]
+    fn window_title_change_breaks_the_static_streak() {
+        let hash = compute_dhash_from_luma(&decreasing_luma());
+        let previous = LastScreenFrame {
+            hash,
+            window_title: "Chrome".to_string(),
+            static_streak: 5,
+        };
+        let verdict = evaluate_screen_frame(Some(&previous), hash, "记事本");
+        assert_eq!(verdict.hamming_distance, 0);
+        assert!(!verdict.screen_unchanged, "窗口标题变了就不算静止画面");
+        assert_eq!(verdict.static_streak, 0);
+    }
+
+    #[test]
+    fn screen_frame_hash_is_stable_for_the_same_bmp_and_jumps_on_a_new_screen() {
+        // 左亮右暗渐变帧。
+        let mut pixels = vec![0u8; 90 * 80 * 4];
+        for (index, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+            let level = (240 - (index % 90) * 2) as u8;
+            chunk[0] = level;
+            chunk[1] = level;
+            chunk[2] = level;
+            chunk[3] = 255;
+        }
+        let bmp = encode_bmp_32(90, 80, &pixels);
+        let hash = screen_frame_hash(&bmp);
+        assert_eq!(hash, u64::MAX);
+        assert_eq!(hamming_distance(hash, screen_frame_hash(&bmp)), 0);
+
+        // 反过来的渐变（左暗右亮）：整屏换掉，汉明距离应远超防抖阈值。
+        for (index, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+            let level = (62 + (index % 90) * 2) as u8;
+            chunk[0] = level;
+            chunk[1] = level;
+            chunk[2] = level;
+            chunk[3] = 255;
+        }
+        let flipped = encode_bmp_32(90, 80, &pixels);
+        let distance = hamming_distance(hash, screen_frame_hash(&flipped));
+        assert!(distance > 10, "明显切屏 distance={distance}");
+
+        // 解析不了 / 空字节：回 0，绝不 panic；退化尺寸（1x1）也不越界。
+        assert_eq!(screen_frame_hash(b"not a bmp"), 0);
+        assert_eq!(screen_frame_hash(&[]), 0);
+        let tiny = encode_bmp_32(1, 1, &[10, 20, 30, 255]);
+        let _ = screen_frame_hash(&tiny);
+    }
+
+    #[test]
+    fn panic_guard_turns_panics_into_structured_errors() {
+        // 底层 panic 被关进护栏：回 Err，而不是把调用方一起带走。
+        let caught: Result<u32, String> = panic_guard("boom", || panic!("底层炸了"));
+        let message = caught.expect_err("panic 必须被捕获");
+        assert!(message.contains("boom"));
+        assert!(message.contains("底层炸了"));
+
+        // 正常路径原样透传。
+        assert_eq!(panic_guard("ok", || 7u32).unwrap(), 7);
+
+        // 结构化错误 JSON：字段齐全、ok=false，绝不空响应。
+        let body: Value = serde_json::from_str(&context_capture_error("boom").body).unwrap();
+        assert_eq!(body["ok"], json!(false));
+        assert_eq!(body["error"], json!("boom"));
+        assert_eq!(body["screenHash"], json!(""));
+        assert_eq!(body["hammingDistance"], json!(DHASH_FIRST_FRAME_DISTANCE));
+        assert_eq!(body["screenUnchanged"], json!(false));
+        assert_eq!(body["staticStreak"], json!(0));
     }
 }

@@ -11,6 +11,10 @@ import { useEffect, useMemo, useState } from "react";
 
 import { DaemonClient } from "./daemonClient";
 import { daemonGetJson, daemonPostJson } from "./daemonBridge";
+import {
+  normalizeGameVoiceMode,
+  type GameVoiceMode,
+} from "../windows/plugins/tuning/types";
 import type {
   AudioRoutingMode,
   BufferProfile,
@@ -772,6 +776,132 @@ export function createTuningApi(client: DaemonClient): TuningApi {
     },
   };
 }
+
+/** 单个运行中应用的音量合成器状态（`GET /api/tuning/mic/sessions`）。 */
+export interface MicMixerApp {
+  pid: number;
+  name: string;
+  isolatedFromMic?: boolean;
+  mixEnabled?: boolean;
+  /** 0.0-1.5 增益比例，与 daemon 的 `mixerMasterVolume` 同单位。 */
+  mixVolume?: number;
+}
+
+/** `POST /api/tuning/mic/app-mix` 请求体：`volume` 同样是 0.0-1.5 比例。 */
+export interface MicAppMixPayload {
+  pid: number;
+  name?: string;
+  enabled: boolean;
+  volume: number;
+}
+
+export interface MicSessions {
+  gameVoiceMode: GameVoiceMode;
+  /** 0.0-1.5 增益比例。 */
+  mixerMasterVolume: number;
+  activeApps: MicMixerApp[];
+}
+
+const MIC_MIX_VOLUME_MAX = 1.5;
+
+/** 音量既有 0.0-1.5 比例也有 0-150 百分比的可能，统一收敛成比例。 */
+function normalizeMixVolume(raw: unknown, fallback: number): number {
+  const value =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim()
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isFinite(value)) {
+    return fallback;
+  }
+  const ratio = value > MIC_MIX_VOLUME_MAX ? value / 100 : value;
+  return Math.max(0, Math.min(MIC_MIX_VOLUME_MAX, Math.round(ratio * 1000) / 1000));
+}
+
+function normalizeMicApp(raw: unknown): MicMixerApp | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const pidRaw = raw.pid;
+  const pid =
+    typeof pidRaw === "number"
+      ? Math.round(pidRaw)
+      : typeof pidRaw === "string" && pidRaw.trim()
+        ? Math.round(Number(pidRaw))
+        : Number.NaN;
+  if (!Number.isFinite(pid)) {
+    return null;
+  }
+  const app: MicMixerApp = {
+    pid,
+    name: asText(raw.name, `PID ${pid}`),
+    mixEnabled: asBoolean(raw.mixEnabled ?? raw.mix_enabled, false),
+    mixVolume: normalizeMixVolume(raw.mixVolume ?? raw.mix_volume, 1),
+  };
+  const isolated = raw.isolatedFromMic ?? raw.isolated_from_mic;
+  if (typeof isolated === "boolean") {
+    app.isolatedFromMic = isolated;
+  }
+  return app;
+}
+
+/** Normalize `GET /api/tuning/mic/sessions` into one stable shape (dedup by pid). */
+export function normalizeMicSessions(raw: unknown): MicSessions {
+  const root = isRecord(raw) ? raw : {};
+  const source = isRecord(root.sessions) ? root.sessions : root;
+  const appsRaw = Array.isArray(source.activeApps)
+    ? source.activeApps
+    : Array.isArray(source.active_apps)
+      ? source.active_apps
+      : [];
+  const seen = new Set<number>();
+  const activeApps: MicMixerApp[] = [];
+  for (const entry of appsRaw) {
+    const app = normalizeMicApp(entry);
+    if (app && !seen.has(app.pid)) {
+      seen.add(app.pid);
+      activeApps.push(app);
+    }
+  }
+  return {
+    gameVoiceMode: normalizeGameVoiceMode(source.gameVoiceMode ?? source.game_voice_mode),
+    mixerMasterVolume: normalizeMixVolume(
+      source.mixerMasterVolume ?? source.mixer_master_volume,
+      0.8,
+    ),
+    activeApps,
+  };
+}
+
+/**
+ * 游戏语音音量合成器（运行中应用音源）。
+ *
+ * 与 {@link globalAudioApi} 一样走 `daemonBridge`，打包后的 Electron 窗口只持有
+ * `window.lunac.getDaemon()`，没有相对 `fetch` 的页面基址。
+ */
+export const micMixerApi = {
+  async getMicSessions(): Promise<MicSessions> {
+    return normalizeMicSessions(await daemonGetJson<RecordValue>("/api/tuning/mic/sessions"));
+  },
+  /** 写入单条应用的「混入语音」开关与独立音量；daemon 回更新后的会话表时顺带归一。 */
+  async setMicAppMix(payload: MicAppMixPayload): Promise<MicSessions | null> {
+    const body: RecordValue = {
+      pid: Math.round(payload.pid),
+      enabled: payload.enabled,
+      volume: Math.max(
+        0,
+        Math.min(MIC_MIX_VOLUME_MAX, Math.round(payload.volume * 1000) / 1000),
+      ),
+    };
+    if (typeof payload.name === "string" && payload.name) {
+      body.name = payload.name;
+    }
+    const response = await daemonPostJson<RecordValue>("/api/tuning/mic/app-mix", body);
+    // daemon 可能回更新后的会话表，也可能只回 `{ok}`：后者返回 null，交给调用方乐观态。
+    return Array.isArray(response.activeApps) ? normalizeMicSessions(response) : null;
+  },
+};
 
 /**
  * Global / system-wide audio routing adapter.

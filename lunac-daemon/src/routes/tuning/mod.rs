@@ -127,6 +127,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("GET", "mic") if sub == "status" => Response::ok(core_mic::mic_status(root)),
         ("GET", "mic") if sub == "sessions" => mic_sessions(root),
         ("POST", "mic") if sub == "config" => mic_config_route(root, body),
+        // Wave 3A：按应用（PID）混音开关 / 独立音量。
+        ("POST", "mic") if sub == "app-mix" => mic_app_mix(body),
         ("GET", "soundboard") if sub == "clips" => Response::ok(core_mic::soundboard_clips(root)),
         ("POST", "soundboard") if sub == "clips" => match body_json(body) {
             Ok(value) => value_or_bad_request(core_mic::add_soundboard_clip(root, &value)),
