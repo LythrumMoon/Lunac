@@ -437,15 +437,35 @@ export class DaemonClient {
     });
   }
 
-  /** B6：请求后端压缩该 slot 的会话上下文；`focus` 是可选的关注点提示。 */
+  /**
+   * B6：请求后端压缩该 slot 的会话上下文；`focus` 是可选的关注点提示。
+   *
+   * `opts.sessionId` / `cwd` / `modelId` 让后端在会话空闲（没有运行中的
+   * agent 子进程）时，也能带着该会话历史自动拉起一个 agent 完成压缩 ——
+   * 只传 `focus` 时后端只知道「当前活着的那个槽」，历史会话根本压不了。
+   */
   compactAgent(
     slot: string,
     focus?: string,
+    opts?: { sessionId?: string | undefined; cwd?: string | undefined; modelId?: string | undefined },
   ): Promise<AgentCompactResponse> {
     const trimmed = focus?.trim();
+    const body: Record<string, unknown> = {};
+    if (trimmed) {
+      body.focus = trimmed;
+    }
+    if (opts?.sessionId) {
+      body.sessionId = opts.sessionId;
+    }
+    if (opts?.cwd) {
+      body.cwd = opts.cwd;
+    }
+    if (opts?.modelId) {
+      body.modelId = opts.modelId;
+    }
     return this.request<AgentCompactResponse>(
       `/api/agent/${encodeURIComponent(slot)}/compact`,
-      { method: "POST", body: trimmed ? { focus: trimmed } : {} },
+      { method: "POST", body },
     );
   }
 

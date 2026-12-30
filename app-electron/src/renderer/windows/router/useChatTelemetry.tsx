@@ -10,7 +10,8 @@ import type { ChatSessionMeta } from "../../stores/chatStore";
 import { contextUsagePercent, TokenUsage } from "../chat/ChatInputCard";
 import type { ChatTurn } from "../chat/ChatStream";
 import { buildSessionTree, shouldSummarizeTitle, normalizeModelTitle } from "../chat/sessionSummary";
-import { sessionTelemetry, providerLabelFor, usageBreakdownFromAgentEvent, mergeTurnUsage } from "../chat/usageTelemetry";
+import { sessionTelemetry, providerLabelFor, usageBreakdownFromAgentEvent, mergeTurnUsage, estimateHistoryTokens, estimateTurnTokens } from "../chat/usageTelemetry";
+import type { SessionTelemetry } from "../chat/usageTelemetry";
 import type { ContextTabData } from "../preview/ContextTab";
 import type { WorkspaceProject } from "../preview/WorkspaceTree";
 import type { ModelProfile } from "../settings/modelPresets";
@@ -30,6 +31,12 @@ export interface useChatTelemetryDeps {
   turns: ChatTurn[];
   turnsBySessionRef: RefObject<Record<string, ChatTurn[]>>;
   workspacePath: string;
+}
+
+/** 已上报的每轮词元；没有则 `undefined`，交给历史文本估算兜底。 */
+function reportedTurnTokens(turn: ChatTurn): number | undefined {
+  const reported = turn.usage?.totalTokens || turn.totalTokens || turn.tokens || 0;
+  return reported > 0 ? reported : undefined;
 }
 
 export interface useChatTelemetryResult {
@@ -58,11 +65,29 @@ export function useChatTelemetry({
   turnsBySessionRef,
   workspacePath,
 }: useChatTelemetryDeps): useChatTelemetryResult {
+  /**
+   * 历史会话兜底：从历史记录打开的会话不会再收到一次 `tokenUsage.used`
+   * （恒为 0），`chat.db` 里恢复出来的 turns 也常常没带 `usage.totalTokens`。
+   * 这时按已加载 turns 的文本量估算上下文占用并回填，否则「上下文」面板
+   * 会一直显示已用 0 / 空态 —— 而对话其实已经很长了。
+   */
+  const historicTokens = useMemo(() => {
+    if (tokenUsage.used > 0 || turns.length === 0) {
+      return 0;
+    }
+    return estimateHistoryTokens(turns);
+  }, [tokenUsage.used, turns]);
+  const contextUsedTokens = tokenUsage.used > 0 ? tokenUsage.used : historicTokens;
   const telemetry = sessionTelemetry({
     turns,
-    contextUsedTokens: tokenUsage.used,
+    contextUsedTokens,
     systemPromptChars: contextChars.systemPromptChars,
     toolSchemaChars: contextChars.toolSchemaChars,
+  });
+  // 使用率与 `totalTokens` 必须同源：估算出的占用也要参与百分比换算。
+  const usagePercent = contextUsagePercent({
+    used: contextUsedTokens,
+    limit: tokenUsage.limit,
   });
   const contextTabInfo: ContextTabData = {
     sessionId: activeSessionId,
@@ -78,7 +103,7 @@ export function useChatTelemetry({
     // 词元总数 is the context-window occupancy shown by the right Context bar,
     // so `使用率` above it always divides these same two numbers.
     totalTokens: telemetry.contextUsedTokens,
-    usagePercent: contextUsagePercent(tokenUsage),
+    usagePercent,
     inputTokens: telemetry.inputTokens,
     outputTokens: telemetry.outputTokens,
     reasoningTokens: telemetry.reasoningTokens,
@@ -102,7 +127,8 @@ export function useChatTelemetry({
       // B4：原文永远不截断，摘要才做 120 字截断。
       userText: turn.user,
       assistantText: turn.answer,
-      tokens: turn.usage?.totalTokens ?? turn.totalTokens ?? turn.tokens,
+      // 历史会话缺 `tokens` 时按该轮文本估算，与上方占用同一套口径。
+      tokens: reportedTurnTokens(turn) ?? (historicTokens > 0 ? estimateTurnTokens(turn) : undefined),
       durationMs: turn.durationMs,
     })),
     // B4：Raw JSON 视图看完整消息；同样不截断。

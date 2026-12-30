@@ -19,7 +19,6 @@ import { resolveLocalSlashCommand, buildHelpTurn, slashOutcomeNote } from "../ch
 import type { ModelProfile } from "../settings/modelPresets";
 import { localNoteTurn, turnAttachmentsFromInput, withAttachmentContext, ToolProfileInfo } from "./agentEventHelpers";
 import { allocateNextChatSlot, BENCHMARK_SESSION_ID, SessionSync } from "./sessionHelpers";
-import { useCallback, useMemo, useEffect, useRef } from "react";
 
 /**
  * 连接断开 / 拒绝类错误：`lunac-daemon` 崩溃或重启后端口失效，渲染层看到的
@@ -40,6 +39,45 @@ function isDaemonDisconnectedError(error: unknown): boolean {
   return /daemon[^.\n]{0,24}(unavailable|unreachable|not reachable|offline|refused|not running|disconnected)/i.test(
     text,
   ) || /daemon\s*(未启动|不可达|已断开|连接失败)/.test(text);
+}
+
+/** `/goal …` 长期目标任务的执行协议标记。 */
+const GOAL_PROTOCOL_HEADER = "[长期目标任务 /goal]";
+
+/** 输入以 `/goal` 开头（后接空白或结束）时识别为长期自主目标任务。 */
+export function isGoalCommand(prompt: string): boolean {
+  return /^\/goal(?:\s|$)/i.test(prompt.trim());
+}
+
+/**
+ * 把 `/goal <目标>` 包装成长期目标执行协议。
+ *
+ * 用户气泡仍显示原文 `/goal …`（调用方传进来的 `text` 不变），只有发给模型
+ * 的正文带上协议 —— 否则模型会把长期目标当成一次普通提问，答完就停摆。
+ * 非 `/goal` 输入原样返回。
+ */
+export function goalProtocolPrompt(prompt: string): string {
+  const trimmed = prompt.trim();
+  if (!isGoalCommand(trimmed)) {
+    return prompt;
+  }
+  const goal = trimmed.replace(/^\/goal\s*/i, "").trim();
+  if (!goal) {
+    return prompt;
+  }
+  return [
+    GOAL_PROTOCOL_HEADER,
+    `目标：${goal}`,
+    "",
+    "执行协议（必须严格遵守）：",
+    "1. 先把目标拆解成编号里程碑（M1、M2…），并用待办工具维护一份可勾选清单。",
+    "2. 连续自主推进：每一轮都直接执行下一步实际动作（读文件 / 改代码 / 跑命令），不要停下来请示，也不要只给计划或建议。",
+    "3. 遇到报错、测试失败或工具异常，自行定位原因并修复后继续，绝不把错误留给用户处理。",
+    "4. 严禁中途停摆：全部里程碑跑通并完成验证（构建 / 测试 / 类型检查）之后，才允许给出最终总结汇报。",
+    "5. 最终汇报：按里程碑逐项列出已完成的改动与验证结果（命令 + 关键输出），并说明遗留风险。",
+    "",
+    `现在开始执行目标：${goal}`,
+  ].join("\n");
 }
 
 export interface useChatTurnActionsDeps {
@@ -296,16 +334,28 @@ export function useChatTurnActions({
         }
         return { status, message };
       };
-      const slot = slotForSession(sessionId);
-      if (!slot) {
-        return report("idle", "当前会话尚未启动后端进程，发送一条消息后可压缩。");
-      }
       if (!client) {
         return report("failed", "尚未连接后端进程，无法压缩上下文。");
       }
       const trimmed = focus?.trim();
+      // 空闲会话（历史会话 / 重启后还没发过消息）不再直接放弃：先给这次压缩
+      // 分配并绑定一个槽位、把该槽的流打开，再把 sessionId / cwd / modelId
+      // 一并交给后端，由它带着该会话的历史自动拉起 agent 完成压缩。
+      let slot = slotForSession(sessionId);
+      if (!slot) {
+        slot = allocateNextChatSlot(slotBySessionRef.current.values());
+        if (sessionId) {
+          bindSessionSlot(sessionId, slot);
+          boundAnyRef.current = true;
+        }
+      }
+      openSlotSocket(slot);
       try {
-        const result = await client.compactAgent(slot, focus);
+        const result = await client.compactAgent(slot, focus, {
+          sessionId,
+          cwd: workspacePath,
+          modelId: activeModelProfile?.id,
+        });
         if (result?.error) {
           throw new Error(result.error);
         }
@@ -326,7 +376,18 @@ export function useChatTurnActions({
         return { status: "failed", message: reason || "上下文压缩失败" };
       }
     },
-    [activeSessionId, client, setSessionTurns, slotForSession],
+    [
+      activeModelProfile,
+      activeSessionId,
+      bindSessionSlot,
+      boundAnyRef,
+      client,
+      openSlotSocket,
+      setSessionTurns,
+      slotBySessionRef,
+      slotForSession,
+      workspacePath,
+    ],
   );
   const send = useCallback(
     (text: string) => {
@@ -472,9 +533,11 @@ export function useChatTurnActions({
         (prevTurn.terminalReason === "stopped" || prevTurn.terminalReason === "error") &&
         !prevTurn.answer.trim() &&
         Boolean(prevTurn.user?.trim());
+      // `/goal …` 长期目标：气泡保留原文，发给模型的正文带上执行协议。
+      const modelPrompt = goalProtocolPrompt(prompt);
       const outgoingPrompt = carryStoppedPrompt
-        ? `[上一轮用户指令被提前停止，尚未收到回复]\n${promptTextWithInlineReferences(prevTurn!.user!.trim())}\n\n[当前用户消息]\n${prompt}`
-        : prompt;
+        ? `[上一轮用户指令被提前停止，尚未收到回复]\n${promptTextWithInlineReferences(prevTurn!.user!.trim())}\n\n[当前用户消息]\n${modelPrompt}`
+        : modelPrompt;
       // 断连提示只写一条：`agentStart` 失败后 `agentSend` 会跟着一起失败。
       let disconnectNoted = false;
       const noteDisconnect = (error: unknown): void => {
@@ -628,6 +691,15 @@ export function useChatTurnActions({
         return;
       }
       const slot = activeSlot || slotForSession(activeSessionId) || "chat0";
+      // 续跑后的帧是从这个槽的 socket 流回来的：先绑定「会话 → 槽」并把流
+      // 打开，否则 `resume-run` 成功了界面也收不到任何输出。
+      if (activeSessionId) {
+        bindSessionSlot(activeSessionId, slot);
+        boundAnyRef.current = true;
+        // 上一次的「停止」不能继续吞掉自愈续跑后的帧。
+        stoppedSessionIdsRef.current.delete(activeSessionId);
+      }
+      openSlotSocket(slot);
       setResumingRun(true);
       const runId = run.runId ?? "";
       const body: Record<string, unknown> = {
@@ -652,7 +724,20 @@ export function useChatTurnActions({
           send(prompt);
         });
     },
-    [activeSessionId, activeSlot, client, resumingRun, send, setSessionRunning, slotForSession, turns],
+    [
+      activeSessionId,
+      activeSlot,
+      bindSessionSlot,
+      boundAnyRef,
+      client,
+      openSlotSocket,
+      resumingRun,
+      send,
+      setSessionRunning,
+      slotForSession,
+      stoppedSessionIdsRef,
+      turns,
+    ],
   );
   const dismissInterruptedRun = useCallback((run: ResumableRunInfo) => {
     const runId = run.runId ?? "";
@@ -726,6 +811,23 @@ export function useChatTurnActions({
       off?.();
     };
   }, [autoResumeInterrupted, settleZombieTurns]);
+  /**
+   * 重启自愈：应用刚打开时窗口本来就是可见的，`onWindowVisibility` 不会再触发，
+   * 而 `sessions` 是异步加载完成的 —— 所以必须在 `client` 就绪、会话列表到齐
+   * 之后主动检查一次可续跑的 `resumableRun`。同一 `runId` 仍由
+   * `autoResumedRunIdsRef` 去重，只会触发一次，不会死循环。
+   */
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    // `activeSessionId` 尚未出现在已加载的会话列表里时还没有可续跑的对象。
+    if (!sessions.some((item) => item.id === activeSessionId)) {
+      return;
+    }
+    settleZombieTurns();
+    autoResumeInterrupted();
+  }, [client, sessions, activeSessionId, autoResumeInterrupted, settleZombieTurns]);
   const mainNoteRef = useRef<() => string>(() => "");
   mainNoteRef.current = () => {
     const turns = turnsBySessionRef.current[activeSessionIdRef.current] ?? [];

@@ -28,6 +28,55 @@
 /** Roughly 4 characters per token, the same estimate the agent uses. */
 export const CHARS_PER_TOKEN = 4;
 
+/**
+ * 历史会话的上下文兜底估算：中英混合文本约 2.2 字符 / token。
+ *
+ * 从历史记录打开会话时，实时流不会再补发一次 `tokenUsage.used`（恒为 0），
+ * `chat.db` 里恢复出来的旧 turns 也未必带 `usage.totalTokens` —— 于是
+ * `上下文` 面板显示「已用 0」的空态。这里按已加载 turns 的文本字符数估出
+ * 真实量级的占用，只在实时用量为 0 时兜底使用。
+ */
+export const HISTORY_CHARS_PER_TOKEN = 2.2;
+
+/** One turn seen as plain text, for the history-token estimate. */
+export interface HistoryTurnText {
+  user?: string;
+  answer?: string;
+  thinking?: string;
+  /** Tool cards, only their rendered output counts. */
+  actions?: readonly { output?: string | undefined }[];
+}
+
+/** Characters of one turn: question + answer + thinking + tool output. */
+export function turnTextChars(turn: HistoryTurnText): number {
+  const chars =
+    (turn.user ?? "").length +
+    (turn.answer ?? "").length +
+    (turn.thinking ?? "").length +
+    (turn.actions ?? []).reduce((sum, action) => sum + (action.output ?? "").length, 0);
+  return Math.max(0, Math.trunc(chars));
+}
+
+/** Characters → estimated tokens (`ceil(chars / 2.2)`), 0 for empty text. */
+export function turnTokensFromChars(chars: number): number {
+  const value = Math.max(0, Math.trunc(chars));
+  return value > 0 ? Math.ceil(value / HISTORY_CHARS_PER_TOKEN) : 0;
+}
+
+/** Estimated tokens of a single restored turn. */
+export function estimateTurnTokens(turn: HistoryTurnText): number {
+  return turnTokensFromChars(turnTextChars(turn));
+}
+
+/** Estimated context occupancy of a restored transcript (0 when it is empty). */
+export function estimateHistoryTokens(turns: readonly HistoryTurnText[]): number {
+  let chars = 0;
+  for (const turn of turns) {
+    chars += turnTextChars(turn);
+  }
+  return turnTokensFromChars(chars);
+}
+
 /** Full usage breakdown of one turn, all counts absolute. */
 export interface TurnUsage {
   inputTokens: number;

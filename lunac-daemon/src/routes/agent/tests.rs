@@ -331,9 +331,45 @@ fn compact_line_accepts_empty_and_focus_bodies() {
     assert!(compact_line(b"not json").is_err());
 }
 
+/// 控制面字段（`sessionId` / `cwd` / `modelId`）只用于空闲自启与槽位覆盖，
+/// 绝不能混进发给 core-agent 的 compact 行里。
+#[test]
+fn compact_line_ignores_control_plane_fields() {
+    let body = json!({
+        "sessionId": "sess-42",
+        "session_id": "sess-43",
+        "cwd": "D:/work",
+        "modelId": "heavy-core",
+        "model_id": "clean-core",
+    })
+    .to_string();
+    assert_eq!(
+        compact_line(body.as_bytes()).expect("sessionId only"),
+        json!({ "type": "compact" }).to_string()
+    );
+    let with_focus = json!({
+        "focus": "  待办事项  ",
+        "sessionId": "sess-42",
+        "cwd": "D:/work",
+        "modelId": "heavy-core",
+    })
+    .to_string();
+    assert_eq!(
+        compact_line(with_focus.as_bytes()).expect("focus + extra fields"),
+        json!({ "type": "compact", "focus": "待办事项" }).to_string()
+    );
+    // 空白 sessionId 等同于没给：仍是干净的 compact 行。
+    assert_eq!(
+        compact_line(br#"{"sessionId":"   ","cwd":"  "}"#).expect("blank sessionId"),
+        json!({ "type": "compact" }).to_string()
+    );
+}
+
 #[test]
 fn compact_route_reports_idle_status_when_no_live_slot() {
     let root = temp_root("compact");
+    // 同进程其它单测可能绑过 chat0：先摘掉，保证「无会话 ⇒ idle」这条断言确定。
+    slot_session_ids().lock().unwrap().remove("chat0");
     // F3：没有跑起来的 core-agent 时不再 409 —— 空闲是正常状态，返回
     // 结构化 `status: "idle"`。前端只在上下文面板里就地显示，绝不往对话流
     // 里插一条假的「上下文压缩失败」助手气泡。
@@ -361,6 +397,7 @@ fn compact_route_reports_idle_status_when_no_live_slot() {
         b"{oops",
     );
     assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+    slot_session_ids().lock().unwrap().remove("chat0");
     let _ = std::fs::remove_dir_all(&root);
 }
 

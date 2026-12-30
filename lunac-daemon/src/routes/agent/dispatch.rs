@@ -194,27 +194,63 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         }
         ("POST", "approval") => send(root, &slot, body, true),
         // B6：上下文压缩（对应 `/compact <关注点>`）。core-agent 侧的
-        // `StdinKind::Compact` 早已支持 `{"type":"compact","focus":...}`，这里只做
-        // 控制面分发：可选 `{ "focus": "..." }`（空 body / `{}` 合法）。
-        // slot 没在跑或 stdin 写不进去 -> 与 `send` 同口径 409 Conflict。
+        // `StdinKind::Compact` 支持 `{"type":"compact","focus":...}`，并且在当前
+        // 步骤间隙安全消费（对话进行中也能压）；这里只做控制面分发。
+        // 可选 body：`focus`、`sessionId`/`session_id`、`cwd`、`modelId`/`model_id`
+        // （空 body / `{}` 合法）。
+        //   · 空闲 + 有会话（请求带 sessionId 或该 slot 已绑定会话）⇒ 先按
+        //     `POST /start` 同一套逻辑拉起子进程（带上会话 / 槽位启动覆盖），
+        //     再把 compact 行写进 stdin（`autoStarted: true`）。
+        //   · 空闲 + 无任何会话 ⇒ 保持 200 + `idle: true` 的向后兼容契约。
+        //   · 运行中（含流式回合进行中）⇒ 直接写 stdin。
+        // stdin 写不进去 -> 与 `send` 同口径 409 Conflict。
         ("POST", "compact") => {
             let line = match compact_line(body) {
                 Ok(line) => line,
                 Err(error) => return Response::error("400 Bad Request", error),
             };
+            let requested = body_json(body)
+                .ok()
+                .and_then(|value| request_session_id(&value))
+                .and_then(|id| non_empty_text(&id));
             // F3：会话的 agent 子进程没在跑（空闲 / 未启动）时不要当失败处理 ——
             // 前端会把 4xx 当成「上下文压缩失败」，早期还会在对话流里插一条带
             // Copy/Rewind/Fork 的假助手气泡。这里返回结构化状态（200 + idle），
             // 由上下文面板就地显示，绝不污染对话流。
             if !agent::running_slot(&slot) {
-                return Response::ok(json!({
-                    "ok": true,
-                    "slot": slot,
-                    "dispatched": false,
-                    "idle": true,
-                    "status": "idle",
-                    "message": "当前会话没有运行中的 agent，发送一条消息后可压缩上下文。",
-                }));
+                let session = requested
+                    .or_else(|| bound_session_id(&slot).and_then(|id| non_empty_text(&id)));
+                // 没有任何可加载的历史会话（例如旧客户端只发 `{}`）⇒ 维持 idle。
+                let Some(session_id) = session else {
+                    return Response::ok(json!({
+                        "ok": true,
+                        "slot": slot,
+                        "dispatched": false,
+                        "idle": true,
+                        "status": "idle",
+                        "message": "当前会话没有运行中的 agent，发送一条消息后可压缩上下文。",
+                    }));
+                };
+                // 空闲会话：绑定目标会话并按 `/start` 同一套逻辑拉起子进程
+                // （`cwd` / `model` / `tool_profile` 等槽位覆盖一并生效），
+                // 子进程起来后由前端 / daemon 把会话历史回放给它。
+                bind_session_id(&slot, &session_id);
+                reset_pet_session_context_when(&slot, true);
+                let started = start_slot_route(root, &slot, body);
+                if started.status != "200 OK" {
+                    return started;
+                }
+                return match agent::send_slot(&slot, &line) {
+                    Ok(()) => Response::ok(json!({
+                        "ok": true,
+                        "slot": slot,
+                        "dispatched": true,
+                        "idle": false,
+                        "autoStarted": true,
+                        "status": "dispatched",
+                    })),
+                    Err(error) => Response::error("409 Conflict", error),
+                };
             }
             match agent::send_slot(&slot, &line) {
                 Ok(()) => Response::ok(json!({
@@ -286,6 +322,9 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         }
         ("POST", "resume-run") => {
             bind_pet_tool_profile(&slot, body);
+            // 重启自愈：记下调用前是否已有活着的子进程，用于成功后决定是否把
+            // `chat.db` 里该会话从 `interrupted` 翻回 `running`。
+            let was_running = agent::running_slot(&slot);
             let value = match body_json(body) {
                 Ok(value) => value,
                 Err(error) => return Response::error("400 Bad Request", error),
@@ -335,10 +374,19 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 .filter(|id| !id.trim().is_empty())
             {
                 bind_session_id(&slot, session);
+            } else if !session_id.is_empty() {
+                // journal 描述符没带会话 id 时用请求里的，保证下面状态回写有目标行。
+                bind_session_id(&slot, &session_id);
             }
             match agent::start_slot_resume(root, &slot, &resolved) {
                 Ok(()) => {
                     reset_pet_session_context_when(&slot, true);
+                    // 重启自愈：子进程已按 `--resume-run` 接回未完成回合，但
+                    // `interrupt-active` 把该会话写成了 `interrupted` —— 不翻回来
+                    // 前端侧边栏会一直显示中断态。
+                    if !was_running && !session_id.is_empty() {
+                        update_session_status(root, &slot, "running");
+                    }
                     Response::ok(json!({
                         "ok": true,
                         "slot": slot,

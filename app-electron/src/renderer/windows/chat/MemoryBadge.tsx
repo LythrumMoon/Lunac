@@ -7,7 +7,7 @@
  * any entry. Zero Emoji, zero background polling.
  */
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 export interface MemoryItem {
   id: string;
@@ -51,13 +51,16 @@ export function MemoryBadge({
 }: MemoryBadgeProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
-  const setOpen = (next: boolean) => {
-    if (controlledOpen !== undefined) {
-      if (!next) onClose?.();
-    } else {
-      setInternalOpen(next);
-    }
-  };
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen !== undefined) {
+        if (!next) onClose?.();
+      } else {
+        setInternalOpen(next);
+      }
+    },
+    [controlledOpen, onClose],
+  );
   const [loading, setLoading] = useState(false);
   const [items, setItems] = useState<MemoryItem[]>([]);
 
@@ -97,10 +100,24 @@ export function MemoryBadge({
     }
   }, []);
 
+  // 受控模式（`/memory`、`+` 菜单）没有任何点击事件帮忙拉取，必须跟随 open
+  // 自动加载；否则浮层一打开永远显示空态。
+  useEffect(() => {
+    if (open) void loadMemories();
+  }, [open, loadMemories]);
+
+  // Esc 直接收起浮层（受控 / 非受控都走同一条关闭链路）。
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, setOpen]);
+
   const toggle = () => {
-    const next = !open;
-    setOpen(next);
-    if (next) void loadMemories();
+    setOpen(!open);
   };
 
   const forget = (id: string) => {
@@ -108,58 +125,86 @@ export function MemoryBadge({
     setItems((prev) => prev.filter((item) => item.id !== id));
   };
 
+  /** 受控浮层与非受控气泡共用同一份头部 + 列表，避免两份 UI 漂移。 */
+  const panel = (
+    <>
+      <div className="lunac-mem-popover__head">
+        <div className="lunac-mem-popover__heading">
+          <span className="lunac-mem-popover__head-title">长期记忆</span>
+          <span
+            className="lunac-mem-popover__count"
+            data-empty={items.length === 0 ? "true" : "false"}
+            title={`当前生效 ${items.length} 条`}
+          >
+            {items.length}
+          </span>
+        </div>
+        <div className="lunac-mem-popover__head-actions">
+          <button
+            type="button"
+            className="lunac-mem-popover__btn"
+            disabled={loading}
+            onClick={() => void loadMemories()}
+          >
+            刷新
+          </button>
+          <button type="button" className="lunac-mem-popover__close" onClick={() => setOpen(false)}>
+            关闭
+          </button>
+        </div>
+      </div>
+      {loading ? (
+        <div className="lunac-mem-popover__empty">
+          <span className="lunac-mem-popover__empty-title">正在读取记忆图谱…</span>
+        </div>
+      ) : items.length === 0 ? (
+        <div className="lunac-mem-popover__empty">
+          <span className="lunac-mem-popover__empty-title">暂无可展示的记忆节点</span>
+          <span className="lunac-mem-popover__empty-hint">
+            对话中被记住的事实会出现在这里；打开浮层时会自动同步，也可点击右上角刷新。
+          </span>
+        </div>
+      ) : (
+        <div className="lunac-mem-popover__list">
+          {items.map((item) => (
+            <div key={item.id} className="lunac-mem-popover__row">
+              <div className="lunac-mem-popover__meta">
+                <span className="lunac-mem-popover__title">{item.title}</span>
+                {item.content && item.content !== item.title ? (
+                  <span className="lunac-mem-popover__desc">{item.content}</span>
+                ) : null}
+              </div>
+              <div className="lunac-mem-popover__actions">
+                <button
+                  type="button"
+                  className="lunac-mem-popover__btn"
+                  onClick={() => {
+                    setOpen(false);
+                    onCorrectMemory?.(`请修正这条长期记忆「${item.title}」：`);
+                  }}
+                >
+                  修正
+                </button>
+                <button
+                  type="button"
+                  className="lunac-mem-popover__btn lunac-mem-popover__btn--danger"
+                  onClick={() => forget(item.id)}
+                >
+                  遗忘
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   if (controlledOpen !== undefined) {
     if (!open) return null;
     return (
       <div className="lunac-kb-drawer" role="dialog" aria-label="长期记忆溯源">
-        <div className="lunac-kb-drawer__head">
-          <span className="lunac-kb-drawer__title">当前生效的长期记忆</span>
-          <div className="lunac-kb-drawer__head-actions">
-            <button type="button" className="lunac-mem-popover__btn" onClick={() => void loadMemories()}>
-              刷新
-            </button>
-            <button type="button" className="lunac-mem-popover__close" onClick={() => setOpen(false)}>
-              关闭
-            </button>
-          </div>
-        </div>
-        {loading ? (
-          <div className="lunac-mem-popover__empty">正在读取记忆图谱…</div>
-        ) : items.length === 0 ? (
-          <div className="lunac-mem-popover__empty">暂无可展示的记忆节点（点击右上角刷新同步）</div>
-        ) : (
-          <div className="lunac-mem-popover__list">
-            {items.map((item) => (
-              <div key={item.id} className="lunac-mem-popover__row">
-                <div className="lunac-mem-popover__meta">
-                  <span className="lunac-mem-popover__title">{item.title}</span>
-                  {item.content && item.content !== item.title ? (
-                    <span className="lunac-mem-popover__desc">{item.content}</span>
-                  ) : null}
-                </div>
-                <div className="lunac-mem-popover__actions">
-                  <button
-                    type="button"
-                    className="lunac-mem-popover__btn"
-                    onClick={() => {
-                      setOpen(false);
-                      onCorrectMemory?.(`请修正这条长期记忆「${item.title}」：`);
-                    }}
-                  >
-                    修正
-                  </button>
-                  <button
-                    type="button"
-                    className="lunac-mem-popover__btn lunac-mem-popover__btn--danger"
-                    onClick={() => forget(item.id)}
-                  >
-                    遗忘
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+        {panel}
       </div>
     );
   }
@@ -193,53 +238,7 @@ export function MemoryBadge({
 
       {open ? (
         <div className="lunac-mem-popover" role="dialog" aria-label="长期记忆溯源">
-          <div className="lunac-mem-popover__head">
-            <span>当前生效的长期记忆</span>
-            <button
-              type="button"
-              className="lunac-mem-popover__close"
-              onClick={() => setOpen(false)}
-            >
-              关闭
-            </button>
-          </div>
-          {loading ? (
-            <div className="lunac-mem-popover__empty">正在读取记忆图谱…</div>
-          ) : items.length === 0 ? (
-            <div className="lunac-mem-popover__empty">暂无可展示的记忆节点</div>
-          ) : (
-            <div className="lunac-mem-popover__list">
-              {items.map((item) => (
-                <div key={item.id} className="lunac-mem-popover__row">
-                  <div className="lunac-mem-popover__meta">
-                    <span className="lunac-mem-popover__title">{item.title}</span>
-                    {item.content && item.content !== item.title ? (
-                      <span className="lunac-mem-popover__desc">{item.content}</span>
-                    ) : null}
-                  </div>
-                  <div className="lunac-mem-popover__actions">
-                    <button
-                      type="button"
-                      className="lunac-mem-popover__btn"
-                      onClick={() => {
-                        setOpen(false);
-                        onCorrectMemory?.(`请修正这条长期记忆「${item.title}」：`);
-                      }}
-                    >
-                      修正
-                    </button>
-                    <button
-                      type="button"
-                      className="lunac-mem-popover__btn lunac-mem-popover__btn--danger"
-                      onClick={() => forget(item.id)}
-                    >
-                      遗忘
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+          {panel}
         </div>
       ) : null}
     </span>

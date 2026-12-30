@@ -8,7 +8,7 @@
  * Strictly linear SVG icons, zero Emoji.
  */
 
-import { useState, type DragEvent } from "react";
+import { useEffect, useState, type DragEvent } from "react";
 
 export interface KnowledgeDoc {
   id: string;
@@ -54,6 +54,16 @@ export function KnowledgeSpaceDrawer({
   const [dragOver, setDragOver] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [notice, setNotice] = useState("");
+
+  // Esc 关闭抽屉（hooks 必须在提前 return 之前声明）。
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -119,7 +129,10 @@ export function KnowledgeSpaceDrawer({
   return (
     <div className="lunac-kb-drawer" role="dialog" aria-label="私人本地知识空间">
       <div className="lunac-kb-drawer__head">
-        <span className="lunac-kb-drawer__title">本地知识空间（离线隐私）</span>
+        <div className="lunac-kb-drawer__heading">
+          <span className="lunac-kb-drawer__title">本地知识空间</span>
+          <span className="lunac-kb-drawer__subtitle">离线挂载资料，仅本机检索</span>
+        </div>
         <div className="lunac-kb-drawer__head-actions">
           <button type="button" className="lunac-mem-popover__btn" onClick={() => void triggerReindex()}>
             重建索引
@@ -140,7 +153,10 @@ export function KnowledgeSpaceDrawer({
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}
       >
-        <span>将 PDF / Markdown / 代码资料拖入此处建立本地资料库</span>
+        <span className="lunac-kb-drawer__dropzone-title">将资料拖入此处建立本地资料库</span>
+        <span className="lunac-kb-drawer__dropzone-hint">
+          支持 PDF / Markdown / 文本与代码文件，索引只落在本机
+        </span>
       </div>
 
       <div className="lunac-kb-drawer__manual">
@@ -173,7 +189,12 @@ export function KnowledgeSpaceDrawer({
 
       <div className="lunac-kb-drawer__list">
         {docs.length === 0 ? (
-          <div className="lunac-mem-popover__empty">还没有加入本地资料</div>
+          <div className="lunac-kb-drawer__empty">
+            <span className="lunac-kb-drawer__empty-title">还没有加入本地资料</span>
+            <span className="lunac-kb-drawer__empty-hint">
+              拖入文件或粘贴路径后回车，添加完成后即可勾选挂载到当前对话。
+            </span>
+          </div>
         ) : (
           docs.map((doc) => (
             <div key={doc.id} className="lunac-kb-drawer__row">
@@ -204,7 +225,7 @@ export function KnowledgeSpaceDrawer({
       </div>
 
       <div className="lunac-kb-drawer__foot">
-        <span className="lunac-kb-drawer__hint">
+        <span className="lunac-kb-drawer__hint" data-notice={notice ? "true" : "false"}>
           {notice || `已勾选 ${mountedDocs.length} / ${docs.length} 份资料`}
         </span>
         <button

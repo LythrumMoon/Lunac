@@ -25,6 +25,7 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "/sessions", description: "切换历史会话" },
   { name: "/clear", description: "清空输入" },
   { name: "/compact", description: "压缩上下文" },
+  { name: "/goal", description: "开启长期自主目标任务（持续推进至完整验收）" },
   { name: "/help", description: "查看命令帮助" },
   { name: "/mode", description: "切换审批方式 手动 / 白名单 / 自动" },
   { name: "/think", description: "切换思考力度 关 / 低 / 中 / 高" },
@@ -366,6 +367,51 @@ const COMMAND_GLYPH_SHAPES: Readonly<Record<string, ReactNode>> = {
       <path d="M6 4h9l3 3v13H6z" />
       <path d="M9 12h6" />
       <path d="M9 16h4" />
+    </>
+  ),
+  "/paper": (
+    <>
+      <path d="M6 4h8l4 4v12H6z" />
+      <path d="M14 4v4h4" />
+      <path d="M9 13h6" />
+      <path d="M9 16.5h4" />
+    </>
+  ),
+  "/downloads": (
+    <>
+      <path d="M4 7h6l2 2h8v9H4z" />
+      <path d="M12 11v4" />
+      <path d="M10 13l2 2 2-2" />
+    </>
+  ),
+  "/review": (
+    <>
+      <circle cx="11" cy="11" r="6" />
+      <path d="M15.5 15.5L20 20" />
+      <path d="M8.6 11l1.9 1.9 3.4-3.6" />
+    </>
+  ),
+  "/weekly": (
+    <>
+      <rect x="4" y="6" width="16" height="14" rx="2" />
+      <path d="M4 10h16" />
+      <path d="M9 4v3" />
+      <path d="M15 4v3" />
+    </>
+  ),
+  "/music": (
+    <>
+      <path d="M10 17V6l8-2v11" />
+      <circle cx="8" cy="17" r="2" />
+      <circle cx="16" cy="15" r="2" />
+    </>
+  ),
+  "/pet": (
+    <>
+      <circle cx="12" cy="14" r="4" />
+      <circle cx="7" cy="9" r="1.8" />
+      <circle cx="12" cy="7" r="1.8" />
+      <circle cx="17" cy="9" r="1.8" />
     </>
   ),
 };

@@ -55,7 +55,9 @@ pub fn serve_ws(
 /// B6：把 `POST /api/agent/{slot}/compact` 的可选 body 折成发给 core-agent 的一行 JSON。
 ///
 /// 空 body / `{}` / `{"focus":"  "}` 都合法 ⇒ `{"type":"compact"}`；
-/// `focus` 非空才带上。非法 JSON 返回错误串（上层映射成 400）。
+/// `focus` 非空才带上。请求体里其它字段（`sessionId` / `cwd` / `modelId` 等）只服务
+/// 于控制面（空闲自启 / 槽位覆盖），绝不透传给 core-agent。非法 JSON 返回错误串
+/// （上层映射成 400）。
 pub(super) fn compact_line(body: &[u8]) -> Result<String, String> {
     let value = body_json(body)?;
     let focus = value

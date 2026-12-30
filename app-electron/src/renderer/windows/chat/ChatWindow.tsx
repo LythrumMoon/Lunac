@@ -662,9 +662,10 @@ export function ChatWindow({
     clearComposerAttachments(attachments);
   };
 
-  /** 输入框提交：忙 → 排队；闲 → 照常发送。 */
+  /** 输入框提交：`/compact` 控制指令在对话进行中也可立即执行；其余消息忙 → 排队、闲 → 照常发送。 */
   const handleComposerSend = (message: string) => {
-    if (running) {
+    const isCompactCmd = /^\/compact(\s|$)/i.test(message.trim());
+    if (running && !isCompactCmd) {
       enqueueMessage(message);
       return;
     }
