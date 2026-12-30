@@ -521,6 +521,29 @@ pub(super) fn pet_transient_marker(value: &Value, prompt: &str) -> Option<&'stat
     }
 }
 
+/// 桌宠槽位每轮的「人格口吻范例」轻量召回块（纯文本语料库 Top 3–5）。
+///
+/// 精简骨架 System Prompt 只管住开场；多轮之后云端模型（如 DeepSeek）很容易口吻
+/// 跑偏。这里每轮按用户真实输入做一次微秒级纯 CPU 召回，只附 3–5 句原口吻范例
+/// （≈150–250 字，不占大窗口），明确标注「仅参考语气节奏，禁止照抄原句」。
+/// 语料库为空时返回 `None`（本轮不附任何东西）。
+fn pet_persona_corpus_block(root: &Path, value: &Value, query: &str) -> Option<String> {
+    let persona_id = pet_active_persona_id(root, value);
+    if persona_id.trim().is_empty() {
+        return None;
+    }
+    let lines = crate::routes::pet::corpus_routes::recall_persona_corpus(root, &persona_id, query, 4);
+    if lines.is_empty() {
+        return None;
+    }
+    let mut block = String::from("[当前人格口吻范例（仅参考语气节奏，禁止照抄原句）]");
+    for line in lines {
+        block.push_str("\n- ");
+        block.push_str(&line);
+    }
+    Some(block)
+}
+
 /// Build the `{"type":"user"}` line for a plain prompt request, applying the
 /// desktop pet's thinking-effort cap when the request is a pet chat turn.
 ///
@@ -536,6 +559,8 @@ pub(super) fn pet_transient_marker(value: &Value, prompt: &str) -> Option<&'stat
 pub(super) fn pet_scoped_user_line(root: &Path, slot: &str, value: &Value, prompt: String) -> String {
     // Slice S3：桌宠槽位的人格 / 协议 / 记忆改为会话级注入，主聊天槽位保持原样。
     let prompt = if slot == agent::SLOT_PET {
+        // 口吻召回的 query 只用这一轮的真实输入（不含瞬时标记 / 会话块）。
+        let raw_prompt = prompt.clone();
         let mut content = prompt;
         // Layer 2：主动看屏 / 触摸的瞬时前缀标记（必须在最前面）。
         if let Some(marker) = pet_transient_marker(value, &content) {
@@ -543,6 +568,10 @@ pub(super) fn pet_scoped_user_line(root: &Path, slot: &str, value: &Value, promp
         }
         if take_pet_session_context_turn(root, slot, value) {
             let block = pet_system_prompt(root, value);
+            content = format!("{block}\n\n{content}");
+        }
+        // 每轮都附一小块人格口吻范例（语料库为空 / 没命中任何语料就不附）。
+        if let Some(block) = pet_persona_corpus_block(root, value, &raw_prompt) {
             content = format!("{block}\n\n{content}");
         }
         content
@@ -648,6 +677,56 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("桌宠会话级系统上下文"));
+        reset_pet_session_context(slot);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 端到端闭环：`persona-corpus/import` 写盘 → 每轮 `slot == "pet"` 的
+    /// `pet_scoped_user_line` 都附上极简口吻范例块；主聊天槽位绝不注入。
+    #[test]
+    fn persona_corpus_examples_ride_along_every_pet_turn() {
+        let root = temp_root("corpus-block");
+        write_persona(&root, "fox", "你是狐仙母亲。");
+        let slot = agent::SLOT_PET;
+        reset_pet_session_context(slot);
+
+        let body = json!({
+            "personaId": "fox",
+            "content": "{\"scene\":\"screen_code\",\"trigger\":\"写代码遇到报错\",\"utterance\":\"又红了？先深呼吸。\",\"tags\":[\"看屏\",\"代码\"]}\n{\"scene\":\"screen_chat\",\"trigger\":\"闲聊\",\"utterance\":\"今天天气不错呢。\"}\n{\"scene\":\"screen_rest\",\"trigger\":\"久坐提醒\",\"utterance\":\"起来走两步吧。\"}\n",
+        })
+        .to_string();
+        let response = crate::routes::pet::dispatch(
+            &root,
+            "POST",
+            "persona-corpus/import",
+            "/api/pet/persona-corpus/import",
+            body.as_bytes(),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+
+        let value = json!({ "personaId": "fox", "sessionId": "sess-1", "model": "m1" });
+        let first = pet_scoped_user_line(&root, slot, &value, "我写代码又遇到报错了".to_string());
+        let first_line: Value = serde_json::from_str(&first).expect("line JSON");
+        let first_text = first_line["message"]["content"].as_str().expect("content");
+        assert!(
+            first_text.contains("[当前人格口吻范例（仅参考语气节奏，禁止照抄原句）]"),
+            "{first_text}"
+        );
+        assert!(first_text.contains("- 又红了？先深呼吸。"), "{first_text}");
+        assert!(first_text.ends_with("\n\n我写代码又遇到报错了"), "{first_text}");
+
+        // 第二轮没有会话块，但口吻范例照旧附在真实输入之前。
+        let second = pet_scoped_user_line(&root, slot, &value, "写代码报错了好烦".to_string());
+        let second_line: Value = serde_json::from_str(&second).expect("line JSON");
+        let second_text = second_line["message"]["content"].as_str().expect("content");
+        assert!(second_text.starts_with("[当前人格口吻范例"), "{second_text}");
+        assert!(second_text.contains("- 又红了？先深呼吸。"), "{second_text}");
+        assert!(second_text.ends_with("\n\n写代码报错了好烦"), "{second_text}");
+
+        // 主聊天槽位保持原样。
+        let main = pet_scoped_user_line(&root, "main", &value, "在吗".to_string());
+        assert!(!main.contains("口吻范例"), "{main}");
+
         reset_pet_session_context(slot);
         let _ = std::fs::remove_dir_all(&root);
     }

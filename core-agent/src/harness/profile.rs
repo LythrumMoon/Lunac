@@ -97,15 +97,39 @@ pub const GUIDED_CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
 /// Backwards-compatible alias for the pre-Wave-2 `CodingCore` name.
 pub const CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
 
+/// 桌宠轨道（[`ToolProfile::PetCompanion`]）的极轻量顶层工具面。
+///
+/// 桌宠子进程只做陪伴对话（看 / 说 / 贴纸 / 记忆 / 自我成长），因此这里只留
+/// 现有工具注册表里真实存在的轻量工具，并把**所有开发重工具**（`PowerShell` /
+/// `Bash` / `Edit` / `Write` / `ApplyPatch` / `Read` / `Glob` / `Grep` /
+/// `TodoWrite` / `ToolGateway` / 子代理 `Agent` / 终端 / 桌面操控 / 技能 …）一件不留
+/// —— 既省下每轮重发的固定前缀，也从根上砍掉桌宠进程的写盘与执行面。
+pub const PET_COMPANION_TOOL_NAMES: [&str; 10] = [
+    "WebSearch",
+    "WebFetch",
+    "AskUserQuestion",
+    "SendUserFile",
+    "Remember",
+    "MemorySearch",
+    "StickerSearch",
+    "PetControl",
+    "PetGrowth",
+    "PetPersonaSuggest",
+];
+
 /// Deterministic host-side tool surface. Slice U1-B 起三档**共用同一张 12 颗原语的
 /// 顶层表**（[`UNIFIED_CORE_TOOL_NAMES`]），档位之间只剩系统提示词形态的差别；
 /// 枚举值本身保留，这样既有配置 / CLI 旗标 / `LUNAC_TOOL_PROFILE` 字符串永不报错。
+///
+/// [`ToolProfile::PetCompanion`]（桌宠轨道）是**唯一的例外**：它走自己的极轻量
+/// 白名单（[`PET_COMPANION_TOOL_NAMES`]），不共享 12 原语面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
     CleanCore,
     GuidedCore,
     #[default]
     DesktopFull,
+    PetCompanion,
 }
 
 impl ToolProfile {
@@ -120,6 +144,7 @@ impl ToolProfile {
             ToolProfile::CleanCore => "clean_core",
             ToolProfile::GuidedCore => "guided_core",
             ToolProfile::DesktopFull => "desktop_full",
+            ToolProfile::PetCompanion => "pet_companion",
         }
     }
 
@@ -188,6 +213,7 @@ impl ToolProfile {
     ///     → `GuidedCore` (the legacy `CodingCore` spelling keeps working);
     ///   · `desktop_full` / `desktop-full` / `full` / `desktop` / `default` / `unified` /
     ///     `unified_core`, unset and unknown values → `DesktopFull`.
+    ///   · `pet_companion` / `pet-companion` / `pet` → `PetCompanion`（桌宠轨道轻量档）。
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("clean_core") | Some("clean") => ToolProfile::CleanCore,
@@ -198,6 +224,9 @@ impl ToolProfile {
             | Some("coding")
             | Some("core")
             | Some("heavy") => ToolProfile::GuidedCore,
+            Some("pet_companion") | Some("pet-companion") | Some("pet") => {
+                ToolProfile::PetCompanion
+            }
             Some("desktop_full") | Some("desktop-full") | Some("full") | Some("desktop")
             | Some("default") | Some("unified") | Some("unified_core") => {
                 ToolProfile::DesktopFull
@@ -208,20 +237,24 @@ impl ToolProfile {
 
     /// 顶层是否暴露 `ToolGateway`。Slice U1-B 起**三档都是 true** —— 统一 12 原语面里
     /// 网关是必留的一件（其余工具全靠它按需抵达）。
+    /// [`ToolProfile::PetCompanion`] 是唯一 false：桌宠轨道连网关一并卸载（网关能
+    /// 按需把全部重工具重新拉回来，留着它等于没卸）。
     pub fn includes_tool_gateway(self) -> bool {
-        true
+        !matches!(self, ToolProfile::PetCompanion)
     }
 
-    /// Whether a tool is exposed at the top level. 所有档位共用同一张 12 颗原语表。
+    /// Whether a tool is exposed at the top level. 三档编码档共用同一张 12 颗原语表；
+    /// 桌宠轨道只留 [`PET_COMPANION_TOOL_NAMES`]。
     pub fn allows(self, name: &str) -> bool {
-        let _ = self;
-        UNIFIED_CORE_TOOL_NAMES.contains(&name)
+        match self {
+            ToolProfile::PetCompanion => PET_COMPANION_TOOL_NAMES.contains(&name),
+            _ => UNIFIED_CORE_TOOL_NAMES.contains(&name),
+        }
     }
 
-    /// Filter a schema list in place down to the unified 12-primitive surface.
-    /// 三档同一张表 ⇒ 逐字节可复现的固定前缀。
+    /// Filter a schema list in place down to the profile's top-level surface.
+    /// 三档编码同一张表 ⇒ 逐字节可复现的固定前缀；桌宠轨道收到极轻量白名单。
     pub fn retain(self, defs: &mut Vec<Value>) {
-        let _ = self;
         defs.retain(|def| {
             def.get("name")
                 .and_then(Value::as_str)

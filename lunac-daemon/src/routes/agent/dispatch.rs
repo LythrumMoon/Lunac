@@ -14,6 +14,26 @@ fn reset_pet_session_context_when(slot: &str, fresh: bool) {
     }
 }
 
+/// 桌宠轨道（`slot == "pet"`）自动绑定轻量工具档位 `pet_companion`。
+///
+/// 桌宠子进程只做陪伴对话，不该背着 `PowerShell` / `Edit` / `Read` / `ToolGateway`
+/// 这些开发重工具（每轮固定前缀 + 可写盘的攻击面）。调用方**显式**在请求体里传了
+/// `tool_profile` 时尊重调用方；否则绑定 `pet_companion`。
+///
+/// 只对 `pet` 槽生效：`chat0..chatN` 与 `side`（以及 `main`）一个字节都不动。
+fn bind_pet_tool_profile(slot: &str, body: &[u8]) {
+    if slot != agent::SLOT_PET {
+        return;
+    }
+    let explicit = body_json(body)
+        .ok()
+        .and_then(|value| request_tool_profile(&value));
+    let profile = explicit.as_deref().unwrap_or("pet_companion");
+    if agent::slot_tool_profile(slot).as_deref() != Some(profile) {
+        agent::remember_slot_tool_profile(slot, profile);
+    }
+}
+
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
     let mut parts = rest.split('/');
     let head = parts.next().unwrap_or("");
@@ -130,6 +150,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         })),
         ("POST", "start") => {
             // 冷启动或换会话 ⇒ 子进程带的是全新 history，会话级稳定块需要重新注入。
+            // 桌宠槽先绑定轻量档位（`pet_companion`），再拉起子进程。
+            bind_pet_tool_profile(&slot, body);
             let requested = body_json(body)
                 .ok()
                 .and_then(|value| request_session_id(&value));
@@ -206,6 +228,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             }
         }
         ("POST", "resume") => {
+            bind_pet_tool_profile(&slot, body);
             // 块 ④：`preempt: true` ⇒ **原子抢占**。先按「停止」的同一套同步逻辑把上一回合
             // 掐掉（换代次 + 清空事件队列 + 杀子进程），再拉起新进程发新 prompt ——
             // 这样新连接上的 WebSocket 绝不会收到上一轮残留的 `stream_event` /
@@ -262,6 +285,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             }))
         }
         ("POST", "resume-run") => {
+            bind_pet_tool_profile(&slot, body);
             let value = match body_json(body) {
                 Ok(value) => value,
                 Err(error) => return Response::error("400 Bad Request", error),

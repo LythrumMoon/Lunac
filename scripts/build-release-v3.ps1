@@ -168,6 +168,17 @@ function Stop-RepoProcesses {
 function New-InstallerArtifacts([string]$Version) {
     $unpacked = Join-Path $ReleaseDir "win-unpacked"
     if (-not (Test-Path $unpacked)) { throw "win-unpacked not produced: $unpacked" }
+    $stageBge = Join-Path $InstallerDir "stage-bge-model.ps1"
+    if (Test-Path -LiteralPath $stageBge -PathType Leaf) {
+        $stageArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $stageBge, "-PayloadRoot", $unpacked)
+        $localBge = Join-Path $Root "extensions\market\ai\models\embedding\bge-small-zh-v1.5"
+        $installedBge = "D:\Lunac\extensions\market\ai\models\embedding\bge-small-zh-v1.5"
+        if (-not (Test-Path -LiteralPath $localBge -PathType Container) -and (Test-Path -LiteralPath $installedBge -PathType Container)) {
+            $stageArgs += @("-ModelSource", $installedBge)
+        }
+        & powershell @stageArgs
+        if ($LASTEXITCODE -ne 0) { throw "stage-bge-model.ps1 failed with exit code $LASTEXITCODE" }
+    }
     $built = Join-Path $InstallerDir "target\release\lunac-installer.exe"
     if (-not (Test-Path $built)) { throw "installer-v3 release binary not found: $built (run without -NoBuild)" }
 
@@ -262,9 +273,19 @@ function Assert-PackagedContent([string]$Version) {
             throw "packaged app is missing: $rel"
         }
     }
-    foreach ($junk in @("config", "state", "cache", "workspace", "data", "extensions\market")) {
+    foreach ($junk in @("config", "state", "cache", "workspace", "data")) {
         if (Test-Path (Join-Path $unpacked $junk)) {
             throw "packaged app leaked a runtime directory: $junk"
+        }
+    }
+    $marketDir = Join-Path $unpacked "extensions\market"
+    if (Test-Path -LiteralPath $marketDir -PathType Container) {
+        $allowedBgePrefix = (Join-Path $marketDir "ai\models\embedding\bge-small-zh-v1.5").ToLowerInvariant()
+        $leakedFiles = Get-ChildItem -LiteralPath $marketDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+            -not $_.FullName.ToLowerInvariant().StartsWith($allowedBgePrefix)
+        }
+        if ($leakedFiles -and $leakedFiles.Count -gt 0) {
+            throw "packaged app leaked unexpected files under extensions\market: $($leakedFiles[0].FullName)"
         }
     }
 

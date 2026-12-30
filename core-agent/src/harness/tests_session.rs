@@ -184,6 +184,177 @@ use super::*;
         );
     }
 
+    /// 桌宠轨道（`pet_companion`）：必须精确裁掉全部开发重工具、只留桌宠陪伴所需的
+    /// 极轻量工具，并走轻量 system prompt（不含工程守则 / 环境块 / 工具网关说明）。
+    #[test]
+    fn pet_companion_profile_drops_dev_tools_and_keeps_pet_tools() {
+        // ── 解析 / 字符串值 ─────────────────────────────────────────────
+        assert_eq!(
+            ToolProfile::parse(Some("pet_companion")),
+            ToolProfile::PetCompanion
+        );
+        assert_eq!(ToolProfile::parse(Some(" PET ")), ToolProfile::PetCompanion);
+        assert_eq!(
+            ToolProfile::parse(Some("pet-companion")),
+            ToolProfile::PetCompanion
+        );
+        assert_eq!(ToolProfile::PetCompanion.as_str(), "pet_companion");
+        // 显式档位优先于模型推断：桌上跑 frontier 模型也还是桌宠轻量档。
+        assert_eq!(
+            ToolProfile::resolve(Some("pet_companion"), Some("claude-opus-4")),
+            ToolProfile::PetCompanion
+        );
+        assert_eq!(
+            ToolProfile::resolve(Some("pet"), Some("gpt-5")),
+            ToolProfile::PetCompanion
+        );
+        // 模型推断永远不会派发桌宠档（它只由宿主按槽位显式绑定）。
+        for model in ["claude-opus-4", "deepseek-v4", "qwen2.5-coder-7b"] {
+            assert_ne!(
+                ToolProfile::infer_from_model(model),
+                ToolProfile::PetCompanion,
+                "{model} 的推断结果不得是 PetCompanion"
+            );
+        }
+
+        // ── 顶层白名单 ─────────────────────────────────────────────────
+        assert!(
+            !ToolProfile::PetCompanion.includes_tool_gateway(),
+            "桌宠轨道必须连 ToolGateway 一起卸载（否则重工具能被按需拉回来）"
+        );
+        for keep in PET_COMPANION_TOOL_NAMES {
+            assert!(
+                ToolProfile::PetCompanion.allows(keep),
+                "{keep} 必须保留在桌宠工具面"
+            );
+        }
+        for keep in [
+            "StickerSearch",
+            "AskUserQuestion",
+            "SendUserFile",
+            "WebSearch",
+            "WebFetch",
+            "Remember",
+        ] {
+            assert!(
+                PET_COMPANION_TOOL_NAMES.contains(&keep),
+                "桌宠工具面必须包含 {keep}"
+            );
+        }
+        // 开发重工具一件不留。
+        for drop in [
+            "Read",
+            "Write",
+            "Edit",
+            "ApplyPatch",
+            "Glob",
+            "Grep",
+            "PowerShell",
+            "Bash",
+            "Cmd",
+            "TodoWrite",
+            "ToolGateway",
+            "Agent",
+            "Skill",
+            "DesktopUi",
+            "ComputerUse",
+            "Screenshot",
+            "OcrImage",
+            "CronCreate",
+            "TaskEnqueue",
+            "TerminalStart",
+            "CodeOutline",
+            "FindSymbol",
+            "ReadSymbol",
+            "RunScript",
+            "NotebookEdit",
+            "EnterWorktree",
+            "SetWorkspace",
+            "mcp__lunac__pet",
+        ] {
+            assert!(
+                !ToolProfile::PetCompanion.allows(drop),
+                "{drop} 必须被 pet_companion 裁掉"
+            );
+        }
+
+        // ── 真实注册表（含桌宠槽条件注册件）──────────────────────────────
+        let mut defs = crate::tools::defs(&[]);
+        for extra in [
+            crate::tools::sticker_search_tool(),
+            crate::tools::remember_tool(),
+            crate::tools::pet_growth_tool(),
+            crate::tools::persona_suggestion_tool(),
+            crate::tools::tool_gateway_def(),
+        ] {
+            defs.push(extra);
+        }
+        let real_len = defs.len();
+        ToolProfile::PetCompanion.retain(&mut defs);
+        let names = crate::tools::names(&defs);
+        assert!(
+            defs.len() < real_len,
+            "桌宠工具面必须真的比注册表小得多"
+        );
+        for keep in ["StickerSearch", "Remember", "WebSearch", "AskUserQuestion"] {
+            assert!(
+                names.iter().any(|n| n == keep),
+                "{keep} 必须在裁剪后的桌宠工具面里，实得 {names:?}"
+            );
+        }
+        for drop in [
+            "Read",
+            "Write",
+            "Edit",
+            "ApplyPatch",
+            "PowerShell",
+            "Glob",
+            "Grep",
+            "TodoWrite",
+            "ToolGateway",
+        ] {
+            assert!(
+                names.iter().all(|n| n != drop),
+                "{drop} 必须被 pet_companion 裁掉，实得 {names:?}"
+            );
+        }
+
+        // ── 轻量 system prompt ─────────────────────────────────────────
+        let prompt = crate::build_system_prompt(
+            ToolProfile::PetCompanion,
+            "PERSONA_MARKER",
+            "ENV_MARKER",
+            "SKILLS_MARKER",
+        );
+        assert!(
+            prompt.chars().count() < 1_400,
+            "桌宠提示词必须是轻量前缀，实得 {} 字符",
+            prompt.chars().count()
+        );
+        for leaked in [
+            "PERSONA_MARKER",
+            "ENV_MARKER",
+            "SKILLS_MARKER",
+            "ToolGateway",
+            "ENGINEERING",
+            "ReadSymbol",
+            "PowerShell",
+            "apply_patch",
+        ] {
+            assert!(
+                !prompt.contains(leaked),
+                "桌宠轻量提示词不得包含开发守则 / 环境片段：{leaked}"
+            );
+        }
+        let desktop = crate::build_system_prompt(ToolProfile::DesktopFull, "", "", "");
+        assert!(
+            prompt.chars().count() * 3 < desktop.chars().count(),
+            "桌宠提示词必须远小于 DesktopFull（{} vs {}）",
+            prompt.chars().count(),
+            desktop.chars().count()
+        );
+    }
+
     /// Dogfood-5: direct `agent.exe --agent --print` (no daemon, hence no
     /// `LUNAC_TOOL_PROFILE`) must not fall back to the full 56-tool surface just
     /// because the host never set the variable — the tier is inferred from

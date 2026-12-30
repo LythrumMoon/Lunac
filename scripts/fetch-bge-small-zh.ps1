@@ -62,13 +62,15 @@ function Write-JsonUtf8NoBom([string]$Path, $Object) {
 }
 
 function Get-SourceBases([string]$Name) {
+    $xenovaHf = "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main"
+    $xenovaMirror = "https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main"
     $hf = "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main"
     $mirror = "https://hf-mirror.com/BAAI/bge-small-zh-v1.5/resolve/main"
     switch ($Name) {
-        "huggingface" { return @($hf) }
-        "hf-mirror"   { return @($mirror) }
+        "huggingface" { return @($xenovaHf, $hf) }
+        "hf-mirror"   { return @($xenovaMirror, $mirror, $xenovaHf, $hf) }
         "github"      { return @($GitHubBaseUrl.TrimEnd("/")) }
-        default       { return @($hf, $mirror, $GitHubBaseUrl.TrimEnd("/")) }
+        default       { return @($xenovaHf, $xenovaMirror, $hf, $mirror, $GitHubBaseUrl.TrimEnd("/")) }
     }
 }
 
@@ -81,27 +83,35 @@ function Get-RemoteCandidates([string]$File, [string]$Name) {
                 continue
             }
         }
-        $out += "$base/$File"
         # HuggingFace repos keep the ONNX graph under onnx/.
         if ($File -like "*.onnx") {
             $out += "$base/onnx/$File"
         }
+        $out += "$base/$File"
     }
     return $out
 }
 
 function Invoke-DownloadFile([string]$File, [string]$Destination, [string]$SourceName) {
     $candidates = Get-RemoteCandidates $File $SourceName
+    $curlExe = (Get-Command "curl.exe" -ErrorAction SilentlyContinue).Source
     foreach ($url in $candidates) {
         $partial = "$Destination.part"
         try {
             Write-Host "[fetch-bge] GET $url"
-            $progress = $ProgressPreference
-            $ProgressPreference = "SilentlyContinue"
-            try {
-                Invoke-WebRequest -Uri $url -OutFile $partial -UseBasicParsing -TimeoutSec 600
-            } finally {
-                $ProgressPreference = $progress
+            if ($curlExe) {
+                & $curlExe -fSL --connect-timeout 20 --max-time 600 -o $partial $url
+                if ($LASTEXITCODE -ne 0) {
+                    throw "curl exited with code $LASTEXITCODE"
+                }
+            } else {
+                $progress = $ProgressPreference
+                $ProgressPreference = "SilentlyContinue"
+                try {
+                    Invoke-WebRequest -Uri $url -OutFile $partial -UseBasicParsing -TimeoutSec 600
+                } finally {
+                    $ProgressPreference = $progress
+                }
             }
             if (-not (Test-Path -LiteralPath $partial) -or (Get-Item -LiteralPath $partial).Length -le 0) {
                 throw "empty download"

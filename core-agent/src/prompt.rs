@@ -437,6 +437,10 @@ pub(crate) fn build_system_prompt(
             "{CLEAN_CORE_SYSTEM_PROMPT}{}",
             prompt_layout::ENGINEERING_LAWS
         ),
+        // PetCompanion（桌宠轨道）：极轻量静态前缀 —— 不注入工程铁律 / 代码符号引导 /
+        // 环境块 / 技能清单 / 人格：桌宠只做陪伴对话，这些开发守则每轮都是纯成本。
+        // 人格与记忆由宿主在会话块里注入（见 daemon `pet_session_context`）。
+        harness::ToolProfile::PetCompanion => PET_COMPANION_SYSTEM_PROMPT.to_string(),
     }
 }
 

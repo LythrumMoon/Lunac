@@ -395,6 +395,10 @@ fn status(root: &Path) -> Response {
 // 各路由实现按域拆到下面三个子模块，对外仍走 `routes::pet::*`。
 mod accessory_routes;
 mod config_routes;
+/// 纯文本人格语言数据库（`.jsonl`）读写 + Top 3–5 轻量召回。
+/// `routes::agent::pet` 也要直接调 [`corpus_routes::recall_persona_corpus`]，
+/// 所以模块本身对 crate 可见。
+pub(crate) mod corpus_routes;
 mod proactive_routes;
 mod sticker_proxy;
 mod voice_routes;
@@ -404,6 +408,7 @@ mod tests;
 
 use accessory_routes::*;
 use config_routes::*;
+use corpus_routes::*;
 use proactive_routes::*;
 use sticker_proxy::*;
 use voice_routes::*;
@@ -493,6 +498,11 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "persona/suggestions/add") => persona_suggestions_add(root, body),
         ("POST", "persona/suggestions/adopt") => persona_suggestions_adopt(root, body),
         ("POST", "persona/suggestions/delete") => persona_suggestions_delete(root, body),
+        // 纯文本人格语言数据库（`.jsonl`）：预览 / 导入 / 删除 / 清空。
+        ("GET", "persona-corpus") => persona_corpus_get(root, target),
+        ("POST", "persona-corpus/import") => persona_corpus_import(root, body),
+        ("POST", "persona-corpus/delete") => persona_corpus_delete(root, body),
+        ("POST", "persona-corpus/clear") => persona_corpus_clear(root, body),
         ("GET", "personas") => {
             let state = load_state(root);
             let active = state["persona"]["activePetPersonaId"]

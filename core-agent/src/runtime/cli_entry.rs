@@ -591,7 +591,11 @@ where
         // **冻结**，外部 MCP 工具一律只经 `ToolGateway(op="help"|"call", tool="mcp:…")`
         // 访问（目录与完整 schema 都落在 tool_result 里）。DesktopFull 保留旧行为
         // （它没有 ToolGateway，逐字节兼容优先）。
-        if !tools_ctx.read_only && !tool_profile.includes_tool_gateway() {
+        // 桌宠轨道（`PetCompanion`）同样不把外部工具塞进顶层：它只认自己的轻量白名单。
+        if !tools_ctx.read_only
+            && !tool_profile.includes_tool_gateway()
+            && tool_profile != harness::ToolProfile::PetCompanion
+        {
             // 。name 稳定排序。026-11-15）：顺序来自桥的注册顺序（读 `tools\*.json` 。
             // 目录遍历顺序），跨进。/ 跨机器可能不。冷启动首轮的前缀与上一进程不一致，
             // 缓存首轮必然全价。排序后同一组工具在任何机器上都拼出同一段前缀。
@@ -684,12 +688,16 @@ where
     {
         let before = tool_defs.len();
         tool_profile.retain(&mut tool_defs);
-        if !cli.disallowed.iter().any(|d| d == "ToolGateway") {
+        // `ToolGateway` 只在把网关留在顶层的档位追加；桌宠轨道（`PetCompanion`）
+        // 连网关一并卸载 —— 否则它又能把全部重工具按需拉回来。
+        if tool_profile.includes_tool_gateway()
+            && !cli.disallowed.iter().any(|d| d == "ToolGateway")
+        {
             tool_defs.push(tools::tool_gateway_def());
         }
         tool_names = tools::names(&tool_defs);
         log::info(format!(
-            "工具面：LUNAC_TOOL_PROFILE={}，12 颗统一原语，{before} → {} 件",
+            "工具面：LUNAC_TOOL_PROFILE={}，{before} → {} 件",
             tool_profile.as_str(),
             tool_defs.len()
         ));

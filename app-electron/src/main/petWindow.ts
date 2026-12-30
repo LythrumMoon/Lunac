@@ -392,6 +392,17 @@ export class PetWindowController {
   private mouseHookPolling = false;
   /** Batch 11: debounce timer for the post-show canvas rebind. */
   private rebindTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * 桌宠轨道（`slot == "pet"`）：开窗预热子进程的延迟定时器。
+   * 显示窗创建 / 从隐藏态重新显示后，延迟 1.2s 静默 `POST /api/agent/pet/start`。
+   */
+  private petWarmupTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 桌宠轨道：隐藏后 60s 回收（`POST /api/agent/pet/stop`）的定时器。 */
+  private petReclaimTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 桌宠轨道：是否已经发过回收（避免 `close()` 与 `closed` 事件重复 POST stop）。 */
+  private petSlotReclaimed = false;
+  /** 桌宠轨道：崩溃自愈「原地重建」期间不得顺手回收常驻子进程。 */
+  private petRebuildInFlight = false;
   /** Batch A: debounce timer for the bubble-height driven `setBounds`. */
   private bubbleResizeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Batch A: pending bubble height while the debounce timer runs. */
@@ -421,6 +432,10 @@ export class PetWindowController {
   private currentFocusable = false;
   /** Debounce window for the re-show rebind; one value, never repeated. */
   static readonly REBIND_DEBOUNCE_MS = 320;
+  /** 开窗预热的短延迟：等页面把首帧画稳后再唤醒 `slot == "pet"` 子进程。 */
+  static readonly PET_WARMUP_DELAY_MS = 1_200;
+  /** 隐藏后回收常驻桌宠子进程的等待时间：60s 内重新显示就取消回收。 */
+  static readonly PET_HIDE_RECLAIM_MS = 60_000;
 
   constructor(options: PetWindowControllerOptions) {
     this.createWindow = options.createWindow;
@@ -477,6 +492,8 @@ export class PetWindowController {
       this.shown = false;
       window.hide();
       this.cancelRebind();
+      // 桌宠轨道：隐藏即起 60s 回收定时器（60s 内重新显示会被 `schedulePetWarmup` 取消）。
+      this.schedulePetReclaim();
       // 切片 2：窗口隐藏 → 立刻卸载钩子并停轮询（隐藏期间零占用）。
       this.syncMouseHook(window);
       return;
@@ -484,6 +501,12 @@ export class PetWindowController {
     const wasShown = this.shown;
     this.shown = true;
     window.show();
+    // 桌宠轨道：从隐藏态恢复 / 首次显示 → 取消待执行的回收定时器并预热 `slot == "pet"`。
+    if (!wasShown) {
+      this.schedulePetWarmup();
+    } else {
+      this.cancelPetReclaim();
+    }
     // 切片 2：穿透态 + 可见时才开启钩子并同步物理边界（按需启停）。
     this.syncMouseHook(window);
     // Batch 13：只有「已存在的窗口从隐藏态恢复」才补一次防抖重绑定。刚创建的
@@ -578,6 +601,8 @@ export class PetWindowController {
         // 任务 3：窗口没了，缓存的会话可聚焦态一并复位。
         this.currentFocusable = false;
       }
+      // 桌宠轨道：关窗立即回收常驻子进程（清定时器 + `POST /api/agent/pet/stop`）。
+      this.reclaimPetSlotNow();
       this.onClosed?.();
     });
     this.watchRenderProcessGone(window);
@@ -602,6 +627,8 @@ export class PetWindowController {
 
   close(): void {
     this.cancelRebind();
+    // 桌宠轨道：关窗 / 销毁立即回收 `slot == "pet"` 子进程，释放常驻内存。
+    this.reclaimPetSlotNow();
     this.closing = true;
     this.chatFocusable = false;
     // 任务 3：窗口销毁后重新创建走 `petWindowOptions` 的初始值，缓存同步复位。
@@ -1263,10 +1290,18 @@ export class PetWindowController {
       return;
     }
     const config = this.currentConfig;
+    // 桌宠轨道：这里只销毁显示窗、马上重建，不是用户关窗 —— 别把常驻桌宠子进程
+    // 回收掉（`pet` 槽不落盘，重启就丢整段在内存里的桌宠对话历史）。重建出的新窗
+    // 由 `open()` / `applyVisibility` 照常接管预热与回收定时器。
+    this.petRebuildInFlight = true;
     this.close();
+    this.petRebuildInFlight = false;
     if (config.visible !== false) {
       this.updateConfig(config);
       this.open(this.lastLoadUrl);
+    } else {
+      // 隐藏态下崩溃重建：重建完继续保持隐藏，回到正常的 60s 回收轨道。
+      this.schedulePetReclaim();
     }
   }
 
@@ -1488,6 +1523,88 @@ export class PetWindowController {
       }).catch(() => undefined);
     } catch {
       // daemon 重启中：忽略，下一次启停 / 边界同步会重试。
+    }
+  }
+
+  // ── 桌宠轨道：开窗预热 + 隐藏 60s 回收 + 关窗立即回收 ──────────────
+
+  private cancelPetWarmup(): void {
+    if (this.petWarmupTimer !== null) {
+      clearTimeout(this.petWarmupTimer);
+      this.petWarmupTimer = null;
+    }
+  }
+
+  private cancelPetReclaim(): void {
+    if (this.petReclaimTimer !== null) {
+      clearTimeout(this.petReclaimTimer);
+      this.petReclaimTimer = null;
+    }
+  }
+
+  /**
+   * 开窗预热：取消待执行的回收定时器，短延迟（1.2s）后静默 `POST /api/agent/pet/start`。
+   * 子进程已在运行时 daemon 侧幂等跳过；任何失败都静默忽略，绝不阻断 UI。
+   */
+  private schedulePetWarmup(): void {
+    this.cancelPetReclaim();
+    this.cancelPetWarmup();
+    this.petSlotReclaimed = false;
+    this.petWarmupTimer = setTimeout(() => {
+      this.petWarmupTimer = null;
+      this.postPetSlotLifecycle("start");
+    }, PetWindowController.PET_WARMUP_DELAY_MS);
+  }
+
+  /**
+   * 隐藏 60s 回收：60s 内没重新显示、且当前没有进行中的桌宠对话（对话栏未展开），
+   * 就 `POST /api/agent/pet/stop` 回收常驻子进程释放内存。
+   */
+  private schedulePetReclaim(): void {
+    this.cancelPetWarmup();
+    this.cancelPetReclaim();
+    this.petReclaimTimer = setTimeout(() => {
+      this.petReclaimTimer = null;
+      if (this.isOpen || this.chatOpen) {
+        // 期间又显示出来了 / 对话还在进行：不回收，交给下一次隐藏重新计时。
+        return;
+      }
+      if (this.petSlotReclaimed) {
+        return;
+      }
+      this.petSlotReclaimed = true;
+      this.postPetSlotLifecycle("stop");
+    }, PetWindowController.PET_HIDE_RECLAIM_MS);
+  }
+
+  /** 关窗 / 销毁：清掉两个定时器并立即回收 `slot == "pet"` 常驻子进程。 */
+  private reclaimPetSlotNow(): void {
+    this.cancelPetWarmup();
+    this.cancelPetReclaim();
+    if (this.petRebuildInFlight || this.petSlotReclaimed) {
+      return;
+    }
+    this.petSlotReclaimed = true;
+    this.postPetSlotLifecycle("stop");
+  }
+
+  /**
+   * 静默调用 `POST /api/agent/pet/start|stop`。拿不到 daemon 握手（还没加载过宿主页）、
+   * 没有 `fetch`、或 daemon 正在重启时一律静默忽略 —— 桌宠的 UI 绝不被它阻塞。
+   */
+  private postPetSlotLifecycle(action: "start" | "stop"): void {
+    const target = this.petDaemonTarget();
+    if (!target || typeof fetch !== "function") {
+      return;
+    }
+    try {
+      void fetch(`${target.base}/api/agent/pet/${action}`, {
+        method: "POST",
+        headers: this.petRouteHeaders(target.token),
+        body: "{}",
+      }).catch(() => undefined);
+    } catch {
+      // daemon 重启中：忽略，下一次显示 / 隐藏会重试。
     }
   }
 
