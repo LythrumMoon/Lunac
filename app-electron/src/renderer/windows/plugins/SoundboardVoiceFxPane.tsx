@@ -112,7 +112,8 @@ function formatSigned(value: number, unit: string): string {
 }
 
 /* Compact right-column bento: only `--lunac-*` tokens, no literal colors. */
-const BOARD_STYLE: CSSProperties = { gap: 10, padding: 12 };
+/** 右栏与左栏等高撑满：面板自身纵向 flex，下半区自动吃掉剩余高度。 */
+const BOARD_STYLE: CSSProperties = { gap: 10, padding: 12, height: "100%" };
 const HEADER_STYLE: CSSProperties = { alignItems: "center", gap: 8 };
 const SECTION_STYLE: CSSProperties = {
   display: "flex",
@@ -125,6 +126,12 @@ const SECTION_STYLE: CSSProperties = {
   background: "var(--lunac-audio-glass-deep)",
 };
 const SECTION_HEAD_STYLE: CSSProperties = { margin: 0 };
+/** 下半区（语音音源合成器）铺满剩余高度，不留底部空洞。 */
+const SECTION_FILL_STYLE: CSSProperties = {
+  ...SECTION_STYLE,
+  flex: "1 1 auto",
+  minHeight: 0,
+};
 const TOGGLE_ROW_STYLE: CSSProperties = {
   display: "flex",
   flexWrap: "wrap",
@@ -737,7 +744,7 @@ export function SoundboardVoiceFxPane({
       </div>
 
       {/* 下半：语音音源合成器（每条音源一行音量合成器控件） */}
-      <div style={SECTION_STYLE}>
+      <div style={SECTION_FILL_STYLE}>
         <div className="lunac-audio-studio__section-head" style={SECTION_HEAD_STYLE}>
           <span className="lunac-audio-studio__card-title">语音音源合成器</span>
           <span className="lunac-audio-studio__card-meta">{clips.length} 个音源</span>

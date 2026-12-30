@@ -64,6 +64,19 @@ export interface GlobalModeOptions {
   dacDirect?: boolean;
 }
 
+/**
+ * 一条路由诊断提醒：顶栏提示圆点与「路由与设备」页诊断中心共用同一份数据。
+ * `signature` 是稳定签名，用户点「不再提醒」后写进 `localStorage` 持久化。
+ */
+export interface RoutingAlert {
+  signature: string;
+  title: string;
+  detail: string;
+}
+
+/** 「不再提醒」持久化键：JSON 数组，元素为 {@link RoutingAlert.signature}。 */
+export const DISMISSED_ALERTS_STORAGE_KEY = "lunac.tuning.dismissedAlerts";
+
 /** 游戏语音混音模式：纯净隔离（默认）/ 音源混音（音量合成器）。 */
 export type GameVoiceMode = "isolated" | "mixer";
 

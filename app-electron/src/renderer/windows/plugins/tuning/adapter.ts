@@ -3,7 +3,15 @@ import { globalAudioApi } from "../../../api/tuningClient";
 import { loadDaemonPickerEntries } from "../../../api/daemonBridge";
 import { audioStudioApi, type AudioStudioApi } from "../../../api/audioStudioClient";
 import { FilePickerModal, type FilePickerListing, type FilePickerModalProps } from "../../chat/FilePickerModal";
-import { type TuningApi, type VbCableDownloadProgress } from "./types";
+import { readGlobalChannels } from "./model";
+import {
+  DISMISSED_ALERTS_STORAGE_KEY,
+  type AudioRoutingMode,
+  type GlobalAudioStatus,
+  type RoutingAlert,
+  type TuningApi,
+  type VbCableDownloadProgress,
+} from "./types";
 
 /** Poll interval for the live VB-Cable download progress modal. */
 export const VBCABLE_POLL_MS = 350;
@@ -68,13 +76,97 @@ export function hasGlobalBridge(value: Partial<TuningApi> | null | undefined): b
       typeof value.setGlobalMode === "function",
   );
 }
-/** One functional area of the tuning window: 输出调音 / 麦克风与声效 两页。 */
-export type TuningSubTab = "output" | "mic_fx";
+/** One functional area of the tuning window: 路由与设备 / 输出调音 / 输入与语音 三页。 */
+export type TuningSubTab = "routing" | "output" | "mic_fx";
 
 export const TUNING_SUB_TABS: ReadonlyArray<{ id: TuningSubTab; label: string }> = [
+  { id: "routing", label: "路由与设备" },
   { id: "output", label: "输出调音" },
-  { id: "mic_fx", label: "麦克风与声效" },
+  { id: "mic_fx", label: "输入与语音" },
 ];
+
+/** 三类路由诊断提醒的稳定签名。 */
+export const ROUTING_ALERT_SIGNATURES = {
+  micRisk: "mic-risk",
+  bluetoothHfp: "bluetooth-hfp",
+  cableChannels: "cable-2ch",
+} as const;
+
+/** 汇总当前链路的路由诊断提醒（顺序：串音 → 蓝牙 HFP → 7.1 录制声道）。 */
+export function buildRoutingAlerts(
+  audioMode: AudioRoutingMode,
+  globalStatus: GlobalAudioStatus | null | undefined,
+): RoutingAlert[] {
+  const alerts: RoutingAlert[] = [];
+  const micRiskWarning = globalStatus?.micRiskWarning;
+  if (micRiskWarning) {
+    alerts.push({
+      signature: ROUTING_ALERT_SIGNATURES.micRisk,
+      title: "麦克风串音提醒",
+      detail: micRiskWarning,
+    });
+  }
+  if (globalStatus?.bluetoothHfpRisk) {
+    alerts.push({
+      signature: ROUTING_ALERT_SIGNATURES.bluetoothHfp,
+      title: "蓝牙 HFP 降质提醒",
+      detail:
+        "蓝牙耳机当前落在免手持通话通道，音质会明显下降；改用独立麦克风可保持 A2DP 高音质。",
+    });
+  }
+  // 16ch 虚拟声卡的录制端（CABLE Output）在 Windows 里默认可能还是 2 声道，
+  // 这时 7.1 采集拿不到 8 声道，需要引导用户去系统声音面板里改。
+  const cableInputIs16ch = (globalStatus?.cableInputName ?? "")
+    .toLowerCase()
+    .includes("16ch");
+  const cableChannelMismatch =
+    audioMode === "global" &&
+    cableInputIs16ch &&
+    readGlobalChannels(globalStatus).inputChannels === 2;
+  if (cableChannelMismatch) {
+    alerts.push({
+      signature: ROUTING_ALERT_SIGNATURES.cableChannels,
+      title: "7.1 录制声道提示",
+      detail:
+        "录制端 CABLE Output 当前为 2ch，如需原生 7.1 采集请在 Windows 声音 → 录制属性中改为 8 通道。",
+    });
+  }
+  return alerts;
+}
+
+/** 读取已「不再提醒」的提醒签名（坏数据 / 隐私模式一律按空数组处理）。 */
+export function readDismissedAlerts(): string[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_ALERTS_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((entry): entry is string => typeof entry === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 落盘已忽略的提醒签名（失败不抛，最多本次会话内失效）。 */
+export function writeDismissedAlerts(signatures: string[]): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      DISMISSED_ALERTS_STORAGE_KEY,
+      JSON.stringify(signatures),
+    );
+  } catch {
+    /* 隐私模式 / 配额满：忽略，下次打开再提示即可 */
+  }
+}
 
 /** Merge an injected A1-A4 adapter over the real daemon client. */
 export function resolveStudioApi(override?: Partial<AudioStudioApi>): AudioStudioApi {

@@ -297,6 +297,25 @@ pub(super) fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     ((c3 * t + c2) * t + c1) * t + c0
 }
 
+/// 输出端透明软限幅（非硬削波）。
+///
+/// 膝部阈值 `KNEE = 0.92`：
+///   · `|x| <= 0.92`：严格原样返回 `x`（零染色、零失真）；
+///   · `|x| >  0.92`：用平滑 `tanh` 膝部过渡到 ±1.0 渐近线，永不硬削波，
+///     因此大动态峰值不会凭空造出奇次谐波（泛音失真）。
+#[inline]
+pub(super) fn soft_limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.92;
+    const CEIL: f32 = 0.999;
+    let magnitude = sample.abs();
+    if magnitude <= KNEE {
+        return sample;
+    }
+    let headroom = CEIL - KNEE;
+    let excess = ((magnitude - KNEE) / headroom).tanh();
+    sample.signum() * (KNEE + headroom * excess)
+}
+
 pub(super) struct OutputHandler {
     pub(super) fifo: Fifo,
     pub(super) out_channels: usize,
@@ -484,7 +503,7 @@ impl OutputHandler {
                 let y2 = fifo.peek(channel).unwrap_or(y1);
                 let y3 = fifo.peek(channels + channel).unwrap_or(y2);
                 let value = hermite4(y0, y1, y2, y3, self.frac as f32);
-                *slot = T::from_sample((value * self.fade_gain).clamp(-1.0, 1.0));
+                *slot = T::from_sample(soft_limit(value * self.fade_gain));
             }
             self.frac += self.step;
         }
@@ -730,5 +749,52 @@ pub(super) fn build_output_stream(
             output_stream_for::<u8>(device, config, handler, restart, error, buffer_size)
         }
         other => Err(format!("不支持的输出样本格式：{other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soft_limit;
+
+    #[test]
+    fn soft_limit_is_transparent_below_knee_and_bounded_above() {
+        // |x| <= 0.92：严格原样返回（零染色）。
+        for sample in [0.0_f32, 0.25, -0.25, 0.5, -0.5, 0.92, -0.92] {
+            assert_eq!(
+                soft_limit(sample),
+                sample,
+                "膝部以下必须严格透明：{sample}"
+            );
+        }
+        // |x| > 0.92：平滑 tanh 膝部，严格落在 (-1.0, 1.0) 内。
+        for sample in [2.0_f32, -2.0, 1.0, -1.0, 8.0, -8.0] {
+            let out = soft_limit(sample);
+            assert!(
+                out > -1.0 && out < 1.0,
+                "soft_limit({sample}) = {out} 必须严格在 (-1.0, 1.0) 内"
+            );
+            assert_eq!(
+                out.signum(),
+                sample.signum(),
+                "soft_limit 不得翻转极性：{sample}"
+            );
+        }
+        // 单调光滑：采样点逐个递增，输出不得回落。
+        let mut previous = soft_limit(-2.0);
+        for step in 1..=400 {
+            let x = -2.0 + step as f32 * 0.01;
+            let out = soft_limit(x);
+            assert!(
+                out >= previous,
+                "soft_limit 必须单调不降：x={x} prev={previous} out={out}"
+            );
+            previous = out;
+        }
+        // 膝部边界连续：略高于 0.92 的位置不得跳变。
+        let just_above = soft_limit(0.9201);
+        assert!(
+            (just_above - 0.92).abs() < 1e-3,
+            "膝部边界必须连续：soft_limit(0.9201) = {just_above}"
+        );
     }
 }

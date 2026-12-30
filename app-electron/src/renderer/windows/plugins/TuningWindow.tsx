@@ -31,6 +31,7 @@ import { useTuningConsole } from "./tuning/useTuningConsole";
 import { useGlobalRouting } from "./tuning/useGlobalRouting";
 import type { TuningPaneContext } from "./tuning/context";
 import { TuningTopBar } from "./tuning/TuningTopBar";
+import { RoutingDevicesPane } from "./tuning/RoutingDevicesPane";
 import { MasterStrip } from "./tuning/MasterStrip";
 import { PresetSidebar } from "./tuning/PresetSidebar";
 import { CoreMatrix } from "./tuning/CoreMatrix";
@@ -187,6 +188,8 @@ export function TuningWindow(props: TuningWindowProps) {
     >
       <TuningTopBar ctx={ctx} />
 
+      {subTab === "routing" ? <RoutingDevicesPane ctx={ctx} /> : null}
+
       {subTab === "output" ? (
       <>
       <MasterStrip ctx={ctx} />
@@ -230,6 +233,8 @@ export function TuningWindow(props: TuningWindowProps) {
               onPauseGlobalOutput={selectInternal}
               gameVoiceMode={gameVoiceMode}
               onGameVoiceModeChange={setGameVoiceMode}
+              antiDucking={globalStatus?.antiDucking ?? true}
+              onToggleAntiDucking={ctx.toggleAntiDucking}
             />
           </div>
           <div className="lunac-tuning__bento-cell">

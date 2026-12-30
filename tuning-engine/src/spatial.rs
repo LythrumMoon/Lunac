@@ -332,10 +332,12 @@ fn synth_pair(azimuth_deg: f64, sample_rate: f64, spec: &PresetSpec) -> HrirPair
     add_delayed(&mut left, left_delay, left_gain);
     add_delayed(&mut right, right_delay, right_gain);
 
-    // 远耳头影低通：仅作用于直达声；cutoff 随 lateral 从 7200 Hz 平滑过渡到 3000 Hz。
-    // 下限放宽到 3000 Hz，避免近场立体声（±30°）被过度衰减而发闷。
+    // 远耳头影低通：仅作用于直达声；cutoff 随 lateral 从 1250 Hz 平滑过渡到 750 Hz。
+    // BS2B（Linkwitz 交叉馈送）口径：截止频率低于人声与器乐的核心频段
+    // （1.5–8 kHz），使交叉馈送只承载「波长大于头径」的低频成分 —— 居中人声
+    // （L ≈ R）叠加时不会在 2 kHz 附近与直达声反相抵出梳状凹陷（闷音）。
     if lateral > 0.05 {
-        let cutoff = 7_200.0 - 4_200.0 * lateral;
+        let cutoff = 1_250.0 - 500.0 * lateral;
         let alpha = 1.0 - (-2.0 * std::f64::consts::PI * cutoff / sr).exp();
         if azimuth < -0.5 {
             one_pole_lowpass(&mut right, alpha);
@@ -528,10 +530,14 @@ fn resample_linear(input: &[f64], from: u32, to: u32) -> Vec<f64> {
 /// Windows WASAPI WAVEFORMATEXTENSIBLE 的标准声道顺序：
 /// `[FL, FR, FC, LFE, BL, BR, SL, SR]`。
 const SPEAKER_AZIMUTHS: [f64; 8] = [-30.0, 30.0, 0.0, 0.0, -150.0, 150.0, -110.0, 110.0];
-/// 立体声湿声主增益：只用 FL (-30°) / FR (+30°) 两个主扬声器做交叉馈送，
-/// 经 L2 能量归一化后近耳直达增益约 1.0，取 0.88 使 `wet_dry = 1.0` 与干声
-/// `wet_dry = 0.0` 的立体声响度偏差控制在 ±2 dB 内。
-const STEREO_WET_GAIN: f64 = 0.88;
+/// 立体声湿声主增益：只用 FL (-30°) / FR (+30°) 两个主扬声器做交叉馈送。
+///
+/// 取值经测试实测校准：BS2B 收窄头影低通后，远耳交叉馈送不再向中频段
+/// 叠加能量（旧 5800 Hz 截止时它会“帮忙”抬响度），全频湿声在单位增益下
+/// 已比干声低约 1.5 dB（`cinema_71` / 1kHz+440Hz 立体声实测）。取 0.96
+/// 使 `wet_dry = 1.0` 与干声的总响度仍落在 ±2 dB 内（实测 -1.85 dB），
+/// 同时保留足够余量；峰值削波由输出端 `soft_limit` 软限幅兼顾。
+const STEREO_WET_GAIN: f64 = 0.96;
 /// 7.1 湿声主增益：8 路扬声器叠加，取 0.5 避免过载。
 const SURROUND_WET_GAIN: f64 = 0.5;
 /// 干声对齐延迟的上限（样本），避免异常外部 HRIR 造成过大延迟。
@@ -996,6 +1002,41 @@ mod tests {
         cfg.wet_dry = 1.0;
         let virtualizer = SpatialVirtualizer::new(&cfg, 48_000.0).unwrap();
         assert_eq!(virtualizer.speakers.len(), 8);
+    }
+
+    #[test]
+    fn mono_vocal_2khz_has_no_comb_notch_in_spatial_stereo() {
+        let sr = 48_000.0_f64;
+        let freq = 2_170.0_f64;
+        let amplitude = 0.4_f64;
+        let total = 24_000usize;
+        let warmup = 4_800usize;
+
+        let mut cfg = config("studio_near");
+        cfg.wet_dry = 0.85;
+        let mut virtualizer =
+            SpatialVirtualizer::new(&cfg, sr).expect("studio_near 应能构造");
+
+        let (mut wet_sum, mut dry_sum) = (0.0_f64, 0.0_f64);
+        for i in 0..total {
+            let phase = 2.0 * std::f64::consts::PI * freq * (i as f64 / sr);
+            let sample = amplitude * phase.sin();
+            // 人声居中：L == R 的纯单声道正弦波。
+            let (out_l, out_r) = virtualizer.process_stereo(sample, sample);
+            if i >= warmup {
+                wet_sum += out_l * out_l + out_r * out_r;
+                dry_sum += sample * sample * 2.0;
+            }
+        }
+        let count = (total - warmup) as f64;
+        let wet_rms = (wet_sum / count.max(1.0)).sqrt();
+        let dry_rms = (dry_sum / count.max(1.0)).sqrt();
+        assert!(dry_rms > 0.0, "干声 RMS 不应为零");
+        let delta_db = 20.0 * (wet_rms / dry_rms).log10();
+        assert!(
+            (-2.5..=2.0).contains(&delta_db),
+            "居中 2.17 kHz 人声经空间音效后出现梳状凹陷 / 增益失控：{delta_db:.2} dB"
+        );
     }
 
     #[test]

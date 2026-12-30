@@ -128,6 +128,11 @@ async function renderOnline(api: TuningApi, props: Record<string, unknown> = {})
   return result;
 }
 
+/** 三分页重构后：模式切换 / 设备 / 缓冲档位 / 诊断都在「路由与设备」分页。 */
+function openRoutingTab() {
+  fireEvent.click(screen.getByTestId("tuning-subtab-routing"));
+}
+
 describe("tuning helpers", () => {
   it("clamps gain, delay and frequency to the engine ranges", () => {
     expect(clampTuningDb(-100)).toBe(-30);
@@ -722,6 +727,7 @@ describe("TuningWindow internal / global audio routing", () => {
       setGlobalMode,
     });
     await renderOnline(api);
+    openRoutingTab();
 
     fireEvent.click(screen.getByRole("radio", { name: "全局" }));
 
@@ -745,6 +751,7 @@ describe("TuningWindow internal / global audio routing", () => {
       setGlobalMode,
     });
     await renderOnline(api);
+    openRoutingTab();
 
     fireEvent.click(screen.getByRole("radio", { name: "全局" }));
 
@@ -783,6 +790,7 @@ describe("TuningWindow internal / global audio routing", () => {
       cancelVbCableDownload,
     });
     await renderOnline(api);
+    openRoutingTab();
 
     fireEvent.click(screen.getByRole("radio", { name: "全局" }));
     await screen.findByRole("dialog", { name: "未检测到虚拟声卡驱动" });
@@ -836,6 +844,7 @@ describe("TuningWindow internal / global audio routing", () => {
       getVbCableProgress,
     });
     await renderOnline(api);
+    openRoutingTab();
 
     fireEvent.click(screen.getByRole("radio", { name: "全局" }));
     await screen.findByRole("dialog", { name: "未检测到虚拟声卡驱动" });
@@ -856,35 +865,85 @@ describe("TuningWindow internal / global audio routing", () => {
   });
 
   it("renders the physical output picker, buffer profiles and telemetry in global mode", async () => {
+    const setGlobalMode = vi
+      .fn()
+      .mockImplementation(async (mode: AudioRoutingMode) => makeGlobalStatus(mode, true));
     const api = makeApi({
       getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("global", true)),
-      setGlobalMode: vi
-        .fn()
-        .mockImplementation(async (mode: AudioRoutingMode) => makeGlobalStatus(mode, true)),
+      setGlobalMode,
     });
     const { container } = await renderOnline(api);
+    openRoutingTab();
 
     fireEvent.click(screen.getByRole("radio", { name: "全局" }));
 
-    const deviceButton = await screen.findByLabelText("目标输出设备");
-    expect(deviceButton.textContent).toContain("Speakers");
+    const speakers = await screen.findByRole("radio", {
+      name: "Speakers (Realtek High Definition Audio)",
+    });
+    expect(speakers.getAttribute("aria-checked")).toBe("true");
     expect(container.querySelector("select")).toBeNull();
 
-    fireEvent.click(deviceButton);
-    expect(screen.getByRole("listbox", { name: "目标输出设备列表" })).toBeTruthy();
+    expect(screen.getByRole("radiogroup", { name: "物理输出设备" })).toBeTruthy();
     // 虚拟声卡永远不会出现在物理输出选项里（否则一切扬声器就跳回虚拟声卡）。
-    expect(
-      screen.getByRole("option", { name: "Speakers (Realtek High Definition Audio)" }),
-    ).toBeTruthy();
-    expect(screen.getByRole("option", { name: "Headphones (USB Audio)" })).toBeTruthy();
-    expect(screen.queryByRole("option", { name: /CABLE Input/i })).toBeNull();
-    fireEvent.click(deviceButton);
+    const headphones = screen.getByRole("radio", { name: "Headphones (USB Audio)" });
+    expect(headphones).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: /CABLE Input/i })).toBeNull();
+
+    // 点卡片直接切物理输出。
+    fireEvent.click(headphones);
+    await waitFor(() =>
+      expect(setGlobalMode).toHaveBeenCalledWith("global", "headphones", "standard", expect.anything()),
+    );
 
     expect(screen.getByTestId("tuning-buffer-switch")).toBeTruthy();
     expect(screen.getByRole("radio", { name: "标准" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "低延迟" })).toBeTruthy();
     expect(screen.getByTestId("tuning-latency-badge").textContent).toContain("ms");
     expect(screen.getByTestId("tuning-underrun-badge").textContent).toContain("断流");
+  });
+
+  it("dismisses routing alerts persistently and clears the topbar dot", async () => {
+    window.localStorage.clear();
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue({
+        ...makeGlobalStatus("global", true),
+        micRiskWarning: "CABLE Output 被设成了默认麦克风，队友会听到系统音乐",
+        bluetoothHfpRisk: true,
+      }),
+      setGlobalMode: vi.fn(),
+    });
+    const first = await renderOnline(api);
+    openRoutingTab();
+
+    expect(screen.getByTestId("tuning-routing-alert-dot")).toBeTruthy();
+    expect(screen.getByTestId("tuning-routing-tab-dot")).toBeTruthy();
+    expect(screen.getByTestId("tuning-routing-diagnostics").textContent).toContain(
+      "麦克风串音提醒",
+    );
+
+    fireEvent.click(screen.getByTestId("tuning-alert-dismiss-mic-risk"));
+    await waitFor(() => expect(screen.queryByText("麦克风串音提醒")).toBeNull());
+    // 还剩蓝牙 HFP 一条未忽略 → 圆点仍在；忽略完最后一条才消失。
+    expect(screen.getByTestId("tuning-routing-alert-dot")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("tuning-alert-dismiss-bluetooth-hfp"));
+    await waitFor(() => expect(screen.queryByTestId("tuning-routing-alert-dot")).toBeNull());
+    expect(screen.queryByTestId("tuning-routing-tab-dot")).toBeNull();
+    expect(
+      JSON.parse(window.localStorage.getItem("lunac.tuning.dismissedAlerts") ?? "[]"),
+    ).toEqual(["mic-risk", "bluetooth-hfp"]);
+
+    // 重新挂载：已忽略的提醒不再出现，但留了「恢复已忽略提醒」入口。
+    first.unmount();
+    await renderOnline(api);
+    openRoutingTab();
+    expect(screen.queryByText("麦克风串音提醒")).toBeNull();
+    expect(screen.getByTestId("tuning-alert-restore")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("tuning-alert-restore"));
+    await waitFor(() => expect(screen.getByText("麦克风串音提醒")).toBeTruthy());
+    expect(screen.getByTestId("tuning-routing-alert-dot")).toBeTruthy();
+    window.localStorage.clear();
   });
 
   it("imports a headphone FR file and plots the predicted curve", async () => {

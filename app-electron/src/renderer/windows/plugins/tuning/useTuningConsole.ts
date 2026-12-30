@@ -7,7 +7,13 @@ import { type ComponentType, useEffect, useMemo, useRef, useState } from "react"
 import { normalizeTuningMeter, normalizeTuningState } from "../../../api/tuningClient";
 import { useWindowActive } from "../../../hooks/useWindowActive";
 import { FilePickerModal, type FilePickerModalProps } from "../../chat/FilePickerModal";
-import { loadTuningFilePicker, resolveStudioApi, type TuningSubTab } from "./adapter";
+import {
+  loadTuningFilePicker,
+  readDismissedAlerts,
+  resolveStudioApi,
+  writeDismissedAlerts,
+  type TuningSubTab,
+} from "./adapter";
 import { type TuningWindowProps } from "./contract";
 import { DEFAULT_PRESET_ROWS, DEFAULT_TUNING, MAX_BANDS, METER_POLL_MS, bandsForState, clampDelay, clampFrequency, clampTuningDb, mergePresetRows, presetSnapshot, stateWithBands, type TuningChannelTarget } from "./model";
 import { type TuningApi, type TuningFilter, type TuningMeter, type TuningPreset, type TuningProbe, type TuningResponse, type TuningState } from "./types";
@@ -61,6 +67,10 @@ export function useTuningConsole(
     FilePickerModal: ComponentType<FilePickerModalProps>;
   } | null>(null);
   const [subTab, setSubTab] = useState<TuningSubTab>("output");
+  /** 已「不再提醒」的路由诊断签名：持久化在 localStorage，切页/重开都不再弹。 */
+  const [dismissedAlerts, setDismissedAlerts] = useState<string[]>(() =>
+    readDismissedAlerts(),
+  );
   const [resetArmed, setResetArmed] = useState(false);
   const [spatialOpen, setSpatialOpen] = useState(false);
   const [dragBand, setDragBand] = useState<number | null>(null);
@@ -605,6 +615,21 @@ export function useTuningConsole(
     setBand(index, { on: !targetBands[index]?.on });
   };
 
+  /** 「不再提醒」：写进 localStorage 并立刻从诊断中心与顶栏圆点里消失。 */
+  const dismissAlert = (signature: string) => {
+    if (dismissedAlerts.includes(signature)) {
+      return;
+    }
+    const next = [...dismissedAlerts, signature];
+    setDismissedAlerts(next);
+    writeDismissedAlerts(next);
+  };
+
+  /** 「恢复已忽略提醒」：清空持久化列表，提醒重新回到诊断中心。 */
+  const restoreDismissedAlerts = () => {
+    setDismissedAlerts([]);
+    writeDismissedAlerts([]);
+  };
 
   return {
     activeStudioApi,
@@ -619,6 +644,8 @@ export function useTuningConsole(
     changePhase2,
     channelTarget,
     deletePreset,
+    dismissedAlerts,
+    dismissAlert,
     dragBand,
     eapoBusy,
     eapoDraft,
@@ -647,6 +674,7 @@ export function useTuningConsole(
     radarSpeakerId,
     removeBand,
     resetArmed,
+    restoreDismissedAlerts,
     savePreset,
     setBand,
     setChannelTarget,

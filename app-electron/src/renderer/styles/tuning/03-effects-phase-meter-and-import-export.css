@@ -650,3 +650,94 @@
 .lunac-tuning__graph-panel .lunac-tuning__graph {
   max-height: none;
 }
+
+/* ---------------------------------------------------------------- */
+/* 输入与语音分页（A2 麦克风链 + A4 变声合成器）                      */
+/* 只读 `--lunac-*` 变量，不写任何字面色值。                          */
+/* ---------------------------------------------------------------- */
+
+/* 左右两栏等高对齐：格子拉伸，面板撑满格子高度。 */
+.lunac-tuning__bento {
+  align-items: stretch;
+}
+
+.lunac-tuning__bento-cell {
+  min-height: 0;
+}
+
+.lunac-tuning__bento-cell > .lunac-audio-studio {
+  height: 100%;
+  min-height: 0;
+}
+
+/* 左栏：全宽对称 2 列栅格，逐排落在暗玻璃卡片里。 */
+.lunac-audio-studio__mic-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: start;
+  min-width: 0;
+}
+
+.lunac-audio-studio__mic-grid > [data-span="full"] {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 960px) {
+  .lunac-audio-studio__mic-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 输入 / 输出双实时电平并排。 */
+.lunac-audio-studio__meter-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 防开麦降音质：卡片里的独立 Switch 行（左说明，右开关）。 */
+.lunac-audio-studio__switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-audio-hairline);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-accent-rgb), 0.05);
+}
+
+.lunac-audio-studio__switch-text {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 声纹隔离卡片内部同样 2 列对齐，整宽项独占一行。 */
+.lunac-audio-studio__vp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: start;
+  min-width: 0;
+}
+
+.lunac-audio-studio__vp-grid > [data-span="full"] {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 960px) {
+  .lunac-audio-studio__vp-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 右栏：语音音源合成器撑满剩余高度，音源网格顶部对齐。 */
+.lunac-audio-studio--board .lunac-audio-studio__clip-grid {
+  align-content: start;
+}

@@ -48,6 +48,12 @@ export interface MicVoiceprintPaneProps {
   gameVoiceMode?: GameVoiceMode;
   /** 切换模式后回调父级，让右侧音源合成器跟着变。 */
   onGameVoiceModeChange?: (mode: GameVoiceMode) => void;
+  /**
+   * 防开麦降音质（父级托管的全局路由开关）：关掉 Windows 通信自动压低其它音量。
+   * 省略时该开关不渲染，保持独立预览向后兼容。
+   */
+  antiDucking?: boolean;
+  onToggleAntiDucking?: () => void;
   /** Poll interval for the mic / voiceprint status, `0` disables polling. */
   pollIntervalMs?: number;
 }
@@ -289,6 +295,8 @@ export function MicVoiceprintPane({
   voiceprintStatus: voiceprintStatusProp,
   gameVoiceMode: gameVoiceModeProp,
   onGameVoiceModeChange,
+  antiDucking,
+  onToggleAntiDucking,
   pollIntervalMs = 500,
 }: MicVoiceprintPaneProps) {
   const [micStatus, setMicStatus] = useState<MicStatus>(micStatusProp ?? EMPTY_MIC_STATUS);
@@ -580,6 +588,8 @@ export function MicVoiceprintPane({
     [voiceprint.similarity],
   );
   const thresholdPercent = Math.round(voiceprint.threshold * 100);
+  const denoiseLabel =
+    DENOISE_OPTIONS.find((item) => item.value === micStatus.denoiseLevel)?.label ?? "关闭";
   const showConflict = micStatus.channelConflict && !paused;
 
   return (
@@ -648,98 +658,126 @@ export function MicVoiceprintPane({
         </p>
       ) : null}
 
-      {/* 顶条：输入 / 输出双电平 + 链路延迟，紧凑占据左栏顶部 */}
-      <div className="lunac-audio-studio__card" style={{ gap: 8, padding: "10px 12px" }}>
-        <div className="lunac-audio-studio__card-head">
-          <span className="lunac-audio-studio__card-title">实时电平</span>
-          <span className="lunac-audio-studio__card-meta">链路延迟 {latencyLabel}</span>
-        </div>
-        <div className="lunac-audio-studio__field" style={{ gap: 4 }}>
-          <div className="lunac-audio-studio__field-row">
-            <span className="lunac-audio-studio__field-label">输入</span>
-            <span className="lunac-audio-studio__field-value">{formatDb(micStatus.inputLevelDb)}</span>
+      <div className="lunac-audio-studio__mic-grid">
+        {/* 第 0 排（整宽）：输入 / 输出双实时电平 + 延迟 / 欠载紧凑指标 */}
+        <div
+          className="lunac-audio-studio__card"
+          data-span="full"
+          style={{ gap: 8, padding: "10px 12px" }}
+        >
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">实时电平</span>
+            <span className="lunac-audio-studio__card-meta">链路延迟 {latencyLabel}</span>
           </div>
-          <div
-            className="lunac-audio-studio__meter"
-            role="meter"
-            aria-label="麦克风输入电平"
-            aria-valuemin={-60}
-            aria-valuemax={0}
-            aria-valuenow={Number.isFinite(micStatus.inputLevelDb) ? micStatus.inputLevelDb : -60}
-            aria-valuetext={formatDb(micStatus.inputLevelDb)}
-          >
-            <span
-              className="lunac-audio-studio__meter-fill"
-              data-level={inputPercent}
-              style={inputStyle}
+          <div className="lunac-audio-studio__meter-pair">
+            <div className="lunac-audio-studio__field" style={{ gap: 4 }}>
+              <div className="lunac-audio-studio__field-row">
+                <span className="lunac-audio-studio__field-label">输入</span>
+                <span className="lunac-audio-studio__field-value">
+                  {formatDb(micStatus.inputLevelDb)}
+                </span>
+              </div>
+              <div
+                className="lunac-audio-studio__meter"
+                role="meter"
+                aria-label="麦克风输入电平"
+                aria-valuemin={-60}
+                aria-valuemax={0}
+                aria-valuenow={Number.isFinite(micStatus.inputLevelDb) ? micStatus.inputLevelDb : -60}
+                aria-valuetext={formatDb(micStatus.inputLevelDb)}
+              >
+                <span
+                  className="lunac-audio-studio__meter-fill"
+                  data-level={inputPercent}
+                  style={inputStyle}
+                />
+              </div>
+            </div>
+            <div className="lunac-audio-studio__field" style={{ gap: 4 }}>
+              <div className="lunac-audio-studio__field-row">
+                <span className="lunac-audio-studio__field-label">输出（麦道）</span>
+                <span className="lunac-audio-studio__field-value">
+                  {formatDb(outputLevelDb)}
+                </span>
+              </div>
+              <div
+                className="lunac-audio-studio__meter"
+                role="meter"
+                aria-label="麦克风输出电平"
+                aria-valuemin={-60}
+                aria-valuemax={0}
+                aria-valuenow={Number.isFinite(outputLevelDb) ? outputLevelDb : -60}
+                aria-valuetext={formatDb(outputLevelDb)}
+              >
+                <span
+                  className="lunac-audio-studio__meter-fill"
+                  data-level={outputPercent}
+                  style={outputStyle}
+                />
+              </div>
+            </div>
+          </div>
+          <div className="lunac-audio-studio__facts">
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">链路延迟</span>
+              <span className="lunac-audio-studio__fact-value">{latencyLabel}</span>
+            </div>
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">欠载次数</span>
+              <span
+                className="lunac-audio-studio__fact-value"
+                data-tone={micStatus.underrunCount > 0 ? "warning" : undefined}
+              >
+                {micStatus.underrunCount} 次
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 第 1 排（2 列等宽）：物理麦克风 | 虚拟输出通道 */}
+        <div className="lunac-audio-studio__card" style={{ gap: 6, padding: "10px 12px" }}>
+          <DeviceMenu
+            label="物理麦克风"
+            value={micStatus.inputDevice}
+            options={micStatus.inputDevices}
+            emptyLabel="未选择输入设备"
+            disabled={busy}
+            onSelect={(id) => void applyMicPatch({ inputDevice: id })}
+          />
+        </div>
+        <div className="lunac-audio-studio__card" style={{ gap: 6, padding: "10px 12px" }}>
+          {virtualAvailable ? (
+            <DeviceMenu
+              label="虚拟输出通道"
+              value={micStatus.virtualOutputDevice}
+              options={virtualOptions}
+              emptyLabel="未选择虚拟通道"
+              disabled={busy}
+              onSelect={(id) => void applyMicPatch({ virtualOutputDevice: id })}
             />
-          </div>
+          ) : (
+            <>
+              <span className="lunac-audio-studio__card-title">虚拟输出通道</span>
+              <p className="lunac-audio-studio__hint">{localOnlyHint}</p>
+            </>
+          )}
         </div>
-        <div className="lunac-audio-studio__field" style={{ gap: 4 }}>
-          <div className="lunac-audio-studio__field-row">
-            <span className="lunac-audio-studio__field-label">输出（麦道）</span>
-            <span className="lunac-audio-studio__field-value">{formatDb(outputLevelDb)}</span>
-          </div>
-          <div
-            className="lunac-audio-studio__meter"
-            role="meter"
-            aria-label="麦克风输出电平"
-            aria-valuemin={-60}
-            aria-valuemax={0}
-            aria-valuenow={Number.isFinite(outputLevelDb) ? outputLevelDb : -60}
-            aria-valuetext={formatDb(outputLevelDb)}
-          >
+
+        {/* 第 2 排（整宽）：环境降噪三段式 */}
+        <div
+          className="lunac-audio-studio__card"
+          data-span="full"
+          style={{ gap: 8, padding: "10px 12px" }}
+        >
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">环境降噪</span>
             <span
-              className="lunac-audio-studio__meter-fill"
-              data-level={outputPercent}
-              style={outputStyle}
-            />
-          </div>
-        </div>
-        <div className="lunac-audio-studio__facts">
-          <div className="lunac-audio-studio__fact">
-            <span className="lunac-audio-studio__fact-label">链路延迟</span>
-            <span className="lunac-audio-studio__fact-value">{latencyLabel}</span>
-          </div>
-          <div className="lunac-audio-studio__fact">
-            <span className="lunac-audio-studio__fact-label">欠载次数</span>
-            <span
-              className="lunac-audio-studio__fact-value"
-              data-tone={micStatus.underrunCount > 0 ? "warning" : undefined}
+              className="lunac-audio-studio__badge"
+              data-tone={micStatus.denoiseLevel === "off" ? "muted" : "success"}
             >
-              {micStatus.underrunCount} 次
+              {denoiseLabel}
             </span>
           </div>
-        </div>
-      </div>
-
-      <div
-        className="lunac-audio-studio__controls"
-        style={{ gap: 10, maxWidth: 420 }}
-      >
-        <DeviceMenu
-          label="物理麦克风"
-          value={micStatus.inputDevice}
-          options={micStatus.inputDevices}
-          emptyLabel="未选择输入设备"
-          disabled={busy}
-          onSelect={(id) => void applyMicPatch({ inputDevice: id })}
-        />
-        {virtualAvailable ? (
-          <DeviceMenu
-            label="虚拟输出通道"
-            value={micStatus.virtualOutputDevice}
-            options={virtualOptions}
-            emptyLabel="未选择虚拟通道"
-            disabled={busy}
-            onSelect={(id) => void applyMicPatch({ virtualOutputDevice: id })}
-          />
-        ) : (
-          <p className="lunac-audio-studio__hint">{localOnlyHint}</p>
-        )}
-
-        <fieldset className="lunac-audio-studio__field">
-          <legend className="lunac-audio-studio__field-label">环境降噪</legend>
           <div className="lunac-audio-studio__segmented" role="radiogroup" aria-label="环境降噪">
             {DENOISE_OPTIONS.map((option) => (
               <button
@@ -756,164 +794,204 @@ export function MicVoiceprintPane({
               </button>
             ))}
           </div>
-        </fieldset>
-
-        <div className="lunac-audio-studio__field">
-          <div className="lunac-audio-studio__field-row">
-            <label className="lunac-audio-studio__field-label" htmlFor="lunac-mic-gate">
-              噪音门阈值
-            </label>
-            <span className="lunac-audio-studio__field-value">
-              {formatDb(micStatus.noiseGateDb)}
-            </span>
-          </div>
-          <input
-            id="lunac-mic-gate"
-            className="lunac-audio-studio__range"
-            type="range"
-            min={-80}
-            max={0}
-            step={1}
-            value={micStatus.noiseGateDb}
-            disabled={busy}
-            onChange={(event) => {
-              const next = Number(event.currentTarget.value);
-              setMicStatus((current) => ({ ...current, noiseGateDb: next }));
-            }}
-            onPointerUp={(event) => {
-              void applyMicPatch({ noiseGateDb: Number(event.currentTarget.value) });
-            }}
-            onKeyUp={(event) => {
-              void applyMicPatch({ noiseGateDb: Number(event.currentTarget.value) });
-            }}
-          />
         </div>
 
-        <div className="lunac-audio-studio__field">
-          <div className="lunac-audio-studio__field-row">
-            <label className="lunac-audio-studio__field-label" htmlFor="lunac-mic-gain">
-              输入增益
-            </label>
-            <span className="lunac-audio-studio__field-value">{formatDb(micStatus.gainDb)}</span>
-          </div>
-          <input
-            id="lunac-mic-gain"
-            className="lunac-audio-studio__range"
-            type="range"
-            min={-24}
-            max={24}
-            step={1}
-            value={micStatus.gainDb}
-            disabled={busy}
-            onChange={(event) => {
-              const next = Number(event.currentTarget.value);
-              setMicStatus((current) => ({ ...current, gainDb: next }));
-            }}
-            onPointerUp={(event) => {
-              void applyMicPatch({ gainDb: Number(event.currentTarget.value) });
-            }}
-            onKeyUp={(event) => {
-              void applyMicPatch({ gainDb: Number(event.currentTarget.value) });
-            }}
-          />
-        </div>
-      </div>
-
-      {/* 游戏语音双模式：纯净隔离 / 音源混音（音量合成器） */}
-      <div
-        className="lunac-audio-studio__card"
-        style={{ gap: 8, padding: "10px 12px", maxWidth: 420 }}
-        data-testid="tuning-game-voice-card"
-      >
-        <div className="lunac-audio-studio__card-head">
-          <span className="lunac-audio-studio__card-title">游戏语音混音模式</span>
-          <span
-            className="lunac-audio-studio__badge"
-            data-tone={gameVoice.mode === "isolated" ? "success" : "warning"}
-          >
-            {gameVoice.mode === "isolated" ? "纯净隔离" : "音源混音"}
-          </span>
-        </div>
-
-        <div
-          className="lunac-audio-studio__segmented"
-          role="radiogroup"
-          aria-label="游戏语音混音模式"
-          data-testid="tuning-game-voice-switch"
-        >
-          {GAME_VOICE_MODES.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="radio"
-              aria-checked={gameVoice.mode === option.id}
-              className="lunac-audio-studio__segment"
-              data-active={gameVoice.mode === option.id}
-              disabled={busy}
-              onClick={() => void applyGameVoice({ gameVoiceMode: option.id })}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-
-        <p className="lunac-audio-studio__hint">
-          {gameVoice.mode === "isolated"
-            ? "队友只听见你的声音，彻底隔绝游戏音效与系统音乐；蓝牙耳机建议配合独立麦克风保持 A2DP 高音质。"
-            : "仅把右侧音源合成器中勾选“送入语音”的音乐 / 音效混入游戏语音，其他游戏声依然隔离。"}
-        </p>
-
-        {gameVoice.mode === "mixer" ? (
+        {/* 第 3 排（2 列等宽）：噪音门阈值 | 输入增益 */}
+        <div className="lunac-audio-studio__card" style={{ gap: 6, padding: "10px 12px" }}>
           <div className="lunac-audio-studio__field">
             <div className="lunac-audio-studio__field-row">
-              <label className="lunac-audio-studio__field-label" htmlFor="lunac-mixer-master">
-                总混音音量
+              <label className="lunac-audio-studio__field-label" htmlFor="lunac-mic-gate">
+                噪音门阈值
               </label>
-              <span className="lunac-audio-studio__field-value">{`${gameVoice.volume}%`}</span>
+              <span className="lunac-audio-studio__field-value">
+                {formatDb(micStatus.noiseGateDb)}
+              </span>
             </div>
             <input
-              id="lunac-mixer-master"
+              id="lunac-mic-gate"
               className="lunac-audio-studio__range"
               type="range"
-              min={MIXER_MASTER_MIN}
-              max={MIXER_MASTER_MAX}
+              min={-80}
+              max={0}
               step={1}
-              value={gameVoice.volume}
+              value={micStatus.noiseGateDb}
               disabled={busy}
-              aria-label="总混音音量"
-              aria-valuetext={`${gameVoice.volume}%`}
               onChange={(event) => {
                 const next = Number(event.currentTarget.value);
-                setGameVoice((current) => ({ ...current, volume: next }));
+                setMicStatus((current) => ({ ...current, noiseGateDb: next }));
               }}
               onPointerUp={(event) => {
-                void applyGameVoice({ mixerMasterVolume: Number(event.currentTarget.value) });
+                void applyMicPatch({ noiseGateDb: Number(event.currentTarget.value) });
               }}
               onKeyUp={(event) => {
-                void applyGameVoice({ mixerMasterVolume: Number(event.currentTarget.value) });
+                void applyMicPatch({ noiseGateDb: Number(event.currentTarget.value) });
               }}
             />
           </div>
-        ) : null}
-      </div>
-
-      <div
-        className="lunac-audio-studio__card"
-        style={{ gap: 8, padding: "10px 12px", maxWidth: 420 }}
-      >
-        <div className="lunac-audio-studio__card-head">
-          <span className="lunac-audio-studio__card-title">主人物声纹隔离</span>
-          <span
-            className="lunac-audio-studio__badge"
-            data-tone={voiceprint.enrolled ? "success" : "muted"}
-          >
-            {voiceprint.enrolled ? "已录入声纹" : "尚未录入"}
-          </span>
         </div>
 
-        {voiceprint.enrolled ? (
-          <>
+        <div className="lunac-audio-studio__card" style={{ gap: 6, padding: "10px 12px" }}>
+          <div className="lunac-audio-studio__field">
             <div className="lunac-audio-studio__field-row">
+              <label className="lunac-audio-studio__field-label" htmlFor="lunac-mic-gain">
+                输入增益
+              </label>
+              <span className="lunac-audio-studio__field-value">{formatDb(micStatus.gainDb)}</span>
+            </div>
+            <input
+              id="lunac-mic-gain"
+              className="lunac-audio-studio__range"
+              type="range"
+              min={-24}
+              max={24}
+              step={1}
+              value={micStatus.gainDb}
+              disabled={busy}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value);
+                setMicStatus((current) => ({ ...current, gainDb: next }));
+              }}
+              onPointerUp={(event) => {
+                void applyMicPatch({ gainDb: Number(event.currentTarget.value) });
+              }}
+              onKeyUp={(event) => {
+                void applyMicPatch({ gainDb: Number(event.currentTarget.value) });
+              }}
+            />
+          </div>
+        </div>
+
+        {/* 第 4 排（整宽）：游戏语音与防干扰 —— 防开麦降音质 + 混音模式 */}
+        <div
+          className="lunac-audio-studio__card"
+          data-span="full"
+          data-testid="tuning-game-voice-card"
+          style={{ gap: 8, padding: "10px 12px" }}
+        >
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">游戏语音与防干扰</span>
+            <span
+              className="lunac-audio-studio__badge"
+              data-tone={gameVoice.mode === "isolated" ? "success" : "warning"}
+            >
+              {gameVoice.mode === "isolated" ? "纯净隔离" : "音源混音"}
+            </span>
+          </div>
+
+          <div className="lunac-audio-studio__switch-row" data-testid="tuning-anti-ducking-card">
+            <div className="lunac-audio-studio__switch-text">
+              <span className="lunac-audio-studio__field-label">防开麦降音质</span>
+              <span className="lunac-audio-studio__hint">
+                禁止 Windows 在游戏开麦时自动压低 80% 音量
+              </span>
+            </div>
+            <button
+              type="button"
+              className="lunac-audio-studio__toggle"
+              role="switch"
+              aria-checked={Boolean(antiDucking)}
+              aria-label="防开麦降音质"
+              data-testid="tuning-anti-ducking-switch"
+              disabled={!onToggleAntiDucking}
+              onClick={() => onToggleAntiDucking?.()}
+            >
+              <span className="lunac-audio-studio__toggle-track" aria-hidden="true">
+                <span className="lunac-audio-studio__toggle-thumb" />
+              </span>
+              <span className="lunac-audio-studio__toggle-label">
+                {antiDucking ? "已开启" : "已关闭"}
+              </span>
+            </button>
+          </div>
+
+          <div className="lunac-audio-studio__section-head" style={{ paddingTop: 8 }}>
+            <span className="lunac-audio-studio__card-title">游戏语音混音模式</span>
+            <span className="lunac-audio-studio__card-meta">
+              {gameVoice.mode === "isolated" ? "只送出主人物声音" : "混入勾选的音源"}
+            </span>
+          </div>
+
+          <div
+            className="lunac-audio-studio__segmented"
+            role="radiogroup"
+            aria-label="游戏语音混音模式"
+            data-testid="tuning-game-voice-switch"
+          >
+            {GAME_VOICE_MODES.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={gameVoice.mode === option.id}
+                className="lunac-audio-studio__segment"
+                data-active={gameVoice.mode === option.id}
+                disabled={busy}
+                onClick={() => void applyGameVoice({ gameVoiceMode: option.id })}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+
+          <p className="lunac-audio-studio__hint">
+            {gameVoice.mode === "isolated"
+              ? "队友只听见你的声音，彻底隔绝游戏音效与系统音乐；蓝牙耳机建议配合独立麦克风保持 A2DP 高音质。"
+              : "仅把右侧音源合成器中勾选“送入语音”的音乐 / 音效混入游戏语音，其他游戏声依然隔离。"}
+          </p>
+
+          {gameVoice.mode === "mixer" ? (
+            <div className="lunac-audio-studio__field">
+              <div className="lunac-audio-studio__field-row">
+                <label className="lunac-audio-studio__field-label" htmlFor="lunac-mixer-master">
+                  总混音音量
+                </label>
+                <span className="lunac-audio-studio__field-value">{`${gameVoice.volume}%`}</span>
+              </div>
+              <input
+                id="lunac-mixer-master"
+                className="lunac-audio-studio__range"
+                type="range"
+                min={MIXER_MASTER_MIN}
+                max={MIXER_MASTER_MAX}
+                step={1}
+                value={gameVoice.volume}
+                disabled={busy}
+                aria-label="总混音音量"
+                aria-valuetext={`${gameVoice.volume}%`}
+                onChange={(event) => {
+                  const next = Number(event.currentTarget.value);
+                  setGameVoice((current) => ({ ...current, volume: next }));
+                }}
+                onPointerUp={(event) => {
+                  void applyGameVoice({ mixerMasterVolume: Number(event.currentTarget.value) });
+                }}
+                onKeyUp={(event) => {
+                  void applyGameVoice({ mixerMasterVolume: Number(event.currentTarget.value) });
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {/* 第 5 排（整宽）：主人物声纹隔离 —— 紧凑一行头 + 录入 / 状态区 */}
+        <div
+          className="lunac-audio-studio__card"
+          data-span="full"
+          style={{ gap: 8, padding: "10px 12px" }}
+        >
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">主人物声纹隔离</span>
+            <span
+              className="lunac-audio-studio__badge"
+              data-tone={voiceprint.enrolled ? "success" : "muted"}
+            >
+              {voiceprint.enrolled ? "已录入声纹" : "尚未录入"}
+            </span>
+          </div>
+
+        {voiceprint.enrolled ? (
+          <div className="lunac-audio-studio__vp-grid">
+            <div className="lunac-audio-studio__field-row" data-span="full">
               <button
                 type="button"
                 className="lunac-audio-studio__toggle"
@@ -991,7 +1069,7 @@ export function MicVoiceprintPane({
               />
             </div>
 
-            <div className="lunac-audio-studio__field" style={{ gap: 4 }}>
+            <div className="lunac-audio-studio__field" data-span="full" style={{ gap: 4 }}>
               <div className="lunac-audio-studio__field-row">
                 <span className="lunac-audio-studio__field-label">实时相似度</span>
                 <span className="lunac-audio-studio__field-value">{similarityPercent}%</span>
@@ -1019,7 +1097,7 @@ export function MicVoiceprintPane({
               </div>
             </div>
 
-            <div className="lunac-audio-studio__facts">
+            <div className="lunac-audio-studio__facts" data-span="full">
               <div className="lunac-audio-studio__fact">
                 <span className="lunac-audio-studio__fact-label">质量分</span>
                 <span className="lunac-audio-studio__fact-value">
@@ -1038,7 +1116,7 @@ export function MicVoiceprintPane({
               </div>
             </div>
 
-            <div className="lunac-audio-studio__field-row">
+            <div className="lunac-audio-studio__field-row" data-span="full">
               <button
                 type="button"
                 className="lunac-audio-studio__button"
@@ -1056,7 +1134,7 @@ export function MicVoiceprintPane({
                 清除声纹
               </button>
             </div>
-          </>
+          </div>
         ) : (
           <div className="lunac-audio-studio__field-row">
             <span className="lunac-audio-studio__hint" style={{ flex: "1 1 160px" }}>
@@ -1072,6 +1150,7 @@ export function MicVoiceprintPane({
             </button>
           </div>
         )}
+      </div>
       </div>
 
       {enrollOpen ? (
