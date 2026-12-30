@@ -15,7 +15,6 @@ import type { MusicWindowProps } from "./musicModel";
 export function useMusicLibrary(props: MusicWindowProps, scope: ReturnType<typeof useMusicState>, transport: ReturnType<typeof useMusicPlayback>) {
   const {
     tracks,
-    queues = [],
     onPlaybackChange,
     onSpotifyConnect,
     onSpotifyDisconnect,

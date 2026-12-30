@@ -160,7 +160,7 @@ describe("TabBar tear-out gesture", () => {
     });
     fireEvent.click(screen.getByTestId("tab-menu-detach"));
     expect(detach).toHaveBeenCalledTimes(1);
-    expect(detach.mock.calls[0][0]).toMatchObject({
+    expect((detach.mock.calls[0] as unknown[])[0]).toMatchObject({
       path: "D:/work/lunac/b.ts",
       title: "b.ts",
       kind: "file",
@@ -183,7 +183,7 @@ describe("reattach flow", () => {
   });
 
   it("calls reattachPreviewTab from the detached title bar", () => {
-    const reattach = vi.fn(async () => true);
+    const reattach = vi.fn(async (_payload?: unknown) => true);
     setBridge({ reattachPreviewTab: reattach });
     const hash = `#${detachedHash({ path: "D:/work/lunac/a.ts", title: "a.ts", kind: "file" })}`;
     render(<DetachedPreviewWindow initialHash={hash} />);

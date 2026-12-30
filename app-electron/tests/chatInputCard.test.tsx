@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -533,13 +533,15 @@ describe("ChatInputCard", () => {
     expect(onSend).toHaveBeenCalledWith("line");
   });
 
-  it("switches Send to Stop while a turn is running", () => {
+  it("keeps Send as a queue button and adds Stop while a turn is running", () => {
     const onSend = vi.fn();
     const onStop = vi.fn();
     const { rerender } = render(
       <ChatInputCard value="hello" onChange={() => undefined} onSend={onSend} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send.getAttribute("data-queued")).toBe("false");
+    fireEvent.click(send);
     expect(onSend).toHaveBeenCalledWith("hello");
 
     rerender(
@@ -551,7 +553,10 @@ describe("ChatInputCard", () => {
         onStop={onStop}
       />,
     );
-    expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
+    // 切片 3：运行中仍可把消息排进待发送队列，发送按钮常驻但转成 queued 语义。
+    const queued = screen.getByRole("button", { name: "发送" });
+    expect(queued.getAttribute("data-queued")).toBe("true");
+    expect(queued.getAttribute("title")).toBe("加入待发送队列");
     fireEvent.click(screen.getByRole("button", { name: "停止" }));
     expect(onStop).toHaveBeenCalledTimes(1);
   });
@@ -1187,7 +1192,7 @@ describe("ChatInputCard 附件大小保护与同类型叠卡（Batch 5）", () =
     expect(groups[0].items).toHaveLength(2);
   });
 
-  it("三张同类型图片合并为叠卡（×3），悬浮弹出展开窗可逐项移除", () => {
+  it("三张同类型图片合并为叠卡（×3），悬浮弹出展开窗可逐项移除", async () => {
     const onRemoveAttachment = vi.fn();
     render(
       <ChatInputCard
@@ -1217,8 +1222,9 @@ describe("ChatInputCard 附件大小保护与同类型叠卡（Batch 5）", () =
     fireEvent.click(within(popover).getByRole("button", { name: /移除附件 b\.png/ }));
     expect(onRemoveAttachment).toHaveBeenCalledWith("i2");
 
+    // 悬浮展开窗带 180ms 防抖关闭（避免鼠标移向浮窗时闪消）。
     fireEvent.mouseLeave(stack);
-    expect(screen.queryByTestId("attachment-stack-popover")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("attachment-stack-popover")).toBeNull());
   });
 
   it("点击带 path 的附件卡片在文件管理器中打开其位置", () => {

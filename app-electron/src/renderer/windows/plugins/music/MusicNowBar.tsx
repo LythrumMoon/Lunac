@@ -7,7 +7,7 @@ import { formatTimecode, MODE_LABEL } from "./musicModel";
 import type { MusicWindowModel } from "./musicViewModel";
 
 export function MusicNowBar({ m }: { m: MusicWindowModel }) {
-  const { playbackState, showLyrics, setShowLyrics, queueOpen, scrubPositionMs, setScrubPositionMs, backgroundImage, activeCover, nowTrack, durationMs, stepTrack, cycleMode, togglePlaying, stop, commitScrub, changeVolume, toggleMute, toggleMiniPlayer, openQueue } = m;
+  const { playbackState, showLyrics, setShowLyrics, queueOpen, scrubPositionMs, setScrubPositionMs, activeCover, nowTrack, durationMs, stepTrack, cycleMode, togglePlaying, stop, commitScrub, changeVolume, toggleMute, toggleMiniPlayer, openQueue } = m;
   return (
         <footer className="lunac-music__nowbar" aria-label="播放控制">
           <div

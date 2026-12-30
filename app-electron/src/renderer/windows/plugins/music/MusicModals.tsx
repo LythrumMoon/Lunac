@@ -11,7 +11,7 @@ import { loadMusicPickerEntries, isCoverImage } from "./musicModel";
 import type { MusicWindowModel } from "./musicViewModel";
 
 export function MusicModals({ m }: { m: MusicWindowModel }) {
-  const { queueList, folderPickerOpen, setFolderPickerOpen, coverPickerOpen, setCoverPickerOpen, selectedEditPaths, pendingAddFolder, setPendingAddFolder, addFolderModeOpen, setAddFolderModeOpen, addToPlaylistsOpen, setAddToPlaylistsOpen, editingPlaylist, setEditingPlaylist, editingAllLibrary, setEditingAllLibrary, editorFolderPickerOpen, setEditorFolderPickerOpen, library, playlists, applyAddFolderMode, confirmAddToPlaylists, pickMusicFolder, musicFolderPath, pickCoverImage, pickEditorFolder, savePlaylistDraft, onClose } = m;
+  const { queueList, folderPickerOpen, setFolderPickerOpen, coverPickerOpen, setCoverPickerOpen, selectedEditPaths, pendingAddFolder, setPendingAddFolder, addFolderModeOpen, setAddFolderModeOpen, addToPlaylistsOpen, setAddToPlaylistsOpen, editingPlaylist, setEditingPlaylist, editingAllLibrary, setEditingAllLibrary, editorFolderPickerOpen, setEditorFolderPickerOpen, library, applyAddFolderMode, confirmAddToPlaylists, pickMusicFolder, musicFolderPath, pickCoverImage, pickEditorFolder, savePlaylistDraft } = m;
   return (
     <>
       <FilePickerModal

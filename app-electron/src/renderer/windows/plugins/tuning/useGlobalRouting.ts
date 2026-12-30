@@ -25,7 +25,7 @@ export function useGlobalRouting({
   flushCommit,
   setStatus,
   windowActiveRef,
-}: TuningRoutingParams): TuningRouting {
+}: TuningRoutingParams) {
   const audioApi: Partial<TuningApi> | null =
     (firstApi && hasGlobalBridge(firstApi) ? firstApi : null) ??
     (automaticApi && hasGlobalBridge(automaticApi) ? automaticApi : null) ??

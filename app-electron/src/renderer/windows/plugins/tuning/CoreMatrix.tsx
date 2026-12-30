@@ -33,8 +33,6 @@ export function CoreMatrix({ ctx, FrFilePicker, onPickFrFile, onPredictFrCurve }
     dragBand,
     handleResetClick,
     moveBand,
-    next,
-    onChange,
     onCommit,
     openKind,
     removeBand,

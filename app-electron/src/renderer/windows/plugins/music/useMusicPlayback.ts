@@ -15,7 +15,7 @@ export function useMusicPlayback(props: MusicWindowProps, scope: ReturnType<type
     onPlaybackChange,
     onSeek,
   } = props;
-  const { setDaemonTracks, activeQueue, playbackState, setPlaybackState, setSelectedPath, playNext, setPlayNext, shuffleOrder, setShuffleOrder, setLiveDurationMs, scrubPositionMs, setScrubPositionMs, volumePostRef, volumeTimerRef, seekTargetRef, shuffleHistoryRef, loudnessModeRef, lufsCacheRef, decodeContextRef, filtered, durationMs } = scope;
+  const { setDaemonTracks, activeQueue, playbackState, setPlaybackState, setSelectedPath, playNext, setPlayNext, shuffleOrder, setShuffleOrder, setLiveDurationMs, scrubPositionMs, setScrubPositionMs, volumePostRef, volumeTimerRef, seekTargetRef, shuffleHistoryRef, loudnessModeRef, lufsCacheRef, decodeContextRef, filtered } = scope;
   const updatePlayback = (patch: Partial<PlaybackState>) => {
     setPlaybackState((current) => {
       const next = { ...current, ...patch };

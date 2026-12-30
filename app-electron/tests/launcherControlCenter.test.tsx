@@ -38,7 +38,7 @@ const activeSnapshot: ControlCenterSnapshot = {
   ai: { runningCount: 1, activeSessions: 2, available: true },
   music: { playing: true, title: "Night Drive", artist: "Luna", available: true },
   tuning: { enabled: true, globalEnabled: true, deviceName: "Studio Speakers", available: true },
-  pet: { visible: true, proactiveEnabled: true, available: true },
+  pet: { visible: true, running: false, activeSessions: 0, proactiveEnabled: true, available: true },
   proxy: { enabled: true, nodeName: "Tokyo 01", latencyMs: 42, available: true },
   downloads: summarizeDownloads([entry()]),
 };

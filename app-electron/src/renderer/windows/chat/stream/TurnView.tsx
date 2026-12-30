@@ -345,7 +345,13 @@ function TurnView({
                 type="button"
                 className="lunac-export-btn"
                 title="导出为 Markdown (.md)"
-                onClick={() => exportAnswerMarkdown(turn.user.slice(0, 32), turn.user, turn.answer)}
+                onClick={() =>
+                  exportAnswerMarkdown(
+                    (turn.user ?? "").slice(0, 32),
+                    turn.user ?? "",
+                    turn.answer,
+                  )
+                }
               >
                 <span>.md</span>
               </button>
@@ -353,7 +359,13 @@ function TurnView({
                 type="button"
                 className="lunac-export-btn"
                 title="导出为排版文档 (.html / 可打印 PDF)"
-                onClick={() => exportAnswerHtml(turn.user.slice(0, 32), turn.user, turn.answer)}
+                onClick={() =>
+                  exportAnswerHtml(
+                    (turn.user ?? "").slice(0, 32),
+                    turn.user ?? "",
+                    turn.answer,
+                  )
+                }
               >
                 <span>导出</span>
               </button>

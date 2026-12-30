@@ -1053,9 +1053,8 @@ export function ChatWindow({
                     <ArenaComparePanel
                       models={(inputProps?.models ?? []).map((m) => ({
                         id: m.id,
-                        name: m.label,
-                        model: m.model ?? m.id,
-                        provider: m.provider,
+                        name: m.name,
+                        model: m.id,
                       }))}
                       defaultModelAId={inputProps?.activeModelId}
                       initialPrompt={value}

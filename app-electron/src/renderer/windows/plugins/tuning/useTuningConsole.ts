@@ -6,7 +6,7 @@
 import { type ComponentType, useEffect, useMemo, useRef, useState } from "react";
 import { normalizeTuningMeter, normalizeTuningState } from "../../../api/tuningClient";
 import { useWindowActive } from "../../../hooks/useWindowActive";
-import { FilePickerModal, type FilePickerModalProps } from "../../chat/FilePickerModal";
+import { type FilePickerModalProps } from "../../chat/FilePickerModal";
 import {
   loadTuningFilePicker,
   readDismissedAlerts,
@@ -21,7 +21,7 @@ import { type TuningApi, type TuningFilter, type TuningMeter, type TuningPreset,
 export function useTuningConsole(
   props: TuningWindowProps,
   activeApi: TuningApi | null,
-): TuningConsole {
+) {
   const {
     api,
     embedded = false,

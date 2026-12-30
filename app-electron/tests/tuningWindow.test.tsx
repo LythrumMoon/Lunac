@@ -289,7 +289,11 @@ describe("TuningWindow Peace EQ console", () => {
     expect(screen.getByLabelText("高音增益")).toBeTruthy();
     expect(screen.getByRole("button", { name: "DSP 开关" })).toBeTruthy();
     expect(screen.getByTestId("tuning-engine-badge").textContent).toContain("48.0 kHz · 2 ch");
-    expect(screen.getByRole("button", { name: "频响曲线" })).toBeTruthy();
+    // 内嵌频响曲线取代了旧的「频响曲线」按钮 + 弹窗入口。
+    expect(screen.getByRole("img", { name: "实时频率响应曲线" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "耳机 FR 拟合" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "频响曲线" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "频响曲线" })).toBeNull();
     expect(screen.getByRole("button", { name: "效果器面板" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "恢复默认" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "整体 +1 dB" })).toBeTruthy();
@@ -350,30 +354,41 @@ describe("TuningWindow Peace EQ console", () => {
     );
   });
 
-  it("opens the interactive frequency response graph", async () => {
+  it("draws the response curve inline and edits bands from its control points", async () => {
     const api = makeApi();
     const onChange = vi.fn();
     const { container } = await renderOnline(api, { onChange });
 
-    fireEvent.click(screen.getByRole("button", { name: "频响曲线" }));
-    const dialog = screen.getByRole("dialog", { name: "频响曲线" });
-    expect(dialog).toBeTruthy();
-    expect(screen.getByTestId("tuning-response-graph")).toBeTruthy();
-    expect(screen.getByTestId("tuning-peak-readout").textContent).toContain("dB");
-    expect(container.querySelectorAll('[data-testid^="tuning-graph-dot-"]')).toHaveLength(2);
-    expect(screen.getByLabelText("包含总增益")).toBeTruthy();
-    expect(screen.getByLabelText("包含低高音")).toBeTruthy();
+    // 曲线内嵌在参数矩阵里，不再有弹窗。
+    expect(screen.queryByRole("dialog", { name: "频响曲线" })).toBeNull();
+    expect(screen.getByRole("img", { name: "实时频率响应曲线" })).toBeTruthy();
+    expect(
+      container.querySelector(".lunac-tuning__inline-curve-path")?.getAttribute("d"),
+    ).toMatch(/^M/);
+    expect(screen.getByRole("radio", { name: "频响纵轴 ±12 dB" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "频响纵轴 ±30 dB" })).toBeTruthy();
 
-    await waitFor(() => expect(api.getResponse).toHaveBeenCalled());
+    // 两个轻量胶囊开关决定曲线是否叠加总增益 / 低高音。
+    const preampPill = screen.getByRole("switch", { name: "包含总增益" });
+    expect(preampPill.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(preampPill);
+    expect(screen.getByRole("switch", { name: "包含总增益" }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
+    expect(screen.getByRole("switch", { name: "包含低高音" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "包含低高音" }));
+    expect(screen.getByRole("switch", { name: "包含低高音" }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
 
-    fireEvent.change(screen.getByLabelText("包含总增益"), { target: { checked: false } });
-    fireEvent.pointerDown(screen.getByTestId("tuning-graph-dot-0"), {
-      clientX: 220,
-      clientY: 90,
-    });
-    fireEvent.pointerMove(window, { clientX: 260, clientY: 60 });
-    fireEvent.pointerUp(window);
+    // 控制点与频段一一对应，双击即把该段增益归零。
+    const dots = container.querySelectorAll(".lunac-tuning__inline-curve-dot");
+    expect(dots).toHaveLength(2);
+    fireEvent.doubleClick(dots[1]);
     expect(onChange).toHaveBeenCalled();
+    expect((onChange.mock.calls.at(-1)?.[0] as TuningState).filters[1].gainDb).toBe(0);
   });
 
   it("opens the metallic-knob effects panel and edits the global effects", async () => {
@@ -433,6 +448,12 @@ describe("TuningWindow Peace EQ console", () => {
     const nudged = onChange.mock.calls.at(-1)?.[0] as TuningState;
     expect(nudged.filters[0].gainDb).toBe(4);
 
+    // 恢复默认改成二次确认：第一下只待命，第二下才真正清空整条链。
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(screen.getByRole("button", { name: "恢复默认" }).getAttribute("data-armed")).toBe(
+      "true",
+    );
+    expect(api.reset).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
     await waitFor(() => expect(api.reset).toHaveBeenCalled());
   });
@@ -946,28 +967,132 @@ describe("TuningWindow internal / global audio routing", () => {
     window.localStorage.clear();
   });
 
-  it("imports a headphone FR file and plots the predicted curve", async () => {
+  it("orders the three sub tabs and switches the visible pane", async () => {
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("internal", true)),
+      setGlobalMode: vi.fn(),
+    });
+    const { container } = await renderOnline(api);
+
+    // 三分页顺序固定：路由与设备 → 输出调音 → 输入与语音。
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "路由与设备",
+      "输出调音",
+      "输入与语音",
+    ]);
+    // 默认停在「输出调音」：参数矩阵只在这一页渲染。
+    expect(screen.getByTestId("tuning-subtab-output").getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelectorAll(".lunac-tuning__band")).toHaveLength(2);
+    expect(container.querySelector("#tuning-subpanel-routing")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("tuning-subtab-routing"));
+    expect(screen.getByTestId("tuning-subtab-routing").getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("tuning-subtab-output").getAttribute("aria-selected")).toBe("false");
+    expect(container.querySelector("#tuning-subpanel-routing")).toBeTruthy();
+    expect(container.querySelectorAll(".lunac-tuning__band")).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId("tuning-subtab-mic_fx"));
+    expect(screen.getByTestId("tuning-subtab-mic_fx").getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("tuning-subtab-routing").getAttribute("aria-selected")).toBe("false");
+    expect(container.querySelector("#tuning-subpanel-mic_fx")).toBeTruthy();
+    expect(container.querySelector("#tuning-subpanel-routing")).toBeNull();
+  });
+
+  it("keeps 不再提醒 buttons on the routing tab persisted across remounts", async () => {
+    window.localStorage.clear();
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue({
+        ...makeGlobalStatus("global", true),
+        micRiskWarning: "CABLE Output 被设成了默认麦克风，队友会听到系统音乐",
+      }),
+      setGlobalMode: vi.fn(),
+    });
+    const first = await renderOnline(api);
+    openRoutingTab();
+
+    // 诊断卡里的「不再提醒」是带标题的无障碍名称按钮。
+    const dismiss = screen.getByRole("button", { name: "不再提醒：麦克风串音提醒" });
+    expect(dismiss.textContent).toBe("不再提醒");
+    fireEvent.click(dismiss);
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "不再提醒：麦克风串音提醒" })).toBeNull(),
+    );
+    expect(
+      JSON.parse(window.localStorage.getItem("lunac.tuning.dismissedAlerts") ?? "[]"),
+    ).toContain("mic-risk");
+
+    // 重新挂载后依然被忽略，并保留恢复入口。
+    first.unmount();
+    await renderOnline(api);
+    openRoutingTab();
+    expect(screen.queryByRole("button", { name: "不再提醒：麦克风串音提醒" })).toBeNull();
+    expect(screen.getByTestId("tuning-alert-restore")).toBeTruthy();
+    window.localStorage.clear();
+  });
+
+  it("toggles 防开麦降音质 from the 输入与语音 tab", async () => {
+    const setGlobalMode = vi.fn().mockImplementation(async (mode: AudioRoutingMode) => ({
+      ...makeGlobalStatus(mode, true),
+      antiDucking: false,
+    }));
+    const api = makeApi({
+      getGlobalStatus: vi
+        .fn()
+        .mockResolvedValue({ ...makeGlobalStatus("internal", true), antiDucking: true }),
+      setGlobalMode,
+    });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByTestId("tuning-subtab-mic_fx"));
+    const antiDucking = screen.getByRole("switch", { name: "防开麦降音质" });
+    expect(antiDucking.getAttribute("aria-checked")).toBe("true");
+
+    fireEvent.click(antiDucking);
+    await waitFor(() =>
+      expect(setGlobalMode).toHaveBeenCalledWith("internal", "speakers", undefined, {
+        antiDucking: false,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "防开麦降音质" }).getAttribute("aria-checked"),
+      ).toBe("false"),
+    );
+  });
+
+  it("imports a headphone FR file into the inline curve and plots the predicted curve", async () => {
     const predictFrCurve = vi.fn().mockResolvedValue([
-      { freqHz: 20, rawDb: -2, predictedDb: -1 },
-      { freqHz: 1_000, rawDb: 0, predictedDb: 3.5 },
-      { freqHz: 10_000, rawDb: 1.5, predictedDb: 0.5 },
+      { freqHz: 20, headphoneDb: -2, eqDb: 0.5, predictedDb: -1 },
+      { freqHz: 1_000, headphoneDb: 0, eqDb: 3.5, predictedDb: 3.5 },
+      { freqHz: 10_000, headphoneDb: 1.5, eqDb: -1, predictedDb: 0.5 },
     ]);
     const api = makeApi({ predictFrCurve });
     const { container } = await renderOnline(api, {
       onPickFrFile: () => "20 -2\n1000 0\n10000 1.5",
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "频响曲线" }));
-    fireEvent.click(screen.getByLabelText("导入耳机 FR"));
+    // 「耳机 FR 拟合」在画布内部展开虚线导入槽，不再跳弹窗。
+    fireEvent.click(screen.getByTestId("tuning-inline-fr-toggle"));
+    expect(screen.getByTestId("tuning-inline-fr-drawer")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "选择耳机 FR 文件" }));
 
     await waitFor(() => expect(predictFrCurve).toHaveBeenCalled());
     expect(predictFrCurve).toHaveBeenCalledWith("20 -2\n1000 0\n10000 1.5", true, true);
     await waitFor(() =>
-      expect(container.querySelector('[data-testid="tuning-curve-predicted"]')).toBeTruthy(),
+      expect(container.querySelector('[data-testid="tuning-inline-fr-predicted"]')).toBeTruthy(),
     );
-    const predicted = container.querySelector('[data-testid="tuning-curve-predicted"]');
+    const predicted = container.querySelector('[data-testid="tuning-inline-fr-predicted"]');
     expect(predicted?.getAttribute("d")).toMatch(/^M/);
-    expect(screen.getByRole("button", { name: "清除 FR" })).toBeTruthy();
-    expect(screen.getByLabelText("预测合成曲线")).toBeTruthy();
+    expect(container.querySelector('[data-testid="tuning-inline-fr-raw"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="tuning-inline-fr-eq"]')).toBeTruthy();
+    expect(screen.getByRole("button", { name: "清除耳机 FR" })).toBeTruthy();
+    expect(screen.getByLabelText("叠加预测合成曲线")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "清除耳机 FR" }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-testid="tuning-inline-fr-predicted"]')).toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: "选择耳机 FR 文件" })).toBeTruthy();
   });
 });

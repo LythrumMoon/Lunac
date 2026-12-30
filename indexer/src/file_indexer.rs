@@ -13,7 +13,8 @@
 //   也不存 size / ext（ext 展示时从文件名现推，size 目前没人用）。
 //   全路径只在**返回命中的那几条**时拼回来（`FileHit::path`）。
 //
-// 条数上限 MAX_ENTRIES、深度上限 MAX_DEPTH、跳过 SKIP_DIRS 里的系统/开发重目录。
+// 条数上限 MAX_ENTRIES、深度上限 MAX_DEPTH、跳过 SKIP_DIRS 里的系统/开发重目录，
+// 以及需要看父路径才能定的黑洞目录（见 should_skip_dir：AppData\Local\Temp 之类）。
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -25,8 +26,10 @@ use std::time::{Duration, SystemTime};
 const INDEX_VERSION: u32 = 2;
 /// 索引条数上限 —— 到了就停止遍历（防内存/缓存文件无界）
 const MAX_ENTRIES: usize = 300_000;
-/// 目录深度上限（相对根）
-const MAX_DEPTH: usize = 12;
+/// 目录深度上限（相对根）。
+/// 2026（Wave 1 Track 1A）：12 → 16。构建垃圾被屏蔽后预算省下来一大截，
+/// 「文档 / 代码目录深层可达」才有意义（OneDrive 下 12 层很常见）。
+const MAX_DEPTH: usize = 16;
 /// 缓存多久算过期。**24 小时**：扫一次本机约 10~20s，不能每次启动都重扫
 /// （开机自启场景尤其不能）。想立刻纳新文件 → UI 上的「重建索引」按钮。
 const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
@@ -65,37 +68,121 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// 跳过的目录名（全部小写比较）。这些都是「扫了没用却极贵」的重目录。
+/// 跳过的目录名（**全部小写**，比较时大小写无关）。这些都是「扫了没用却极贵」的重目录。
 ///
 /// `pub(crate)`：M2 的 `code_index` 直接复用它，禁止另抄一份目录表 ——
 /// 两处口径一旦漂移，`node_modules` / `target` 就会从某一条路径漏进 AST 解析。
+///
+/// 2026（Wave 1 Track 1A）补齐口径：Electron / Flutter / Rust / Python / Gradle 的
+/// 构建产物、浏览器与系统缓存全部在名单里。本机实测 `AppData\Local` 下的
+/// `Temp` + `Packages` + 各浏览器 `User Data` 单项就有 20 万条系统缓存，不屏蔽就会
+/// 把 30 万条预算吃满 —— 用户看到的是「索引不完整」+ 正常文档一个都搜不到。
+///
+/// 需要**上下文**才能判定的（`build` 是不是构建产物、`x64\Debug`、AppData 黑洞路径）
+/// 走 [`should_skip_dir`]，不要往这张纯名字表里塞。
 pub(crate) const SKIP_DIRS: &[&str] = &[
+    // ── 系统 / 临时 / 缓存 ──
     "$recycle.bin",
     "system volume information",
     "$windows.~bt",
     "$windows.~ws",
     "windows",
+    "windows.old",
     "winsxs",
+    "temp",
+    "tmp",
+    "crashdumps",
+    "cache",
+    "code cache",
+    "gpucache",
+    "dawncache",
+    "shadercache",
+    "service worker",
+    "indexeddb",
+    "local storage",
+    "session storage",
+    "webstorage",
+    "inetcache",
+    "appdata",
+    "programdata",
+    "packages",
+    // ── 前端 / Electron ──
     "node_modules",
-    ".git",
-    ".svn",
-    ".hg",
-    "target",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".vite",
     "dist",
+    "out",
+    "coverage",
+    ".electron-gyp",
+    // ── Rust / C++ ──
+    "target",
+    ".cargo",
+    ".m2",
+    "cmakefiles",
+    // ── Flutter / Dart / 移动端 ──
+    ".dart_tool",
+    ".pub-cache",
+    ".gradle",
+    "pods",
+    ".cxx",
+    // `build` 名字本身无害（用户可能有 D:\资料\build\方案.docx），
+    // 这里列着是为了 code_index 等纯名字调用方的口径统一；
+    // 文件索引走 should_skip_dir，只在工程里才算构建产物。
     "build",
+    // ── Python / 虚拟环境 ──
     "__pycache__",
     ".venv",
     "venv",
     "env",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    // ── 版本控制 / IDE ──
+    ".git",
+    ".svn",
+    ".hg",
+    ".idea",
+    ".vs",
     ".cache",
-    ".gradle",
-    ".m2",
-    "appdata",
-    "programdata",
-    "temp",
-    "tmp",
-    "cache",
-    "packages",
+];
+
+/// 工程标记文件（小写）：同级或祖先目录里出现其中之一，说明旁边的 `build`
+/// 是构建输出（Flutter / Rust / Node / Gradle / iOS / CMake），不是用户的文档目录。
+const BUILD_MARKERS: &[&str] = &[
+    "pubspec.yaml",
+    "cargo.toml",
+    "package.json",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "podfile",
+    "cmakelists.txt",
+];
+
+/// 标准构建产物 / 系统黑洞的**路径段**模式（全小写，从父段到子段）。
+///
+/// 这些目录只看名字会误杀同名用户目录（`Debug` / `Release` / `User Data`），
+/// 所以必须连着父路径一起匹配：`x64\Debug` 是 MSVC 产物，`D:\资料\Debug` 不是。
+const SKIP_PATH_SEGMENTS: &[&[&str]] = &[
+    // Visual Studio / MSBuild 标准产物
+    &["x64", "debug"],
+    &["x64", "release"],
+    &["win32", "debug"],
+    &["win32", "release"],
+    &["arm64", "debug"],
+    &["arm64", "release"],
+    // Windows 系统缓存黑洞（用户目录之外的盘也要挡住）
+    &["appdata", "local", "temp"],
+    &["appdata", "local", "crashdumps"],
+    &["appdata", "local", "packages"],
+    &["appdata", "local", "microsoft", "edge", "user data"],
+    &["appdata", "local", "google", "chrome", "user data"],
+    &["appdata", "roaming", "code", "cache"],
 ];
 
 /// 文件分类。用 `u8` 枚举存 —— 20 万条量级下字符串字段太贵。
@@ -332,7 +419,10 @@ fn scan_and_save() {
                 }
                 let is_dir = meta.is_dir();
                 if is_dir {
-                    if depth < MAX_DEPTH && !skip_dir(&name) && !name.starts_with('.') {
+                    if depth < MAX_DEPTH
+                        && !should_skip_dir(&dir, &name)
+                        && !name.starts_with('.')
+                    {
                         queue.push_back((entry.path(), depth + 1));
                     }
                 } else if !meta.is_file() {
@@ -505,6 +595,72 @@ fn fixed_drives() -> Vec<String> {
 fn skip_dir(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SKIP_DIRS.contains(&lower.as_str())
+}
+
+/// 候选子目录该不该跳过 —— 带**路径上下文**的完整判定，`scan_and_save` 用这个。
+///
+/// 两级：① 路径段模式（`x64\Debug`、`AppData\Local\Temp`、Edge/Chrome 的 `User Data`），
+/// ② 名字黑名单 [`SKIP_DIRS`]。唯一需要额外问一句的是 `build`：
+/// 只有父目录（或最近 3 层祖先）里带 [`BUILD_MARKERS`] 时才当它是构建产物，
+/// 否则它就是用户的 `build` 文档目录，必须能被搜到。
+fn should_skip_dir(parent: &Path, name: &str) -> bool {
+    if SKIP_PATH_SEGMENTS
+        .iter()
+        .any(|pattern| path_ends_with(parent, name, pattern))
+    {
+        return true;
+    }
+    if !skip_dir(name) {
+        return false;
+    }
+    if eq_ci(name, "build") {
+        return parent_has_build_marker(parent);
+    }
+    true
+}
+
+/// `parent` + `name` 的最后几段是否与 `pattern` 逐段相等（大小写无关）。
+fn path_ends_with(parent: &Path, name: &str, pattern: &[&str]) -> bool {
+    let Some((last, prefix)) = pattern.split_last() else {
+        return false;
+    };
+    if !eq_ci(name, last) {
+        return false;
+    }
+    let mut segments = parent.components().rev();
+    for want in prefix.iter().rev() {
+        let Some(segment) = segments.next() else {
+            return false;
+        };
+        if !eq_ci(&segment.as_os_str().to_string_lossy(), want) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `build` 的父目录或最近 3 层祖先里有没有工程标记文件。
+/// 向上 3 层是为了覆盖 Gradle 多模块（`android\app\build`）这种典型布局。
+fn parent_has_build_marker(parent: &Path) -> bool {
+    let mut current = Some(parent);
+    for _ in 0..3 {
+        let Some(dir) = current else { break };
+        if dir_has_build_marker(dir) {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+fn dir_has_build_marker(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        BUILD_MARKERS.iter().any(|marker| eq_ci(&name, marker))
+    })
 }
 
 // ── 匹配（全部大小写无关、**零分配**，见文件头注释）────────────────
@@ -925,6 +1081,234 @@ mod tests {
         }
         assert!(!skip_dir("Documents"));
         assert!(!skip_dir("我的文档"));
+    }
+
+    /// Wave 1 Track 1A：Electron / Flutter / Rust / Python / 系统缓存的构建垃圾必须全被挡住，
+    /// 且大小写不敏感（Windows 上 `GPUCache` / `gpucache` 是同一个目录）。
+    #[test]
+    fn build_and_cache_directories_are_skipped() {
+        let must_skip = [
+            // 临时 / 缓存
+            "Temp",
+            "Tmp",
+            "CrashDumps",
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnCache",
+            "ShaderCache",
+            "Service Worker",
+            "IndexedDB",
+            "Local Storage",
+            "Session Storage",
+            "WebStorage",
+            "INetCache",
+            "Windows.old",
+            "$Recycle.Bin",
+            // 前端 / Electron
+            "node_modules",
+            ".next",
+            ".nuxt",
+            ".turbo",
+            ".parcel-cache",
+            ".vite",
+            "dist",
+            "out",
+            "coverage",
+            ".electron-gyp",
+            // Rust / C++
+            "target",
+            ".cargo",
+            "CMakeFiles",
+            // Flutter / Dart / 移动端
+            ".dart_tool",
+            ".pub-cache",
+            ".gradle",
+            "Pods",
+            ".cxx",
+            // Python / 虚拟环境
+            "__pycache__",
+            ".venv",
+            "venv",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".ruff_cache",
+            ".tox",
+            // 版本控制 / IDE
+            ".git",
+            ".svn",
+            ".hg",
+            ".idea",
+            ".vs",
+        ];
+        for name in must_skip {
+            assert!(skip_dir(name), "{name} 应跳过");
+            assert!(
+                skip_dir(&name.to_ascii_uppercase()),
+                "{name} 的大写形式同样应跳过（大小写不敏感）"
+            );
+            assert!(
+                skip_dir(&name.to_ascii_lowercase()),
+                "{name} 的小写形式同样应跳过"
+            );
+        }
+        // 正常目录 / 文件名绝不能被误杀
+        for name in [
+            "src",
+            "docs",
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "report.pdf",
+            "design.md",
+            "我的文档",
+        ] {
+            assert!(!skip_dir(name), "{name} 不该被跳过");
+        }
+    }
+
+    /// 系统缓存黑洞与 MSVC 产物要看**路径段**才判得准：同名目录在别处必须放行。
+    #[test]
+    fn path_segment_blackholes_are_skipped_without_killing_same_named_user_dirs() {
+        let blackholes = [
+            (r"C:\Users\me\AppData\Local", "Temp"),
+            (r"C:\Users\me\AppData\Local", "CrashDumps"),
+            (r"C:\Users\me\AppData\Local", "Packages"),
+            (r"C:\Users\me\AppData\Local\Microsoft\Edge", "User Data"),
+            (r"C:\Users\me\AppData\Local\Google\Chrome", "User Data"),
+            (r"C:\Users\me\AppData\Roaming\Code", "Cache"),
+            (r"D:\work\app\x64", "Debug"),
+            (r"D:\work\app\x64", "Release"),
+            (r"D:\work\app\Win32", "Release"),
+        ];
+        for (parent, name) in blackholes {
+            assert!(
+                should_skip_dir(Path::new(parent), name),
+                r"{parent}\{name} 必须跳过"
+            );
+        }
+        // 同名但不在标准路径下的用户目录 / 文件一律放行
+        assert!(!should_skip_dir(Path::new(r"D:\资料"), "Debug"));
+        assert!(!should_skip_dir(Path::new(r"D:\资料"), "Release"));
+        assert!(!should_skip_dir(Path::new(r"D:\资料"), "User Data"));
+        assert!(!should_skip_dir(Path::new(r"C:\Users\me\Desktop"), "report.pdf"));
+        assert!(!should_skip_dir(Path::new(r"C:\Users\me"), "src"));
+    }
+
+    /// `build` 只在工程里才算构建产物：有 `pubspec.yaml` / `Cargo.toml` /
+    /// `package.json` / `build.gradle` 的才跳过，用户的 `build` 文档目录必须留存。
+    #[test]
+    fn build_directory_is_only_skipped_inside_a_project() {
+        let base = std::env::temp_dir().join(format!("lunac-build-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let flutter = base.join("flutter-app");
+        let rust = base.join("rust-app");
+        let node = base.join("node-app");
+        let gradle = base.join("android");
+        let notes = base.join("资料");
+        for dir in [&flutter, &rust, &node, &gradle, &notes] {
+            fs::create_dir_all(dir.join("build")).unwrap();
+        }
+        fs::write(flutter.join("pubspec.yaml"), b"name: demo\n").unwrap();
+        fs::write(rust.join("Cargo.toml"), b"[package]\n").unwrap();
+        fs::write(node.join("package.json"), b"{}\n").unwrap();
+        fs::write(gradle.join("build.gradle"), b"\n").unwrap();
+
+        assert!(should_skip_dir(&flutter, "build"), "Flutter 工程的 build 应跳过");
+        assert!(should_skip_dir(&rust, "build"), "Cargo 工程的 build 应跳过");
+        assert!(should_skip_dir(&node, "build"), "Node 工程的 build 应跳过");
+        assert!(should_skip_dir(&gradle, "build"), "Gradle 工程的 build 应跳过");
+        assert!(
+            !should_skip_dir(&notes, "build"),
+            "用户自己的 build 文档目录不能误杀"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 复刻 `scan_and_save` 的目录过滤口径（名字 + 路径上下文 + 隐藏目录），
+    /// 对着临时目录树收集「会进索引的文件」——`scan_and_save` 只认真实根，测试没法指定根。
+    fn collect_visible_files(root: &Path) -> Vec<String> {
+        let mut visible: Vec<String> = Vec::new();
+        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+        queue.push_back((root.to_path_buf(), 0usize));
+        while let Some((dir, depth)) = queue.pop_front() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(meta) = entry.metadata() else { continue };
+                if is_reparse_point(&meta) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if depth < MAX_DEPTH
+                        && !should_skip_dir(&dir, &name)
+                        && !name.starts_with('.')
+                    {
+                        queue.push_back((entry.path(), depth + 1));
+                    }
+                } else if meta.is_file() {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    visible.push(rel);
+                }
+            }
+        }
+        visible
+    }
+
+    /// Wave 1 Track 1A 端到端口径：垃圾目录里的文件一个都不进索引，
+    /// 正常源码 / 文档（含深层）100% 收录。
+    #[test]
+    fn normal_documents_and_sources_are_kept_while_build_garbage_is_dropped() {
+        let base = std::env::temp_dir().join(format!("lunac-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let keep = [
+            "src/main.rs",
+            "docs/design.md",
+            "Desktop/report.pdf",
+            "深/层/目/录/notes/2026/plan.md",
+            "资料/build/方案.docx",
+        ];
+        let junk = [
+            "web/node_modules/dep/index.js",
+            "web/dist/bundle.js",
+            "electron/GPUCache/data_0",
+            "electron/CrashDumps/dump.dmp",
+            "electron/Cache/f_000001",
+            "flutter/.dart_tool/package_config.json",
+            "flutter/.pub-cache/hosted/pub/spec.yaml",
+            "flutter/.gradle/caches/x.bin",
+            "rust/target/debug/app.exe",
+            "rust/.cargo/registry/cache/crate.crate",
+            "py/__pycache__/mod.cpython-311.pyc",
+            "py/.venv/Lib/site-packages/pkg.py",
+            "win/AppData/Local/Temp/tmp1234.tmp",
+        ];
+        for rel in keep.iter().chain(junk.iter()) {
+            let path = base.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+        }
+
+        let visible = collect_visible_files(&base);
+        for rel in keep {
+            assert!(
+                visible.iter().any(|p| p == rel),
+                "{rel} 必须被收录，实际收录: {visible:?}"
+            );
+        }
+        for rel in junk {
+            assert!(
+                !visible.iter().any(|p| p == rel),
+                "{rel} 是构建/缓存垃圾，不该进索引"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

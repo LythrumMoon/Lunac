@@ -136,6 +136,16 @@ declare global {
     | "remove"
     | "clear_completed";
 
+  /** 兼容层：部分窗口 / 旧版 preload 把下载中心挂在 `lunac.downloads` 子桥上。 */
+  interface LunacDownloadsBridge {
+    list?(): Promise<LunacDownloadEntry[]>;
+    onChange?(callback: (entries: LunacDownloadEntry[]) => void): () => void;
+    action?(payload: {
+      id: string;
+      action: LunacDownloadAction;
+    }): Promise<{ ok: boolean; error?: string }>;
+  }
+
   interface Window {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
@@ -247,6 +257,8 @@ declare global {
       onDownloadsUpdated?(
         callback: (entries: LunacDownloadEntry[]) => void,
       ): () => void;
+      /** 同上的旧版子桥形态；新版一律走 `listDownloads` / `downloadsAction`。 */
+      downloads?: LunacDownloadsBridge;
       /** R3: report a renderer crash into `logs/crashes/` (path or null). */
       reportCrash?(payload: {
         plugin_id?: string;

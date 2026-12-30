@@ -17,7 +17,7 @@ import { ensurePetWindowForConsole, hidePetByUser, openPetWindow } from "./petSt
 import { deliverPrefillTo } from "./prefillBridge";
 import { bootState } from "./state";
 
-export function registerWindowIpcHandlers(root: string): void {
+export function registerWindowIpcHandlers(_root: string): void {
   bootState.pool = createPool();
   const chatExpansion = new ChatWindowExpansion({
     workAreaFor: (bounds) => screen.getDisplayMatching(bounds).workArea,

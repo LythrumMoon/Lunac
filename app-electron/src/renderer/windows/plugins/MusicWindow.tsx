@@ -38,7 +38,7 @@ export function MusicWindow(props: MusicWindowProps) {
     queues = [],
     spotify = { connected: false, playlists: [], devices: [] },
     lyrics = [],
-    storageKey = MUSIC_STATE_KEY,
+    storageKey,
     spotifyResults = [],
     pinned = false,
   } = props;
@@ -55,7 +55,7 @@ export function MusicWindow(props: MusicWindowProps) {
     queues,
     spotify,
     lyrics,
-    storageKey,
+    storageKey: storageKey ?? MUSIC_STATE_KEY,
     spotifyResults,
     pinned,
   };

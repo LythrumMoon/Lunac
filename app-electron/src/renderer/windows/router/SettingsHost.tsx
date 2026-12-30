@@ -157,17 +157,6 @@ export function SettingsHost({ onClose }: { onClose?: () => void }) {
       .catch(() => {});
   };
 
-  const upgradeAutoStartTask = () => {
-    setStatusNote("正在请求创建登录计划任务...");
-    client
-      ?.postJson("/api/settings/auto-start", { enabled: true })
-      .then(() => {
-        refreshAutoStart();
-        setStatusNote("已更新开机自启方式");
-      })
-      .catch(() => setStatusNote("提权取消或失败，仍使用 Run 兜底"));
-  };
-
   const commitHotkey = useCallback(
     (combo: string) => {
       const trimmed = combo.trim();

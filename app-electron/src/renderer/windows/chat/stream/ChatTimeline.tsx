@@ -554,7 +554,6 @@ export function ChatTimeline({
   onOpenFile,
   onOpenDiff,
   onOpenCard,
-  toolProfile,
 }: ChatTimelineProps) {
   const ordered = useMemo(() => sortTimelineSteps(steps), [steps]);
   const groups = useMemo(() => groupTimelineSteps(ordered), [ordered]);

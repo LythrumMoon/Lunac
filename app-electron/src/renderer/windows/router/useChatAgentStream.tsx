@@ -19,7 +19,6 @@ import { canonicalUsageEvent } from "../chat/usageTelemetry";
 import type { PreviewAutoSurface } from "../preview/PreviewPanel";
 import { softNudgeNoteFromAgentEvent, terminalReasonFromAgentEvent, fileChangesForTurn, mergeChangedFiles, CORE_SWITCH_NOTICE_MS, toolNamesForTurn, previewSurfaceForTool, toolProfileFromAgentEvent, contextCharsFromAgentEvent, isTerminalAgentEvent, ToolProfileInfo } from "./agentEventHelpers";
 import { upsertSessionMeta, sessionsFromHistoryList, SessionSync } from "./sessionHelpers";
-import { useRef, useEffect, useCallback } from "react";
 
 export interface useChatAgentStreamDeps {
   activeSessionId: string;

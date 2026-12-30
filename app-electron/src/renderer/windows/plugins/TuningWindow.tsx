@@ -15,7 +15,6 @@
 
 import { useMemo, useState } from "react";
 import { useTuningApi } from "../../api/tuningClient";
-import { FilePickerModal } from "../chat/FilePickerModal";
 import { MicVoiceprintPane } from "./MicVoiceprintPane";
 import { SoundboardVoiceFxPane } from "./SoundboardVoiceFxPane";
 import { SpatialAudioPane } from "./SpatialAudioPane";
@@ -55,7 +54,6 @@ export function TuningWindow(props: TuningWindowProps) {
     api,
     autoConnect = true,
     embedded = false,
-    onClose,
     onPickFrFile,
   } = props;
   const automaticApi = useTuningApi(autoConnect && api === undefined);

@@ -348,11 +348,11 @@ export function ChatHost() {
         onDismissTodos={() => setTodos([])}
         runningCommands={turns.flatMap((turn) =>
           (turn.actions ?? [])
-            .filter((action) => action.status === "running" && (action.command || action.summary))
+            .filter((action) => action.status === "running" && (action.command || action.label))
             .map((action) => ({
               id: action.id,
-              label: action.command || action.summary,
-              startedAt: turn.startedAt ?? Date.now(),
+              label: action.command || action.label || "",
+              startedAt: turn.startedAtMs ?? Date.now(),
               kind: action.command ? ("command" as const) : ("task" as const),
             })),
         )}

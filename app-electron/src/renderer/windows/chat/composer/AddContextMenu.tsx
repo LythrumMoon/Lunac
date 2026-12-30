@@ -99,7 +99,7 @@ export function AddContextMenu({
                     const list = (await window.lunac?.downloads?.list?.()) ?? [];
                     const latest = list.find((item) => item.savePath) ?? list[0];
                     if (latest?.savePath && onAttachFiles) {
-                      onAttachFiles([latest.savePath]);
+                      onAttachFiles([{ path: latest.savePath }]);
                     } else if (latest) {
                       onChange(`${value ? `${value}\n` : ""}[最近下载] ${latest.filename}\n`);
                     }
@@ -130,7 +130,7 @@ export function AddContextMenu({
                       if (res.ok) {
                         const cap = (await res.json()) as { path?: string; title?: string };
                         if (cap?.path && onAttachFiles) {
-                          onAttachFiles([cap.path]);
+                          onAttachFiles([{ path: cap.path }]);
                           return;
                         }
                       }
