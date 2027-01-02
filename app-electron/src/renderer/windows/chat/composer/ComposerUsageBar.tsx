@@ -33,6 +33,7 @@ export interface ComposerUsageBarProps {
   onClose: () => void;
   onOpenUsageSettings?: () => void;
   onOpenContextTab?: () => void;
+  contextTabActive?: boolean;
 }
 
 export function ComposerUsageBar({
@@ -51,6 +52,7 @@ export function ComposerUsageBar({
   onClose,
   onOpenUsageSettings,
   onOpenContextTab,
+  contextTabActive = false,
 }: ComposerUsageBarProps) {
   return (
       <div
@@ -226,7 +228,9 @@ export function ComposerUsageBar({
             type="button"
             className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--right"
             data-testid="composer-usage-capsule-right"
+            data-active={contextTabActive ? "true" : "false"}
             aria-label="打开上下文标签页"
+            aria-pressed={contextTabActive}
             title="打开上下文"
             onClick={() => onOpenContextTab?.()}
           >

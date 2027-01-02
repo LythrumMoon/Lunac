@@ -710,6 +710,11 @@
   color: var(--lunac-accent);
 }
 
+/* 底部「上下文」标签页开关钉在磁吸栏底部，高亮跟随上下文标签页是否在前台。 */
+.lunac-workstation-rail__context-toggle {
+  margin-top: auto;
+}
+
 /* 已挂载知识资料时的微光点。 */
 .lunac-workstation-rail__dot {
   position: absolute;

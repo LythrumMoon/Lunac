@@ -93,6 +93,40 @@ export function ChatHost() {
   );
 
   /**
+   * 运行中命令的起始时间只认一次。缺 `startedAtMs` 的回合（恢复出来的旧回合等）
+   * 若在渲染里用 `Date.now()` 兜底，输入框每次键入触发的重渲染都会把后台命令的
+   * 计时重新归零。登记表按 action.id 记住首次看到的时刻，只在命令消失后清理。
+   */
+  const commandStartedAtRef = useRef<Map<string, number>>(new Map());
+  const runningCommands = useMemo(() => {
+    const liveIds = new Set<string>();
+    const list = turns.flatMap((turn) =>
+      (turn.actions ?? [])
+        .filter((action) => action.status === "running" && (action.command || action.label))
+        .map((action) => {
+          liveIds.add(action.id);
+          const remembered = commandStartedAtRef.current.get(action.id);
+          const startedAt = remembered ?? turn.startedAtMs ?? Date.now();
+          if (remembered === undefined) {
+            commandStartedAtRef.current.set(action.id, startedAt);
+          }
+          return {
+            id: action.id,
+            label: action.command || action.label || "",
+            startedAt,
+            kind: action.command ? ("command" as const) : ("task" as const),
+          };
+        }),
+    );
+    for (const id of commandStartedAtRef.current.keys()) {
+      if (!liveIds.has(id)) {
+        commandStartedAtRef.current.delete(id);
+      }
+    }
+    return list;
+  }, [turns]);
+
+  /**
    * A bare file name can never be opened: `chat.db` used to store `petWindow.ts`
    * instead of the path the tool really wrote. When the same turn carries the
    * full path, rewrite the recorded name to it so the next click works and the
@@ -138,6 +172,12 @@ export function ChatHost() {
   );
 
   /**
+   * 按 slot 记录已消费的最大事件序号：WebSocket 断连重连 / 窗口隐藏重显时携带
+   * `after_seq=<lastSeq>` 断点续传，绝不丢帧也不重复渲染。
+   */
+  const lastSeqBySlotRef = useRef<Map<string, number>>(new Map());
+
+  /**
    * Opens (once) the socket of a chat slot. Frames are routed by `slot`, so a
    * slot only ever writes into the session bound to it.
    */
@@ -150,19 +190,31 @@ export function ChatHost() {
       if (existing && existing.readyState !== 3) {
         return existing;
       }
-      const ws = new WebSocket(agentWsUrl(handshake, slot));
+      const baseWsUrl = agentWsUrl(handshake, slot);
+      const lastSeq = lastSeqBySlotRef.current.get(slot);
+      const wsUrl =
+        typeof lastSeq === "number" && lastSeq > 0
+          ? `${baseWsUrl}${baseWsUrl.includes("?") ? "&" : "?"}after_seq=${lastSeq}`
+          : baseWsUrl;
+      const ws = new WebSocket(wsUrl);
       ws.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq)) {
+            const prev = lastSeqBySlotRef.current.get(slot) ?? 0;
+            if (parsed.seq <= prev) {
+              return;
+            }
+            lastSeqBySlotRef.current.set(slot, parsed.seq);
+          }
           const ev = (parsed.event as Record<string, unknown> | undefined) ?? parsed;
           agentEventRef.current(slot, ev);
         } catch {
           // ignore malformed frame
         }
       };
-      // A killed process / dropped link never sends a terminal frame. If the
-      // session was still streaming, close the turn as `exited` so the
-      // timeline stops breathing and folds to `已中断` immediately.
+      // Socket 瞬断不再草率把正在后台运行的会话判死：先向 daemon 对账，
+      // 只有 daemon 确认槽位已不再运行时才收尾，否则 400ms 后携带 after_seq 自动重连。
       const markSocketClosed = () => {
         if (wsBySlotRef.current.get(slot) !== ws) {
           return;
@@ -175,6 +227,30 @@ export function ChatHost() {
         if (!runningSessionIdsRef.current.includes(sessionId)) {
           return;
         }
+        if (client) {
+          client
+            .agentSlots()
+            .then((result) => {
+              const live = (result.slots ?? []).some(
+                (item) => item.slot === slot && item.running === true,
+              );
+              if (live) {
+                window.setTimeout(() => {
+                  if (runningSessionIdsRef.current.includes(sessionId)) {
+                    openSlotSocket(slot);
+                  }
+                }, 400);
+              } else {
+                finalizeTurn(sessionId, "exited");
+                setSessionRunning(sessionId, false);
+              }
+            })
+            .catch(() => {
+              finalizeTurn(sessionId, "exited");
+              setSessionRunning(sessionId, false);
+            });
+          return;
+        }
         finalizeTurn(sessionId, "exited");
         setSessionRunning(sessionId, false);
       };
@@ -183,7 +259,7 @@ export function ChatHost() {
       wsBySlotRef.current.set(slot, ws);
       return ws;
     },
-    [finalizeTurn, handshake, setSessionRunning],
+    [client, finalizeTurn, handshake, setSessionRunning],
   );
 
   // Every socket is closed on unmount so no slot leaks a live stream.
@@ -212,10 +288,12 @@ export function ChatHost() {
 
   const {
     contextTabRequest, externalMountRequest, onPreviewOpenChange, openAttachmentInPreview,
-    openCardInPreview, openContextTabInPreview, openReviewTabInPreview, previewAttachment,
+    openCardInPreview, openContextTabInPreview, openReviewTabInPreview, openWorkstationTab,
+    previewAttachment,
     previewAutoOpen, previewDismissedRef, previewFocusPath, previewNavigation, previewOpen,
     readReviewFile, reviewFocusRequest, reviewSessionFiles, reviewTabRequest, reviewTurnGroups,
-    setPreviewOpen: setPreviewOpenFromBridge,
+    setPreviewOpen: setPreviewOpenFromBridge, setWorkstationActiveTab, workstationActiveTab,
+    workstationTabRequest,
   } = useChatPreviewBridge({
     activeModifiedFiles, activeSessionMeta, autoOpenPreviewRef, turns, workspacePath,
   });
@@ -319,6 +397,145 @@ export function ChatHost() {
     [onSearchSelect, openSideChatSession, sideController],
   );
 
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const touchSessionRef = useRef(touchSession);
+  touchSessionRef.current = touchSession;
+
+  /**
+   * 后台命令的「停止」必须定点杀那条命令：经 tool_control 通知核心代理把它的
+   * 进程树（Job Object）强制结束，而不是静默忽略 id；只有没带 id 时才整轮停止。
+   */
+  const stopRunningCommand = useCallback(
+    (id?: string) => {
+      if (!id) {
+        stop();
+        return;
+      }
+      const slot = activeSlot || slotForSession(activeSessionId);
+      commandStartedAtRef.current.delete(id);
+      setSessionTurns(activeSessionId, (current) =>
+        current.map((turn) => ({
+          ...turn,
+          actions: turn.actions?.map((action) =>
+            action.id === id ? { ...action, status: "done" as const } : action,
+          ),
+        })),
+      );
+      if (client && slot) {
+        void client
+          .agentSend(
+            slot,
+            JSON.stringify({ type: "tool_control", action: "stop", tool_use_id: id }),
+          )
+          .catch(() => {});
+      }
+    },
+    [activeSessionId, activeSlot, client, setSessionTurns, slotForSession, stop],
+  );
+
+  /**
+   * 重新进入 AI 窗口 / 从隐藏恢复时的后端对账：前端卸载后 `runningSessionIds`
+   * 与 WebSocket 都不在了，但 daemon 里的 agent 进程可能仍在跑（包括后台命令）。
+   * 这里向 daemon 查活着的槽位，恢复「会话 ↔ 槽位」绑定、运行态并重开事件
+   * socket，让队列里堆积的帧重新流回前端；daemon 已没有活进程的 running 会话
+   * 则翻回 completed，交给 autoResumeInterrupted 按 resumableRun 续跑。
+   */
+  const reconcileLiveSlots = useCallback(
+    (settleDead = false): Promise<void> => {
+      if (!client || typeof WebSocket === "undefined" || typeof client.agentSlots !== "function") {
+        return Promise.resolve();
+      }
+      return client
+        .agentSlots()
+        .then((response) => {
+        const raw = response as unknown as {
+          slots?: Array<{
+            slot?: string;
+            running?: boolean;
+            sessionId?: string | null;
+            sessionStatus?: string;
+          }>;
+        };
+        const liveSessions = new Set<string>();
+        for (const item of raw.slots ?? []) {
+          const slot = typeof item.slot === "string" ? item.slot : "";
+          if (!slot || item.running !== true || !/^(main|chat\d+)$/.test(slot)) {
+            continue;
+          }
+          const bound = typeof item.sessionId === "string" ? item.sessionId.trim() : "";
+          const sessionId =
+            bound ||
+            sessionBySlotRef.current.get(slot) ||
+            sessionsRef.current.find(
+              (session) => session.slot === slot && session.status === "running",
+            )?.id ||
+            sessionsRef.current.find((session) => session.slot === slot)?.id ||
+            "";
+          if (!sessionId) {
+            continue;
+          }
+          // 进程常驻 ≠ 回合在跑：只有 chat.db 里还写着 running / waiting_approval
+          // 的绑定会话才需要恢复运行态并重开事件 socket（队列里积压的帧会重放）。
+          const rawStatus = typeof item.sessionStatus === "string" ? item.sessionStatus : "";
+          const liveTurn = rawStatus === "running" || rawStatus === "waiting_approval";
+          if (!liveTurn) {
+            continue;
+          }
+          liveSessions.add(sessionId);
+          const alreadyRunning = runningSessionIdsRef.current.includes(sessionId);
+          bindSessionSlot(sessionId, slot);
+          boundAnyRef.current = true;
+          if (!alreadyRunning) {
+            setSessionRunning(sessionId, true);
+            touchSessionRef.current(sessionId, { status: "running" });
+          }
+          openSlotSocket(slot);
+        }
+          for (const session of sessionsRef.current) {
+            if (
+              session.status === "running" &&
+              !liveSessions.has(session.id) &&
+              !runningSessionIdsRef.current.includes(session.id)
+            ) {
+              touchSessionRef.current(session.id, { status: "completed" });
+            }
+          }
+          // 回到窗口时：前端还以为在跑、但 daemon 里已经没有这个回合（关窗时被
+          // interrupt-active 掐掉，或隐藏期间被杀）⇒ 立刻收尾成 exited 并清掉运行态。
+          // 随后 refreshHistory 会把 interrupted + resumableRun 拉回来，autoResume
+          // 就能把被中断的回合重新拉起。
+          if (settleDead) {
+            for (const id of [...runningSessionIdsRef.current]) {
+              if (liveSessions.has(id)) {
+                continue;
+              }
+              finalizeTurn(id, "exited");
+              setSessionRunning(id, false);
+              touchSessionRef.current(id, { status: "completed" });
+            }
+          }
+        })
+        .catch(() => {});
+    },
+    [bindSessionSlot, client, finalizeTurn, openSlotSocket, setSessionRunning],
+  );
+
+  useEffect(() => {
+    void reconcileLiveSlots(false);
+  }, [reconcileLiveSlots]);
+
+  useEffect(() => {
+    const off = window.lunac?.onWindowVisibility?.((payload) => {
+      if (payload.kind === "chat" && payload.visible) {
+        // 隐藏 AI 插件窗口期间后端仍在后台持续执行：回到窗口时做无损对账，
+        // 为仍在运行的槽位续连 WS（自动带 after_seq 补齐缺口帧），并温和刷新历史。
+        void reconcileLiveSlots(false).then(() => refreshHistory());
+      }
+    });
+    return () => off?.();
+  }, [reconcileLiveSlots, refreshHistory]);
+
   return (
     <>
       <TurnHistoryActionsContext.Provider value={turnHistoryActions}>
@@ -346,17 +563,8 @@ export function ChatHost() {
         onApproval={respondToApproval}
         todos={todos}
         onDismissTodos={() => setTodos([])}
-        runningCommands={turns.flatMap((turn) =>
-          (turn.actions ?? [])
-            .filter((action) => action.status === "running" && (action.command || action.label))
-            .map((action) => ({
-              id: action.id,
-              label: action.command || action.label || "",
-              startedAt: turn.startedAtMs ?? Date.now(),
-              kind: action.command ? ("command" as const) : ("task" as const),
-            })),
-        )}
-        onStopRunningCommand={() => stop()}
+        runningCommands={runningCommands}
+        onStopRunningCommand={stopRunningCommand}
         sidebarOpen={sidebarOpen}
         onSidebarOpenChange={setSidebarOpen}
         inputProps={{
@@ -449,6 +657,8 @@ export function ChatHost() {
         }
         previewOpen={previewOpen}
         onPreviewOpenChange={onPreviewOpenChange}
+        workstationActiveTab={workstationActiveTab}
+        onOpenWorkstationTab={openWorkstationTab}
         preview={
           <PreviewHost
             modifiedFiles={activeModifiedFiles}
@@ -515,6 +725,8 @@ export function ChatHost() {
             sideChatRequest={sideChatRequest}
             context={contextTabInfo}
             contextTabRequest={contextTabRequest}
+            workstationTabRequest={workstationTabRequest}
+            onActiveTabChange={setWorkstationActiveTab}
             reviewTabRequest={reviewTabRequest}
             reviewFocusRequest={reviewFocusRequest}
             reviewGroups={reviewTurnGroups}

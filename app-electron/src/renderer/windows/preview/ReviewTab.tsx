@@ -576,6 +576,26 @@ export function ReviewTab({
     [diffs, focusLine, onOpenFile],
   );
 
+  // 类 Trae 文件审阅分区：明确区分「删除文件（红区）」与「新增/修改文件（绿区）」汇总计数。
+  const auditSummary = useMemo(() => {
+    let deleted = 0;
+    let changed = 0;
+    let totalAdd = 0;
+    let totalDel = 0;
+    for (const entry of files) {
+      const letter = statusLetter(entry);
+      if (letter === "D") {
+        deleted += 1;
+      } else {
+        changed += 1;
+      }
+      const d = diffs[entry.path];
+      totalAdd += d?.additions ?? entry.additions ?? 0;
+      totalDel += d?.deletions ?? entry.deletions ?? 0;
+    }
+    return { deleted, changed, totalAdd, totalDel };
+  }, [files, diffs]);
+
   return (
     <section className="lunac-review-tab" data-testid="review-tab">
       <header className="lunac-review-tab__bar">
@@ -600,6 +620,40 @@ export function ReviewTab({
             {`整个会话 · ${files.length} 个文件`}
           </span>
         )}
+        {files.length > 0 ? (
+          <span
+            className="lunac-review-tab__audit-pills"
+            data-testid="review-audit-summary"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, marginLeft: "auto", fontSize: 11 }}
+          >
+            {auditSummary.changed > 0 ? (
+              <span
+                className="lunac-review-tab__add"
+                style={{
+                  padding: "1px 6px",
+                  borderRadius: 6,
+                  background: "color-mix(in srgb, var(--lunac-success, var(--lunac-accent)) 14%, transparent)",
+                }}
+              >
+                {`变更 ${auditSummary.changed} (+${auditSummary.totalAdd})`}
+              </span>
+            ) : null}
+            {auditSummary.deleted > 0 || auditSummary.totalDel > 0 ? (
+              <span
+                className="lunac-review-tab__del"
+                style={{
+                  padding: "1px 6px",
+                  borderRadius: 6,
+                  background: "color-mix(in srgb, var(--lunac-danger) 14%, transparent)",
+                }}
+              >
+                {auditSummary.deleted > 0
+                  ? `删除 ${auditSummary.deleted} (-${auditSummary.totalDel})`
+                  : `删行 -${auditSummary.totalDel}`}
+              </span>
+            ) : null}
+          </span>
+        ) : null}
       </header>
 
       {files.length === 0 ? (

@@ -12,7 +12,7 @@
 // **不引入任何 C/C++ 构建依赖**：所有算法都是朴素 Rust。ONNX / HRIR 的缓存
 // 目录由上层 `lunac_core` 负责，本文件只提供纯 DSP。
 
-use crate::fft::{fft_in_place, hann_window};
+use crate::fft::{fft_in_place, hann_window, ifft_in_place};
 use serde::{Deserialize, Serialize};
 
 fn ms_coeff(milliseconds: f32, sample_rate: f32) -> f32 {
@@ -67,14 +67,6 @@ impl DenoiseLevel {
             _ => None,
         }
     }
-
-    fn strength(self) -> f32 {
-        match self {
-            Self::Off => 0.0,
-            Self::Rnnoise => 1.0,
-            Self::Deepfilter => 1.6,
-        }
-    }
 }
 
 /// 麦克风链的实时参数。
@@ -97,11 +89,209 @@ impl Default for MicDspConfig {
     }
 }
 
-/// 独立麦克风处理链：输入增益 → 自适应降噪 → 噪声门 → 软拐点压缩。
+/// 实时 STFT 频域维纳降噪器（512 点 50% 重叠相加，约 5.3ms@48kHz 算法延迟）。
+///
+/// 相比旧版「宽带单标量门限」（说话时底噪整包漏出、停顿时硬切抽吸），这里在 257 个
+/// 频点上各自独立跟踪稳态噪声功率谱（Minimum-Statistics + 慢速上升 / 快速下降包络），
+/// 用 Ephraim-Malah Decision-Directed 先验信噪比算出逐频点维纳增益，并在相邻频点间
+/// 做平滑以消除「音乐噪声」。人声共振峰频点保持近 1.0，风扇 / 键盘 / 电流底噪频点
+/// 被深度压低 22–32 dB。
+#[derive(Debug, Clone)]
+struct SpectralDenoiser {
+    fft_size: usize,
+    hop: usize,
+    window: Vec<f64>,
+    in_buf: Vec<f32>,
+    in_pos: usize,
+    out_fifo: Vec<f32>,
+    out_read: usize,
+    overlap: Vec<f64>,
+    noise_psd: Vec<f64>,
+    prev_gain: Vec<f64>,
+    prev_post_snr: Vec<f64>,
+    initialized: bool,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    gains: Vec<f64>,
+    smooth_gains: Vec<f64>,
+    /// DeepFilter 档附加 80Hz 一阶高通，切掉风扇 / 电源 50Hz 嗡嗡声与喷麦次低频。
+    hp_prev_in: f32,
+    hp_prev_out: f32,
+    hp_alpha: f32,
+}
+
+impl SpectralDenoiser {
+    fn new(sample_rate: f32) -> Self {
+        let fft_size = 512_usize;
+        let hop = fft_size / 2;
+        let bins = fft_size / 2 + 1;
+        // sqrt(Hann) 分析/合成双窗：50% 重叠相加下 w^2[n] + w^2[n+hop] == 1.0 精确完美重构。
+        let window: Vec<f64> = hann_window(fft_size).into_iter().map(f64::sqrt).collect();
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 80.0);
+        let dt = 1.0 / sample_rate.max(8_000.0);
+        let hp_alpha = rc / (rc + dt);
+        Self {
+            fft_size,
+            hop,
+            window,
+            in_buf: vec![0.0; fft_size],
+            in_pos: 0,
+            out_fifo: vec![0.0; hop],
+            out_read: 0,
+            overlap: vec![0.0; hop],
+            noise_psd: vec![1e-8; bins],
+            prev_gain: vec![1.0; bins],
+            prev_post_snr: vec![1.0; bins],
+            initialized: false,
+            re: vec![0.0; fft_size],
+            im: vec![0.0; fft_size],
+            gains: vec![1.0; bins],
+            smooth_gains: vec![1.0; bins],
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
+            hp_alpha,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_buf.fill(0.0);
+        self.in_pos = 0;
+        self.out_fifo.fill(0.0);
+        self.out_read = 0;
+        self.overlap.fill(0.0);
+        self.noise_psd.fill(1e-8);
+        self.prev_gain.fill(1.0);
+        self.prev_post_snr.fill(1.0);
+        self.initialized = false;
+        self.hp_prev_in = 0.0;
+        self.hp_prev_out = 0.0;
+    }
+
+    fn process_hop(&mut self, level: DenoiseLevel) {
+        let n = self.fft_size;
+        let hop = self.hop;
+        let bins = n / 2 + 1;
+        for i in 0..n {
+            self.re[i] = (self.in_buf[i] as f64) * self.window[i];
+            self.im[i] = 0.0;
+        }
+        if fft_in_place(&mut self.re, &mut self.im).is_err() {
+            for i in 0..hop {
+                self.out_fifo[i] = self.in_buf[i];
+            }
+            return;
+        }
+
+        let (oversub, g_min, dd_alpha) = match level {
+            DenoiseLevel::Off => (0.0, 1.0, 0.92),
+            DenoiseLevel::Rnnoise => (1.25, 0.08, 0.94),
+            DenoiseLevel::Deepfilter => (2.20, 0.025, 0.96),
+        };
+
+        // 整帧总能量与当前噪声底总能量之比：用于判断当前帧偏向纯底噪还是语音段。
+        let mut frame_power = 0.0_f64;
+        let mut noise_total = 0.0_f64;
+        for k in 0..bins {
+            frame_power += self.re[k] * self.re[k] + self.im[k] * self.im[k];
+            noise_total += self.noise_psd[k];
+        }
+        let likely_speech = self.initialized && frame_power > noise_total * 5.0;
+
+        for k in 0..bins {
+            let p = (self.re[k] * self.re[k] + self.im[k] * self.im[k]).max(1e-16);
+            if !self.initialized {
+                // 首帧以保守上界初始化，随后迅速向真实稳态底噪收敛。
+                self.noise_psd[k] = p.clamp(1e-10, 1.5);
+            } else {
+                let n_psd = self.noise_psd[k];
+                if p < n_psd {
+                    // 能量低于当前底噪：快速下降跟踪真实底噪下包络。
+                    self.noise_psd[k] = n_psd * 0.85 + p * 0.15;
+                } else if !likely_speech && p < n_psd * 4.5 {
+                    // 稳态底噪段：温和跟踪缓慢变化的风扇 / 空调噪声。
+                    self.noise_psd[k] = n_psd * 0.965 + p * 0.035;
+                } else {
+                    // 语音段：极慢上升，绝不把讲话谐波学成底噪。
+                    self.noise_psd[k] = n_psd * 0.9985 + p.min(n_psd * 2.0) * 0.0015;
+                }
+                self.noise_psd[k] = self.noise_psd[k].clamp(1e-12, 2.0);
+            }
+            let gamma = (p / self.noise_psd[k].max(1e-12)).min(1_000.0);
+            let prior = dd_alpha * (self.prev_gain[k] * self.prev_gain[k] * self.prev_post_snr[k])
+                + (1.0 - dd_alpha) * (gamma - 1.0).max(0.0);
+            let gain = (prior / (prior + oversub)).clamp(g_min, 1.0);
+            self.gains[k] = gain;
+            self.prev_post_snr[k] = gamma;
+        }
+        self.initialized = true;
+
+        // 频率轴 3 点平滑：消除单 bin 抖动造成的「音乐噪声」。
+        for k in 0..bins {
+            let left = if k > 0 { self.gains[k - 1] } else { self.gains[k] };
+            let right = if k + 1 < bins { self.gains[k + 1] } else { self.gains[k] };
+            let g = 0.2 * left + 0.6 * self.gains[k] + 0.2 * right;
+            self.smooth_gains[k] = g;
+            self.prev_gain[k] = g;
+        }
+
+        // 应用对称实谱增益（0..=n/2 与共轭镜像 n/2+1..n）。
+        for k in 0..bins {
+            let g = self.smooth_gains[k];
+            self.re[k] *= g;
+            self.im[k] *= g;
+            if k > 0 && k < n / 2 {
+                let mirror = n - k;
+                self.re[mirror] *= g;
+                self.im[mirror] *= g;
+            }
+        }
+
+        if ifft_in_place(&mut self.re, &mut self.im).is_ok() {
+            for i in 0..hop {
+                let y = self.overlap[i] + self.re[i] * self.window[i];
+                self.out_fifo[i] = if y.is_finite() { y as f32 } else { 0.0 };
+                self.overlap[i] = self.re[i + hop] * self.window[i + hop];
+            }
+        } else {
+            for i in 0..hop {
+                self.out_fifo[i] = self.in_buf[i];
+            }
+        }
+
+        // 滑窗推进半帧：把后半帧搬到前半帧。
+        self.in_buf.copy_within(hop..n, 0);
+        self.in_pos = 0;
+        self.out_read = 0;
+    }
+
+    #[inline]
+    fn process_sample(&mut self, mut input: f32, level: DenoiseLevel) -> f32 {
+        if matches!(level, DenoiseLevel::Off) {
+            return input;
+        }
+        if matches!(level, DenoiseLevel::Deepfilter) {
+            let y = self.hp_alpha * (self.hp_prev_out + input - self.hp_prev_in);
+            self.hp_prev_in = input;
+            self.hp_prev_out = y;
+            input = y;
+        }
+        let out = self.out_fifo[self.out_read];
+        self.out_read += 1;
+        self.in_buf[self.hop + self.in_pos] = input;
+        self.in_pos += 1;
+        if self.in_pos >= self.hop {
+            self.process_hop(level);
+        }
+        out
+    }
+}
+
+/// 独立麦克风处理链：输入增益 → 实时 STFT 频域维纳降噪 → 噪声门 → 软拐点压缩。
 #[derive(Debug, Clone)]
 pub struct MicDspChain {
     config: MicDspConfig,
     sample_rate: f32,
+    spectral: SpectralDenoiser,
     gate_gain: f32,
     gate_open: bool,
     level_env: f32,
@@ -109,11 +299,6 @@ pub struct MicDspChain {
     level_release: f32,
     gate_attack: f32,
     gate_release: f32,
-    floor_coeff: f32,
-    denoise_attack: f32,
-    denoise_release: f32,
-    noise_floor: f32,
-    denoise_gain: f32,
     comp_env: f32,
     comp_attack: f32,
     comp_release: f32,
@@ -126,6 +311,7 @@ impl MicDspChain {
         Self {
             config,
             sample_rate,
+            spectral: SpectralDenoiser::new(sample_rate),
             gate_gain: 0.0,
             gate_open: false,
             level_env: 0.0,
@@ -133,11 +319,6 @@ impl MicDspChain {
             level_release: ms_coeff(50.0, sample_rate),
             gate_attack: ms_coeff(3.0, sample_rate),
             gate_release: ms_coeff(60.0, sample_rate),
-            floor_coeff: (1.0 / (sample_rate * 0.5)).clamp(0.00001, 0.01),
-            denoise_attack: ms_coeff(5.0, sample_rate),
-            denoise_release: ms_coeff(40.0, sample_rate),
-            noise_floor: 0.0,
-            denoise_gain: 1.0,
             comp_env: 0.0,
             comp_attack: ms_coeff(5.0, sample_rate),
             comp_release: ms_coeff(80.0, sample_rate),
@@ -154,19 +335,24 @@ impl MicDspChain {
     }
 
     pub fn set_config(&mut self, config: MicDspConfig) {
+        if self.config.denoise_level != config.denoise_level {
+            self.spectral.reset();
+        }
         self.config = config;
     }
 
     pub fn set_denoise_level(&mut self, level: DenoiseLevel) {
+        if self.config.denoise_level != level {
+            self.spectral.reset();
+        }
         self.config.denoise_level = level;
     }
 
     pub fn reset(&mut self) {
+        self.spectral.reset();
         self.gate_gain = 0.0;
         self.gate_open = false;
         self.level_env = 0.0;
-        self.noise_floor = 0.0;
-        self.denoise_gain = 1.0;
         self.comp_env = 0.0;
         self.comp_gain = 1.0;
     }
@@ -179,47 +365,21 @@ impl MicDspChain {
         let gain = db_to_linear(self.config.gain_db);
         let mut x = input * gain;
 
-        // 1) 电平包络（快 attack / 慢 release），用 RMS 口径，避免峰值抖。
+        // 1) 真正频域 STFT 维纳降噪（Off 档零延迟直通）。
+        x = self.spectral.process_sample(x, self.config.denoise_level);
+
+        // 2) 电平包络（快 attack / 慢 release，RMS 口径），供降噪后的噪声门判定。
         let power = x * x;
         let level_coeff = if power > self.level_env * self.level_env {
             self.level_attack
         } else {
             self.level_release
         };
-        let target_power = power;
         let smoothed_power =
-            self.level_env * self.level_env + (target_power - self.level_env * self.level_env) * level_coeff;
+            self.level_env * self.level_env + (power - self.level_env * self.level_env) * level_coeff;
         self.level_env = smoothed_power.max(0.0).sqrt();
 
-        // 2) 自适应噪声底：安静段跟踪稳态底噪，明显高于底噪的语音段几乎不动。
-        if self.noise_floor <= 1e-6 {
-            self.noise_floor = self.level_env.clamp(1e-6, 0.12);
-        } else if self.level_env < 0.12 {
-            self.noise_floor += (self.level_env - self.noise_floor) * self.floor_coeff;
-        } else {
-            // 语音段：只极慢地回落，避免把讲话声学成噪声底。
-            self.noise_floor *= 0.999_995;
-        }
-        self.noise_floor = self.noise_floor.clamp(1e-7, 0.5);
-
-        // 3) 纯 Rust 抑制：Wiener 风格的谱包络减法。稳态风扇 / 键盘底噪
-        //    与 noise_floor 同量级 ⇒ 增益接近 0；语音远高于底噪 ⇒ 接近 1。
-        let strength = self.config.denoise_level.strength();
-        let target_denoise = if strength <= 0.0 {
-            1.0
-        } else {
-            let ratio = self.noise_floor / self.level_env.max(self.noise_floor);
-            (1.0 - ratio * (0.55 + 0.45 * strength)).clamp(0.0, 1.0)
-        };
-        let denoise_coeff = if target_denoise > self.denoise_gain {
-            self.denoise_attack
-        } else {
-            self.denoise_release
-        };
-        self.denoise_gain += (target_denoise - self.denoise_gain) * denoise_coeff;
-        x *= self.denoise_gain;
-
-        // 4) 平滑噪声门：3ms 开、60ms 关。阈值带一点迟滞，避免边界抖动。
+        // 3) 平滑噪声门：3ms 开、60ms 关，带迟滞避免边界抖动。
         let open_threshold = db_to_linear(self.config.noise_gate_db);
         let close_threshold = open_threshold * 0.7;
         if self.gate_open {
@@ -238,7 +398,7 @@ impl MicDspChain {
         self.gate_gain += (gate_target - self.gate_gain) * gate_coeff;
         x *= self.gate_gain;
 
-        // 5) 软拐点压缩：阈值 -18dBFS、3:1、6dB knee。
+        // 4) 软拐点压缩：阈值 -18dBFS、3:1、6dB knee。
         let abs = x.abs();
         let comp_coeff = if abs > self.comp_env {
             self.comp_attack
@@ -844,94 +1004,258 @@ struct FxParams {
     reverb: bool,
 }
 
+/// WSOLA 互相关相位对齐 + Hann 平方窗 + 4 点三次 Hermite 实时人声变调器。
+///
+/// 相比旧版「固定 42ms 三角窗 + 线性插值」（每半个窗长硬交叉淡化，产生明显重影与金属颤音），
+/// 每次读头过零重置时在 ±3ms 邻域做互相关相位搜索，对齐人声基音周期波形后再用平滑
+/// 余弦平方窗（`sin^2(π·φ)`，能量恒定无幅度起伏）交叉淡化，彻底消除重影与抖动；
+/// `|ratio - 1.0| < 1e-4` 时严格零延迟直通。
 #[derive(Debug, Clone)]
 struct PitchShifter {
     buffer: Vec<f32>,
+    mask: usize,
     write: usize,
     phase: f32,
     depth: f32,
+    search_radius: usize,
+    offset_a: f32,
+    offset_b: f32,
+    prev_phase: f32,
 }
 
 impl PitchShifter {
     fn new(sample_rate: f32) -> Self {
         let size = ((sample_rate * 0.085) as usize)
             .next_power_of_two()
-            .clamp(1_024, 8_192);
+            .clamp(2_048, 16_384);
+        // 约 24ms 主窗长：足够覆盖低至 80Hz 的人声基音，同时避免 42ms 带来的回声重影。
+        let depth = (sample_rate * 0.024).clamp(256.0, (size as f32) * 0.42);
+        let search_radius = ((sample_rate * 0.003) as usize).clamp(16, 192);
         Self {
             buffer: vec![0.0; size],
+            mask: size - 1,
             write: 0,
             phase: 0.0,
-            depth: (size as f32 - 4.0) * 0.5,
+            depth,
+            search_radius,
+            offset_a: 0.0,
+            offset_b: 0.0,
+            prev_phase: 0.0,
         }
     }
 
     #[inline]
-    fn read(&self, delay: f32) -> f32 {
-        let len = self.buffer.len();
-        let mut pos = self.write as f32 - delay;
-        while pos < 0.0 {
-            pos += len as f32;
+    fn sample_at(&self, index_back: usize) -> f32 {
+        self.buffer[self.write.wrapping_sub(index_back) & self.mask]
+    }
+
+    /// 4 点 Catmull-Rom / Hermite 三次插值读取，消除线性插值的高频暗闷与镜像毛刺。
+    #[inline]
+    fn read_cubic(&self, delay: f32) -> f32 {
+        let clamped = delay.clamp(2.0, (self.buffer.len() - 4) as f32);
+        let base = clamped.floor() as usize;
+        let t = clamped - base as f32;
+        let y0 = self.sample_at(base.saturating_sub(1));
+        let y1 = self.sample_at(base);
+        let y2 = self.sample_at(base + 1);
+        let y3 = self.sample_at(base + 2);
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    /// 在 `base_delay ± search_radius` 内寻找与参照读头 `ref_delay` 波形最同相的偏移量。
+    fn best_phase_offset(&self, base_delay: f32, ref_delay: f32) -> f32 {
+        let ref_base = ref_delay.clamp(4.0, (self.buffer.len() - 64) as f32) as usize;
+        let cand_center = base_delay.clamp(
+            (self.search_radius + 4) as f32,
+            (self.buffer.len() - self.search_radius - 64) as f32,
+        ) as usize;
+        let mut best_shift: isize = 0;
+        let mut best_score = f32::NEG_INFINITY;
+        let radius = self.search_radius as isize;
+        // 步长 2 抽样做 24 点归一化相关：实时单声道开销 < 0.05%，且只在新窗起点跑一次。
+        let mut shift = -radius;
+        while shift <= radius {
+            let cand = (cand_center as isize + shift).max(2) as usize;
+            let mut corr = 0.0_f32;
+            let mut energy = 1e-6_f32;
+            for k in 0..24 {
+                let a = self.sample_at(ref_base + k * 2);
+                let b = self.sample_at(cand + k * 2);
+                corr += a * b;
+                energy += b * b;
+            }
+            let score = corr / energy.sqrt();
+            if score > best_score {
+                best_score = score;
+                best_shift = shift;
+            }
+            shift += 2;
         }
-        while pos >= len as f32 {
-            pos -= len as f32;
-        }
-        let base = pos.floor() as usize % len;
-        let next = (base + 1) % len;
-        let frac = pos - pos.floor();
-        self.buffer[base] * (1.0 - frac) + self.buffer[next] * frac
+        best_shift as f32
     }
 
     #[inline]
     fn process(&mut self, input: f32, ratio: f32) -> f32 {
-        let len = self.buffer.len();
-        self.buffer[self.write] = if input.is_finite() { input } else { 0.0 };
-        let delay_a = self.phase * self.depth;
+        let x = if input.is_finite() { input } else { 0.0 };
+        self.buffer[self.write] = x;
+        if (ratio - 1.0).abs() < 1e-4 {
+            self.write = (self.write + 1) & self.mask;
+            return x;
+        }
+        let phase_a = self.phase;
         let phase_b = (self.phase + 0.5).fract();
-        let delay_b = phase_b * self.depth;
-        let a = self.read(delay_a);
-        let b = self.read(delay_b);
-        let weight_a = 1.0 - (2.0 * self.phase - 1.0).abs();
+        let prev_b = (self.prev_phase + 0.5).fract();
+        // 当读头 A 或 B 刚绕回 0（权值为 0，完全静音时）做一次基音相位对齐，零爆音。
+        let base_margin = self.search_radius as f32 + 8.0;
+        if (self.prev_phase > 0.75 && phase_a < 0.25) || (self.prev_phase < 0.25 && phase_a > 0.75) {
+            let ref_d = base_margin + phase_b * self.depth + self.offset_b;
+            self.offset_a = self.best_phase_offset(base_margin + phase_a * self.depth, ref_d);
+        }
+        if (prev_b > 0.75 && phase_b < 0.25) || (prev_b < 0.25 && phase_b > 0.75) {
+            let ref_d = base_margin + phase_a * self.depth + self.offset_a;
+            self.offset_b = self.best_phase_offset(base_margin + phase_b * self.depth, ref_d);
+        }
+        let delay_a = base_margin + phase_a * self.depth + self.offset_a;
+        let delay_b = base_margin + phase_b * self.depth + self.offset_b;
+        let a = self.read_cubic(delay_a);
+        let b = self.read_cubic(delay_b);
+        // 平滑余弦平方窗：w_a + w_b == 1.0，平滑无尖角、无振幅调制抖动。
+        let s = (std::f32::consts::PI * phase_a).sin();
+        let weight_a = s * s;
         let out = a * weight_a + b * (1.0 - weight_a);
-        // 延迟变化率 = 1 - ratio，除以 depth 得到 phase 步进。
-        self.phase += (1.0 - ratio) / self.depth.max(1.0);
-        self.phase = self.phase.rem_euclid(1.0);
-        self.write = (self.write + 1) % len;
+        self.prev_phase = self.phase;
+        self.phase = (self.phase + (1.0 - ratio) / self.depth.max(1.0)).rem_euclid(1.0);
+        self.write = (self.write + 1) & self.mask;
         out
     }
 
     fn reset(&mut self) {
-        self.buffer.iter_mut().for_each(|v| *v = 0.0);
+        self.buffer.fill(0.0);
         self.write = 0;
         self.phase = 0.0;
+        self.prev_phase = 0.0;
+        self.offset_a = 0.0;
+        self.offset_b = 0.0;
     }
 }
 
+/// 轻量二阶峰值/架式双二阶滤波器（供 3 段声道共振峰搬移使用）。
+#[derive(Debug, Clone, Copy, Default)]
+struct SimpleBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl SimpleBiquad {
+    fn set_peaking(&mut self, freq_hz: f32, q: f32, gain_db: f32, sr: f32) {
+        let f = freq_hz.clamp(60.0, sr * 0.45);
+        let q = q.max(0.3);
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * f / sr;
+        let (sin_w, cos_w) = (w0.sin(), w0.cos());
+        let alpha = sin_w / (2.0 * q);
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha / a;
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        if self.z1.abs() < 1e-20 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-20 {
+            self.z2 = 0.0;
+        }
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// 3 段声道共振峰搬移器（F1 口腔 / F2 咽腔 / F3 明亮度 + 胸腔均衡）：
+/// 正值上移 F1/F2/F3（更轻亮女性化/二次元），负值下移（更厚重胸腔/大叔音）。
 #[derive(Debug, Clone)]
 struct FormantTilt {
-    low: f32,
-    alpha: f32,
+    sr: f32,
+    last_tilt: f32,
+    f1: SimpleBiquad,
+    f2: SimpleBiquad,
+    f3: SimpleBiquad,
+    chest: SimpleBiquad,
 }
 
 impl FormantTilt {
     fn new(sample_rate: f32) -> Self {
-        Self {
-            low: 0.0,
-            alpha: (1.0
-                - (-2.0 * std::f32::consts::PI * 700.0 / sample_rate.max(8_000.0)).exp())
-            .clamp(0.0, 1.0),
+        let mut s = Self {
+            sr: sample_rate.max(8_000.0),
+            last_tilt: f32::NAN,
+            f1: SimpleBiquad::default(),
+            f2: SimpleBiquad::default(),
+            f3: SimpleBiquad::default(),
+            chest: SimpleBiquad::default(),
+        };
+        s.update(0.0);
+        s
+    }
+
+    fn update(&mut self, tilt: f32) {
+        let tilt = tilt.clamp(-1.0, 1.0);
+        if (self.last_tilt - tilt).abs() < 1e-3 {
+            return;
         }
+        self.last_tilt = tilt;
+        // 按比例搬移 3 个关键人声共振峰（F1~550Hz / F2~1650Hz / F3~2900Hz）。
+        let scale = 2.0_f32.powf(tilt * 0.48);
+        let boost = tilt.abs() * 5.2;
+        self.f1.set_peaking(550.0 * scale, 2.2, boost * 0.75, self.sr);
+        self.f2.set_peaking(1_650.0 * scale, 2.4, boost, self.sr);
+        self.f3.set_peaking(2_900.0 * scale, 2.6, boost * 0.65, self.sr);
+        // 同时压低反方向原声道残留，避免只增不减导致发闷或尖刺。
+        self.chest.set_peaking(220.0, 1.1, -tilt * 4.5, self.sr);
     }
 
     #[inline]
     fn process(&mut self, input: f32, tilt: f32) -> f32 {
-        self.low += (input - self.low) * self.alpha;
-        let high = input - self.low;
-        let tilt = tilt.clamp(-1.0, 1.0);
-        self.low * (1.0 - tilt * 0.5) + high * (1.0 + tilt * 0.5)
+        if tilt.abs() < 1e-3 {
+            return input;
+        }
+        self.update(tilt);
+        let mut x = self.chest.process(input);
+        x = self.f1.process(x);
+        x = self.f2.process(x);
+        x = self.f3.process(x);
+        x
     }
 
     fn reset(&mut self) {
-        self.low = 0.0;
+        self.f1.reset();
+        self.f2.reset();
+        self.f3.reset();
+        self.chest.reset();
     }
 }
 
@@ -958,7 +1282,6 @@ impl RadioFilter {
 
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
-        // 一阶低通（3.4kHz）+ 一阶高通（300Hz）。
         self.low += (input - self.low) * self.low_alpha;
         self.high += (self.low - self.high) * self.high_alpha;
         self.low - self.high
@@ -970,35 +1293,110 @@ impl RadioFilter {
     }
 }
 
+/// Schroeder / Freeverb 风格扩散混响：4 条互质阻尼梳状滤波器并联 → 2 级全通扩散器，
+/// 彻底消除旧版单 120ms 延迟线的金属回声振铃。
+#[derive(Debug, Clone)]
+struct CombLine {
+    buf: Vec<f32>,
+    pos: usize,
+    damp_state: f32,
+    feedback: f32,
+}
+
+impl CombLine {
+    fn new(len: usize, feedback: f32) -> Self {
+        Self {
+            buf: vec![0.0; len.max(16)],
+            pos: 0,
+            damp_state: 0.0,
+            feedback,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let out = self.buf[self.pos];
+        self.damp_state = out * 0.72 + self.damp_state * 0.28;
+        self.buf[self.pos] = x + self.damp_state * self.feedback;
+        self.pos = (self.pos + 1) % self.buf.len();
+        out
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.pos = 0;
+        self.damp_state = 0.0;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AllpassLine {
+    buf: Vec<f32>,
+    pos: usize,
+}
+
+impl AllpassLine {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(8)],
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let delayed = self.buf[self.pos];
+        let out = -x + delayed;
+        self.buf[self.pos] = x + delayed * 0.5;
+        self.pos = (self.pos + 1) % self.buf.len();
+        out
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.pos = 0;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SimpleHall {
-    buffer: Vec<f32>,
-    pos: usize,
-    damp: f32,
+    combs: [CombLine; 4],
+    ap1: AllpassLine,
+    ap2: AllpassLine,
 }
 
 impl SimpleHall {
     fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let ms = |t: f32| (sr * t * 0.001).round() as usize;
         Self {
-            buffer: vec![0.0; (sample_rate * 0.12) as usize + 1],
-            pos: 0,
-            damp: 0.0,
+            combs: [
+                CombLine::new(ms(29.7), 0.76),
+                CombLine::new(ms(37.1), 0.74),
+                CombLine::new(ms(41.1), 0.72),
+                CombLine::new(ms(43.7), 0.70),
+            ],
+            ap1: AllpassLine::new(ms(5.0)),
+            ap2: AllpassLine::new(ms(1.7)),
         }
     }
 
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
-        let delayed = self.buffer[self.pos];
-        self.damp += (delayed - self.damp) * 0.66;
-        self.buffer[self.pos] = input + self.damp * 0.38;
-        self.pos = (self.pos + 1) % self.buffer.len();
-        delayed
+        let mut sum = 0.0_f32;
+        for comb in &mut self.combs {
+            sum += comb.process(input);
+        }
+        let diffused = self.ap2.process(self.ap1.process(sum * 0.25));
+        diffused
     }
 
     fn reset(&mut self) {
-        self.buffer.iter_mut().for_each(|v| *v = 0.0);
-        self.pos = 0;
-        self.damp = 0.0;
+        for comb in &mut self.combs {
+            comb.reset();
+        }
+        self.ap1.reset();
+        self.ap2.reset();
     }
 }
 

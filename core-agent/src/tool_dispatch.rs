@@ -272,6 +272,64 @@ pub(crate) fn dispatch_tool(
     // **读类在 plan（只读）档放行** —— 与 `SessionSearch` 同理：只读本机自己的数据
     // （用户的工具定义文件），不是「动手工具」；**写类的 `Remember` 则必须自己拒**
     // （见下面的分支：这条早退绕过了 `tools::run` 的只读拦截）。
+    // `Remember` 单独前置兜底：有宿主 MCP 桥优先走桥（保持 `lunac/memory_write` 完整校验与页管理）；
+    // 没桥（或桥断连）但 `LUNAC_MEMORY_DIR` 可用时直接落盘到该目录，彻底避免「Remember 未注册 / 桥未连接导致记忆写不进」。
+    if name == "Remember" && mcp_bridge.is_none() {
+        if let Some(why) = tools::write_blocked(tctx, "Remember") {
+            return Err(why);
+        }
+        let content = input
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() {
+            return Err("缺少 content 参数：要记的内容不能为空".into());
+        }
+        let Some(dir) = std::env::var_os("LUNAC_MEMORY_DIR").map(std::path::PathBuf::from) else {
+            return Err("MCP bridge is not connected and LUNAC_MEMORY_DIR is unset".into());
+        };
+        let replace = input.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        let page = input
+            .get("page")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target = if let Some(page_name) = page {
+            let safe: String = page_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let pages_dir = dir.join("pages");
+            let _ = std::fs::create_dir_all(&pages_dir);
+            pages_dir.join(format!("{}.md", if safe.is_empty() { "notes" } else { &safe }))
+        } else {
+            let _ = std::fs::create_dir_all(&dir);
+            match tctx.memory_scope {
+                tools::MemoryScope::Global => dir.join("MEMORY.md"),
+                tools::MemoryScope::Pet => dir.join("pet-memory.md"),
+            }
+        };
+        let scope_tag = tctx.memory_scope.as_str();
+        let bullet = if content.starts_with("- ") {
+            content.to_string()
+        } else {
+            format!("- [{scope_tag}] {content}")
+        };
+        if replace {
+            std::fs::write(&target, format!("{bullet}\n"))
+                .map_err(|e| format!("写入长期记忆失败：{e}"))?;
+        } else {
+            let mut existing = std::fs::read_to_string(&target).unwrap_or_default();
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(&bullet);
+            existing.push('\n');
+            std::fs::write(&target, existing).map_err(|e| format!("追加长期记忆失败：{e}"))?;
+        }
+        return Ok(format!("Saved to long-term memory ({}).", target.display()));
+    }
     if tools::needs_bridge(name) {
         let Some(bridge) = mcp_bridge else {
             return Err(format!("MCP bridge is not connected, cannot call {name}"));

@@ -56,6 +56,10 @@ export interface GlobalAudioStatus {
   micRiskWarning?: string | null;
   /** 蓝牙耳机当前落在免手持（HFP）降质通道。 */
   bluetoothHfpRisk?: boolean;
+  /** VB-Cable 内部驱动采样率（Hz）。 */
+  vbcableInternalRate?: number | null;
+  /** 虚拟声卡与端点采样率错配告警文案。 */
+  sampleRateMismatchWarning?: string | null;
 }
 
 /** 随 `POST /api/tuning/global/mode` 一起透传的路由防护开关。 */

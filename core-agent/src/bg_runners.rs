@@ -170,7 +170,12 @@ pub fn hand_off_to_background(job: BackgroundJob) -> String {
                     if ctl.stop.load(Ordering::Relaxed) {
                         tree.kill_all();
                         let _ = child.kill();
+                        // 双保险：Job Object 终止失败（例如嵌套作业受限）时再按 pid 整树强杀。
+                        crate::process_tree::kill_pid_tree(pid);
                         let _ = child.wait();
+                        crate::log::info(format!(
+                            "后台命令 {id2} 收到 stop，已强杀整棵进程树 pid={pid}"
+                        ));
                         cancelled = true;
                         break None;
                     }

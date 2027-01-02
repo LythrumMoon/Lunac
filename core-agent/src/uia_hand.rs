@@ -737,8 +737,8 @@ mod tests {
 
         assert_eq!(
             UNIFIED_CORE_TOOL_NAMES.len(),
-            12,
-            "顶层必须恰好是 12 颗统一原语"
+            14,
+            "顶层必须恰好是 14 颗统一原语"
         );
         for profile in [
             ToolProfile::CodingCore,

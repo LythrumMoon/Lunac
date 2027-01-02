@@ -192,11 +192,11 @@ pub(super) struct PiController {
 }
 
 impl PiController {
-    pub(super) fn nudge(&mut self, fill_frames: usize, target_frames: usize) -> f64 {
+    pub(super) fn nudge(&mut self, fill_frames: f64, target_frames: usize) -> f64 {
         if target_frames == 0 {
             return 0.0;
         }
-        let error = (fill_frames as f64 - target_frames as f64) / target_frames as f64;
+        let error = (fill_frames - target_frames as f64) / target_frames as f64;
         self.integral =
             (self.integral + error * PI_KI).clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE);
         (PI_KP * error + self.integral).clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE)
@@ -338,6 +338,8 @@ pub(super) struct OutputHandler {
     /// 正在欠载：fade_gain 向 0 走，但不把 `prev` 硬置零。
     pub(super) starving: bool,
     pub(super) pi: PiController,
+    /// 平滑后的填充水位（帧）：滤掉 10ms 回调突发锯齿，只把长期晶振漂移喂给 PI。
+    pub(super) smoothed_fill: f64,
     pub(super) jitter: AdaptiveJitter,
     pub(super) last_tick: Instant,
     pub(super) realtime: RealtimeBoost,
@@ -377,6 +379,7 @@ impl OutputHandler {
             fade_gain: 0.0,
             starving: false,
             pi: PiController::default(),
+            smoothed_fill: target_frames.max(1) as f64,
             jitter: AdaptiveJitter::new(profile, in_rate, initial_underruns),
             last_tick: Instant::now(),
             realtime: RealtimeBoost::new(),
@@ -437,19 +440,29 @@ impl OutputHandler {
         let channels = self.out_channels;
         let fifo = Arc::clone(&self.fifo);
 
-        // 每个输出回调只更新一次 PI，而不是逐样本。
+        // 每个输出回调只更新一次 PI，并且只喂经过 EMA 平滑后的长期填充水位：
+        // 彻底滤除 10ms 采集突发与输出拉取之间的锯齿震荡，避免把回调拍频放大成
+        // 50–100Hz FM 电音调制。
         let fill_frames = fifo.len() / channels;
-        let nudge = self.pi.nudge(fill_frames, self.target_frames);
+        if !self.priming {
+            self.smoothed_fill +=
+                FILL_EMA_ALPHA * (fill_frames as f64 - self.smoothed_fill);
+        } else {
+            self.smoothed_fill = self.target_frames as f64;
+        }
+        let nudge = self.pi.nudge(self.smoothed_fill, self.target_frames);
         if self.same_rate {
-            let error = (fill_frames as f64 - self.target_frames as f64)
+            let error = (self.smoothed_fill - self.target_frames as f64)
                 / self.target_frames as f64;
-            // 回调边界上 frac 的稳态值是 1.0（刚好攒够一帧相位）；0 与 1 都是整相位。
             let integer_phase = self.frac < 1e-4 || (self.frac - 1.0).abs() < 1e-4;
-            if error.abs() < SAME_RATE_DEADBAND_RATIO
-                && self.pi.integral.abs() < 1e-4
-                && integer_phase
-            {
-                self.step = 1.0;
+            if error.abs() < SAME_RATE_DEADBAND_RATIO && self.pi.integral.abs() < 5e-5 {
+                if integer_phase {
+                    self.step = 1.0;
+                    self.frac = if self.frac < 0.5 { 0.0 } else { 1.0 };
+                } else {
+                    let pull = if self.frac > 0.5 { 1e-4 } else { -1e-4 };
+                    self.step = 1.0 + pull;
+                }
             } else {
                 let clamped = nudge.clamp(
                     -SAME_RATE_MAX_RATE_NUDGE,
@@ -470,6 +483,7 @@ impl OutputHandler {
                     continue;
                 }
                 self.priming = false;
+                self.smoothed_fill = (fifo.len() / channels) as f64;
             }
 
             while self.frac >= 1.0 {

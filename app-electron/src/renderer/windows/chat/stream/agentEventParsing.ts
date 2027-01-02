@@ -321,6 +321,11 @@ export interface AgentEventPatch {
   kind: AgentEventKind;
   /** Assistant text to append (streaming delta or a whole text block). */
   text?: string;
+  /**
+   * `assistant` 整包帧里位于最后一个 `tool_use` 之前的文本：只是工具调用前的
+   * 过程旁白，不进回答气泡，由调用方降级为 `step_note`。
+   */
+  commentary?: string;
   /** Reasoning text to append. */
   thinking?: string;
   /** Final answer from a `result` frame, used only when nothing streamed. */
@@ -331,6 +336,52 @@ export interface AgentEventPatch {
   /** Terminal frame (`result` / `turn_end`) or an already complete answer. */
   done?: boolean;
   failed?: boolean;
+}
+
+export interface AssistantTextParts {
+  /** Text blocks before the last `tool_use`: process commentary, not the reply. */
+  commentary: string;
+  /** Text blocks after the last `tool_use` (all text when no tool is called). */
+  answer: string;
+}
+
+/**
+ * Split an `assistant` frame's text blocks by block order. Text that precedes
+ * the last `tool_use` only narrates the next tool call; text that follows it
+ * (or any text in a frame without a tool call) is the reply itself and must
+ * stay in the answer bubble instead of being folded into the collapsed process.
+ */
+export function assistantTextParts(content: unknown): AssistantTextParts {
+  if (!Array.isArray(content)) {
+    return { commentary: "", answer: "" };
+  }
+  let lastToolIndex = -1;
+  content.forEach((block, index) => {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as Record<string, unknown>).type === "tool_use"
+    ) {
+      lastToolIndex = index;
+    }
+  });
+  let commentary = "";
+  let answer = "";
+  content.forEach((block, index) => {
+    if (!block || typeof block !== "object") {
+      return;
+    }
+    const record = block as Record<string, unknown>;
+    if (record.type !== "text" || typeof record.text !== "string") {
+      return;
+    }
+    if (lastToolIndex >= 0 && index < lastToolIndex) {
+      commentary += record.text;
+    } else {
+      answer += record.text;
+    }
+  });
+  return { commentary, answer };
 }
 
 /**
@@ -401,26 +452,25 @@ export function agentEventPatch(event: Record<string, unknown>): AgentEventPatch
         ? (event.message as Record<string, unknown>)
         : null;
     const content = Array.isArray(message?.content) ? message!.content : [];
-    let text = "";
+    const { commentary, answer } = assistantTextParts(content);
     let thinking = "";
     for (const block of content) {
       if (!block || typeof block !== "object") {
         continue;
       }
       const record = block as Record<string, unknown>;
-      if (record.type === "text" && typeof record.text === "string") {
-        text += record.text;
-      } else if (record.type === "thinking" && typeof record.thinking === "string") {
+      if (record.type === "thinking" && typeof record.thinking === "string") {
         thinking += record.thinking;
       }
     }
     const actions = actionsFromAgentEvent({ message: { content } });
-    if (!text && !thinking && actions.length === 0) {
+    if (!answer && !commentary && !thinking && actions.length === 0) {
       return null;
     }
     return {
       kind: "answer",
-      text: text || undefined,
+      text: answer || undefined,
+      commentary: commentary || undefined,
       thinking: thinking || undefined,
       actions: actions.length > 0 ? actions : undefined,
     };

@@ -9,7 +9,7 @@
  * buttons. Renders nothing at all when idle.
  */
 
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 
 import { todoProgress, type TodoItem } from "./stream/TodoWidgets";
 
@@ -68,7 +68,7 @@ export function formatCommandElapsed(startedAt: number, now: number): string {
   return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
 }
 
-export function TaskStatusBar({
+function TaskStatusBarView({
   todos = [],
   runningCommand,
   runningCommands = [],
@@ -98,9 +98,9 @@ export function TaskStatusBar({
   const hasTodoList = todos.length > 0;
   const hasCommands = commands.length > 0;
   const hasAnyCommand = hasCommands || Boolean(command);
-  const open =
-    override ??
-    ((hasTodoList && todos.length <= AUTO_EXPAND_LIMIT) || hasAnyCommand);
+  // 默认展开只跟待办清单有关：只有后台命令 / 终端时先收成单行摘要，
+  // 由用户点开再看逐条明细（与 taskStatusBar 的交互契约一致）。
+  const open = override ?? (hasTodoList && todos.length <= AUTO_EXPAND_LIMIT);
   const heading =
     hasTodoList && hasAnyCommand
       ? "任务与后台命令"
@@ -325,3 +325,10 @@ export function TaskStatusBar({
     </section>
   );
 }
+
+/**
+ * 挂在输入框上方每秒跳动：用 memo 隔开宿主因键入文字触发的重渲染，避免整个
+ * 任务条（含后台命令计时）跟着输入框每个字符重画一遍。
+ */
+export const TaskStatusBar = memo(TaskStatusBarView);
+

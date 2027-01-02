@@ -407,16 +407,20 @@ pub(crate) struct Steering {
     pub(crate) inserts: Vec<(String, Vec<Value>)>,
     /// 收到 `{"type":"pause"}` ⇒ 在轮首停住并落检查点。
     pub(crate) paused: bool,
+    /// 收到 `{"type":"compact","focus":...}` ⇒ 在轮首安全点立即执行一次手动压缩
+    /// （`Some(focus)` 表示本轮首触发压缩；`focus` 本身可为 `None`）。
+    pub(crate) compact_focus: Option<Option<String>>,
 }
 
 /// 轮首安全点：把 stdin 队列里**已到达**的消息分流。
 ///
 /// 为什么只能在轮首做：此刻上一批 `tool_use` 的 `tool_result` 已经全部回灌，
-/// history 是静止的 —— 注入一条 user 消息不会拆坏配对；而工具批中途插消息会直接
-/// 触发端点的 `tool_use` / `tool_result` 校验失败。
+/// history 是静止的 —— 注入一条 user 消息或原地压缩都不会拆坏配对；
+/// 而工具批中途改 history 会直接触发端点的 `tool_use` / `tool_result` 校验失败。
 pub(crate) fn drain_steering(rx: &mpsc::Receiver<Value>, backlog: &mut VecDeque<Value>) -> Steering {
     let mut inserts = Vec::new();
     let mut paused = false;
+    let mut compact_focus: Option<Option<String>> = None;
     loop {
         match rx.try_recv() {
             Ok(msg) => match stdin_kind(&msg) {
@@ -434,6 +438,15 @@ pub(crate) fn drain_steering(rx: &mpsc::Receiver<Value>, backlog: &mut VecDeque<
                     inserts.push((text, images));
                 }
                 StdinKind::Pause => paused = true,
+                StdinKind::Compact => {
+                    let focus = msg
+                        .get("focus")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    compact_focus = Some(focus);
+                }
                 // 非插入类消息一律留给主循环（顺序与到达顺序一致）。
                 _ => backlog.push_back(msg),
             },
@@ -441,7 +454,11 @@ pub(crate) fn drain_steering(rx: &mpsc::Receiver<Value>, backlog: &mut VecDeque<
             Err(mpsc::TryRecvError::Disconnected) => break,
         }
     }
-    Steering { inserts, paused }
+    Steering {
+        inserts,
+        paused,
+        compact_focus,
+    }
 }
 
 /// 把一批中途插入压进 history，并上报统计事件。返回实际插入的条数。
@@ -669,27 +686,77 @@ pub(crate) fn cap_inject(text: &str) -> String {
     }
 }
 
-/// 取当前长期记忆文本；没有 / 空 / 出错都返回 `None`（**不报错** —— 记忆是锦上添花）。
+/// 直接从本地 `LUNAC_MEMORY_DIR` 兜底读取长期记忆（`MEMORY.md` + `pages/*.md`）。
 ///
-/// `scope` = 读哪一份（全局 / 桌宠私有）。两个调用方：启动 / 按轮注入（`memory_block`）
-/// 与每次复盘前的「当前记忆」（放进复盘的提示词，好让它不重复写已有条目）。
-pub(crate) fn fetch_memory(bridge: Option<&mut mcp::McpSet>, scope: tools::MemoryScope) -> Option<String> {
-    let b = bridge?;
-    match b.memory_read(scope.as_str()) {
-        Ok(t) => {
-            let t = t.trim();
-            // 空记忆时服务端回的那句是**回执文案**，不是记忆内容
-            if t.is_empty() || t == "(long-term memory is empty)" {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        }
-        Err(e) => {
-            elog!("[agent] 长期记忆读取失败（当作没有）: {e}");
-            None
+/// 当 stdio MCP 桥不可用 / 握手超时时，不再静默把长期记忆注空，保证重启或断桥下
+/// 记忆注入依然可靠生效。
+pub(crate) fn read_local_memory_dir(scope: tools::MemoryScope) -> Option<String> {
+    let dir = std::env::var_os("LUNAC_MEMORY_DIR").map(std::path::PathBuf::from)?;
+    if !dir.is_dir() {
+        return None;
+    }
+    let main_file = match scope {
+        tools::MemoryScope::Global => dir.join("MEMORY.md"),
+        tools::MemoryScope::Pet => dir.join("pet-memory.md"),
+    };
+    let mut out = String::new();
+    if let Ok(text) = std::fs::read_to_string(&main_file) {
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
         }
     }
+    if matches!(scope, tools::MemoryScope::Global) {
+        let pages_dir = dir.join("pages");
+        if let Ok(entries) = std::fs::read_dir(&pages_dir) {
+            let mut files: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+                .collect();
+            files.sort();
+            for path in files {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let trimmed = text.trim_start_matches('\u{feff}').trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("notes");
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&format!("## {stem}\n{trimmed}"));
+            }
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 取当前长期记忆文本；优先走宿主 MCP 桥，桥不可用或失败时直接读本地 `LUNAC_MEMORY_DIR` 兜底。
+pub(crate) fn fetch_memory(bridge: Option<&mut mcp::McpSet>, scope: tools::MemoryScope) -> Option<String> {
+    if let Some(b) = bridge {
+        match b.memory_read(scope.as_str()) {
+            Ok(t) => {
+                let t = t.trim();
+                if !t.is_empty() && t != "(long-term memory is empty)" {
+                    return Some(t.to_string());
+                }
+            }
+            Err(e) => {
+                elog!("[agent] MCP 长期记忆读取失败，回退本地直读: {e}");
+            }
+        }
+    }
+    read_local_memory_dir(scope)
 }
 
 /// 取某一作用域的「记忆注入段」（带前导空行，拼进注入块正文）。

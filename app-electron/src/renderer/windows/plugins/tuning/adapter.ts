@@ -85,19 +85,27 @@ export const TUNING_SUB_TABS: ReadonlyArray<{ id: TuningSubTab; label: string }>
   { id: "mic_fx", label: "输入与语音" },
 ];
 
-/** 三类路由诊断提醒的稳定签名。 */
+/** 四类路由诊断提醒的稳定签名。 */
 export const ROUTING_ALERT_SIGNATURES = {
+  sampleRateMismatch: "sample-rate-mismatch",
   micRisk: "mic-risk",
   bluetoothHfp: "bluetooth-hfp",
   cableChannels: "cable-2ch",
 } as const;
 
-/** 汇总当前链路的路由诊断提醒（顺序：串音 → 蓝牙 HFP → 7.1 录制声道）。 */
+/** 汇总当前链路的路由诊断提醒（顺序：采样率错配 → 串音 → 蓝牙 HFP → 7.1 录制声道）。 */
 export function buildRoutingAlerts(
   audioMode: AudioRoutingMode,
   globalStatus: GlobalAudioStatus | null | undefined,
 ): RoutingAlert[] {
   const alerts: RoutingAlert[] = [];
+  if (audioMode === "global" && globalStatus?.sampleRateMismatchWarning) {
+    alerts.push({
+      signature: ROUTING_ALERT_SIGNATURES.sampleRateMismatch,
+      title: "采样率错配（闷音 / 电音风险）",
+      detail: globalStatus.sampleRateMismatchWarning,
+    });
+  }
   const micRiskWarning = globalStatus?.micRiskWarning;
   if (micRiskWarning) {
     alerts.push({

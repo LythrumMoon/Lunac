@@ -19,7 +19,7 @@ import { PreviewMenuGroupView } from "./PreviewMenus";
 import { PreviewModals, PreviewNewFileBar } from "./PreviewOverlays";
 import { PreviewTabBody } from "./PreviewTabBody";
 import { copyTextToClipboard, postDaemon } from "./previewBridge";
-import { parentDirectory, visiblePreviewTabs } from "./previewModel";
+import { parentDirectory, visiblePreviewTabs, workstationRailTabOf } from "./previewModel";
 import { handlePreviewSearchSelect } from "./previewSearchActions";
 import {
   DEFAULT_PREVIEW_STORAGE_KEY,
@@ -72,6 +72,8 @@ export function PreviewPanel({
   computerUse,
   context,
   contextTabRequest,
+  workstationTabRequest,
+  onActiveTabChange,
   knowledgeTabRequest,
   memoryTabRequest,
   onCorrectMemory,
@@ -316,6 +318,48 @@ export function PreviewPanel({
     openMemoryTab();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memoryTabRequest?.nonce]);
+
+  /** 磁吸栏：文件预览聚焦文件类标签；上下文按钮按当前状态开关上下文标签页。 */
+  const workstationRequestRef = useRef(0);
+  useEffect(() => {
+    const nonce = workstationTabRequest?.nonce ?? 0;
+    if (!workstationTabRequest || nonce <= workstationRequestRef.current) {
+      return;
+    }
+    workstationRequestRef.current = nonce;
+    switch (workstationTabRequest.tab) {
+      case "context":
+        if (workstationRailTabOf(activeTab) === "context") {
+          closeTab(activeTab.id);
+        } else {
+          openContextTab();
+        }
+        break;
+      case "knowledge":
+        openKnowledgeTab();
+        break;
+      case "memory":
+        openMemoryTab();
+        break;
+      case "files": {
+        const visible = visiblePreviewTabs(tabs);
+        const fileTab = [...visible].reverse().find((tab) => workstationRailTabOf(tab) === "files");
+        if (fileTab) {
+          setActiveId(fileTab.id);
+        }
+        break;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workstationTabRequest?.nonce]);
+
+  /** 把工作站内真正激活的标签页回报给宿主，磁吸栏高亮以此为准。 */
+  const activeRailTab = workstationRailTabOf(activeTab);
+  const onActiveTabChangeRef = useRef(onActiveTabChange);
+  onActiveTabChangeRef.current = onActiveTabChange;
+  useEffect(() => {
+    onActiveTabChangeRef.current?.(activeRailTab);
+  }, [activeRailTab]);
 
   const reviewRequestRef = useRef(0);
   useEffect(() => {

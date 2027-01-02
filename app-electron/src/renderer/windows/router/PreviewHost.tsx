@@ -18,6 +18,7 @@ import type {
 } from "../preview/PreviewPanel";
 import type { ReviewFileEntry, ReviewTurnGroup } from "../preview/ReviewTab";
 import type { WorkspaceProject } from "../preview/WorkspaceTree";
+import type { WorkstationRailTab } from "../preview/WorkstationRail";
 import { useDaemonConnection, WindowLoading } from "./hostShared";
 
 /**
@@ -68,6 +69,10 @@ interface PreviewHostProps {
   context?: ContextTabData;
   /** Nonce that focuses the 上下文 tab when the composer capsule is clicked. */
   contextTabRequest?: { nonce?: number };
+  /** 磁吸栏请求：展开对应标签页。 */
+  workstationTabRequest?: { tab: WorkstationRailTab; nonce: number } | null;
+  /** 工作站内当前激活的标签页回报。 */
+  onActiveTabChange?: (tab: WorkstationRailTab | null) => void;
   /** 修复 2.1-B：`Review` 卡片按钮请求聚焦 `Review` 标签页。 */
   reviewTabRequest?: { nonce?: number };
   /** F3：请求 Review 面板定位到某个文件的第一处改动（并聚焦该标签页）。 */
@@ -111,6 +116,8 @@ export function PreviewHost({
   sideChatRequest,
   context,
   contextTabRequest,
+  workstationTabRequest,
+  onActiveTabChange,
   reviewTabRequest,
   reviewFocusRequest = null,
   reviewGroups,
@@ -363,6 +370,8 @@ export function PreviewHost({
         computerUse={computerUse}
         context={context}
         contextTabRequest={contextTabRequest}
+        workstationTabRequest={workstationTabRequest}
+        onActiveTabChange={onActiveTabChange}
         reviewTabRequest={reviewTabRequest}
         reviewFocusRequest={reviewFocusRequest}
         reviewGroups={reviewGroups}

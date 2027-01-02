@@ -59,8 +59,8 @@ const FALLBACK_FX_PRESETS: readonly VoiceFxOption[] = [
   { id: "robot", label: "机器人" },
   { id: "hall", label: "大厅混响" },
   { id: "broadcast", label: "广播腔" },
-  { id: "high", label: "高音" },
-  { id: "low", label: "低沉" },
+  { id: "chipmunk", label: "花栗鼠" },
+  { id: "deep", label: "低沉" },
 ];
 
 const EMPTY_FX_CONFIG: VoiceFxConfig = {
@@ -734,6 +734,20 @@ export function SoundboardVoiceFxPane({
           </button>
         </div>
 
+        {fx.enabled && !fx.monitorLocal ? (
+          <div className="lunac-audio-studio__hint" role="status" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span>变声已开启：若左侧麦克风未开，打开「本地监听」即可立刻试听效果</span>
+            <button
+              type="button"
+              className="lunac-audio-studio__button lunac-audio-studio__button--compact"
+              disabled={busy}
+              onClick={() => void applyFx({ monitorLocal: true })}
+            >
+              一键试听
+            </button>
+          </div>
+        ) : null}
+
         <fieldset style={FIELD_STYLE}>
           <legend className="lunac-audio-studio__field-label" style={LEGEND_STYLE}>
             音色预设
@@ -751,7 +765,13 @@ export function SoundboardVoiceFxPane({
                   data-active={active}
                   disabled={busy}
                   style={pillStyle(active)}
-                  onClick={() => void applyFx({ preset: preset.id })}
+                  onClick={() =>
+                    void applyFx(
+                      preset.id === "off"
+                        ? { preset: "off", enabled: false }
+                        : { preset: preset.id, enabled: true },
+                    )
+                  }
                 >
                   {preset.label}
                 </button>

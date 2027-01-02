@@ -11,6 +11,7 @@ members = [
   "crates/lunac-core",
   "crates/lunac-pet",
   "crates/lunac-audio",
+  "crates/lunac-apo",
   "crates/r4-zones",
   "crates/turn-journal",
 ]
@@ -52,4 +53,6 @@ opt-level = 3
 # tuning-engine 的逐样本 DSP 内环「性能就是功能」，原先在成员 manifest 里单独给了
 # `opt-level = 3`（成员内的 profile 现在会被忽略）—— 在这里等价保留同一档位。
 [profile.release.package.tuning-engine]
+opt-level = 3
+[profile.release.package.lunac-apo]
 opt-level = 3

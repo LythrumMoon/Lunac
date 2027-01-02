@@ -14,6 +14,7 @@ import type { ComputerUseDataSource } from "./ComputerUsePanel";
 import type { CompactContextResult, ContextTabData } from "./ContextTab";
 import type { ReviewTurnGroup } from "./ReviewTab";
 import type { PreviewTab, PreviewTabKind } from "./TabBar";
+import type { WorkstationRailTab } from "./WorkstationRail";
 
 export type PreviewAction =
   | "file"
@@ -195,6 +196,10 @@ export interface PreviewPanelProps {
   knowledgeTabRequest?: { nonce?: number };
   /** Wave 2 Track 2B: host request to focus the 长期记忆 special tab. */
   memoryTabRequest?: { nonce?: number };
+  /** 磁吸栏请求：展开工作站并切到对应标签页（files / context / knowledge / memory）。 */
+  workstationTabRequest?: { tab: WorkstationRailTab; nonce?: number } | null;
+  /** 工作站内当前激活的标签页；磁吸栏与底部上下文胶囊据此高亮。 */
+  onActiveTabChange?: (tab: WorkstationRailTab | null) => void;
   /** Wave 2 Track 2B: 长期记忆「修正」prefills the composer. */
   onCorrectMemory?: (prompt: string) => void;
   /** 修复 2.1-B：Review 标签页的按轮次分组的修改文件。 */

@@ -187,6 +187,7 @@ export function ChatInputCard({
   contextUsage,
   usageDetails,
   onOpenContextTab,
+  contextTabActive,
   onOpenUsageSettings,
   quotes = [],
   onRemoveQuote,
@@ -994,6 +995,7 @@ export function ChatInputCard({
           onClose={() => setUsagePopoverOpen(false)}
           onOpenUsageSettings={onOpenUsageSettings}
           onOpenContextTab={onOpenContextTab}
+          contextTabActive={contextTabActive}
         />
       )}
 

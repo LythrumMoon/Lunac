@@ -54,6 +54,12 @@ pub struct GlobalAudioStatus {
     /// 物理输出或默认录音涉及蓝牙耳机 / Hands-Free。
     #[serde(default)]
     pub bluetooth_hfp_risk: bool,
+    /// VB-Cable 注册表声明的内部采样率（`VBAudioCableWDM_SR`，未知时为 `None`）。
+    #[serde(default)]
+    pub vbcable_internal_rate: Option<u32>,
+    /// 虚拟声卡内部采样率与系统端点不一致时的明确告警文案。
+    #[serde(default)]
+    pub sample_rate_mismatch_warning: Option<String>,
 }
 
 /// `set_global_mode` 的失败原因（`code` 直接进 HTTP 响应）。

@@ -80,8 +80,8 @@ engineer: read before editing, make the smallest change, preserve style and line
 the project's build/test/lint command, and name the evidence. Relative paths resolve from the working \
 directory.\n\
 \n\
-Top-level tools (12 primitives): Read, Write, Edit, ApplyPatch, Glob, Grep, PowerShell, WebSearch, \
-WebFetch, TodoWrite, AskUserQuestion, ToolGateway. Use Read/Write/Edit/ApplyPatch for files, Grep for \
+Top-level tools (14 primitives): Read, Write, Edit, ApplyPatch, Glob, Grep, PowerShell, WebSearch, \
+WebFetch, TodoWrite, AskUserQuestion, Remember, MemorySearch, ToolGateway. Use Read/Write/Edit/ApplyPatch for files, Grep for \
 contents, Glob for paths, PowerShell for cmdlets/.ps1. NEVER pipe into a pager (`| more`, `less`) -- \
 output is captured non-interactively.\n\
 \n\

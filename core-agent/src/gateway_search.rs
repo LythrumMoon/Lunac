@@ -263,10 +263,10 @@ mod tests {
         results.iter().map(|t| t.name.as_str()).collect()
     }
 
-    /// 顶层统一工具面必须**恰好**是 12 颗核心原语。
+    /// 顶层统一工具面必须**恰好**是 14 颗核心原语（含 Remember / MemorySearch）。
     #[test]
     fn unified_core_is_exactly_twelve_primitives() {
-        assert_eq!(UNIFIED_CORE_TOOL_NAMES.len(), 12);
+        assert_eq!(UNIFIED_CORE_TOOL_NAMES.len(), 14);
         assert_eq!(
             UNIFIED_CORE_TOOL_NAMES,
             [
@@ -281,17 +281,19 @@ mod tests {
                 "WebFetch",
                 "TodoWrite",
                 "AskUserQuestion",
+                "Remember",
+                "MemorySearch",
                 "ToolGateway",
             ]
         );
         let mut defs = crate::tools::defs(&[]);
         crate::harness::ToolProfile::from_env().retain(&mut defs);
         let live = crate::tools::names(&defs);
-        assert_eq!(live.len(), 11, "内置注册表里除 ToolGateway 外恰好 11 件：{live:?}");
+        assert_eq!(live.len(), 12, "内置注册表里除 ToolGateway 与 Remember 外恰好 12 件：{live:?}");
         for name in live {
             assert!(
                 UNIFIED_CORE_TOOL_NAMES.contains(&name.as_str()),
-                "{name} 不在统一的 12 颗原语里"
+                "{name} 不在统一的 14 颗原语里"
             );
         }
     }

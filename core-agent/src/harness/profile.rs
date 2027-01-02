@@ -73,7 +73,7 @@ pub fn subagent_depth_reached() -> bool {
 /// 为什么 `Cmd` 下沉：Windows 上 `PowerShell` 是主 shell 原语，`Cmd` 只在需要
 /// cmd.exe 特有语法（`dir` / `copy` / `.bat`）时才按需经网关调用 —— 少一件重复
 /// shell 原语，固定前缀就少一份永久成本。
-pub const UNIFIED_CORE_TOOL_NAMES: [&str; 12] = [
+pub const UNIFIED_CORE_TOOL_NAMES: [&str; 14] = [
     "Read",
     "Write",
     "Edit",
@@ -85,17 +85,19 @@ pub const UNIFIED_CORE_TOOL_NAMES: [&str; 12] = [
     "WebFetch",
     "TodoWrite",
     "AskUserQuestion",
+    "Remember",
+    "MemorySearch",
     "ToolGateway",
 ];
 
-/// `CleanCore` 的顶层工具面 = 统一 12 颗原语（保留旧名，调用方不炸）。
-pub const CLEAN_CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
+/// `CleanCore` 的顶层工具面 = 统一 14 颗原语（保留旧名，调用方不炸）。
+pub const CLEAN_CORE_TOOL_NAMES: [&str; 14] = UNIFIED_CORE_TOOL_NAMES;
 
-/// `GuidedCore` 的顶层工具面 = 统一 12 颗原语（保留旧名，调用方不炸）。
-pub const GUIDED_CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
+/// `GuidedCore` 的顶层工具面 = 统一 14 颗原语（保留旧名，调用方不炸）。
+pub const GUIDED_CORE_TOOL_NAMES: [&str; 14] = UNIFIED_CORE_TOOL_NAMES;
 
 /// Backwards-compatible alias for the pre-Wave-2 `CodingCore` name.
-pub const CORE_TOOL_NAMES: [&str; 12] = UNIFIED_CORE_TOOL_NAMES;
+pub const CORE_TOOL_NAMES: [&str; 14] = UNIFIED_CORE_TOOL_NAMES;
 
 /// 桌宠轨道（[`ToolProfile::PetCompanion`]）的极轻量顶层工具面。
 ///

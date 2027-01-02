@@ -142,6 +142,9 @@ impl HrirPair {
 #[derive(Debug, Clone)]
 struct FirState {
     coeffs: Vec<f64>,
+    /// 镜像双倍长度环形缓冲：最近 `taps` 个样本总是连续存放在
+    /// `history[pos..pos + taps]`（[x[n], x[n-1], ..., x[n-taps+1]]），
+    /// 点积不必逐抽头判断回绕，也不再有分支。
     history: Vec<f64>,
     pos: usize,
 }
@@ -153,7 +156,7 @@ impl FirState {
         coeffs.resize(taps, 0.0);
         Self {
             coeffs,
-            history: vec![0.0; taps],
+            history: vec![0.0; taps * 2],
             pos: 0,
         }
     }
@@ -161,15 +164,27 @@ impl FirState {
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
         let taps = self.coeffs.len();
-        self.history[self.pos] = x;
-        let mut acc = 0.0;
-        let mut idx = self.pos;
-        for coeff in &self.coeffs {
-            acc += coeff * self.history[idx];
-            idx = if idx == 0 { taps - 1 } else { idx - 1 };
+        self.pos = if self.pos == 0 { taps - 1 } else { self.pos - 1 };
+        let pos = self.pos;
+        self.history[pos] = x;
+        self.history[pos + taps] = x;
+        let window = &self.history[pos..pos + taps];
+        let coeffs = &self.coeffs;
+        // 四路累加解除浮点加法的串行依赖，让 LLVM 能向量化点积。
+        let mut acc = [0.0f64; 4];
+        let chunks = taps / 4;
+        for i in 0..chunks {
+            let j = i * 4;
+            acc[0] += coeffs[j] * window[j];
+            acc[1] += coeffs[j + 1] * window[j + 1];
+            acc[2] += coeffs[j + 2] * window[j + 2];
+            acc[3] += coeffs[j + 3] * window[j + 3];
         }
-        self.pos = if self.pos + 1 == taps { 0 } else { self.pos + 1 };
-        acc
+        let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        for k in chunks * 4..taps {
+            sum += coeffs[k] * window[k];
+        }
+        sum
     }
 
     fn reset(&mut self) {
@@ -682,8 +697,11 @@ impl SpatialVirtualizer {
         } else {
             (l, r)
         };
-        let feeds = [fl, fr, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let (raw_l, raw_r) = self.render(&feeds);
+        // 立体声只喂 FL/FR 两个扬声器；其余 6 个位置恒为零输入、零历史，
+        // 不必每帧都在实时采集回调里空跑 12 条 FIR（实测占单核 26%–189%）。
+        let (fl_l, fl_r) = self.speakers[0].process(fl);
+        let (fr_l, fr_r) = self.speakers[1].process(fr);
+        let (raw_l, raw_r) = (fl_l + fr_l, fl_r + fr_r);
         let wet_l = raw_l * STEREO_WET_GAIN;
         let wet_r = raw_r * STEREO_WET_GAIN;
         let (dry_l, dry_r) = self.apply_dry_delay(l, r);

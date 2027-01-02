@@ -13,7 +13,6 @@ import {
   type WindowLike,
 } from "../windowPool";
 import { dockedQueueBounds } from "../../shared/musicLayout";
-import { interruptActiveSessionsNow } from "./sessionControl";
 import { agentBusy } from "./updater";
 import { windowKinds } from "./crashBridge";
 import { bootState } from "./state";
@@ -145,13 +144,10 @@ export function createPool(): WindowPool {
   const windowIcon = resolveAssetIcon(process.platform === "win32" ? "app_icon.ico" : "tray_icon.png");
   return new WindowPool({
     isQuitting: () => bootState.quitting,
-    // 修复 2.7-A：AI 插件窗口一隐藏（关闭按钮 / Alt+F4 / toggle 收起），进行中
-    // 的会话立刻落盘成 `interrupted`（保留 `resumableRun`），重新进入 AI 插件
-    // 时才会被自动恢复；不做这一步，会话会停在「运行中」的僵尸态。
+    // 彻底解耦「窗口隐藏」与「中断任务」：用户暂时隐藏/关闭 AI 插件窗口时，
+    // 让 daemon 与 core-agent（及后台命令）继续在后台稳定执行，不再强杀；
+    // 只有整个应用真正退出（before-quit）时才调 interruptActiveSessionsNow()。
     onHidden: (kind: WindowKind) => {
-      if (kind === "chat") {
-        interruptActiveSessionsNow();
-      }
       if (kind === "music") {
         // 关闭音乐窗口只收起界面，后台播放由 Rust daemon 继续；
         // 整应用退出时由 before-quit 停播，控制中心也可随时一键停播。

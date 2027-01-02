@@ -518,15 +518,28 @@ export function useChatSettingsBridge({
     // The daemon is the only authority on what is actually live. A renderer    // reload while an agent keeps streaming left `runningSessionIds` empty, and
     // `sessionsFromHistoryList` (correctly) refuses to trust a stored `running`
     // — so the genuinely running conversation fell back to 静默中.
+    // 进程常驻 ≠ 回合在跑：槽位上的 agent 进程在回合结束后仍然活着，
+    // 只有 chat.db 里绑定会话还写着 running / waiting_approval，或老版本 daemon
+    // 没带 sessionStatus 时，才把该会话当作正在进行。
     const liveSlots = client
       .agentSlots()
-      .then((res) =>
-        new Set(
-          (Array.isArray(res.slots) ? res.slots : [])
-            .filter((item) => item && item.running)
-            .map((item) => String(item.slot)),
-        ),
-      )
+      .then((res) => {
+        const live = new Set<string>();
+        for (const item of Array.isArray(res.slots) ? res.slots : []) {
+          if (!item || !item.running) {
+            continue;
+          }
+          const sessionId = typeof item.sessionId === "string" ? item.sessionId : "";
+          if (!sessionId) {
+            continue;
+          }
+          const status = typeof item.sessionStatus === "string" ? item.sessionStatus : "";
+          if (status === "running" || status === "waiting_approval" || !status) {
+            live.add(sessionId);
+          }
+        }
+        return live;
+      })
       .catch(() => new Set<string>());
     liveSlots
       .then(async (runningSlots) => ({
@@ -540,7 +553,7 @@ export function useChatSettingsBridge({
         // A slot the daemon still reports as live right after a terminal frame
         // is teardown noise, not a running turn (see `mergeLiveRunningIds`).
         const liveIds = res.sessions
-          .filter((item) => runningSlots.has(String(item.slot ?? "")))
+          .filter((item) => runningSlots.has(String(item.id ?? "")))
           .map((item, index) => String(item.id ?? `session-${index}`));
         const merged = mergeLiveRunningIds(
           runningSessionIdsRef.current,

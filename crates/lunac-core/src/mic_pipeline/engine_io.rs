@@ -739,14 +739,19 @@ pub(super) fn resolve_mic_input_device(
     wanted: &str,
 ) -> Result<(cpal::Device, String), String> {
     let wanted = wanted.trim();
+    let wanted_lower = wanted.to_ascii_lowercase();
     let devices = host
         .input_devices()
         .map_err(|error| format!("枚举麦克风失败：{error}"))?;
     let mut fallback: Option<(cpal::Device, String)> = None;
+    let mut fuzzy: Option<(cpal::Device, String)> = None;
     for device in devices {
         let (id, name) = device_identity(&device);
         if name.trim().is_empty() || global_audio::is_vbcable_input(&name) {
             continue;
+        }
+        if fallback.is_none() {
+            // 先留着第一个物理麦作为最后兜底（仅当 wanted 为空或模糊未命中时用）。
         }
         if wanted.is_empty() {
             if fallback.is_none() {
@@ -757,20 +762,43 @@ pub(super) fn resolve_mic_input_device(
         if id == wanted || name == wanted {
             return Ok((device, name));
         }
+        let name_lower = name.to_ascii_lowercase();
+        let id_lower = id.to_ascii_lowercase();
+        if fuzzy.is_none()
+            && (name_lower == wanted_lower
+                || id_lower == wanted_lower
+                || name_lower.contains(&wanted_lower)
+                || wanted_lower.contains(&name_lower))
+        {
+            fuzzy = Some((device, name));
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some((device, name));
+        }
     }
-    if wanted.is_empty() {
-        if let Some(device) = host.default_input_device() {
-            let (_, name) = device_identity(&device);
-            if !name.trim().is_empty() && !global_audio::is_vbcable_input(&name) {
+    if let Some(pair) = fuzzy {
+        return Ok(pair);
+    }
+    if let Some(device) = host.default_input_device() {
+        let (_, name) = device_identity(&device);
+        if !name.trim().is_empty() && !global_audio::is_vbcable_input(&name) {
+            if wanted.is_empty() {
                 return Ok((device, name));
             }
+            // 用户指定的旧 GUID 失效（例如重启/换 USB 口）时自动降级到默认物理麦，不再彻底失声。
+            eprintln!("[lunac-mic] 未精确找到麦克风 `{wanted}`，自动回退默认物理麦 `{name}`");
+            return Ok((device, name));
         }
-        if let Some(pair) = fallback {
-            return Ok(pair);
-        }
-        return Err("没有可用的物理麦克风".to_string());
     }
-    Err(format!("找不到麦克风：{wanted}"))
+    if let Some(pair) = fallback {
+        return Ok(pair);
+    }
+    Err(if wanted.is_empty() {
+        "没有可用的物理麦克风".to_string()
+    } else {
+        format!("找不到麦克风：{wanted}（请确认物理麦克风已在 Windows 声音设置中启用）")
+    })
 }
 
 pub(super) fn resolve_virtual_mic_output(

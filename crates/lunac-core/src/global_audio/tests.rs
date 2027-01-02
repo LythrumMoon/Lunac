@@ -590,8 +590,8 @@ fn pi_asrc_drift_is_clamped_within_half_percent() {
     let mut fast = PiController::default();
     let mut slow = PiController::default();
     for _ in 0..10_000 {
-        let high = fast.nudge(1_000_000, 100);
-        let low = slow.nudge(0, 100);
+        let high = fast.nudge(1_000_000.0, 100);
+        let low = slow.nudge(0.0, 100);
         assert!(high.abs() <= MAX_RATE_NUDGE + 1e-12);
         assert!(low.abs() <= MAX_RATE_NUDGE + 1e-12);
         assert!(high > 0.0);

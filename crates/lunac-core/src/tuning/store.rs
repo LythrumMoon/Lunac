@@ -111,6 +111,8 @@ pub(super) fn shared(root: &Path) -> Arc<TuningShared> {
     SHARED
         .get_or_init(|| {
             let cfg = load_config(root);
+            // 启动首次加载调音配置即同步发布到原生 sAPO 共享内存。
+            apo_shm::publish_to_apo_shm(root, &cfg);
             (
                 root.to_path_buf(),
                 Arc::new(TuningShared {
@@ -160,6 +162,7 @@ pub(super) fn current(root: &Path) -> Result<TuningConfig, String> {
 /// 「先校验、再落盘、最后改内存与版本号」的唯一落点（v1 `apply_tuning_config`）。
 pub(super) fn apply(root: &Path, cfg: TuningConfig) -> Result<serde_json::Value, String> {
     save_config(root, &cfg)?;
+    apo_shm::publish_to_apo_shm(root, &cfg);
     let shared = shared(root);
     {
         let mut guard = shared.cfg.lock().map_err(|e| e.to_string())?;

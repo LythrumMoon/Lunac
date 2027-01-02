@@ -5,7 +5,7 @@
  * 40px header, the flush dock + input card at the bottom, and optional side
  * chat. Wave 2 Track 2A：右缘 36px 极细磁吸栏（`WorkstationRail`）取代了原先
  * 悬浮割裂的 `> 预览` 拉杆 —— 四个图标直达文件预览 / 上下文 / 知识空间 /
- * 长期记忆，点已激活的图标即收起工作站。The preview split animates via
+ * 长期记忆；文件预览按钮开关整个工作站，底部按钮只开关上下文标签页，图标高亮跟随工作站内真实激活的标签页。The preview split animates via
  * flex-basis for 200ms; the chat stream is never unmounted by a toggle, so its
  * exact scrollTop survives.
  */
@@ -229,6 +229,8 @@ export interface ChatWindowProps {
   /** `提问 AI` inside the advisory overlay pre-fills the main composer. */
   onAskAi?: (text: string) => void;
 
+  /** 工作站内当前激活的标签页（宿主回报）；磁吸栏高亮以此为准。 */
+  workstationActiveTab?: WorkstationRailTab | null;
   previewOpen?: boolean;
   defaultPreviewOpen?: boolean;
   onPreviewOpenChange?: (open: boolean) => void;
@@ -329,6 +331,7 @@ export function ChatWindow({
   onOpenAdvisorySeverity,
   onAskAi,
   previewOpen,
+  workstationActiveTab,
   defaultPreviewOpen = false,
   onPreviewOpenChange,
   preview,
@@ -357,8 +360,9 @@ export function ChatWindow({
   const [arenaOpen, setArenaOpen] = useState(false);
   const [kbOpen, setKbOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
-  /** Wave 2 Track 2A：右缘磁吸栏当前点亮的特别标签页（收起工作站时清空）。 */
-  const [railTab, setRailTab] = useState<WorkstationRailTab | null>(null);
+  /** 宿主未接回调时的本地兜底记录；正常路径由工作站回报真实激活标签页。 */
+  const [localRailTab, setLocalRailTab] = useState<WorkstationRailTab | null>(null);
+  const railTab = onOpenWorkstationTab ? (workstationActiveTab ?? null) : localRailTab;
   /** 知识空间已挂载资料数，驱动磁吸栏上那枚微光点。 */
   const [knowledgeCount, setKnowledgeCount] = useState<number>(
     () => loadKnowledgeDocs().filter((doc) => doc.mounted).length,
@@ -832,41 +836,82 @@ export function ChatWindow({
 
   /**
    * Wave 2 Track 2A：右缘磁吸栏的四个入口。
-   * `knowledge` / `memory` 优先交给宿主在工作站里开特别标签页
-   * （`onOpenWorkstationTab`）；宿主没接回调时退回原来的浮层抽屉，老行为不破。
-   * `files` / `context` 只负责展开工作站并点亮对应图标。
-   * 再点一次当前已激活的图标 = 收起工作站。
+   * 第一个图标（文件预览）开关整个工作站；其余图标展开工作站并切到对应
+   * 标签页，不会再折叠工作站；高亮来自工作站回报的真实激活标签页。
+   * 宿主没接 `onOpenWorkstationTab` 时退回原来的浮层抽屉 / 本地记录。
    */
   const activateRailTab = (tab: WorkstationRailTab) => {
-    if (open && railTab === tab) {
-      setRailTab(null);
-      setOpen(false);
-      return;
-    }
-    if (tab === "knowledge" || tab === "memory") {
-      if (onOpenWorkstationTab) {
-        setKbOpen(false);
-        setMemoryOpen(false);
-        setArenaOpen(false);
-        setRailTab(tab);
-        setOpen(true);
-        onOpenWorkstationTab(tab);
+    if (tab === "files") {
+      if (open) {
+        setOpen(false);
         return;
       }
-      if (tab === "knowledge") {
-        setMemoryOpen(false);
-        setArenaOpen(false);
-        setKbOpen((v) => !v);
-      } else {
-        setKbOpen(false);
-        setArenaOpen(false);
-        setMemoryOpen((v) => !v);
+      setKbOpen(false);
+      setMemoryOpen(false);
+      setArenaOpen(false);
+      if (onOpenWorkstationTab) {
+        setOpen(true);
+        onOpenWorkstationTab("files");
+        return;
       }
+      setLocalRailTab("files");
+      setOpen(true);
       return;
     }
-    setRailTab(tab);
+    if (onOpenWorkstationTab) {
+      setKbOpen(false);
+      setMemoryOpen(false);
+      setArenaOpen(false);
+      setOpen(true);
+      onOpenWorkstationTab(tab);
+      return;
+    }
+    if (tab === "context") {
+      if (open && localRailTab === "context") {
+        setLocalRailTab(null);
+        return;
+      }
+      setLocalRailTab("context");
+      setOpen(true);
+      return;
+    }
+    if (tab === "knowledge") {
+      setMemoryOpen(false);
+      setArenaOpen(false);
+      setKbOpen((v) => !v);
+      return;
+    }
+    if (tab === "memory") {
+      setKbOpen(false);
+      setArenaOpen(false);
+      setMemoryOpen((v) => !v);
+      return;
+    }
+    setLocalRailTab(tab);
     setOpen(true);
-    onOpenWorkstationTab?.(tab);
+  };
+
+  /**
+   * 磁吸栏底部按钮：只显示 / 隐藏工作站里的「上下文」标签页，
+   * 不控制工作站的开启和关闭（非上下文页时切过去，已在前台时由工作站关闭该页）。
+   */
+  const toggleContextTab = () => {
+    setKbOpen(false);
+    setMemoryOpen(false);
+    setArenaOpen(false);
+    if (onOpenWorkstationTab) {
+      if (!open) {
+        setOpen(true);
+      }
+      onOpenWorkstationTab("context");
+      return;
+    }
+    if (open && localRailTab === "context") {
+      setLocalRailTab(null);
+      return;
+    }
+    setLocalRailTab("context");
+    setOpen(true);
   };
 
   /** `/kb`（知识空间胶囊）：优先工作站特别标签页，否则回退旧抽屉。 */
@@ -875,7 +920,6 @@ export function ChatWindow({
     setArenaOpen(false);
     if (onOpenWorkstationTab) {
       setKbOpen(false);
-      setRailTab("knowledge");
       setOpen(true);
       onOpenWorkstationTab("knowledge");
       return;
@@ -889,7 +933,6 @@ export function ChatWindow({
     setArenaOpen(false);
     if (onOpenWorkstationTab) {
       setMemoryOpen(false);
-      setRailTab("memory");
       setOpen(true);
       onOpenWorkstationTab("memory");
       return;
@@ -1262,6 +1305,7 @@ export function ChatWindow({
                     />
                     <ChatInputCard
                       {...inputProps}
+                      contextTabActive={open && railTab === "context"}
                       value={value}
                       onChange={onChange}
                       onSend={handleComposerSend}
@@ -1350,6 +1394,7 @@ export function ChatWindow({
         knowledgeCount={knowledgeCount}
         onSelectTab={activateRailTab}
         onOpenSearch={searchItems ? () => setSearchOpen(true) : undefined}
+        onToggleContextTab={onOpenWorkstationTab ? toggleContextTab : undefined}
       />
 
       {sideChat}

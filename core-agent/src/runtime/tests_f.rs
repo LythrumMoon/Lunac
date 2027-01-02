@@ -202,13 +202,14 @@ pub fn clean_core_prompt_matches_the_unified_12_primitive_surface() {
         harness::UNIFIED_CORE_TOOL_NAMES,
         [
             "Read", "Write", "Edit", "ApplyPatch", "Glob", "Grep", "PowerShell",
-            "WebSearch", "WebFetch", "TodoWrite", "AskUserQuestion", "ToolGateway",
+            "WebSearch", "WebFetch", "TodoWrite", "AskUserQuestion", "Remember",
+            "MemorySearch", "ToolGateway",
         ]
     );
     let prompt = build_system_prompt(harness::ToolProfile::CleanCore, "", "", "");
     assert!(prompt.contains(
-        "Top-level tools (12 primitives): Read, Write, Edit, ApplyPatch, Glob, Grep, \
-         PowerShell, WebSearch, WebFetch, TodoWrite, AskUserQuestion, ToolGateway."
+        "Top-level tools (14 primitives): Read, Write, Edit, ApplyPatch, Glob, Grep, \
+         PowerShell, WebSearch, WebFetch, TodoWrite, AskUserQuestion, Remember, MemorySearch, ToolGateway."
     ));
     assert!(prompt.contains("ToolGateway(op=\"search\", query=\"...\")"));
     for deferred in [

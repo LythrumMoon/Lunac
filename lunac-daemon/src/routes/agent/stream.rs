@@ -3,11 +3,27 @@
 use super::*;
 
 /// Upgrade `/ws/agent/:slot` and stream the slot's raw JSON event queue.
+#[allow(dead_code)]
 pub fn serve_ws(
+    stream: std::net::TcpStream,
+    slot: &str,
+    headers: &str,
+    root: &Path,
+) -> std::io::Result<()> {
+    serve_ws_from(stream, slot, headers, root, None)
+}
+
+/// 支持 `?after_seq=<n>` 游标断点续传的 WebSocket 推流（非破坏性读取 `event_log`）。
+///
+/// 窗口隐藏/重显、断线重连或多连接并行订阅时，每条连接各自维护 `cursor_seq`，
+/// 不再因单队列 `pop_front` 互相抢帧或丢帧；daemon 侧的 `observe_agent_event`
+/// 通过 `claim_slot_observed` 保证每条 `seq` 严格只计费、只落盘一次。
+pub fn serve_ws_from(
     mut stream: std::net::TcpStream,
     slot: &str,
     headers: &str,
     root: &Path,
+    after_seq: Option<u64>,
 ) -> std::io::Result<()> {
     use std::time::Duration;
     let slot = agent::normalize_slot(slot);
@@ -15,20 +31,34 @@ pub fn serve_ws(
     stream.write_all(
         crate::ws::handshake_response(&crate::ws::accept_for(key)).as_bytes(),
     )?;
+    let latest_seq = agent::slot_latest_seq(&slot);
+    // 明确携带 `after_seq` 时从该游标精确续传；首次未带 `after_seq` 时从 0 补齐当前代次所有未消费帧。
+    let mut cursor_seq = after_seq.unwrap_or(0);
     stream.write_all(&crate::ws::text_frame(
         &json!({
             "type": "hello",
             "slot": slot,
             "running": agent::running_slot(&slot),
+            "latestSeq": latest_seq,
         })
         .to_string(),
     ))?;
     stream.set_read_timeout(Some(Duration::from_millis(50)))?;
     loop {
-        while let Some(line) = agent::poll_slot(&slot) {
-            observe_agent_event(root, &slot, &line);
-            super::pet_bootstrap::observe_pet_turn_frame(root, &slot, &line);
-            stream.write_all(&crate::ws::text_frame(&line))?;
+        let batch = agent::read_slot_events_since(&slot, cursor_seq);
+        for (seq, line) in batch {
+            cursor_seq = seq;
+            if agent::claim_slot_observed(&slot, seq) {
+                observe_agent_event(root, &slot, &line);
+                super::pet_bootstrap::observe_pet_turn_frame(root, &slot, &line);
+            }
+            // 以 `{ seq, event }` 包装推送：`ChatHost` 已原生兼容 `parsed.event ?? parsed`，
+            // 并能从 `parsed.seq` 精确推进断点游标。
+            let envelope = match serde_json::from_str::<Value>(&line) {
+                Ok(event_val) => json!({ "seq": seq, "event": event_val }).to_string(),
+                Err(_) => line,
+            };
+            stream.write_all(&crate::ws::text_frame(&envelope))?;
         }
         match crate::ws::read_client_frame(&mut stream) {
             Ok(Some((0x8, _))) => {

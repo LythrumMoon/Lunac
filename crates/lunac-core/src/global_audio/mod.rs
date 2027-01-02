@@ -107,19 +107,23 @@ const SPATIAL_POLL_INTERVAL: Duration = Duration::from_millis(400);
 /// 欠载 / 恢复时的增益渐变长度（48kHz 下约 2.7ms）。
 const FADE_FRAMES: u32 = 128;
 const FADE_STEP: f32 = 1.0 / FADE_FRAMES as f32;
-/// 时钟漂移控制器上限：±0.5%。
+/// 时钟漂移控制器上限：±0.5%（跨采样率时用）。
 const MAX_RATE_NUDGE: f64 = 0.005;
-/// 同采样率（输入 == 输出）时的时钟漂移上限：±1500 ppm。
+/// 同采样率（输入 == 输出）时的时钟漂移上限：±150 ppm。
 ///
 /// 同名采样率**不代表同一个时钟**：VB-Cable 虚拟声卡的采集时钟与物理 DAC 的
-/// 晶振永远差 20–200 ppm。±1500 ppm 足以覆盖任何 PC 晶振差，且听不出音高变化。
-const SAME_RATE_MAX_RATE_NUDGE: f64 = 0.0015;
-/// 同采样率死区比例：填充落在目标 ±12%（48kHz / 25ms 下约 ±3ms）内、且积分项
-/// 与小数相位都已经归零时，保持精确 1.0 步长直通 —— 稳态下零插值染色。
-const SAME_RATE_DEADBAND_RATIO: f64 = 0.12;
-/// PI 控制器比例 / 积分系数（每次输出回调更新一次，值刻意很小）。
-const PI_KP: f64 = 0.02;
-const PI_KI: f64 = 0.0005;
+/// 晶振通常差 20–100 ppm。±150 ppm 足以平稳吸收任何晶振差且完全不可闻；
+/// 旧值 ±1500 ppm 配合大比例增益会产生 50–100Hz FM 颤音（电音）。
+const SAME_RATE_MAX_RATE_NUDGE: f64 = 0.00015;
+/// 同采样率死区比例：平滑填充水位落在目标 ±28% 内、且积分项足够小时，
+/// 保持精确 1.0 步长直通 —— 稳态下零插值染色、零高频滚降。
+const SAME_RATE_DEADBAND_RATIO: f64 = 0.28;
+/// 填充水位指数移动平均系数（每次回调约 5–10ms ⇒ 约 0.5 秒时间常数）：
+/// 彻底滤掉 10ms 输入突发与输出拉取之间的锯齿波动，只把真正的长期晶振漂移喂给 PI。
+const FILL_EMA_ALPHA: f64 = 0.02;
+/// PI 控制器比例 / 积分系数（温和跟踪长期漂移，杜绝回调级锯齿 FM 调制）。
+const PI_KP: f64 = 0.0004;
+const PI_KI: f64 = 0.00001;
 /// 流错误后的固定等待（期间每 50ms 看一次停止位）。
 const STREAM_RESTART_DELAY: Duration = Duration::from_millis(350);
 /// 设备暂时不可用时的退避上限。

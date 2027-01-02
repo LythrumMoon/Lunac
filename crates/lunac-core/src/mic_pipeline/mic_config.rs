@@ -419,8 +419,10 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
     if let Some(enabled) = get_bool(body, &["enabled"]) {
         config.enabled = enabled;
     }
+    let mut touched_input_or_dsp = false;
     if let Some(raw) = get_str(body, &["inputDevice", "input_device"]) {
         config.input_device = raw;
+        touched_input_or_dsp = true;
     }
     if let Some(raw) = get_str(body, &["virtualOutputDevice", "virtual_output_device"]) {
         // `CABLE In 16ch` 被全局输出占用：保存时自动剔除，绝不留下会静默撞车的选择。
@@ -437,22 +439,26 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
             ));
         };
         config.denoise_level = level;
+        touched_input_or_dsp = true;
     }
     if let Some(gate) = get_f32(body, &["noiseGateDb", "noise_gate_db"]) {
         if !(-90.0..=0.0).contains(&gate) {
             return MicConfigOutcome::Invalid("noiseGateDb 必须在 -90–0 dB 之间".to_string());
         }
         config.noise_gate_db = gate;
+        touched_input_or_dsp = true;
     }
     if let Some(gain) = get_f32(body, &["gainDb", "gain_db"]) {
         if !(-24.0..=24.0).contains(&gain) {
             return MicConfigOutcome::Invalid("gainDb 必须在 -24–24 dB 之间".to_string());
         }
         config.gain_db = gain;
+        touched_input_or_dsp = true;
     }
     if let Some(raw) = get_str(body, &["gameVoiceMode", "game_voice_mode"]) {
         // 未知模式不报错，按契约归一成 `isolated`（最安全的一档）。
         config.game_voice_mode = normalize_game_voice_mode(&raw);
+        touched_input_or_dsp = true;
     }
     if let Some(volume) = get_f32(body, &["mixerMasterVolume", "mixer_master_volume"]) {
         if !volume.is_finite() || !(0.0..=MAX_MIXER_MASTER_VOLUME).contains(&volume) {
@@ -461,9 +467,16 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
             ));
         }
         config.mixer_master_volume = volume;
+        touched_input_or_dsp = true;
     }
 
-    if config.enabled {
+    // 关键修复：修改物理输入设备 / 降噪 / 增益 / 门限 / 混音模式时绝不能被「全局输出
+    // 占用唯一虚拟麦」的 409 拦死；先落盘保存用户对物理麦与 DSP 的修改，只有当用户确实
+    // 要开启冲突虚拟输出通道时才返回通道冲突（并且引擎本身会在运行时安全跳过冲突虚拟麦、
+    // 仅留本地监听可用）。
+    let trying_activate_virtual = get_bool(body, &["enabled"]) == Some(true)
+        || get_str(body, &["virtualOutputDevice", "virtual_output_device"]).is_some();
+    if config.enabled && trying_activate_virtual {
         let global = global_audio::status(root);
         let snapshot = probe_devices();
         let active = global.mode == "global" && global.vbcable_installed;
@@ -474,6 +487,19 @@ pub fn set_mic_config(root: &Path, body: &Value) -> MicConfigOutcome {
             global.cable_output_name.as_deref(),
             snapshot.virtual_output_count,
         ) {
+            // 若本次请求同时改了物理麦/DSP 参数，先把非冲突字段安全落盘（enabled 保持原值）。
+            if touched_input_or_dsp {
+                let mut safe_save = load_mic(root);
+                safe_save.input_device = config.input_device.clone();
+                safe_save.denoise_level = config.denoise_level;
+                safe_save.noise_gate_db = config.noise_gate_db;
+                safe_save.gain_db = config.gain_db;
+                safe_save.game_voice_mode = config.game_voice_mode.clone();
+                safe_save.mixer_master_volume = config.mixer_master_volume;
+                let _ = write_json(&mic_path(root), &safe_save);
+                bump_config_epoch();
+                sync_mic_engine(root);
+            }
             let mut status = mic_status_value(root);
             status["config"] = mic_value(&config);
             status["enabled"] = json!(config.enabled);

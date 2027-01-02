@@ -29,6 +29,7 @@ use tuning_engine::config::{
     MAX_EQ_BANDS,
 };
 
+mod apo_shm;
 mod commands;
 mod constants;
 mod dialog;

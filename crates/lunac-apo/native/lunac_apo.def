@@ -1,0 +1,4 @@
+LIBRARY "lunac-apo"
+EXPORTS
+    DllCanUnloadNow   PRIVATE
+    DllGetClassObject PRIVATE

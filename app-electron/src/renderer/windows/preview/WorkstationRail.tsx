@@ -5,8 +5,10 @@
  * 拉杆。四枚极简线性 SVG 图标常驻可点：
  *   文件预览 / 上下文 / 知识空间 / 长期记忆
  *
- * 交互：点未激活的图标 = 展开工作站并切到该标签页；再点当前已激活的图标
- * = 收起工作站（收起由宿主 `ChatWindow` 判定后关面板，本组件只上报意图）。
+ * 交互：第一个图标（文件预览）开关整个工作站（工作台区域的显示 / 隐藏）；
+ * 其余图标 = 展开工作站并切到该标签页；底部按钮只开关工作站里的
+ * 「上下文」标签页，不控制工作站的开启和关闭。高亮只表示工作站内该标签页
+ * 正在前台。
  * 零 Emoji、零硬编码色值（全部走 `--lunac-*` 变量）、零原生控件。
  */
 
@@ -22,10 +24,12 @@ export interface WorkstationRailProps {
   activeTab?: WorkstationRailTab | null;
   /** 已挂载的知识空间资料数，> 0 时在知识空间图标上点一枚微光点。 */
   knowledgeCount?: number;
-  /** 点击图标：展开工作站并切到该标签页（收起由宿主判定）。 */
+  /** 点击图标：展开工作站并切到该标签页。 */
   onSelectTab: (tab: WorkstationRailTab) => void;
   /** 有全局搜索时右键直达，沿用原拉杆的右键手势。 */
   onOpenSearch?: () => void;
+  /** 开关工作站里的「上下文」标签页（磁吸栏底部的独立按钮）；不传则不显示。 */
+  onToggleContextTab?: () => void;
 }
 
 interface RailItem {
@@ -111,7 +115,9 @@ export function WorkstationRail({
   knowledgeCount = 0,
   onSelectTab,
   onOpenSearch,
+  onToggleContextTab,
 }: WorkstationRailProps) {
+  const contextShown = open && activeTab === "context";
   return (
     <div
       className="lunac-workstation-rail"
@@ -134,7 +140,7 @@ export function WorkstationRail({
             aria-label={item.label}
             aria-pressed={active}
             aria-controls="lunac-chat-preview"
-            title={active ? `${item.label} · 点击收起工作站` : item.hint}
+            title={item.hint}
             onClick={() => onSelectTab(item.tab)}
             onContextMenu={(event) => {
               if (!onOpenSearch) {
@@ -151,6 +157,23 @@ export function WorkstationRail({
           </button>
         );
       })}
+      {onToggleContextTab ? (
+        <button
+          type="button"
+          className="lunac-workstation-rail__button lunac-workstation-rail__context-toggle"
+          data-testid="workstation-rail-context-toggle"
+          data-active={contextShown ? "true" : "false"}
+          aria-label={contextShown ? "隐藏上下文标签页" : "显示上下文标签页"}
+          aria-pressed={contextShown}
+          title={contextShown ? "隐藏上下文标签页" : "显示上下文标签页"}
+          onClick={onToggleContextTab}
+        >
+          <RailIcon>
+            <rect x="3.5" y="5" width="17" height="14" rx="2" />
+            <path d="M14.5 5v14" />
+          </RailIcon>
+        </button>
+      ) : null}
     </div>
   );
 }

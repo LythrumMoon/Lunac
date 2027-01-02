@@ -122,6 +122,12 @@ export function normalizeGlobalAudioStatus(raw: unknown): GlobalAudioStatus {
     ),
     micRiskWarning: asNullableText(status.micRiskWarning ?? status.mic_risk_warning),
     bluetoothHfpRisk: asBoolean(status.bluetoothHfpRisk ?? status.bluetooth_hfp_risk, false),
+    vbcableInternalRate: optionalNumber(
+      status.vbcableInternalRate ?? status.vbcable_internal_rate,
+    ) ?? null,
+    sampleRateMismatchWarning: asNullableText(
+      status.sampleRateMismatchWarning ?? status.sample_rate_mismatch_warning,
+    ),
   };
 }
 

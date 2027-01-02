@@ -7,6 +7,284 @@ use serde_json::{json, Value};
 use super::{body_json, query_param, Response};
 use lunac_core::mind_graph;
 
+/// `GET /api/mind/graph`：聚合长期记忆（`state/memory/MEMORY.md` + `pages/*.md`）与
+/// `mind.db` 记忆节点，供前端 `MemoryTab` 与记忆管理面板实时展示，不再 404。
+pub fn graph(root: &Path) -> Response {
+    let mut nodes: Vec<Value> = Vec::new();
+    let mem_dir = lunac_core::paths::ai_memory_dir(root);
+
+    let mut parse_md_file = |path: &Path, page_label: &str, default_kind: &str| {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut current_heading = page_label.to_string();
+        for (line_idx, raw_line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(h) = line.strip_prefix('#') {
+                let title = h.trim_start_matches('#').trim();
+                if !title.is_empty() {
+                    current_heading = title.to_string();
+                }
+                continue;
+            }
+            let body = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .unwrap_or(line)
+                .trim();
+            if body.is_empty() {
+                continue;
+            }
+            let kind = infer_memory_kind(&current_heading, body, default_kind);
+            let title: String = body.chars().take(48).collect();
+            let id = format!(
+                "mem:{}:{}:{}",
+                page_label,
+                line_idx + 1,
+                simple_hash(body)
+            );
+            nodes.push(json!({
+                "id": id,
+                "title": title,
+                "summary": body,
+                "content": body,
+                "kind": kind,
+                "source": page_label,
+                "file": path.file_name().and_then(|s| s.to_str()).unwrap_or("MEMORY.md"),
+                "line": line_idx + 1,
+            }));
+        }
+    };
+
+    parse_md_file(&mem_dir.join("MEMORY.md"), "global", "convention");
+    let pages_dir = mem_dir.join("pages");
+    if let Ok(entries) = std::fs::read_dir(&pages_dir) {
+        let mut files: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        files.sort();
+        for file in files {
+            let stem = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("notes")
+                .to_string();
+            let default_kind = infer_memory_kind(&stem, "", "project");
+            parse_md_file(&file, &stem, default_kind);
+        }
+    }
+
+    // 同时把 mind.db 里已存储的记忆节点并入视图（不覆盖 MEMORY.md 的高优先级事实）。
+    if let Ok(recall) = mind_graph::retrieve(
+        root,
+        &mind_graph::MindQuery {
+            text: String::new(),
+            scope: "global".to_string(),
+            project: None,
+            allowed_tools: Vec::new(),
+            limit: 120,
+            now_ms: Some(now_ms_epoch() as i64),
+        },
+    ) {
+        let recall_json = recall.to_json();
+        if let Some(items) = recall_json
+            .get("items")
+            .or_else(|| recall_json.get("nodes"))
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    continue;
+                }
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("记忆节点");
+                let body = item
+                    .get("body")
+                    .or_else(|| item.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("other");
+                nodes.push(json!({
+                    "id": id,
+                    "title": title,
+                    "summary": body,
+                    "content": body,
+                    "kind": kind,
+                    "source": "mind.db",
+                }));
+            }
+        }
+    }
+
+    Response::ok(json!({
+        "ok": true,
+        "nodes": nodes,
+        "count": nodes.len(),
+    }))
+}
+
+fn infer_memory_kind(heading: &str, body: &str, fallback: &str) -> &'static str {
+    let combined = format!("{heading} {body}").to_ascii_lowercase();
+    if combined.contains("偏好")
+        || combined.contains("习惯")
+        || combined.contains("语气")
+        || combined.contains("prefer")
+    {
+        "preference"
+    } else if combined.contains("规则")
+        || combined.contains("规范")
+        || combined.contains("约定")
+        || combined.contains("禁止")
+        || combined.contains("必须")
+        || combined.contains("rule")
+        || combined.contains("convention")
+    {
+        "convention"
+    } else if combined.contains("项目")
+        || combined.contains("仓库")
+        || combined.contains("env")
+        || combined.contains("环境")
+        || combined.contains("构建")
+        || combined.contains("测试")
+        || combined.contains("project")
+    {
+        "project"
+    } else {
+        match fallback {
+            "preference" => "preference",
+            "convention" => "convention",
+            "project" => "project",
+            _ => "other",
+        }
+    }
+}
+
+fn simple_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// `POST /api/mind/memory/delete`：真删除一条 `MEMORY.md` / `pages/*.md` 中的长期记忆条目。
+/// body: `{ "id": "mem:<source>:<line>:<hash>" }` 或 `{ "content": "<text>" }`。
+pub fn memory_delete(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let id = value.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let content = value
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mem_dir = lunac_core::paths::ai_memory_dir(root);
+
+    let mut targets = vec![mem_dir.join("MEMORY.md")];
+    if let Ok(entries) = std::fs::read_dir(mem_dir.join("pages")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                targets.push(p);
+            }
+        }
+    }
+
+    let wanted_hash = id.rsplit(':').next().unwrap_or("");
+    let mut removed = false;
+    for path in targets {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut kept: Vec<&str> = Vec::new();
+        let mut changed = false;
+        for raw_line in text.trim_start_matches('\u{feff}').lines() {
+            let body_line = raw_line
+                .trim()
+                .strip_prefix("- ")
+                .or_else(|| raw_line.trim().strip_prefix("* "))
+                .unwrap_or(raw_line.trim())
+                .trim();
+            let hit_hash = !wanted_hash.is_empty()
+                && id.starts_with("mem:")
+                && simple_hash(body_line) == wanted_hash;
+            let hit_text = !content.is_empty() && body_line == content;
+            if hit_hash || hit_text {
+                changed = true;
+                removed = true;
+                continue;
+            }
+            kept.push(raw_line);
+        }
+        if changed {
+            let next = if kept.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", kept.join("\n"))
+            };
+            if let Err(err) = std::fs::write(&path, next) {
+                return Response::error("500 Internal Server Error", format!("写回记忆文件失败：{err}"));
+            }
+        }
+    }
+
+    Response::ok(json!({
+        "ok": true,
+        "deleted": removed,
+        "id": id,
+    }))
+}
+
+/// `POST /api/mind/memory/add`：从前端手动追加一条长期记忆到 `MEMORY.md`（或指定页）。
+pub fn memory_add(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let content = value
+        .get("content")
+        .or_else(|| value.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if content.is_empty() {
+        return Response::error("400 Bad Request", "content is required");
+    }
+    let mem_dir = lunac_core::paths::ai_memory_dir(root);
+    if let Err(err) = std::fs::create_dir_all(&mem_dir) {
+        return Response::error("500 Internal Server Error", format!("创建记忆目录失败：{err}"));
+    }
+    let target = mem_dir.join("MEMORY.md");
+    let mut existing = std::fs::read_to_string(&target).unwrap_or_default();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    let bullet = if content.starts_with("- ") {
+        content.to_string()
+    } else {
+        format!("- [global] {content}")
+    };
+    existing.push_str(&bullet);
+    existing.push('\n');
+    if let Err(err) = std::fs::write(&target, existing) {
+        return Response::error("500 Internal Server Error", format!("写入长期记忆失败：{err}"));
+    }
+    Response::ok(json!({
+        "ok": true,
+        "saved": bullet,
+    }))
+}
+
 pub fn retrieve(root: &Path, body: &[u8]) -> Response {
     let raw = match std::str::from_utf8(body) {
         Ok(raw) => raw,

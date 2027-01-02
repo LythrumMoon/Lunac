@@ -10,6 +10,7 @@ import { normalizeLocalPath } from "../chat/ChatInputCard";
 import type { CardTarget, ChatTurn } from "../chat/ChatStream";
 import type { PreviewAutoSurface } from "../preview/PreviewPanel";
 import type { ReviewTurnGroup, ReviewFileEntry } from "../preview/ReviewTab";
+import type { WorkstationRailTab } from "../preview/WorkstationRail";
 
 export interface useChatPreviewBridgeDeps {
   activeModifiedFiles: string[];
@@ -27,6 +28,7 @@ export interface useChatPreviewBridgeResult {
   openCardInPreview: (path: string, target?: CardTarget | undefined) => void;
   openContextTabInPreview: () => void;
   openReviewTabInPreview: (path?: string | undefined) => void;
+  openWorkstationTab: (tab: WorkstationRailTab) => void;
   previewAttachment: { path: string; nonce: number; };
   previewAutoOpen: { surface: PreviewAutoSurface; path?: string | undefined; nonce: number; } | null;
   previewDismissedRef: RefObject<boolean>;
@@ -39,6 +41,9 @@ export interface useChatPreviewBridgeResult {
   reviewTabRequest: { nonce: number; };
   reviewTurnGroups: ReviewTurnGroup[];
   setPreviewOpen: Dispatch<SetStateAction<boolean>>;
+  setWorkstationActiveTab: Dispatch<SetStateAction<WorkstationRailTab | null>>;
+  workstationActiveTab: WorkstationRailTab | null;
+  workstationTabRequest: { tab: WorkstationRailTab; nonce: number } | null;
 }
 
 export function useChatPreviewBridge({
@@ -49,6 +54,12 @@ export function useChatPreviewBridge({
   workspacePath,
 }: useChatPreviewBridgeDeps): useChatPreviewBridgeResult {
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [workstationActiveTab, setWorkstationActiveTab] = useState<WorkstationRailTab | null>(null);
+  const [workstationTabRequest, setWorkstationTabRequest] = useState<{
+    tab: WorkstationRailTab;
+    nonce: number;
+  } | null>(null);
+  const workstationTabNonce = useRef(0);
   const [previewAutoOpen, setPreviewAutoOpen] = useState<{
     surface: PreviewAutoSurface;
     path?: string;
@@ -274,5 +285,12 @@ export function useChatPreviewBridge({
   );
   autoOpenPreviewRef.current = autoOpenPreview;
 
-  return { contextTabRequest, externalMountRequest, onPreviewOpenChange, openAttachmentInPreview, openCardInPreview, openContextTabInPreview, openReviewTabInPreview, previewAttachment, previewAutoOpen, previewDismissedRef, previewFocusPath, previewNavigation, previewOpen, readReviewFile, reviewFocusRequest, reviewSessionFiles, reviewTabRequest, reviewTurnGroups, setPreviewOpen };
+  /** 磁吸栏点击：只展开工作站并请求切换标签页，不负责折叠工作站。 */
+  const openWorkstationTab = useCallback((tab: WorkstationRailTab) => {
+    setPreviewOpen(true);
+    workstationTabNonce.current += 1;
+    setWorkstationTabRequest({ tab, nonce: workstationTabNonce.current });
+  }, []);
+
+  return { contextTabRequest, externalMountRequest, onPreviewOpenChange, openAttachmentInPreview, openCardInPreview, openContextTabInPreview, openReviewTabInPreview, openWorkstationTab, previewAttachment, previewAutoOpen, previewDismissedRef, previewFocusPath, previewNavigation, previewOpen, readReviewFile, reviewFocusRequest, reviewSessionFiles, reviewTabRequest, reviewTurnGroups, setPreviewOpen, setWorkstationActiveTab, workstationActiveTab, workstationTabRequest };
 }

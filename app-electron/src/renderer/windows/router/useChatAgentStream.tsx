@@ -8,10 +8,11 @@ import type { Dispatch, SetStateAction, RefObject } from "react";
 import type { DaemonClient } from "../../api/daemonClient";
 import type { DaemonHandshake } from "../../api/types";
 import { AdvisoryStore } from "../../stores/advisoryStore";
-import { appendTimelineStepNote, appendTimelineThinking, demoteFinalAnswerToStepNote, upsertTimelineAction, appendTimelineFileChange, ChatSessionMeta, SessionActivity } from "../../stores/chatStore";
+import { appendTimelineStepNote, appendTimelineThinking, upsertTimelineAction, appendTimelineFileChange, ChatSessionMeta, SessionActivity } from "../../stores/chatStore";
 import type { ApprovalRequest } from "../chat/ApprovalDock";
 import { CoreModeEffective, coreSwitchNotice as coreSwitchNoticeText, coreModeFromToolProfile, RunMode, TokenUsage } from "../chat/ChatInputCard";
-import { agentEventPatch, legacyTextDelta, ChatTurn, appendStreamedText, eventHasToolUse, mergeChatActions, approvalRequestFromControl, setChatTodoSink, TodoItem, TurnTerminalReason } from "../chat/ChatStream";
+import { agentEventPatch, legacyTextDelta, ChatTurn, eventHasToolUse, mergeChatActions, approvalRequestFromControl, setChatTodoSink, TodoItem, TurnTerminalReason } from "../chat/ChatStream";
+import { applyAnswerStreamFrame, resolveCompletedAnswer } from "../chat/stream/answerStream";
 import { advisoryFromAgentEvent } from "../chat/agentAdvisories";
 import { classifyChatError, isFatalChatError } from "../chat/errorClassification";
 import { tokenUsageFromEvent } from "../chat/tokenUsage";
@@ -149,7 +150,6 @@ export function useChatAgentStream({
           const last = current[current.length - 1];
           if (patch.completed) {
             const note = legacyTextDelta(ev);
-            const answersStreamed = Boolean(last && last.answer.trim());
             const failed =
               ev.type === "error" ||
               (Object.prototype.hasOwnProperty.call(ev, "subtype") &&
@@ -171,9 +171,21 @@ export function useChatAgentStream({
             // `patch.text` also carries the answer when the daemon sends one
             // `assistant` frame that ends the turn: without it the terminal
             // branch overwrote the reply with `""` whenever nothing streamed.
-            const answer = answersStreamed
-              ? last.answer
-              : (patch.text ?? patch.result ?? note ?? last.answer);
+            // A trailing `step_note` left in the timeline is the last output the
+            // model produced: on a clean finish with an empty answer buffer it
+            // is promoted back into the answer bubble.
+            const resolved = resolveCompletedAnswer(last, {
+              text: patch.text,
+              result: patch.result,
+              legacyNote: note,
+              allowPromotion:
+                !failed &&
+                (terminalReason === "completed" ||
+                  terminalReason === "stopped" ||
+                  terminalReason === "paused"),
+            });
+            const answer = resolved.answer;
+            const completedTimelineSteps = resolved.timelineSteps;
             thinkingStartedRef.current.delete(sessionId);
             return [
               ...current.slice(0, -1),
@@ -188,7 +200,7 @@ export function useChatAgentStream({
                     ? { ...action, status: action.isError ? "error" : "done" }
                     : action,
                 ),
-                timelineSteps: last.timelineSteps?.map((step) =>
+                timelineSteps: completedTimelineSteps?.map((step) =>
                   step.kind === "action"
                     ? {
                         ...step,
@@ -208,9 +220,6 @@ export function useChatAgentStream({
           }
           const next: ChatTurn = { ...last, revision: last.revision + 1 };
           let timelineSteps = last.timelineSteps;
-          if (patch.text) {
-            next.answer = appendStreamedText(last.answer, patch.text);
-          }
           if (patch.thinking) {
             next.thinking = (last.thinking ?? "") + patch.thinking;
             const startedAt = thinkingStartedRef.current.get(sessionId) ?? Date.now();
@@ -229,17 +238,19 @@ export function useChatAgentStream({
               Math.max(carriedDuration ?? 0, Date.now() - startedAt),
             );
           }
-          if (patch.result && !next.answer?.trim()) {
-            next.answer = patch.result;
-          }
-          // A tool call closes the reasoning burst. Text accumulated BEFORE the
-          // call is process commentary, never the final answer: demote it into
-          // a `step_note` and clear the `final_answer` buffer.
+          // 回答缓冲 + 过程旁白交给纯函数处理：`assistant` 整包帧按块顺序拆分后，
+          // 只有最后一个 tool_use 之前的文本降级为 step_note，其后的文本留在
+          // answer 气泡；流式 tool_use start 帧仍把此刻累积的文本整体降级。
+          const reconciled = applyAnswerStreamFrame(
+            { answer: last.answer ?? "", timelineSteps },
+            patch,
+            ev,
+          );
+          next.answer = reconciled.answer;
+          timelineSteps = reconciled.timelineSteps;
+          // A tool call closes the reasoning burst.
           if (eventHasToolUse(ev)) {
             thinkingStartedRef.current.delete(sessionId);
-            const demoted = demoteFinalAnswerToStepNote(timelineSteps, next.answer ?? "");
-            timelineSteps = demoted.steps;
-            next.answer = demoted.answer;
           }
           const incomingActions = patch.actions ?? [];
           if (incomingActions.length > 0) {

@@ -39,7 +39,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
     let head = parts.next().unwrap_or("");
     if head == "slots" {
         if method == "GET" {
-            return slots();
+            return slots(root);
         }
         return Response::error("404 Not Found", "unknown agent action");
     }
@@ -233,12 +233,39 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 };
                 // 空闲会话：绑定目标会话并按 `/start` 同一套逻辑拉起子进程
                 // （`cwd` / `model` / `tool_profile` 等槽位覆盖一并生效），
-                // 子进程起来后由前端 / daemon 把会话历史回放给它。
+                // 然后由 daemon 原子把 `chat.db` 里的完整历史消息 + 既有压缩摘要
+                // 经 `set_history` 回放给子进程，再紧接着发送 `compact`，彻底消除
+                // 「空闲压缩启动了空历史进程 ⇒ 0/0 空回执」的断链。
                 bind_session_id(&slot, &session_id);
                 reset_pet_session_context_when(&slot, true);
                 let started = start_slot_route(root, &slot, body);
                 if started.status != "200 OK" {
                     return started;
+                }
+                if let Some(session_doc) = load_session(root, &session_id) {
+                    let messages = session_doc
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let compaction_summary = session_doc
+                        .get("compactionSummary")
+                        .or_else(|| session_doc.get("compaction_summary"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if !messages.is_empty() || compaction_summary.is_some() {
+                        let mut set_hist = json!({
+                            "type": "set_history",
+                            "messages": messages,
+                        });
+                        if let Some(summary) = compaction_summary {
+                            set_hist["compaction_summary"] = json!(summary);
+                        }
+                        if let Err(error) = agent::send_slot(&slot, &set_hist.to_string()) {
+                            return Response::error("409 Conflict", error);
+                        }
+                    }
                 }
                 return match agent::send_slot(&slot, &line) {
                     Ok(()) => Response::ok(json!({

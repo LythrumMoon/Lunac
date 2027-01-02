@@ -656,7 +656,31 @@ export function useChatTurnActions({
     touchSession(sessionId, { status: "completed", activity: "idle" });
     persistSessionTurns(sessionId);
     if (activeSlot) {
-      client?.agentStop(activeSlot).catch(() => {});
+      // 运行中的 shell 命令先逐条经 tool_control 定点强杀（核心代理按 tool_use_id
+      // 找到进程树并终止 Job Object），再停 agent 进程；否则后台命令的进程树
+      // 可能脱离回收，看起来「停止成功」实际还在跑。
+      const runningIds = turns.flatMap((turn) =>
+        (turn.actions ?? [])
+          .filter((action) => action.status === "running" && (action.command || action.label))
+          .map((action) => action.id),
+      );
+      for (const id of runningIds) {
+        void client
+          ?.agentSend(
+            activeSlot,
+            JSON.stringify({ type: "tool_control", action: "stop", tool_use_id: id }),
+          )
+          .catch(() => {});
+      }
+      const killAgent = () => {
+        client?.agentStop(activeSlot).catch(() => {});
+      };
+      if (runningIds.length > 0) {
+        // 给核心代理一个轮询拍（50ms）收到 tool_control 并杀树的时间。
+        window.setTimeout(killAgent, 180);
+      } else {
+        killAgent();
+      }
     }
   }, [
     activeSessionId,
@@ -666,6 +690,7 @@ export function useChatTurnActions({
     persistSessionTurns,
     setSessionRunning,
     touchSession,
+    turns,
   ]);
   const retryLast = useCallback(() => {
     const last = [...turns].reverse().find((turn) => turn.user);

@@ -25,6 +25,10 @@ export type AgentSocketMessage = AgentHelloEvent | AgentEvent;
 export interface AgentSlotInfo {
   slot: string;
   running: boolean;
+  /** Bound session id (daemon in-memory binding), may be empty. */
+  sessionId?: string;
+  /** Raw status of the bound session row in chat.db (running / waiting_approval / completed / resumable). */
+  sessionStatus?: string;
 }
 
 export interface AgentSlotsResponse {

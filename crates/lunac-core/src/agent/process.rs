@@ -373,6 +373,7 @@ pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> R
     let gen = guard.generation;
     // 上一轮残留的事件不能带进新会话。
     guard.events.clear();
+    guard.event_log.clear();
     guard.child = Some(child);
     guard.job = process_job;
     drop(guard);
@@ -448,6 +449,43 @@ pub fn poll() -> Option<String> {
 /// 取走某个槽位队首一条事件（没有则 None）。
 pub fn poll_slot(raw_slot: &str) -> Option<String> {
     slot(raw_slot).state().lock().ok()?.events.pop_front()
+}
+
+/// 非破坏性读取某槽位在 `after_seq` 之后的所有事件，返回 `(seq, raw_json)` 列表。
+/// WebSocket 断连重连 / 窗口隐藏重显时按游标补齐缺口帧，彻底消除单队列 pop 丢帧。
+pub fn read_slot_events_since(raw_slot: &str, after_seq: u64) -> Vec<(u64, String)> {
+    let Ok(guard) = slot(raw_slot).state().lock() else {
+        return Vec::new();
+    };
+    guard
+        .event_log
+        .iter()
+        .filter(|(seq, _)| *seq > after_seq)
+        .cloned()
+        .collect()
+}
+
+/// 槽位当前最新事件序列号（无事件时为 0）。
+pub fn slot_latest_seq(raw_slot: &str) -> u64 {
+    slot(raw_slot)
+        .state()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.event_log.back().map(|(seq, _)| *seq))
+        .unwrap_or(0)
+}
+
+/// 标记某条事件已被 daemon 侧状态机观测过（确保多 WS 连接不会重复计费 / 重复落盘）。
+/// 返回 `true` 表示首次观测，`false` 表示此前已观测过。
+pub fn claim_slot_observed(raw_slot: &str, seq: u64) -> bool {
+    let Ok(mut guard) = slot(raw_slot).state().lock() else {
+        return false;
+    };
+    if seq <= guard.last_observed_seq {
+        return false;
+    }
+    guard.last_observed_seq = seq;
+    true
 }
 
 /// 停掉 `main` 槽的 agent（退出应用 / 重启对话时调用）。
@@ -557,6 +595,27 @@ pub(crate) fn tool_restart_env() -> &'static Mutex<std::collections::HashMap<Str
     TOOL_RESTART_ENV.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// `taskkill /T /F /PID <pid>`：停槽时的整树兜底（子进程 / 孙进程一并结束）。
+/// 失败只记日志：目标可能已经退出，不能影响后续的 `wait()`。
+fn kill_tree_by_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.arg("/T").arg("/F").arg("/PID").arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Err(error) = cmd.status() {
+        crate::log::warn(format!("taskkill /T /F /PID {pid} 失败：{error}"));
+    }
+}
+
 pub fn stop() {
     stop_slot(SLOT_MAIN);
 }
@@ -585,6 +644,9 @@ pub fn stop_slot(raw_slot: &str) {
     slot.set_input(None);
     if let Some(mut child) = child.take() {
         crate::log::info(format!("agent stop slot={} pid={}", slot.name, child.id()));
+        // 整棵进程树强杀：即便 scoped job 建/挂失败（嵌套 job 受限的环境），
+        // 也不能只 child.kill() 留下 agent 底下的 cmd / cargo / node 继续跑。
+        kill_tree_by_pid(child.id());
         if !had_scoped_job {
             // Scoped job creation/assignment can fail in nested-job environments.
             let _ = child.kill();

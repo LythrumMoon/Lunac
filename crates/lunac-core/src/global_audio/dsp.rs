@@ -62,6 +62,11 @@ pub(super) struct DspState {
     pub(super) root: PathBuf,
     pub(super) shared: Arc<TuningShared>,
     pub(super) seen: u64,
+    /// 总 DSP 开关状态：关闭时连带旁路空间音效，保证「关 DSP = 纯净直通」。
+    pub(super) dsp_enabled: bool,
+    /// 8ch/6ch 采集中环绕声道（FC/LFE/BL/BR/SL/SR）活跃保持帧数：
+    /// 0 表示当前是纯 2ch 立体声内容（直通 FL/FR，不白白扣 -3dB 下混余量）。
+    pub(super) surround_energy_hold: usize,
     pub(super) rt: Option<ChainRuntime>,
     pub(super) conv: Option<Vec<Convolver>>,
     /// 空间音效双耳虚拟器（`spatial.json` 开启时才有值）。
@@ -111,6 +116,8 @@ impl DspState {
             root,
             shared,
             seen: 0,
+            dsp_enabled: false,
+            surround_energy_hold: 0,
             rt: None,
             conv: None,
             spatial: None,
@@ -163,6 +170,7 @@ impl DspState {
         self.rt = None;
         self.conv = None;
         let cfg = self.shared.snapshot();
+        self.dsp_enabled = cfg.enabled;
         self.shared
             .note_stream(self.in_rate, self.channels as u32);
         if !cfg.enabled {
@@ -265,32 +273,52 @@ impl DspState {
                 }
             }
         }
-        // 空间音效：开启时在实时 DSP 处理链里真的跑双耳虚拟化（2ch 立体声 / 8ch 7.1）。
-        if let Some(spatial) = self.spatial.as_mut() {
-            let channels = self.channels.max(1);
-            if channels >= 8 {
-                let mut ch8 = [0.0f64; 8];
-                ch8.copy_from_slice(&self.frame[..8]);
-                let (left, right) = spatial.process_71(&ch8);
-                self.frame[0] = left;
-                self.frame[1] = right;
-            } else if channels >= 2 {
-                let (left, right) = spatial.process_stereo(self.frame[0], self.frame[1]);
-                self.frame[0] = left;
-                self.frame[1] = right;
-            } else {
-                let (left, right) = spatial.process_stereo(self.frame[0], self.frame[0]);
-                self.frame[0] = 0.5 * (left + right);
+        // 空间音效：仅当总 DSP 开关打开且空间音效开启时才跑双耳虚拟化；
+        // 关闭总 DSP 开关时彻底旁路空间音效，杜绝「关 DSP 仍有空间染色与 CPU 拖垮」。
+        let spatial_active = self.dsp_enabled && self.spatial.is_some();
+        if spatial_active {
+            if let Some(spatial) = self.spatial.as_mut() {
+                let channels = self.channels.max(1);
+                if channels >= 8 {
+                    let mut ch8 = [0.0f64; 8];
+                    ch8.copy_from_slice(&self.frame[..8]);
+                    let (left, right) = spatial.process_71(&ch8);
+                    self.frame[0] = left;
+                    self.frame[1] = right;
+                } else if channels >= 2 {
+                    let (left, right) = spatial.process_stereo(self.frame[0], self.frame[1]);
+                    self.frame[0] = left;
+                    self.frame[1] = right;
+                } else {
+                    let (left, right) = spatial.process_stereo(self.frame[0], self.frame[0]);
+                    self.frame[0] = 0.5 * (left + right);
+                }
             }
         }
         let in_channels = self.channels.max(1);
         self.mapped.clear();
-        if self.spatial.is_none() && in_channels >= 6 && self.out_channels == 2 {
-            // ITU-R BS.775 标准恒功率下混：保留中置人声与环绕细节，
-            // 不再像旧实现那样只截取前两个通道（FL/FR）把 7.1 内容砍掉。
-            let (left, right) = downmix_surround_to_stereo(&self.frame);
-            self.mapped.push(left);
-            self.mapped.push(right);
+        if !spatial_active && in_channels >= 6 && self.out_channels == 2 {
+            // 智能多声道感知：检测 FC/LFE/BL/BR/SL/SR 是否真的携带能量。
+            // · 真实 5.1/7.1 环绕源 ⇒ ITU-R BS.775 恒功率下混（保持 1 秒平滑窗口）；
+            // · 纯 2ch 立体声经 8ch CABLE In 16ch 路过 ⇒ 直接 1.0 原幅输出 FL/FR，
+            //   不再强乘 0.7071（-3 dB）导致听感发闷萎缩。
+            let surround_end = in_channels.min(8);
+            let has_surround = self.frame[2..surround_end]
+                .iter()
+                .any(|&sample| sample.abs() > 1e-5);
+            if has_surround {
+                self.surround_energy_hold = self.in_rate.max(1) as usize;
+            } else if self.surround_energy_hold > 0 {
+                self.surround_energy_hold -= 1;
+            }
+            if self.surround_energy_hold > 0 {
+                let (left, right) = downmix_surround_to_stereo(&self.frame);
+                self.mapped.push(left);
+                self.mapped.push(right);
+            } else {
+                self.mapped.push(self.frame[0] as f32);
+                self.mapped.push(self.frame[1] as f32);
+            }
         } else {
             for channel in 0..self.out_channels {
                 let value = if self.out_channels == 1 {

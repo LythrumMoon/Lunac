@@ -448,8 +448,11 @@ where
     // 长期记忆（A4，2026-09-20）：**启动时取一次**的全局冻结快照（桌宠私有那一份按轮现读，
     // 见提问循环里的 `turn_block`）。「写侧工具是否真的在池里」先算出来 —— 注入文案与条件
     // 注册必须同源，否则会出现「提示词让模型调 Remember，但它不在工具表里」这种自相矛盾的组合。
+    let has_local_memory_dir = std::env::var_os("LUNAC_MEMORY_DIR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
     let remember_on = memory_enabled()
-        && has_lunac_bridge
+        && (has_lunac_bridge || has_local_memory_dir)
         && !cli.disallowed.iter().any(|d| d == "Remember");
     // 桌宠自我区（2026-10-13 人格地基）：两件写入侧工具**条件注册** —— 与 `Remember` 同判据
     // （没桥就写不进去，注册了也只是必然失败的占位）。运行时**只认桌宠轮**（见 dispatch_tool）。
@@ -999,11 +1002,28 @@ where
             .or_else(|| pending.map(|tool| tool.tool_name.clone()))
             .unwrap_or_default();
         let prompt = if let Some(tool) = pending {
-            format!(
-                "Resume interrupted run {run_id}. Tool {} ({}) was left pending; \
-                 verify its side effect before retrying. Continue from the last committed step.",
-                tool.tool_name, tool.tool_call_id
-            )
+            let head: String = tool.input_json.chars().take(600).collect();
+            // 关 AI 插件 / 关窗口会掐掉正在跑的 shell 命令（后台命令也在内）。
+            // 回到窗口做 resume-run 时必须把这条命令原样重新拉起，而不能只让
+            // 模型「检查一下现场」—— 那样后台命令就永远不再运行了。
+            if matches!(tool.tool_name.as_str(), "Cmd" | "PowerShell" | "SandboxExec") {
+                format!(
+                    "Resume interrupted run {run_id}. The shell tool {} ({}) was left pending \
+                     because the app closed/interrupted it; it is NOT running now. \
+                     Re-launch THIS SAME command immediately with the same tool and parameters \
+                     (do not merely verify or ask the user; re-run it first, use the background \
+                     option when it is a long-running command). \
+                     Continue from the last committed step after it starts.\n[interrupted tool input] {head}",
+                    tool.tool_name, tool.tool_call_id
+                )
+            } else {
+                format!(
+                    "Resume interrupted run {run_id}. Tool {} ({}) was left pending; \
+                     verify its side effect before retrying. Continue from the last committed step.\n\
+                     [interrupted tool input] {head}",
+                    tool.tool_name, tool.tool_call_id
+                )
+            }
         } else {
             format!(
                 "Resume interrupted run {run_id}. Continue from the last committed step; \

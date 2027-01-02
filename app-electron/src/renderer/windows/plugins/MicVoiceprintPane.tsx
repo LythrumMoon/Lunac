@@ -318,6 +318,12 @@ export function MicVoiceprintPane({
   gameVoiceModeRef.current = gameVoice.mode;
   const gameVoiceNotifyRef = useRef(onGameVoiceModeChange);
   gameVoiceNotifyRef.current = onGameVoiceModeChange;
+  /**
+   * 防止 500ms 轮询的旧 `GET` 回包把用户刚切好的输入设备 / 滑块覆盖回旧值：
+   * 每次发起 `POST` 自增代次并记 `inFlightPatchesRef > 0`，轮询只接受同代次且无在途写时的回包。
+   */
+  const patchSeqRef = useRef(0);
+  const inFlightPatchesRef = useRef(0);
 
   useEffect(() => {
     if (gameVoiceModeProp) {
@@ -417,10 +423,14 @@ export function MicVoiceprintPane({
     }
     let active = true;
     const tick = () => {
+      if (inFlightPatchesRef.current > 0) {
+        return;
+      }
+      const snapshotSeq = patchSeqRef.current;
       if (!micStatusProp) {
         api.getMicStatus().then(
           (next) => {
-            if (active) {
+            if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
               setMicStatus(next);
             }
           },
@@ -430,7 +440,7 @@ export function MicVoiceprintPane({
       if (!voiceprintStatusProp) {
         api.getVoiceprintStatus().then(
           (next) => {
-            if (active) {
+            if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
               setVoiceprint(next);
             }
           },
@@ -439,7 +449,7 @@ export function MicVoiceprintPane({
       }
       daemonGetJson<unknown>("/api/tuning/mic/status").then(
         (raw) => {
-          if (active) {
+          if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
             setTelemetry(readTelemetry(raw));
             syncGameVoiceFromRaw(raw);
           }
@@ -457,19 +467,37 @@ export function MicVoiceprintPane({
 
   const applyMicPatch = useCallback(
     async (patch: Partial<MicStatus>) => {
+      patchSeqRef.current += 1;
+      inFlightPatchesRef.current += 1;
       setMicStatus((current) => ({ ...current, ...patch }));
       setBusy(true);
       try {
-        setMicStatus(await api.setMicConfig(patch));
-        setError(null);
-      } catch {
-        setError("保存麦克风设置失败，请稍后重试。");
+        const next = await api.setMicConfig(patch);
+        setMicStatus(next);
+        setError(next.channelConflict && next.conflictReason ? next.conflictReason : null);
+      } catch (err) {
+        const detail = err instanceof Error && err.message.trim() ? err.message.trim() : "";
+        setError(detail ? `保存麦克风设置失败：${detail}` : "保存麦克风设置失败，请稍后重试。");
       } finally {
+        inFlightPatchesRef.current = Math.max(0, inFlightPatchesRef.current - 1);
         setBusy(false);
       }
     },
     [api],
   );
+
+  const handleRefreshDevices = useCallback(async () => {
+    setBusy(true);
+    try {
+      const next = await api.getMicStatus();
+      setMicStatus(next);
+      setError(null);
+    } catch {
+      setError("刷新音频设备列表失败，请确认守护进程在线。");
+    } finally {
+      setBusy(false);
+    }
+  }, [api]);
 
   /** 保存游戏语音混音模式 / 总音量（`POST /api/tuning/mic/config`）。 */
   const applyGameVoice = useCallback(
@@ -736,11 +764,26 @@ export function MicVoiceprintPane({
 
         {/* 第 1 排（2 列等宽）：物理麦克风 | 虚拟输出通道 */}
         <div className="lunac-audio-studio__card" style={{ gap: 6, padding: "10px 12px" }}>
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">输入设备</span>
+            <button
+              type="button"
+              className="lunac-audio-studio__button lunac-audio-studio__button--compact"
+              disabled={busy}
+              onClick={() => void handleRefreshDevices()}
+            >
+              刷新设备
+            </button>
+          </div>
           <DeviceMenu
             label="物理麦克风"
             value={micStatus.inputDevice}
             options={micStatus.inputDevices}
-            emptyLabel="未选择输入设备"
+            emptyLabel={
+              micStatus.inputDevices.length === 0
+                ? "未检测到可用物理麦克风（请在系统声音中启用）"
+                : "跟随系统默认麦克风"
+            }
             disabled={busy}
             onSelect={(id) => void applyMicPatch({ inputDevice: id })}
           />

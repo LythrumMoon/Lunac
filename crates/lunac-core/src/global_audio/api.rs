@@ -63,6 +63,16 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
                 .to_string(),
         );
     }
+    let vbcable_internal_rate = if installed {
+        read_vbcable_internal_rate()
+    } else {
+        None
+    };
+    let sample_rate_mismatch_warning = sample_rate_mismatch_hint(
+        vbcable_internal_rate,
+        snapshot.telemetry.input_sample_rate,
+        snapshot.telemetry.output_sample_rate,
+    );
     GlobalAudioStatus {
         mode: normalize_mode(&cfg.audio_mode),
         vbcable_installed: installed,
@@ -84,7 +94,105 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
         default_capture_device,
         mic_risk_warning,
         bluetooth_hfp_risk,
+        vbcable_internal_rate,
+        sample_rate_mismatch_warning,
     }
+}
+
+/// 读取 `HKLM\SOFTWARE\VB-Audio\Cable\VBAudioCableWDM_SR` 内部采样率（Hz）。
+///
+/// 使用轻量 `reg.exe` 查询一次并进程内短缓存（5 秒），避免轮询频繁起子进程。
+#[cfg(windows)]
+fn read_vbcable_internal_rate() -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<u32>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
+    if let Ok(guard) = cache.lock() {
+        if let Some(at) = guard.0 {
+            if at.elapsed() < Duration::from_secs(5) {
+                return guard.1;
+            }
+        }
+    }
+    let output = std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\VB-Audio\Cable",
+            "/v",
+            "VBAudioCableWDM_SR",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let rate = if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_reg_dword_value(&text, "VBAudioCableWDM_SR")
+    } else {
+        None
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Some(Instant::now()), rate);
+    }
+    rate
+}
+
+#[cfg(not(windows))]
+fn read_vbcable_internal_rate() -> Option<u32> {
+    None
+}
+
+/// 从 `reg query` 输出中提取 `REG_DWORD 0x...` 的整数值（纯函数，便于单测）。
+pub(super) fn parse_reg_dword_value(stdout: &str, value_name: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        if !line.contains(value_name) {
+            continue;
+        }
+        let token = line.split_whitespace().last()?;
+        if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        if let Ok(dec) = token.parse::<u32>() {
+            return Some(dec);
+        }
+    }
+    None
+}
+
+/// 检测 VB-Cable 内部采样率与系统端点采样率错配（96k 端点撞 48k 虚拟声卡必出闷音/电音）。
+pub(super) fn sample_rate_mismatch_hint(
+    vbcable_sr: Option<u32>,
+    input_sr: u32,
+    output_sr: u32,
+) -> Option<String> {
+    let cable_sr = vbcable_sr?;
+    if cable_sr == 0 {
+        return None;
+    }
+    let active_sr = if input_sr > 0 {
+        input_sr
+    } else if output_sr > 0 {
+        output_sr
+    } else {
+        return None;
+    };
+    if active_sr != cable_sr {
+        return Some(format!(
+            "检测到 VB-Cable 内部采样率（{} Hz）与系统音频端点（{} Hz）不一致，会触发多重异步重采样导致闷音与电音；请在 Windows 声音高级属性中将 CABLE 与物理输出统一设为 24-bit {} Hz（或在 VBCABLE Control Panel 对齐采样率）。",
+            cable_sr, active_sr, cable_sr
+        ));
+    }
+    if input_sr > 0 && output_sr > 0 && input_sr != output_sr {
+        return Some(format!(
+            "检测到采集端（{} Hz）与物理输出端（{} Hz）采样率不一致，建议统一为 24-bit 48000 Hz 以消除跨采样率重采样损耗。",
+            input_sr, output_sr
+        ));
+    }
+    None
 }
 
 /// 读取当前系统默认录音设备的友好名；任何失败都返回 `None`。

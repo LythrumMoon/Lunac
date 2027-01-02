@@ -81,8 +81,14 @@ if ($pushRenderer) {
   }
   if ($needRendererBuild) {
     Push-Location $appElectronDir
+    # npm/vite 会把 chunk 体积等警告写到 stderr；PowerShell 5.1 在 Stop 下
+    # 会把原生命令的 stderr 当成终止错误，导致构建成功也提前退出。这里只在
+    # 构建调用期间放宽，退出码仍以 $LASTEXITCODE 为准。
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     npm run build
     $buildCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousEap
     Pop-Location
     if ($buildCode -ne 0) {
       Write-Host "[hot-deploy] 前端重新构建失败 (exit=$buildCode)，中止推送" -ForegroundColor Red
@@ -130,8 +136,12 @@ if ($pushDaemon) {
     # 阶段 0：单仓统一 Cargo Workspace 后一律用根部 manifest + `-p` 成员名构建。
     $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
     Push-Location $repoRoot
+    # cargo 的进度与警告走 stderr，同样不能在 Stop 下运行（见前端构建处说明）。
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     cargo build --manifest-path $workspaceManifest -p lunac-daemon --release -j 1
     $buildCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousEap
     Pop-Location
     if ($buildCode -ne 0) {
       Write-Host "[hot-deploy] 后端增量重编失败 (exit=$buildCode)，中止推送" -ForegroundColor Red
@@ -165,6 +175,15 @@ if ($pushDaemon) {
         [void]$audioFreshnessFiles.Add((Get-Item -LiteralPath $audioCorePath))
       }
     }
+    foreach ($audioCoreSubdir in @("tuning", "global_audio", "mic_pipeline")) {
+      $audioSubPath = Join-Path $lunacCoreSrcDir $audioCoreSubdir
+      if (Test-Path -LiteralPath $audioSubPath -PathType Container) {
+        $subFiles = Get-ChildItem -Path $audioSubPath -Recurse -File -Filter "*.rs" -ErrorAction SilentlyContinue
+        foreach ($sf in @($subFiles)) {
+          if ($sf) { [void]$audioFreshnessFiles.Add($sf) }
+        }
+      }
+    }
   }
   $newestAudioSource = $audioFreshnessFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
 
@@ -186,8 +205,11 @@ if ($pushDaemon) {
       $env:PATH = "D:\cc\toolchains\mingw64\bin;$env:PATH"
       $env:CARGO_TARGET_DIR = Join-Path $repoRoot "lunac-daemon\target"
       # 阶段 0：单仓统一 Cargo Workspace 后一律用根部 manifest + `-p` 成员名构建。
+      $previousEap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
       cargo build --manifest-path $audioManifest -p lunac-audio --release -j 1
       $audioBuildCode = $LASTEXITCODE
+      $ErrorActionPreference = $previousEap
       if ($audioBuildCode -ne 0) {
         Write-Host "[hot-deploy] 音频引擎增量重编失败 (exit=$audioBuildCode)，本次跳过音频引擎推送（后端照常）" -ForegroundColor Yellow
       }

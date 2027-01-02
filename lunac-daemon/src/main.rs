@@ -719,8 +719,10 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
         }
+        let after_seq = routes::query_param(&request.target, "after_seq")
+            .and_then(|value| value.parse::<u64>().ok());
         return lunac_core::log::with_plugin_scope("ai", || {
-            routes::agent::serve_ws(stream, slot, &request.headers, root)
+            routes::agent::serve_ws_from(stream, slot, &request.headers, root, after_seq)
         });
     }
 

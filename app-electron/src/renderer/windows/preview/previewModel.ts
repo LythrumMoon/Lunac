@@ -8,6 +8,7 @@ import type { ChangeReviewLine, UniversalSearchSideChat } from "../../components
 import { isPathInsideWorkspace } from "../chat/ChatStream";
 import { computeLineDiff, diffHunkRanges } from "./MonacoDiffView";
 import type { PreviewTab, PreviewTabKind } from "./TabBar";
+import type { WorkstationRailTab } from "./WorkstationRail";
 import {
   PREVIEW_TREE_WIDTH_KEY,
   TREE_DEFAULT_WIDTH,
@@ -15,9 +16,27 @@ import {
   TREE_MIN_WIDTH,
   WORKSPACE_TAB,
   WORKTREE_TAB,
+  previewTabKind,
   type PreviewTabState,
   type PreviewTerminalTab,
 } from "./previewTypes";
+
+/** 工作站内当前激活的标签页对应的磁吸栏入口；非磁吸栏标签（侧对话等）为 null。 */
+export function workstationRailTabOf(
+  tab: PreviewTab | null | undefined,
+): WorkstationRailTab | null {
+  if (!tab) {
+    return null;
+  }
+  const kind = previewTabKind(tab);
+  if (kind === "context" || kind === "knowledge" || kind === "memory") {
+    return kind;
+  }
+  if (kind === "file" || kind === "url" || kind === "review" || kind === "workspace") {
+    return "files";
+  }
+  return null;
+}
 
 const ALLOWED_KINDS: PreviewTabKind[] = ["workspace", "file", "app", "url", "computer-use"];
 

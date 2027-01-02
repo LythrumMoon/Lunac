@@ -367,6 +367,34 @@ pub(super) fn observe_agent_event(root: &Path, slot: &str, line: &str) {
         return;
     };
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    // 压缩摘要由 daemon 原子持久化到 `chat.db`，确保重开会话 / ContextTab / 后续空闲压缩
+    // 都能直接水合真实压缩态，不再只靠前端瞬态回写。
+    if kind == "system"
+        && value.get("subtype").and_then(Value::as_str) == Some("context_compacted")
+    {
+        if let Some(summary) = value
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(id) = bound_session_id(slot) {
+                let summary_owned = summary.to_string();
+                let compacted_at = value
+                    .get("compactedAtMs")
+                    .or_else(|| value.get("compacted_at_ms"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(now_millis);
+                let _ = chat_history::update(root, &id, |session| {
+                    if let Some(obj) = session.as_object_mut() {
+                        obj.insert("compactionSummary".to_string(), json!(summary_owned));
+                        obj.insert("compactedAtMs".to_string(), json!(compacted_at));
+                    }
+                });
+            }
+        }
+        return;
+    }
     let status = match kind {
         "control_request" => "waiting_approval",
         "control_response" => "running",

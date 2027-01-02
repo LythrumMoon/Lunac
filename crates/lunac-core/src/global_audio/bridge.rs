@@ -209,51 +209,50 @@ pub(super) fn start_bridge(
         .apply_packet_mode(fixed_small_packet)
     };
 
-    // 低延迟档优先按定长小包（约 5.3ms）打开两条流；驱动拒绝就无感回退默认缓冲，
-    // 并把自适应水线从 15/24ms 切到 18/28ms（避免 10ms 共享周期的相位差抽干缓冲）。
-    let (input_stream, input_fixed) =
-        if low_latency && buffer_size_supported(&input_config, in_packet_frames) {
-            match build_input_stream(
-                &cable.device,
-                &input_config,
-                make_input_handler(),
-                restart.clone(),
-                error.clone(),
-                cpal::BufferSize::Fixed(in_packet_frames),
-            ) {
-                Ok(stream) => (stream, true),
-                Err(err) => {
-                    eprintln!(
-                        "[global-audio] 采集流定长小包 {in_packet_frames} 帧打开失败（{err}），回退默认缓冲"
-                    );
-                    let stream = build_input_stream(
-                        &cable.device,
-                        &input_config,
-                        make_input_handler(),
-                        restart.clone(),
-                        error.clone(),
-                        cpal::BufferSize::Default,
-                    )?;
-                    (stream, false)
-                }
-            }
-        } else {
-            let stream = build_input_stream(
-                &cable.device,
-                &input_config,
-                make_input_handler(),
-                restart.clone(),
-                error.clone(),
-                cpal::BufferSize::Default,
-            )?;
-            (stream, false)
-        };
-    // DAC 直通：无论当前缓冲档位，输出流都优先低抖动定长小包；不支持则回退
-    // 默认缓冲（绝不因 DAC 拒绝定长缓冲而启动失败）。低延迟档保持原判定。
+    // 对称缓冲纪律：采集端与输出端必须同为定长小包或同为系统默认缓冲。
+    // 以前 `dac_direct=true` + `standard` 会让采集跑 10ms Default 而输出跑 5.33ms Fixed，
+    // 造成环形缓冲水位每 5ms 剧烈锯齿 ±20%，触发 PI 高频 FM 电音调制。
     let dac_direct = spec.dac_direct.load(Ordering::Relaxed);
-    let want_output_fixed = (dac_direct || (input_fixed && low_latency))
+    let want_fixed_pair = (low_latency || dac_direct)
+        && buffer_size_supported(&input_config, in_packet_frames)
         && buffer_size_supported(&output_config, out_packet_frames);
-    let output_stream = if want_output_fixed {
+    let (input_stream, input_fixed) = if want_fixed_pair {
+        match build_input_stream(
+            &cable.device,
+            &input_config,
+            make_input_handler(),
+            restart.clone(),
+            error.clone(),
+            cpal::BufferSize::Fixed(in_packet_frames),
+        ) {
+            Ok(stream) => (stream, true),
+            Err(err) => {
+                eprintln!(
+                    "[global-audio] 采集流定长小包 {in_packet_frames} 帧打开失败（{err}），双方对称回退默认缓冲"
+                );
+                let stream = build_input_stream(
+                    &cable.device,
+                    &input_config,
+                    make_input_handler(),
+                    restart.clone(),
+                    error.clone(),
+                    cpal::BufferSize::Default,
+                )?;
+                (stream, false)
+            }
+        }
+    } else {
+        let stream = build_input_stream(
+            &cable.device,
+            &input_config,
+            make_input_handler(),
+            restart.clone(),
+            error.clone(),
+            cpal::BufferSize::Default,
+        )?;
+        (stream, false)
+    };
+    let output_stream = if input_fixed {
         match build_output_stream(
             &output.device,
             &output_config,

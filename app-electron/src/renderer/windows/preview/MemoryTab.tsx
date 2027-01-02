@@ -72,6 +72,8 @@ export function MemoryTab({ onCorrectMemory }: MemoryTabProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
+  const [newMemoryText, setNewMemoryText] = useState("");
+  const [savingNew, setSavingNew] = useState(false);
   const [pins, setPins] = useState<Set<string>>(() => readStringSet(PINS_KEY));
   const [notice, setNotice] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -138,6 +140,7 @@ export function MemoryTab({ onCorrectMemory }: MemoryTabProps) {
   };
 
   const forget = (id: string) => {
+    const target = nodes.find((item) => item.id === id);
     const forgotten = readStringSet(FORGOTTEN_KEY);
     forgotten.add(id);
     writeStringSet(FORGOTTEN_KEY, forgotten);
@@ -149,7 +152,51 @@ export function MemoryTab({ onCorrectMemory }: MemoryTabProps) {
       writeStringSet(PINS_KEY, next);
       return next;
     });
-    setNotice("已遗忘该条长期记忆");
+    // 同步真删除到后端 MEMORY.md / pages/*.md，不再只靠 localStorage 假隐藏。
+    void window.lunac?.getDaemon?.().then((handshake) => {
+      if (!handshake?.port) return;
+      return fetch(`http://127.0.0.1:${handshake.port}/api/mind/memory/delete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(handshake.token ? { Authorization: `Bearer ${handshake.token}` } : {}),
+        },
+        body: JSON.stringify({ id, content: target?.content ?? "" }),
+      });
+    }).catch(() => undefined);
+    setNotice("已遗忘并移除该条长期记忆");
+  };
+
+  const addMemory = async () => {
+    const trimmed = newMemoryText.trim();
+    if (!trimmed || savingNew) return;
+    setSavingNew(true);
+    try {
+      const handshake = await window.lunac?.getDaemon?.();
+      if (!handshake?.port) {
+        setNotice("守护进程未连接，无法写入记忆");
+        return;
+      }
+      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/mind/memory/add`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(handshake.token ? { Authorization: `Bearer ${handshake.token}` } : {}),
+        },
+        body: JSON.stringify({ content: trimmed }),
+      });
+      if (!res.ok) {
+        setNotice("写入长期记忆失败");
+        return;
+      }
+      setNewMemoryText("");
+      setNotice("已写入长期记忆（新回合自动注入）");
+      await loadMemories();
+    } catch {
+      setNotice("无法连接记忆服务");
+    } finally {
+      setSavingNew(false);
+    }
   };
 
   const correct = (item: MemoryItem) => {
@@ -244,6 +291,30 @@ export function MemoryTab({ onCorrectMemory }: MemoryTabProps) {
           value={query}
           onChange={(ev) => setQuery(ev.target.value)}
         />
+      </div>
+
+      <div className="lunac-kb-drawer__manual" style={{ display: "flex", gap: 6 }}>
+        <input
+          type="text"
+          className="lunac-kb-drawer__input"
+          placeholder="手动新增一条长期记忆（回车保存）…"
+          value={newMemoryText}
+          onChange={(ev) => setNewMemoryText(ev.target.value)}
+          onKeyDown={(ev) => {
+            if (ev.key === "Enter" && !ev.nativeEvent.isComposing) {
+              ev.preventDefault();
+              void addMemory();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="lunac-mem-popover__btn"
+          disabled={savingNew || !newMemoryText.trim()}
+          onClick={() => void addMemory()}
+        >
+          {savingNew ? "保存中" : "记住"}
+        </button>
       </div>
 
       {notice ? (

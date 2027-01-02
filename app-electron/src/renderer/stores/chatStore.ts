@@ -403,6 +403,32 @@ export function appendTimelineStepNote(
 }
 
 /**
+ * 降级 tool_use 之前的过程旁白。流式的 `content_block_start`（tool_use）帧
+ * 可能已经把同一段文本记成 step_note，随后 action 行才 upsert 到它后面，
+ * 所以「尾部相邻去重」不够：若已有 step_note 拼起来正好是本段旁白，就跳过。
+ */
+export function appendTimelineCommentaryNote(
+  steps: readonly TimelineStep[] | undefined,
+  commentary: string,
+): TimelineStep[] {
+  const note = (commentary ?? "").trim();
+  const next = [...(steps ?? [])];
+  if (!note) {
+    return next;
+  }
+  const squash = (value: string) => value.replace(/\s+/g, "");
+  const target = squash(note);
+  const existing = next
+    .filter((step): step is TimelineStepNote => step.kind === "step_note")
+    .map((step) => squash(step.text))
+    .join("");
+  if (target && existing.endsWith(target)) {
+    return next;
+  }
+  return appendTimelineStepNote(next, note);
+}
+
+/**
  * Insert or update the action step that owns `action.id`. The stream emits the
  * same tool several times (start stub, full input, tool_result), so the original
  * `seq` must stay put while the row content refreshes in place.
@@ -465,6 +491,23 @@ export function demoteFinalAnswerToStepNote(
     return { steps: [...(steps ?? [])], answer };
   }
   return { steps: appendTimelineStepNote(steps, text), answer: "" };
+}
+
+/**
+ * 收官兜底：回答缓冲为空时，把时间线最尾部那条 step_note 提回回答气泡并
+ * 从时间线移除。只在该 step_note 之后没有任何动作 / 文件步骤时生效 —— 这
+ * 正是「最终输出被降级成过程旁白」的形状。
+ */
+export function promoteTrailingStepNote(
+  steps: readonly TimelineStep[] | undefined,
+): { steps: TimelineStep[]; answer: string } {
+  const next = [...(steps ?? [])];
+  const last = next[next.length - 1];
+  if (!last || last.kind !== "step_note" || !last.text.trim()) {
+    return { steps: next, answer: "" };
+  }
+  next.pop();
+  return { steps: next, answer: last.text };
 }
 
 function cloneSession(session: ChatSessionMeta): ChatSessionMeta {

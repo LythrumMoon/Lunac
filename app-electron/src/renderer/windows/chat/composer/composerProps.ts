@@ -63,6 +63,8 @@ export interface ChatInputCardProps {
   usageDetails?: UsageDetails;
   /** Right hover capsule: opens the 上下文 tab in the preview workspace. */
   onOpenContextTab?: () => void;
+  /** 上下文标签页当前是否在工作站前台显示（高亮底部「上下文」胶囊）。 */
+  contextTabActive?: boolean;
   /** Batch 5 / UI-2：用量面板里的「查看详细用量」→「AI 设置 → 用量与成本」。 */
   onOpenUsageSettings?: () => void;
   /** Passages quoted from the stream, rendered as chips above the textarea. */

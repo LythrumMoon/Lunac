@@ -19,6 +19,11 @@ pub(crate) struct AgentState {
     pub(crate) child: Option<Child>,
     pub(crate) job: Option<crate::child_job::Job>,
     pub(crate) events: VecDeque<String>,
+    /// 有界单调序列号事件日志（支持 WebSocket 断连 / 窗口隐藏重连后按 `after_seq` 断点续传，
+    /// 绝不因单队列破坏性 pop 丢失事件）。
+    pub(crate) event_log: VecDeque<(u64, String)>,
+    pub(crate) next_seq: u64,
+    pub(crate) last_observed_seq: u64,
     /// 会话代次：每次 start / stop 都 +1。stdout 读线程只在代次仍匹配时入队，
     /// 于是「上一轮残留的读线程」不会把尾巴事件塞进新会话。
     pub(crate) generation: u64,
@@ -30,6 +35,9 @@ impl AgentState {
             child: None,
             job: None,
             events: VecDeque::new(),
+            event_log: VecDeque::new(),
+            next_seq: 1,
+            last_observed_seq: 0,
             generation: 0,
         }
     }
@@ -154,6 +162,20 @@ pub(crate) fn enqueue_if_current(guard: &mut AgentState, gen: u64, line: &str) -
     if guard.generation != gen {
         return false;
     }
-    push_event(&mut guard.events, line.to_string(), MAX_QUEUED_EVENTS);
+    let text = line.to_string();
+    push_event(&mut guard.events, text.clone(), MAX_QUEUED_EVENTS);
+    let seq = guard.next_seq;
+    guard.next_seq = guard.next_seq.wrapping_add(1);
+    if guard.event_log.len() >= MAX_QUEUED_EVENTS {
+        match guard.event_log.iter().position(|(_, e)| e.contains("\"stream_event\"")) {
+            Some(index) => {
+                guard.event_log.remove(index);
+            }
+            None => {
+                guard.event_log.pop_front();
+            }
+        }
+    }
+    guard.event_log.push_back((seq, text));
     true
 }

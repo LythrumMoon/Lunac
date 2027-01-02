@@ -136,9 +136,9 @@ export class WindowPool {
     this.idle.cancel(kind);
     window.show();
     window.focus();
-    if (kind === "launcher") {
-      window.webContents?.focus?.();
-    }
+    // 所有窗口唤起时均同步将键盘 / IME 焦点送入 webContents，消除无边框窗口
+    // 「看着在最前但 Esc / 快捷键 / 输入法失焦」的注意力丢失问题。
+    window.webContents?.focus?.();
   }
 
   hide(kind: WindowKind): void {

@@ -1,0 +1,13 @@
+[package]
+name = "lunac-apo"
+version = "0.1.0"
+edition = "2021"
+description = "Lunac native Windows System Effects APO Rust DSP core (C-FFI cdylib + SHM hot-reload)"
+
+[lib]
+name = "lunac_apo_dsp"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+tuning-engine = { path = "../../tuning-engine" }

@@ -637,6 +637,9 @@ use super::*;
             child: None,
             job: None,
             events: VecDeque::new(),
+            event_log: VecDeque::new(),
+            next_seq: 0,
+            last_observed_seq: 0,
             generation: 7,
         };
         // 当前会话自己的读线程：入队成功。

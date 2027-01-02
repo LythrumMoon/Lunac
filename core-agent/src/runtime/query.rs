@@ -396,6 +396,29 @@ pub(crate) fn run_query(
         // 反过来在工具批中途插消息会被端点直接判 400。
         let steer = drain_steering(steer_rx, steer_backlog);
         apply_steering(steer.inserts, history, question_seq, &mut steer_count);
+        // 回合进行中收到 `/compact`：就在当前轮首安全点（所有 tool_result 已回灌、
+        // 下一次请求尚未发出）立即压缩，不再干等整轮结束。
+        if let Some(focus) = steer.compact_focus {
+            let compacted = manual_compact(
+                cfg,
+                history,
+                &tctx.cwd,
+                tctx.memory_scope,
+                focus.as_deref(),
+            );
+            base = base.min(history.len());
+            if compacted {
+                harness.record_compaction("manual_mid_turn");
+                refresh_memory_snapshot(
+                    history,
+                    ctx_block,
+                    mcp_bridge.as_deref_mut(),
+                    remember_on,
+                    pet_growth_on,
+                    tctx.memory_scope,
+                );
+            }
+        }
         if steer.paused {
             paused_now = true;
         }

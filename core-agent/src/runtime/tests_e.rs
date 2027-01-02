@@ -203,9 +203,9 @@ pub fn steering_splits_inserts_pause_and_backlog_in_arrival_order() {
     assert_eq!(s.inserts.len(), 1);
     assert_eq!(s.inserts[0].0, "换方向");
     assert!(s.paused);
-    assert_eq!(backlog.len(), 2, "非插入消息必须原样留给主循环");
+    assert!(s.compact_focus.is_some(), "回合进行中收到 compact 应在轮首安全点消费");
+    assert_eq!(backlog.len(), 1, "普通 user 消息必须原样留给主循环");
     assert!(matches!(stdin_kind(&backlog[0]), StdinKind::User));
-    assert!(matches!(stdin_kind(&backlog[1]), StdinKind::Compact));
 
     // 插入消息压进 history 后必须是**新的一条 user**（不改上一条 tool_result）。
     let mut history = vec![json!({"role":"user","content":[

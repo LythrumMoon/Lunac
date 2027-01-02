@@ -52,8 +52,8 @@ use super::*;
         }
         assert_eq!(ToolProfile::CodingCore, ToolProfile::GuidedCore);
 
-        // ── 顶层表：三档同一张，21 字面上恰好 12 颗原语 ───────────────────
-        assert_eq!(UNIFIED_CORE_TOOL_NAMES.len(), 12, "顶层只能留 12 颗核心原语");
+        // ── 顶层表：三档同一张，恰好 14 颗原语（含 Remember / MemorySearch） ─
+        assert_eq!(UNIFIED_CORE_TOOL_NAMES.len(), 14, "顶层只能留 14 颗核心原语");
         for profile in [
             ToolProfile::CleanCore,
             ToolProfile::GuidedCore,
@@ -84,7 +84,6 @@ use super::*;
                 "Skill",
                 "Agent",
                 "SessionSearch",
-                "MemorySearch",
                 "CodeOutline",
                 "FindSymbol",
                 "ReadSymbol",
@@ -139,9 +138,9 @@ use super::*;
             clean_names,
             vec![
                 "Read", "Write", "Edit", "PowerShell", "Glob", "Grep", "WebSearch",
-                "WebFetch", "AskUserQuestion", "TodoWrite", "ApplyPatch"
+                "WebFetch", "AskUserQuestion", "TodoWrite", "MemorySearch", "ApplyPatch"
             ],
-            "顶层只留 11 件内置原语（ToolGateway 由宿主另加）"
+            "顶层只留 12 件内置原语（ToolGateway 与 Remember 由宿主另加）"
         );
         for drop in ["Agent", "ComputerUse", "Cmd"] {
             assert!(

@@ -81,12 +81,33 @@ pub fn voice_fx_presets(root: &Path) -> Value {
 /// `POST /api/tuning/voice-fx/config`。
 pub fn set_voice_fx_config(root: &Path, body: &Value) -> Result<Value, String> {
     let mut config = load_voice_fx(root);
+    let mut preset_changed = false;
+    if let Some(raw) = get_str(body, &["preset"]) {
+        let parsed = VoiceFxPreset::parse(&raw)
+            .ok_or_else(|| format!("未知变声预设：{raw}"))?;
+        if parsed != config.preset {
+            preset_changed = true;
+            config.preset = parsed;
+            // 切换预设时立即同步该预设的默认 pitch / formant / mix，避免沿用旧预设的 0.0。
+            let mut probe = tuning_engine::voice_dsp::VoiceFxProcessor::new(48_000.0);
+            probe.apply_preset(parsed);
+            let (p, f, m) = probe.params();
+            config.pitch_semitones = p;
+            config.formant_shift = f;
+            config.mix = m;
+            if get_bool(body, &["enabled"]).is_none() {
+                config.enabled = parsed != VoiceFxPreset::Off;
+            }
+        }
+    }
     if let Some(enabled) = get_bool(body, &["enabled"]) {
         config.enabled = enabled;
-    }
-    if let Some(raw) = get_str(body, &["preset"]) {
-        config.preset = VoiceFxPreset::parse(&raw)
-            .ok_or_else(|| format!("未知变声预设：{raw}"))?;
+        // 单独打开开关但当前仍为 off / mix=0 时，至少给一个温和可见默认混合度，防止开了没反应。
+        if enabled && !preset_changed && config.mix <= 0.0 && config.preset != VoiceFxPreset::Off {
+            let mut probe = tuning_engine::voice_dsp::VoiceFxProcessor::new(48_000.0);
+            probe.apply_preset(config.preset);
+            config.mix = probe.params().2.max(0.5);
+        }
     }
     if let Some(pitch) = get_f32(body, &["pitchSemitones", "pitch_semitones"]) {
         if !(-12.0..=12.0).contains(&pitch) {

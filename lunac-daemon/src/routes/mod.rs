@@ -587,6 +587,9 @@ fn dispatch_scoped(
         ("POST", "/api/ai/pricing/reference") => settings::ai_pricing_reference(root),
         ("POST", "/api/ai/pricing/open") => settings::ai_pricing_open(root),
 
+        ("GET", "/api/mind/graph") => mind::graph(root),
+        ("POST", "/api/mind/memory/delete") => mind::memory_delete(root, body),
+        ("POST", "/api/mind/memory/add") => mind::memory_add(root, body),
         ("POST", "/api/mind/retrieve") => mind::retrieve(root, body),
         ("GET", "/api/mind/proposals") => mind::proposals(root, target),
         ("POST", "/api/mind/review") => mind::review(root, body),
