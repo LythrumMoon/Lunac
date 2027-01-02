@@ -1,7 +1,9 @@
 import { memo, useEffect, useState } from "react";
 import { type TimelineStepNote, type TimelineThinkingStep } from "../../../stores/chatStore";
 import { coreSwitchNotice, type CoreModeEffective } from "../ChatInputCard";
+import { ChatMarkdown } from "../ChatMarkdown";
 import { summarizeThinking } from "./agentEventParsing";
+import { isSubstantialRichNote } from "./answerStream";
 import { formatElapsed } from "./formatters";
 
 export interface InStreamThinkingProps {
@@ -205,12 +207,25 @@ export const TimelineThinkingPill = memo(function TimelineThinkingPill({
   );
 });
 
-/** Compact muted narration between tool calls; never part of the final answer. */
+/** Compact muted narration between tool calls; rich Markdown notes render structured prose. */
 export const TimelineStepNoteRow = memo(function TimelineStepNoteRow({
   step,
 }: {
   step: TimelineStepNote;
 }) {
+  const rich = isSubstantialRichNote(step.text);
+  if (rich) {
+    return (
+      <div
+        className="lunac-chat-step-note lunac-chat-step-note--rich"
+        data-testid="timeline-step-note"
+        data-rich="true"
+        data-seq={step.seq}
+      >
+        <ChatMarkdown text={step.text} />
+      </div>
+    );
+  }
   return (
     <div className="lunac-chat-step-note" data-testid="timeline-step-note" data-seq={step.seq}>
       {step.text}

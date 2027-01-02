@@ -8,7 +8,7 @@ pub(crate) const POST_EDIT_SENSOR_HEADER: &str = "[post-edit-sensor]";
 pub(crate) const POST_EDIT_SENSOR_MAX_LINES: usize = 5;
 
 pub(crate) const VERIFY_REMINDER: &str =
-    "[verify-reminder] 本轮修改过 .rs/.ts/.tsx 代码，但自最后一次写入后还没有成功跑过编译或类型检查；收尾前请运行一次验证命令（如 cargo check / tsc --noEmit）。";
+    "[verify-reminder] 本轮修改过工作区 .rs/.ts/.tsx 代码，但自最后一次写入后还没有成功跑过编译或类型检查；请运行一次验证命令（如 cargo check / tsc --noEmit），完成后用 1-2 句简短汇报核验结果即可，无需复述前文主报告。";
 
 #[derive(Debug, Default)]
 pub(crate) struct EditVerifyGate {
@@ -48,10 +48,39 @@ impl EditVerifyGate {
     }
 }
 
-/// 只跟踪任务明确要求的三种源码扩展名（大小写不敏感）。
+/// 只跟踪受控工作区里的 `.rs` / `.ts` / `.tsx` 源码，排除 scratch / tmp / temp / cache 等临时目录。
 pub(crate) fn is_tracked_source(path: &str) -> bool {
-    let lower = path.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
-    lower.ends_with(".rs") || lower.ends_with(".ts") || lower.ends_with(".tsx")
+    let normalized = path
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if !(normalized.ends_with(".rs")
+        || normalized.ends_with(".ts")
+        || normalized.ends_with(".tsx"))
+    {
+        return false;
+    }
+    const IGNORED_SEGMENTS: &[&str] = &[
+        "scratch",
+        "tmp",
+        "temp",
+        "cache",
+        ".cache",
+        ".gemini",
+        "node_modules",
+        "target",
+    ];
+    if normalized.starts_with("/tmp/") || normalized.contains("/appdata/local/temp/") {
+        return false;
+    }
+    for seg in normalized.split('/') {
+        if IGNORED_SEGMENTS.contains(&seg) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 编译 / 类型检查类命令（成功才算验证过）。
@@ -459,6 +488,16 @@ mod tests {
         let bom = local_sensor_errors("a.css", "\u{feff}body { color: red; }");
         assert!(bom.iter().any(|e| e.contains("UTF-8 BOM")), "{bom:?}");
         assert!(local_sensor_errors("a.css", "body { color: red; }").is_empty());
+    }
+
+    #[test]
+    fn edit_verify_ignores_scratch_and_temp_paths() {
+        assert!(!is_tracked_source(r"D:\cc\scratch\muffle-probe\main.rs"));
+        assert!(!is_tracked_source(r"C:\Users\demo\AppData\Local\Temp\probe.ts"));
+        assert!(!is_tracked_source("/tmp/quick_check.rs"));
+        assert!(!is_tracked_source("d:/cc/lunac-master/cache/gen.tsx"));
+        assert!(is_tracked_source(r"d:\cc\lunac-master\core-agent\src\lib.rs"));
+        assert!(is_tracked_source("app-electron/src/renderer/App.tsx"));
     }
 
     #[test]

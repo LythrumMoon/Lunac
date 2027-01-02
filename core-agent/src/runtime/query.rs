@@ -2395,6 +2395,7 @@ pub(crate) fn run_query(
                         emit(json!({
                             "type": "system",
                             "subtype": "verify_reminder",
+                            "internal_phase": "verify_followup",
                         }));
                         log::info(
                             "改代码后验证底线：最后一次写入后未成功编译/类型检查，收尾前轻提醒",

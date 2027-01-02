@@ -14,6 +14,8 @@ import {
 } from "../src/renderer/windows/chat/stream/agentEventParsing";
 import {
   applyAnswerStreamFrame,
+  isSubstantialRichNote,
+  isVerifyReminderEvent,
   resolveCompletedAnswer,
 } from "../src/renderer/windows/chat/stream/answerStream";
 
@@ -21,6 +23,8 @@ interface TurnState {
   answer: string;
   timelineSteps?: TimelineStep[] | undefined;
   actions?: ChatAction[] | undefined;
+  verificationLocked?: boolean | undefined;
+  verificationNote?: string | undefined;
 }
 
 const textBlock = (text: string) => ({ type: "text", text });
@@ -343,5 +347,53 @@ describe("replayed turns", () => {
     state = feed(state, { type: "result", subtype: "success", result: "最终答复。" });
     expect(state.answer).toBe("最终答复。");
     expect(noteTexts(state)).toEqual([]);
+  });
+
+  it("locks main report on verify_reminder and routes follow-up into verificationNote", () => {
+    const mainReport = "## 结论\n\n| 机制 | 触发条件 |\n| --- | --- |\n| 实测 | 仓库无改动 |";
+    let state: TurnState = { answer: "" };
+    state = feed(state, textDelta(mainReport));
+    const verifyEvent = {
+      type: "system",
+      subtype: "verify_reminder",
+      internal_phase: "verify_followup",
+    };
+    expect(isVerifyReminderEvent(verifyEvent)).toBe(true);
+    state = { ...state, verificationLocked: true };
+    // Follow-up git status tool_use must NOT demote the main report!
+    const afterTool = applyAnswerStreamFrame(
+      {
+        answer: state.answer,
+        timelineSteps: state.timelineSteps,
+        verificationLocked: state.verificationLocked,
+        verificationNote: state.verificationNote,
+      },
+      agentEventPatch(toolStart("v1", "Cmd"))!,
+      toolStart("v1", "Cmd"),
+    );
+    expect(afterTool.answer).toBe(mainReport);
+    expect(noteTexts(afterTool)).toEqual([]);
+
+    const afterVerifyReply = applyAnswerStreamFrame(
+      afterTool,
+      agentEventPatch(textDelta("核验通过：仓库无未提交源码改动。"))!,
+      textDelta("核验通过：仓库无未提交源码改动。"),
+    );
+    expect(afterVerifyReply.answer).toBe(mainReport);
+    expect(afterVerifyReply.verificationNote).toBe("核验通过：仓库无未提交源码改动。");
+
+    const done = resolveCompletedAnswer(afterVerifyReply, {
+      result: "核验通过：仓库无未提交源码改动。",
+      allowPromotion: true,
+    });
+    expect(done.answer).toBe(mainReport);
+    expect(done.verificationNote).toBe("核验通过：仓库无未提交源码改动。");
+  });
+
+  it("classifies long prose and Markdown tables/headings as rich notes", () => {
+    expect(isSubstantialRichNote("我先读一下配置。")).toBe(false);
+    expect(isSubstantialRichNote("## 标题\n正文")).toBe(true);
+    expect(isSubstantialRichNote("总结：\n| A | B |\n| - | - |")).toBe(true);
+    expect(isSubstantialRichNote("x".repeat(250))).toBe(true);
   });
 });

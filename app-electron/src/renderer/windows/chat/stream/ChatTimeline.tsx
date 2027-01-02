@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { sortTimelineSteps, type TimelineActionStep, type TimelineFileChangeStep, type TimelineStep, type TurnTerminalReason } from "../../../stores/chatStore";
 import { type CoreModeEffective } from "../ChatInputCard";
 import { EDIT_TOOLS, RUN_TOOLS, cleanTarget, formatActionSummary, type ChatAction } from "./agentEventParsing";
+import { isSubstantialRichNote } from "./answerStream";
 import { type CardTarget } from "./cardTarget";
 import { formatActionIntent } from "./codeHighlight";
 import { formatElapsed } from "./formatters";
@@ -648,7 +649,12 @@ export function ChatTimeline({
   const meta = statParts.length > 0 ? statParts.join(" · ") : `${ordered.length} 步`;
   const trailingNotes = !showBody
     ? ordered
-        .filter((s): s is Extract<TimelineStep, { kind: "step_note" }> => s.kind === "step_note" && s.text.trim().length > 0)
+        .filter(
+          (s): s is Extract<TimelineStep, { kind: "step_note" }> =>
+            s.kind === "step_note" &&
+            s.text.trim().length > 0 &&
+            !isSubstantialRichNote(s.text),
+        )
         .slice(-2)
     : [];
   const toggleExpanded = () => {

@@ -13,7 +13,11 @@ import type { ApprovalRequest } from "../chat/ApprovalDock";
 import { CoreModeEffective, coreSwitchNotice as coreSwitchNoticeText, coreModeFromToolProfile, RunMode, TokenUsage } from "../chat/ChatInputCard";
 import { agentEventPatch, legacyTextDelta, ChatTurn, eventHasToolUse, mergeChatActions, approvalRequestFromControl, TodoItem, TurnTerminalReason } from "../chat/ChatStream";
 import { todosFromAgentEvent } from "../chat/stream/agentEventParsing";
-import { applyAnswerStreamFrame, resolveCompletedAnswer } from "../chat/stream/answerStream";
+import {
+  applyAnswerStreamFrame,
+  isVerifyReminderEvent,
+  resolveCompletedAnswer,
+} from "../chat/stream/answerStream";
 import { advisoryFromAgentEvent } from "../chat/agentAdvisories";
 import { classifyChatError, isFatalChatError } from "../chat/errorClassification";
 import { tokenUsageFromEvent } from "../chat/tokenUsage";
@@ -125,6 +129,25 @@ export function useChatAgentStream({
     (sessionId: string, queue: Record<string, unknown>[]) => {
       while (queue.length > 0) {
         const ev = queue.shift()!;
+        if (isVerifyReminderEvent(ev)) {
+          // 收到收尾核验补跑提醒时，若正文主回答已产出则立即锁定，避免随后的
+          // 核验工具调用把整篇主报告降级进过程区。
+          setSessionTurns(sessionId, (current) => {
+            const last = current[current.length - 1];
+            if (!last || !(last.answer ?? "").trim()) {
+              return current;
+            }
+            return [
+              ...current.slice(0, -1),
+              {
+                ...last,
+                revision: last.revision + 1,
+                verificationLocked: true,
+              },
+            ];
+          });
+          continue;
+        }
         const softNote = softNudgeNoteFromAgentEvent(ev);
         if (softNote) {
           // Soft nudge / circuit messages stay inside the collapsed timeline.
@@ -194,6 +217,7 @@ export function useChatAgentStream({
                 ...last,
                 revision: last.revision + 1,
                 answer,
+                verificationNote: resolved.verificationNote ?? last.verificationNote,
                 completed: true,
                 terminalReason,
                 actions: last.actions?.map((action) =>
@@ -243,11 +267,18 @@ export function useChatAgentStream({
           // 只有最后一个 tool_use 之前的文本降级为 step_note，其后的文本留在
           // answer 气泡；流式 tool_use start 帧仍把此刻累积的文本整体降级。
           const reconciled = applyAnswerStreamFrame(
-            { answer: last.answer ?? "", timelineSteps },
+            {
+              answer: last.answer ?? "",
+              timelineSteps,
+              verificationLocked: last.verificationLocked,
+              verificationNote: last.verificationNote,
+            },
             patch,
             ev,
           );
           next.answer = reconciled.answer;
+          next.verificationLocked = reconciled.verificationLocked;
+          next.verificationNote = reconciled.verificationNote;
           timelineSteps = reconciled.timelineSteps;
           // A tool call closes the reasoning burst.
           if (eventHasToolUse(ev)) {

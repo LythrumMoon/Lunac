@@ -99,6 +99,13 @@ export interface ChatTurn {
   /** Classified failure shown as a friendly, expandable card. */
   error?: ClassifiedChatError;
   /**
+   * 收到 `system/verify_reminder` 时若正文主回答已产出，锁定主回答不再降级进
+   * 过程区，后续补跑核验命令产生的简短说明收进 `verificationNote`（收尾核验条）。
+   */
+  verificationLocked?: boolean;
+  /** 收尾核验补跑轮的简短说明（紧凑折叠条展示在主回答正文下方）。 */
+  verificationNote?: string;
+  /**
    * 模块 5：本轮实际生效的内核（`CleanCore` / `HeavyCore`）与工具数量，
    * 来源是后端 `system:init` 下发的 `tool_profile`。
    */

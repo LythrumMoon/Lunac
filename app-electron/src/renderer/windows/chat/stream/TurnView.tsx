@@ -124,6 +124,7 @@ function TurnView({
   const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
   const [copied, setCopied] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [verifyOpen, setVerifyOpen] = useState(false);
   // Answer-toolbar stats: numbers + unit only, empty pills are omitted.
   const tokenText = formatTokenCount(turn.totalTokens ?? turn.tokens);
   const speedText =
@@ -240,6 +241,42 @@ function TurnView({
               onOpenUrl?.(url);
             }}
           />
+        </div>
+      ) : null}
+      {turn.verificationNote?.trim() ? (
+        <div className="lunac-verify-bar" data-testid="turn-verification-bar">
+          <button
+            type="button"
+            className="lunac-verify-bar__head"
+            aria-expanded={verifyOpen}
+            onClick={() => setVerifyOpen((v) => !v)}
+          >
+            <span className="lunac-verify-bar__badge">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <span>收尾核验</span>
+            </span>
+            <span className="lunac-verify-bar__preview">
+              {turn.verificationNote.trim().replace(/\s+/g, " ").slice(0, 96)}
+            </span>
+            <span className="lunac-verify-bar__toggle">{verifyOpen ? "收起" : "展开"}</span>
+          </button>
+          {verifyOpen ? (
+            <div className="lunac-verify-bar__body">
+              <ChatMarkdown
+                text={turn.verificationNote}
+                onOpenFile={openInferredCard}
+                onOpenUrl={(url) => {
+                  if (onOpenCard) {
+                    onOpenCard({ type: "url", target: url });
+                    return;
+                  }
+                  onOpenUrl?.(url);
+                }}
+              />
+            </div>
+          ) : null}
         </div>
       ) : null}
       {turn.files && turn.files.length > 0 ? (
