@@ -522,7 +522,7 @@ use super::*;
             &json!({ "file_path": root.join("state").join("chat.db").to_string_lossy() }),
         )
         .expect_err("tools::run must deny state/ before touching disk");
-        assert!(err.contains("R4 policy denied"), "{err}");
+        assert!(err.contains("SecurityGuard denied"), "{err}");
         assert!(err.contains("state-host-only"), "{err}");
 
         assert!(sandbox_degradation_tail(crate::sandbox_win::SandboxLevel::AppContainer).is_none());
@@ -551,7 +551,7 @@ use super::*;
         ] {
             let why = r4_guard_command(&ctx, "Cmd", command)
                 .expect_err("高危命令/凭据读取必须在宿主层硬拒");
-            assert!(why.contains("R4 policy denied"), "{command}: {why}");
+            assert!(why.contains("SecurityGuard denied"), "{command}: {why}");
         }
         r4_guard_command(&ctx, "Cmd", "git status").expect("普通开发命令不该被 R4 误拦");
         r4_guard_command(&ctx, "PowerShell", "cargo test -j 1")

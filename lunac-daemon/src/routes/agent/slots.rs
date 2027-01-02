@@ -95,15 +95,27 @@ pub(super) fn start_slot_route(root: &Path, slot: &str, body: &[u8]) -> Response
             }
         }
     }
-    // The helper slots (`side` / `pet`) are long-lived by design: they never
-    // write to `chat.db`, so a restart is the only way they would lose their
-    // in-memory turn history. Bind the caller's session id and reuse the
-    // resident process instead of tearing the slot down on every send.
+    // 侧对话（SLOT_SIDE）切换了不同的 sessionId 时，向常驻进程原子下发 set_history
+    // 以切换真 session_id 并清空旧上下文，彻底根除侧对话串台。
     if slot == agent::SLOT_SIDE {
+        let switched = requested
+            .as_deref()
+            .is_some_and(|id| previous.as_deref() != Some(id));
         if let Some(id) = requested.as_deref() {
             bind_session_id(slot, id);
         }
         if agent::running_slot(slot) {
+            if switched {
+                if let Some(id) = requested.as_deref() {
+                    let reset_line = json!({
+                        "type": "set_history",
+                        "session_id": id,
+                        "messages": [],
+                    })
+                    .to_string();
+                    let _ = agent::send_slot(slot, &reset_line);
+                }
+            }
             return Response::ok(json!({ "ok": true, "slot": slot }));
         }
     } else if let Some(id) = requested.as_deref() {

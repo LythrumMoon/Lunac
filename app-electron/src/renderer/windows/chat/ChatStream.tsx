@@ -190,6 +190,9 @@ export function ChatStream({
   onResumeRun,
   onDismissResumableRun,
   resumingRun = false,
+  runningCommands,
+  onStopRunningCommand,
+  onOpenTerminal,
 }: ChatStreamProps) {
   const historyActions = useContext(TurnHistoryActionsContext);
   // Explicit props win (unit tests render the stream directly); the chat host
@@ -458,6 +461,9 @@ export function ChatStream({
             onRetryError={onRetryError}
             onOpenReview={onOpenReview}
             onQuoteToMain={onQuoteToMain}
+            runningCommands={index === turns.length - 1 ? runningCommands : undefined}
+            onStopRunningCommand={onStopRunningCommand}
+            onOpenTerminal={onOpenTerminal}
           />
         ))}
         {/* Interrupted-turn resume entry point: docked under the last turn so it

@@ -11,7 +11,8 @@ import { AdvisoryStore } from "../../stores/advisoryStore";
 import { appendTimelineStepNote, appendTimelineThinking, upsertTimelineAction, appendTimelineFileChange, ChatSessionMeta, SessionActivity } from "../../stores/chatStore";
 import type { ApprovalRequest } from "../chat/ApprovalDock";
 import { CoreModeEffective, coreSwitchNotice as coreSwitchNoticeText, coreModeFromToolProfile, RunMode, TokenUsage } from "../chat/ChatInputCard";
-import { agentEventPatch, legacyTextDelta, ChatTurn, eventHasToolUse, mergeChatActions, approvalRequestFromControl, setChatTodoSink, TodoItem, TurnTerminalReason } from "../chat/ChatStream";
+import { agentEventPatch, legacyTextDelta, ChatTurn, eventHasToolUse, mergeChatActions, approvalRequestFromControl, TodoItem, TurnTerminalReason } from "../chat/ChatStream";
+import { todosFromAgentEvent } from "../chat/stream/agentEventParsing";
 import { applyAnswerStreamFrame, resolveCompletedAnswer } from "../chat/stream/answerStream";
 import { advisoryFromAgentEvent } from "../chat/agentAdvisories";
 import { classifyChatError, isFatalChatError } from "../chat/errorClassification";
@@ -335,9 +336,10 @@ export function useChatAgentStream({
     },
     [],
   );
+  const pendingFileAutoOpenRef = useRef<Map<string, string>>(new Map());
   handleAgentEventRef.current = (slot, ev) => {
-    const sessionId =
-      sessionBySlotRef.current.get(slot) ?? (slot === "chat0" ? activeSessionIdRef.current : "");
+    // 严格按 slot -> sessionId 映射归属，禁止未绑定槽位盲落当前激活会话（根除跨会话串台）。
+    const sessionId = sessionBySlotRef.current.get(slot) ?? "";
     if (!sessionId) {
       return;
     }
@@ -351,12 +353,25 @@ export function useChatAgentStream({
       return;
     }
     const isActive = sessionId === activeSessionIdRef.current;
+    // 会话级 TodoWrite 严格写入归属 sessionId 的最新回合，彻底消除全局 chatTodoSink 串台。
+    const eventTodos = todosFromAgentEvent(ev);
+    if (eventTodos && eventTodos.length > 0) {
+      setSessionTurns(sessionId, (current) => {
+        if (current.length === 0) return current;
+        const last = current[current.length - 1];
+        return [...current.slice(0, -1), { ...last, todos: eventTodos }];
+      });
+      if (isActive) {
+        setTodos(eventTodos);
+      }
+    }
     if (isActive) {
       // The backend's `usage_delta` uses the short `{in,out,read,create}` shape;
       // expand it before the generic token counter reads long field names.
       setTokenUsage((current) => tokenUsageFromEvent(canonicalUsageEvent(ev), current));
-      // 调用工具时自动拉出预览工作区：ComputerUse / WebBrowser 切计算机会话，
-      // TerminalStart 切终端，文件编辑工具切文件树。本轮用户手动收起过就不再弹。
+      // 写文件类工具先在 tool_use 登记路径，等 tool_result 落盘后再自动拉出并刷新预览，
+      // 避免抢跑读盘导致 404 或旧内容需要手动刷新。
+      const evType = typeof ev.type === "string" ? ev.type : "";
       for (const toolName of toolNamesForTurn(ev)) {
         const surface = previewSurfaceForTool(toolName);
         if (!surface) {
@@ -364,11 +379,26 @@ export function useChatAgentStream({
         }
         if (surface === "files") {
           const changes = fileChangesForTurn(ev);
-          autoOpenPreviewRef.current?.(surface, changes[changes.length - 1]?.path);
+          const targetPath = changes[changes.length - 1]?.path;
+          if (targetPath) {
+            pendingFileAutoOpenRef.current.set(sessionId, targetPath);
+          }
+          if (evType === "tool_result") {
+            const readyPath = targetPath ?? pendingFileAutoOpenRef.current.get(sessionId);
+            pendingFileAutoOpenRef.current.delete(sessionId);
+            autoOpenPreviewRef.current?.("files", readyPath);
+          }
         } else {
           autoOpenPreviewRef.current?.(surface);
         }
         break;
+      }
+      if (evType === "tool_result") {
+        const pendingPath = pendingFileAutoOpenRef.current.get(sessionId);
+        if (pendingPath) {
+          pendingFileAutoOpenRef.current.delete(sessionId);
+          autoOpenPreviewRef.current?.("files", pendingPath);
+        }
       }
     }
     // Routing tier + top-level tool count from `system:init`. Kept for every
@@ -419,7 +449,7 @@ export function useChatAgentStream({
       const approval = approvalRequestFromControl(ev);
       if (approval) {
         approval.slot = slot;
-        // Auto mode auto-approves ordinary requests, but R4 AskAlways
+        // Auto mode auto-approves ordinary requests, but SecurityGuard AskAlways
         // (`force_user_confirmation`) must still reach the user.
         if (
           runModeRef.current === "auto" &&
@@ -497,9 +527,7 @@ export function useChatAgentStream({
       );
     }
   };
-  useEffect(() => {
-    return setChatTodoSink((next) => setTodos([...next]));
-  }, []);
+  // `TodoWrite` 已改为在 `handleAgentEventRef` 内按 `sessionId` 隔离写入回合，不再订阅全局 chatTodoSink。
   const touchSession = useCallback(
     (
       sessionId: string,

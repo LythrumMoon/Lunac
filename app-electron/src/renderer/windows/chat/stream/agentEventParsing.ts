@@ -150,6 +150,44 @@ export function setChatTodoSink(sink: ((todos: readonly TodoItem[]) => void) | n
 }
 
 /**
+ * Session-safe extractor for `TodoWrite` payloads inside an agent stream frame.
+ * Callers bind the returned list to the owning `sessionId`'s active turn rather
+ * than a window-global singleton, preventing cross-session todo bleed.
+ */
+export function todosFromAgentEvent(event: Record<string, unknown>): TodoItem[] | null {
+  const blocks: Record<string, unknown>[] = [];
+  if (event.type === "tool_use") {
+    blocks.push(event);
+  }
+  const msg = event.message;
+  if (msg && typeof msg === "object") {
+    const content = (msg as Record<string, unknown>).content;
+    if (Array.isArray(content)) {
+      for (const b of content) {
+        if (b && typeof b === "object" && (b as Record<string, unknown>).type === "tool_use") {
+          blocks.push(b as Record<string, unknown>);
+        }
+      }
+    }
+  }
+  let latest: TodoItem[] | null = null;
+  for (const b of blocks) {
+    if (b.name !== "TodoWrite") {
+      continue;
+    }
+    const input = b.input && typeof b.input === "object" ? (b.input as Record<string, unknown>) : null;
+    if (!input) {
+      continue;
+    }
+    const parsed = todosFromToolInput(input);
+    if (parsed.length > 0) {
+      latest = parsed;
+    }
+  }
+  return latest;
+}
+
+/**
  * UI verbs for tools whose plain name says nothing. `null` means "hide from
  * the stream" because a dedicated surface renders it (Todo bar / question dock).
  */

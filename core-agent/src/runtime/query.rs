@@ -2576,7 +2576,7 @@ pub(crate) fn run_query(
                                 // 但 R4 的 Ask 仍然没有人工通道 ⇒ 拒绝，绝不静默落盘。
                                 ApprovalPolicy::UnattendedAllow if force_user_confirmation => {
                                     denied = Some(format!(
-                                        "R4 requires user confirmation for {name}, and this \
+                                        "SecurityGuard requires user confirmation for {name}, and this \
                                          channel has no approval UI. Run it from the desktop app."
                                     ))
                                 }

@@ -5,6 +5,7 @@ import { type ChangedFile } from "../TurnChangedFilesDrawer";
 import { type ClassifiedChatError } from "../errorClassification";
 import { type TurnUsage } from "../usageTelemetry";
 import { type TodoItem } from "./TodoWidgets";
+import { type RunningCommandItem } from "../TaskStatusBar";
 import { type ChatAction } from "./agentEventParsing";
 import { type CardTarget } from "./cardTarget";
 
@@ -158,6 +159,10 @@ export interface ChatStreamProps {
   onOpenCommand?: (command: string) => void;
   /** Second argument is only present for typed directory targets. */
   onOpenFile?: (path: string, target?: CardTarget) => void;
+  /** 流内双轨执行板：当前会话正在运行的后台命令列表。 */
+  runningCommands?: readonly RunningCommandItem[];
+  onStopRunningCommand?: (toolUseId?: string) => void;
+  onOpenTerminal?: () => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
   /** A non-image attachment bubble: opens that file as a preview tab. */

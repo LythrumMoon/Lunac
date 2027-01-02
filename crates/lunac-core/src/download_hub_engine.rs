@@ -71,7 +71,25 @@ fn build_client(url: &str) -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| format!("创建下载客户端失败：{e}"))
 }
 
-pub(super) fn run_download(
+/// 针对中国大陆 / 弱网环境的透明多源镜像候选链：
+/// - `huggingface.co` 失败时自动切换 `hf-mirror.com`；
+/// - `github.com` / `raw.githubusercontent.com` / `objects.githubusercontent.com` 失败时依次尝试国内多镜像池。
+pub(super) fn mirror_candidate_urls(url: &str) -> Vec<String> {
+    let mut list = vec![url.to_string()];
+    if url.starts_with("https://huggingface.co/") {
+        list.push(url.replacen("https://huggingface.co/", "https://hf-mirror.com/", 1));
+    } else if url.starts_with("https://github.com/")
+        || url.starts_with("https://raw.githubusercontent.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+    {
+        list.push(format!("https://ghfast.top/{url}"));
+        list.push(format!("https://gh-proxy.com/{url}"));
+        list.push(format!("https://mirror.ghproxy.com/{url}"));
+    }
+    list
+}
+
+fn run_single_candidate(
     id: &str,
     url: &str,
     part: &Path,
@@ -108,6 +126,35 @@ pub(super) fn run_download(
         let _ = fs::remove_file(save);
     }
     fs::rename(part, save).map_err(|e| format!("收尾下载文件失败：{e}"))
+}
+
+pub(super) fn run_download(
+    id: &str,
+    url: &str,
+    part: &Path,
+    save: &Path,
+    cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let candidates = mirror_candidate_urls(url);
+    let mut last_err = String::new();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCEL_MARK.to_string());
+        }
+        match run_single_candidate(id, candidate, part, save, cancel, pause) {
+            Ok(()) => return Ok(()),
+            Err(err) if err == CANCEL_MARK => return Err(err),
+            Err(err) => {
+                last_err = if idx == 0 {
+                    err
+                } else {
+                    format!("{last_err} | 镜像#{idx}: {err}")
+                };
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn download_ranged(

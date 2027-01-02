@@ -28,6 +28,7 @@ pub mod clipboard;
 pub mod clipboard_history;
 mod clipboard_payload;
 pub mod convert;
+pub mod preview_inspect;
 // Batch 3：全局统一下载中心（后端多线程高速下载 + 市场 / 外部任务聚合）。
 pub mod download_hub;
 // R3（2026-12-09）：插件级崩溃溯源与分级日志。daemon 需要 `with_plugin_scope`

@@ -48,7 +48,7 @@ pub const LOCAL_SERVICE_REASON: &str =
 
 /// 内核未安装的原因。
 pub const KERNEL_MISSING_REASON: &str =
-    "未找到 mihomo 内核；本版也未移植内核管理，无法启动内核。可继续使用系统代理，或把 mihomo.exe 放到 <exe 根>/Modules/proxy/mihomo";
+    "未找到代理内核；本版内置自研代理引擎，如需外部内核请放到 <exe 根>/extensions/market/proxy/";
 
 /// 找到了 mihomo.exe 但本版不能启动它的原因。
 pub const KERNEL_UNMANAGED_REASON: &str =

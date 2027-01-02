@@ -196,6 +196,18 @@ export function createPool(): WindowPool {
         opts.icon = windowIcon;
       }
       const window = new BrowserWindow(opts);
+      // 彻底禁止拖拽外部文件（如 .docx / .zip / .pdf）触发 Electron 原生 file:// 导航或白屏新窗。
+      window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      window.webContents.on("will-navigate", (event, targetUrl) => {
+        const devUrl = process.env.VITE_DEV_SERVER_URL;
+        const allowedDev = devUrl && targetUrl.startsWith(devUrl);
+        const isAppEntry =
+          targetUrl.startsWith("file://") &&
+          targetUrl.toLowerCase().replace(/\\/g, "/").includes("/index.html");
+        if (!allowedDev && !isAppEntry) {
+          event.preventDefault();
+        }
+      });
       // R3: remember which plugin this renderer belongs to before it can crash.
       const contentsId = window.webContents.id;
       windowKinds.set(contentsId, kind);

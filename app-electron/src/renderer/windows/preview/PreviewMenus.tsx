@@ -67,7 +67,7 @@ export function PreviewMenuGroupView({
   openSideChat,
   openContextTab,
   closeTab,
-  openFile,
+  openFile: _openFile,
   revealPath,
   setTreeReloadToken,
   setNewFilePrompt,
@@ -101,7 +101,7 @@ export function PreviewMenuGroupView({
         className="lunac-preview-menu__item"
         onClick={() => {
           setOpenMenu(null);
-          openFile(activeTab.target || "");
+          window.dispatchEvent(new CustomEvent("lunac:preview-save-active"));
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
@@ -130,7 +130,7 @@ export function PreviewMenuGroupView({
         disabled={!activeTab.target}
         onClick={() => {
           setOpenMenu(null);
-          openFile(activeTab.target || "");
+          window.dispatchEvent(new CustomEvent("lunac:preview-save-active"));
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">

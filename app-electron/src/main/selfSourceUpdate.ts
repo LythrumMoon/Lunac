@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { deployBuiltArtifactsNative } from "./selfHotDeploy";
 
 /**
  * 内置本地源码检测 + 自举一键热更新（包 2 的「自更新」扩展）。
@@ -40,7 +41,6 @@ export const SOURCE_MARKERS = [
  */
 export const REQUIRED_SOURCE_MARKERS = [
   path.join("app-electron", "package.json"),
-  path.join("scripts", "hot-deploy.ps1"),
 ] as const;
 
 /** 后端清单的两个合法位置（仓库布局换代时也可能落在根目录），任一存在即可。 */
@@ -1062,10 +1062,16 @@ export async function inspectSourceUpdate(
 /* 源码拉取 / 上游同步与冲突治理                                               */
 /* -------------------------------------------------------------------------- */
 
-/** 上游仓库主源与镜像别名。 */
+/** 上游仓库主源与国内多镜像回退池。 */
 export const UPSTREAM_REPO_PRIMARY = "https://github.com/LythrumMoon/Lunac.git";
 export const UPSTREAM_REPO_MIRROR =
-  "https://gh-proxy.com/https://github.com/LythrumMoon/Lunac.git";
+  "https://ghfast.top/https://github.com/LythrumMoon/Lunac.git";
+export const UPSTREAM_REPO_MIRRORS = [
+  UPSTREAM_REPO_PRIMARY,
+  "https://ghfast.top/https://github.com/LythrumMoon/Lunac.git",
+  "https://gh-proxy.com/https://github.com/LythrumMoon/Lunac.git",
+  "https://mirror.ghproxy.com/https://github.com/LythrumMoon/Lunac.git",
+] as const;
 
 export interface DownloadSourceRepoOptions {
   runProcess?: RunProcess;
@@ -1079,7 +1085,7 @@ export interface DownloadSourceRepoResult {
   error?: string;
 }
 
-/** 拉取源码仓库到 `targetDir`（默认 `<lunacRoot>/core`），失败自动回退镜像。 */
+/** 拉取源码仓库到 `targetDir`（默认 `<lunacRoot>/core`），支持国内多镜像自动回退。 */
 export async function downloadSourceRepo(
   lunacRoot: string,
   targetDir?: string | null,
@@ -1091,32 +1097,37 @@ export async function downloadSourceRepo(
     return { ok: true, sourceDir: dest };
   }
   const run = options.runProcess ?? defaultRunProcess;
-  const env = options.env ?? process.env;
-  const urls = [UPSTREAM_REPO_PRIMARY, UPSTREAM_REPO_MIRROR];
+  const env = {
+    ...(options.env ?? process.env),
+    GIT_TERMINAL_PROMPT: "0",
+  };
   const errors: string[] = [];
-  for (const url of urls) {
-    const result = await run("git", ["clone", "--depth=1", url, dest], {
-      cwd: lunacRoot,
-      env,
-      onLine: options.onProgress,
-    });
+  for (const url of UPSTREAM_REPO_MIRRORS) {
+    options.onProgress?.(`[source-download] trying ${url}`);
+    const result = await run(
+      "git",
+      ["-c", "http.postBuffer=524288000", "clone", "--depth=1", url, dest],
+      {
+        cwd: lunacRoot,
+        env,
+        onLine: options.onProgress,
+      },
+    );
     if (result.code === 0 && isSourceRepo(dest)) {
       writeSelfUpdateConfig(lunacRoot, { sourceDir: dest });
       return { ok: true, sourceDir: dest };
     }
     const tail = result.tail.join(" ").trim();
     errors.push(`${url} -> code=${result.code}${tail ? ` ${tail}` : ""}`);
-    // 清理半成品目录，便于镜像重试（不存在则忽略）。
     try {
       if (fs.existsSync(dest) && !isSourceRepo(dest)) {
         fs.rmSync(dest, { recursive: true, force: true });
       }
     } catch (error) {
-      // allow-silent: 清理失败不阻塞镜像重试，最终错误由 errors 汇总返回。
       void error;
     }
   }
-  return { ok: false, sourceDir: dest, error: `源码拉取失败：${errors.join(" | ")}` };
+  return { ok: false, sourceDir: dest, error: `源码拉取失败（已尝试主源与多国内镜像）：${errors.join(" | ")}` };
 }
 
 export type SyncSourceStrategy = "merge" | "local-only" | "reset-upstream";
@@ -1441,30 +1452,21 @@ export async function runSelfHotUpdate(
     }
   }
 
-  // 只推一侧时传对应开关；两侧都有（或含主进程改动需要整包重编）则全推。
-  const deployFlags: string[] = [];
-  if (buildRenderer && !tiers.daemon) {
-    deployFlags.push("-RendererOnly");
-  } else if (tiers.daemon && !buildRenderer) {
-    deployFlags.push("-DaemonOnly");
-  }
-  const deployFailure = await step(
-    "deploying",
-    "powershell",
-    [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      path.join(resolvedDir, "scripts", "hot-deploy.ps1"),
-      "-TargetDir",
-      lunacRoot,
-      ...deployFlags,
-    ],
+  // 内置纯 Node 原子热推（彻底摆脱外部 scripts/hot-deploy.ps1 依赖）。
+  report({ running: true, phase: "deploying", logTail: [...logTail] });
+  const nativeDeploy = deployBuiltArtifactsNative({
+    sourceDir: resolvedDir,
     lunacRoot,
-  );
-  if (deployFailure) {
-    return failed(deployFailure);
+    deployRenderer: buildRenderer,
+    deployDaemon: tiers.daemon,
+    deployAudio: audioTierChanged(snapshot.changedFiles) || tiers.daemon,
+    onLog: (line) => {
+      pushLine(line);
+      report({ logTail: [...logTail] });
+    },
+  });
+  if (!nativeDeploy.ok) {
+    return failed(nativeDeploy.error ?? "native deploy failed");
   }
 
   const deployedAt = clock().toISOString();

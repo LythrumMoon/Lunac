@@ -59,8 +59,8 @@ export const SHOT_TOOLS: ReadonlyArray<{ id: ShotTool; label: string }> = [
   { id: "mosaic", label: "马赛克" },
 ];
 
-/** 默认保存目录（相对数据根）。 */
-export const DEFAULT_SHOT_DIR = "ModuleData/screenshot/";
+/** 默认保存目录（相对数据根，符合 6+1 规范目录 state/apps/screenshot）。 */
+export const DEFAULT_SHOT_DIR = "state/apps/screenshot/";
 
 /** 可用的标注颜色档位（走主题色，不写死 rgb）。 */
 export const SHOT_COLORS: ReadonlyArray<{ id: string; label: string }> = [

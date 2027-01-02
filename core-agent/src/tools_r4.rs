@@ -11,9 +11,12 @@
 // Job Object 进程树（Cmd/PowerShell 的 run_shell 已强制 `process_tree`）、100% 追加审计。
 // 这些判定**不看 `LUNAC_RUN_MODE`**：auto 只影响审批通道，永远不能绕过这里。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
@@ -76,6 +79,10 @@ pub(crate) enum R4Preflight {
     Ask(String),
     Deny(String),
 }
+
+/// 对外语义别名：安全围栏（SecurityGuard），取代内部晦涩代号 R4。
+#[allow(dead_code)]
+pub(crate) type SecurityGuardPreflight = R4Preflight;
 
 pub(crate) fn r4_path_verdict_kind(ctx: &Ctx, raw: &str, kind: r4_zones::Kind) -> Option<r4_zones::Verdict> {
     let raw = raw.trim();
@@ -284,14 +291,52 @@ pub(crate) fn r4_merge_permissions(
     Some(out)
 }
 
+#[derive(Clone)]
+struct CachedPermissionsEntry {
+    global_mtime: Option<SystemTime>,
+    project_mtime: Option<SystemTime>,
+    merged: Option<R4Permissions>,
+}
+
+fn permissions_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 pub(crate) fn r4_permissions(ctx: &Ctx) -> Option<R4Permissions> {
+    static CACHE: OnceLock<Mutex<HashMap<(Option<PathBuf>, PathBuf), CachedPermissionsEntry>>> =
+        OnceLock::new();
     let workspace = effective_cwd(ctx);
     let global_path =
         crate::install_root_dir().map(|root| root.join("config").join("permissions.json"));
     let project_path = workspace.join(".lunac").join("permissions.json");
+    let global_mtime = global_path.as_deref().and_then(permissions_mtime);
+    let project_mtime = permissions_mtime(&project_path);
+    let cache_key = (global_path.clone(), project_path.clone());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            if hit.global_mtime == global_mtime && hit.project_mtime == project_mtime {
+                return hit.merged.clone();
+            }
+        }
+    }
     let global = global_path.as_deref().and_then(r4_read_policy_file);
     let project = r4_read_policy_file(&project_path);
-    r4_merge_permissions(global, project)
+    let merged = r4_merge_permissions(global, project);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            CachedPermissionsEntry {
+                global_mtime,
+                project_mtime,
+                merged: merged.clone(),
+            },
+        );
+    }
+    merged
 }
 
 pub(crate) fn r4_protected_hit(
@@ -619,19 +664,30 @@ pub(crate) fn r4_preflight_with_tier(
                 worst = Some(verdict);
             }
         }
-        "Cmd" | "PowerShell" | "SandboxExec" => {
-            if let Some(command) = input.get("command").and_then(Value::as_str) {
+        "Cmd" | "PowerShell" | "SandboxExec" | "TerminalWrite" => {
+            let cmd_payload = if name == "TerminalWrite" {
+                input
+                    .get("data")
+                    .or_else(|| input.get("input"))
+                    .or_else(|| input.get("command"))
+                    .and_then(Value::as_str)
+            } else {
+                input.get("command").and_then(Value::as_str)
+            };
+            if let Some(command) = cmd_payload {
                 // 高危命令与 path token 都在这里先判一次；执行侧还会复核。
                 let report = crate::bash_safety::analyze(command);
                 if let Some(label) = report.dangerous.first() {
+                    r4_audit(name, command, "r4:builtin:dangerous-command", "deny", None);
                     return R4Preflight::Deny(format!(
-                        "R4 policy denied {name}: r4:builtin:dangerous-command ({label}). \
+                        "SecurityGuard denied {name}: r4:builtin:dangerous-command ({label}). \
                          kind=write；请改成纯只读的查询命令重试。"
                     ));
                 }
                 if let Some(rule) = r4_dangerous_command(command) {
+                    r4_audit(name, command, rule, "deny", None);
                     return R4Preflight::Deny(format!(
-                        "R4 policy denied {name}: {rule}. kind=write；请改成纯只读的查询命令重试。"
+                        "SecurityGuard denied {name}: {rule}. kind=write；请改成纯只读的查询命令重试。"
                     ));
                 }
                 // E8.5：命令里出现敏感硬红线（config\ / Modules\ / .ssh …）⇒ 任何档位硬拒，
@@ -641,8 +697,9 @@ pub(crate) fn r4_preflight_with_tier(
                     .into_iter()
                     .find_map(|path| sensitive_hard_redline(&path).map(|rule| (path, rule)))
                 {
+                    r4_audit(name, &path.to_string_lossy(), rule, "deny", None);
                     return R4Preflight::Deny(format!(
-                        "R4 policy denied {name} on {} ({rule}). Protected directories are never \
+                        "SecurityGuard denied {name} on {} ({rule}). Protected directories are never \
                          readable or writable, in any approval mode.",
                         path.display()
                     ));
@@ -665,10 +722,6 @@ pub(crate) fn r4_preflight_with_tier(
                         .unwrap_or("workspace-write");
                     let full = mode.trim().eq_ignore_ascii_case("full-access")
                         || mode.trim().eq_ignore_ascii_case("full_access");
-                    // Batch 2：`SandboxExec` 的 network / full-access 两条审批规则是旧
-                    // AppContainer 时代残留 —— 默认 `JobOnly` 档下没有内核边界可越，弹卡纯噪声。
-                    // 只有显式开启 `StrictKernel`（`LUNAC_SANDBOX_STRICT=1` /
-                    // `LUNAC_SANDBOX_MODE=appcontainer`）时才重新生效。
                     let strict_kernel = r4_strict_kernel_sandbox();
                     if strict_kernel && full && worst.is_none() {
                         worst = Some(r4_zones::Verdict {
@@ -695,7 +748,7 @@ pub(crate) fn r4_preflight_with_tier(
                 if let Some(permissions) = permissions_ref {
                     if name != "SandboxExec" && r4_command_blacklisted(permissions, command) {
                         return R4Preflight::Deny(format!(
-                            "R4 policy denied {name}: r4:permissions:command-blacklist. \
+                            "SecurityGuard denied {name}: r4:permissions:command-blacklist. \
                              kind=write；该命令在 permissions.json 黑名单里，请改用纯只读命令。"
                         ));
                     }
@@ -705,7 +758,7 @@ pub(crate) fn r4_preflight_with_tier(
                         .find_map(|path| r4_protected_hit(ctx, permissions, path))
                     {
                         return R4Preflight::Deny(format!(
-                            "R4 policy denied {name} on {} ({}).",
+                            "SecurityGuard denied {name} on {} ({}).",
                             deny.target.display(),
                             deny.rule
                         ));
@@ -815,7 +868,7 @@ pub(crate) fn r4_finish_preflight(
     match worst {
         Some(verdict) if verdict.access == r4_zones::Access::Deny => {
             R4Preflight::Deny(format!(
-                "R4 policy denied {name} on {} ({}). kind={kind}。{}",
+                "SecurityGuard denied {name} on {} ({}). kind={kind}。{}",
                 verdict.target.display(),
                 verdict.rule,
                 r4_kind_hint(kind)
@@ -827,13 +880,11 @@ pub(crate) fn r4_finish_preflight(
                 return R4Preflight::Allow;
             }
             // Batch 2-3：**非敏感**的工作区外只读直接放行（不弹无意义的跨目录只读卡）。
-            // 只限 `Read` / `Glob` / `Grep` 且只限 `outside-bound-workspace` 这一条规则 ——
-            // 其它任何 `Ask`（网络 / 沙箱 bypass / degraded-auto …）照旧强制人工确认。
             if read_like && verdict.rule == "r4:file:outside-bound-workspace" {
                 return R4Preflight::Allow;
             }
             R4Preflight::Ask(format!(
-                "R4 requires user confirmation for {name} on {} ({}).",
+                "SecurityGuard requires user confirmation for {name} on {} ({}).",
                 verdict.target.display(),
                 verdict.rule
             ))
@@ -881,7 +932,7 @@ pub(crate) fn r4_guard_write(ctx: &Ctx, tool: &str, path: &Path) -> Result<(), S
         Ok(())
     } else {
         Err(format!(
-            "R4 policy denied {tool} on {target} ({rule}). This hard guardrail applies even in \
+            "SecurityGuard denied {tool} on {target} ({rule}). This hard guardrail applies even in \
              fully automatic approval mode: config/ai is read-only, state is host-only, managed \
              market/downloads are immutable, and credential / system paths are never writable."
         ))
@@ -969,7 +1020,7 @@ pub(crate) fn r4_guard_command(ctx: &Ctx, tool: &str, command: &str) -> Result<(
                 "read"
             };
             Err(format!(
-                "R4 policy denied {tool}: {rule}. kind={kind}。Dangerous commands, credential \
+                "SecurityGuard denied {tool}: {rule}. kind={kind}。Dangerous commands, credential \
                  access and writes to AI-managed config/state are hard-rejected even in fully \
                  automatic approval mode；{}",
                 r4_kind_hint(kind)

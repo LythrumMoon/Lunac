@@ -342,6 +342,17 @@ pub fn extract_from_dropped(dropped: &[Value], meta: &Meta) -> Vec<Conclusion> {
                     let name = block.get("name").and_then(Value::as_str).unwrap_or("");
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
                     if let Some(reason) = failures.get(id) {
+                        // 禁止把失败的 Remember 写入尝试（或其经 ToolGateway 的调用）抽成跨会话高权结论，
+                        // 防止未生效的记忆文本反向污染后续会话的压缩上下文。
+                        let is_failed_remember = name == "Remember"
+                            || (name == "ToolGateway"
+                                && input
+                                    .get("tool")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t.eq_ignore_ascii_case("Remember")));
+                        if is_failed_remember {
+                            continue;
+                        }
                         let args = crate::tools::summarize_args(&input);
                         let reason: String = reason.chars().take(300).collect();
                         out.push(meta.materialize(Partial {

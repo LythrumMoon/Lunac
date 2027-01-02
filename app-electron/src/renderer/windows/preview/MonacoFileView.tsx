@@ -183,11 +183,22 @@ export function MonacoFileView({
           padding: { top: 12, bottom: 12 },
           lineNumbersMinChars: 4,
           renderLineHighlight: "line",
-          guides: { indentation: true, bracketPairs: true },
-          bracketPairColorization: { enabled: true },
+          guides: { indentation: true, bracketPairs: false, highlightActiveIndentation: true },
+          bracketPairColorization: { enabled: false },
           overviewRulerBorder: false,
           wordWrap: forceWrapRef.current ? "on" : "off",
         });
+        // 注册 Ctrl+S / Cmd+S 保存快捷键（Monaco 默认不透传 keydown 到外层表单）
+        const keyMod = (monaco as unknown as { KeyMod?: { CtrlCmd: number }; KeyCode?: { KeyS: number } }).KeyMod;
+        const keyCode = (monaco as unknown as { KeyMod?: { CtrlCmd: number }; KeyCode?: { KeyS: number } }).KeyCode;
+        if (keyMod && keyCode && typeof (editor as unknown as { addCommand?: (kb: number, fn: () => void) => void }).addCommand === "function") {
+          (editor as unknown as { addCommand: (kb: number, fn: () => void) => void }).addCommand(
+            keyMod.CtrlCmd | keyCode.KeyS,
+            () => {
+              onSave?.(model?.getValue() ?? valueRef.current);
+            },
+          );
+        }
         editor.onDidChangeModelContent(() => {
           onChange?.(model?.getValue() ?? "");
         });

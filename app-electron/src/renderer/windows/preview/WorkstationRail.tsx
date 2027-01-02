@@ -115,9 +115,7 @@ export function WorkstationRail({
   knowledgeCount = 0,
   onSelectTab,
   onOpenSearch,
-  onToggleContextTab,
 }: WorkstationRailProps) {
-  const contextShown = open && activeTab === "context";
   return (
     <div
       className="lunac-workstation-rail"
@@ -127,53 +125,46 @@ export function WorkstationRail({
       aria-orientation="vertical"
       aria-label="工作站磁吸栏"
     >
-      {RAIL_ITEMS.map((item) => {
+      {RAIL_ITEMS.map((item, idx) => {
         const active = open && activeTab === item.tab;
         return (
-          <button
-            key={item.tab}
-            type="button"
-            className="lunac-workstation-rail__button"
-            data-testid={`workstation-rail-${item.tab}`}
-            data-tab={item.tab}
-            data-active={active ? "true" : "false"}
-            aria-label={item.label}
-            aria-pressed={active}
-            aria-controls="lunac-chat-preview"
-            title={item.hint}
-            onClick={() => onSelectTab(item.tab)}
-            onContextMenu={(event) => {
-              if (!onOpenSearch) {
-                return;
-              }
-              event.preventDefault();
-              onOpenSearch();
-            }}
-          >
-            {item.icon}
-            {item.tab === "knowledge" && knowledgeCount > 0 ? (
-              <span className="lunac-workstation-rail__dot" aria-hidden="true" />
+          <div key={item.tab} className="lunac-workstation-rail__slot">
+            <button
+              type="button"
+              className="lunac-workstation-rail__button"
+              data-testid={`workstation-rail-${item.tab}`}
+              data-tab={item.tab}
+              data-active={active ? "true" : "false"}
+              aria-label={item.label}
+              aria-pressed={active}
+              aria-controls="lunac-chat-preview"
+              title={item.hint}
+              onClick={() => onSelectTab(item.tab)}
+            >
+              {item.icon}
+              {item.tab === "knowledge" && knowledgeCount > 0 ? (
+                <span className="lunac-workstation-rail__dot" aria-hidden="true" />
+              ) : null}
+            </button>
+            {idx === 0 && onOpenSearch ? (
+              <button
+                type="button"
+                className="lunac-workstation-rail__button"
+                data-testid="workstation-rail-search"
+                data-active="false"
+                aria-label="搜索"
+                title="搜索会话、文件与命令"
+                onClick={onOpenSearch}
+              >
+                <RailIcon>
+                  <circle cx="11" cy="11" r="6.5" />
+                  <path d="m16 16 4.5 4.5" />
+                </RailIcon>
+              </button>
             ) : null}
-          </button>
+          </div>
         );
       })}
-      {onToggleContextTab ? (
-        <button
-          type="button"
-          className="lunac-workstation-rail__button lunac-workstation-rail__context-toggle"
-          data-testid="workstation-rail-context-toggle"
-          data-active={contextShown ? "true" : "false"}
-          aria-label={contextShown ? "隐藏上下文标签页" : "显示上下文标签页"}
-          aria-pressed={contextShown}
-          title={contextShown ? "隐藏上下文标签页" : "显示上下文标签页"}
-          onClick={onToggleContextTab}
-        >
-          <RailIcon>
-            <rect x="3.5" y="5" width="17" height="14" rx="2" />
-            <path d="M14.5 5v14" />
-          </RailIcon>
-        </button>
-      ) : null}
     </div>
   );
 }

@@ -9,8 +9,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-/** 默认目录（相对数据根）。 */
-export const SCREENSHOT_DIR = path.join("ModuleData", "screenshot");
+/** 默认目录（相对数据根，符合 6+1 规范路径 state/apps/screenshot）。 */
+export const SCREENSHOT_DIR = path.join("state", "apps", "screenshot");
 
 /** 单张截屏 PNG 的体量上限；超过就拒绝写入而不是塞满磁盘。 */
 export const MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024;

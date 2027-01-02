@@ -4,7 +4,8 @@ import { ChatMarkdown } from "../ChatMarkdown";
 import { TurnProcessCollapse } from "../TurnProcessCollapse";
 import { exportAnswerHtml, exportAnswerMarkdown } from "../answerExport";
 import { isFatalChatError } from "../errorClassification";
-import { InlineTodoCard } from "./TodoWidgets";
+import { InStreamRunboard } from "./InStreamRunboard";
+import type { RunningCommandItem } from "../TaskStatusBar";
 import { collectKnownPathsFromTurns, inferCardTarget, resolveChatFilePath, type CardTarget, type KnownPathTurnLike } from "./cardTarget";
 import { answerSuppressedByError, formatElapsed, formatTokenCount } from "./formatters";
 import { ChatTimeline } from "./ChatTimeline";
@@ -36,6 +37,10 @@ interface TurnViewProps {
   onOpenReview?: (path?: string) => void;
   /** Batch 2B：侧对话「引用到主对话」回调；不传则不渲染按钮。 */
   onQuoteToMain?: (turn: ChatTurn) => void;
+  /** 仅注入当前活跃回合的流内后台命令槽。 */
+  runningCommands?: readonly RunningCommandItem[];
+  onStopRunningCommand?: (toolUseId?: string) => void;
+  onOpenTerminal?: () => void;
 }
 
 function TurnView({
@@ -54,6 +59,9 @@ function TurnView({
   onRetryError,
   onOpenReview,
   onQuoteToMain,
+  runningCommands,
+  onStopRunningCommand,
+  onOpenTerminal,
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
@@ -208,8 +216,14 @@ function TurnView({
           onOpenCard={onOpenCard}
         />
       )}
-      {turn.todos && turn.todos.length > 0 ? (
-        <InlineTodoCard todos={turn.todos} streaming={!turn.completed} />
+      {(turn.todos && turn.todos.length > 0) || (runningCommands && runningCommands.length > 0) ? (
+        <InStreamRunboard
+          todos={turn.todos}
+          runningCommands={runningCommands}
+          streaming={!turn.completed}
+          onStopCommand={onStopRunningCommand}
+          onOpenTerminal={onOpenTerminal}
+        />
       ) : null}
       {showAnswer ? (
         <div className="lunac-chat-turn__answer">

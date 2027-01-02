@@ -1283,6 +1283,21 @@ where
             // ② 从磁盘恢复一个旧会话后把它的消息灌回来（恢复只重建了 DOM，agent 侧为空）。
             // **只替换历史、不触发模型调用**：这不是一次提问，不该产生回答与 token。
             StdinKind::SetHistory => {
+                // 1) 同步前端真实会话 ID（若随消息下发），避免跨会话复用常驻进程时
+                //    `conclusions/*.jsonl` 与检查点继续沿用旧会话的进程 ID。
+                if let Some(sid) = msg
+                    .get("session_id")
+                    .or_else(|| msg.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = adopt_session_id(sid.to_string());
+                }
+                // 2) 会话级瞬态全部原子复位，防止上一会话的审批/预算/复盘标志串台。
+                question_seq = 0;
+                reviewed_this_session = [false; 2];
+                task_budget.used = 0;
                 // 专职子代理档案是**会话级**的（CMD-051）：切会话 / 恢复旧会话必须清空，
                 // 否则新对话里同名的派发会悄悄继承上一段对话的专属提示词。
                 let dropped = subagent_role::specialist_count();

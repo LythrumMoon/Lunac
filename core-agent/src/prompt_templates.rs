@@ -88,9 +88,12 @@ output is captured non-interactively.\n\
 Deferred tools: discover via ToolGateway(op=\"search\", query=\"...\") (Cmd, DesktopUi, ComputerUse, \
 Screenshot, OcrImage, Cron*, Terminal*, Worktree*, Pet*, MCP tools, etc.), inspect via \
 ToolGateway(op=\"help\", tool=\"<Name>\"), run via ToolGateway(op=\"call\", tool=\"<Name>\", \
-args={...}). Same R4 policy and OS sandbox as direct calls. MCP tools live under \"mcp:\": \
+args={...}). Same SecurityGuard policy and OS sandbox as direct calls. MCP tools live under \"mcp:\": \
 ToolGateway(op=\"help\", tool=\"mcp\") lists the catalog and op=\"search\" finds them. Never call \
 ToolGateway inside itself.\n\
+\n\
+Capability map: use Read/Edit/ApplyPatch/Glob/Grep for code, ToolGateway for desktop/browser/terminal/pet, \
+Skill(name) when a workflow matches, and Remember/MemorySearch silently when the user states durable preferences or rules.\n\
 \n\
 Batching: Grep/Glob first; batch independent Read/Grep/Glob calls in one round. Read full or large \
 windows (400-800 lines), not tiny 70-line slices. Batch independent edits into multi-hunk ApplyPatch \

@@ -157,14 +157,21 @@ const FILTERS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "approved", label: "生效" },
 ];
 
-/** 画布几何（逻辑 px，缩放 / 平移只作用在 `transform` 上）。 */
+/** 画布几何（逻辑 px，缩放 / 平移只作用在 `transform` 上）：
+ *  中心演进中枢 (CORE) → 多方向主题主干泳道 (CAT) → 正向演进上枝 (实线) + 警示约束下枝 (虚线)。
+ */
+const CORE_X = 24;
+const CORE_W = 144;
+const CORE_H = 56;
+const CAT_X = 224;
 const CAT_W = 148;
-const CAT_H = 46;
-const NODE_X = 290;
-const NODE_W = 236;
+const CAT_H = 44;
+const NODE_X = 424;
+const NODE_W = 228;
 const NODE_H = 44;
-const ROW_GAP = 12;
-const CAT_GAP = 26;
+const NODE_COL_GAP = 32;
+const TRACK_GAP = 14;
+const CAT_GAP = 30;
 const ZOOM_MIN = 0.4;
 const ZOOM_MAX = 2.0;
 const ZOOM_STEP = 0.15;
@@ -220,9 +227,12 @@ interface PlacedNode {
   categoryId: CategoryId;
   x: number;
   y: number;
+  track: "forward" | "warning";
+  prevNodeId?: string;
 }
 
 interface RoadmapLayout {
+  core: { x: number; y: number; w: number; h: number };
   categories: PlacedCategory[];
   nodes: PlacedNode[];
   width: number;
@@ -252,8 +262,9 @@ export function compactProposalSentence(raw: string | undefined, max = 90): stri
 }
 
 /**
- * 确定性布局：分类纵向排布，每条建议在自己分类的块内按顺序向下排。没有随机数，
- * 所以重渲染时节点不会跳。
+ * 多方向主干 + 正/反双轨演进布局：
+ * 左侧 Core 中枢发散出各真实语义方向主干，每条方向内部上枝排「正向演进链（采纳/待审）」、
+ * 下枝分流「警示红线（不采纳·警示）」，横向演进互不遮挡，告别单列死板堆叠。
  */
 export function layoutRoadmap(proposals: ReadonlyArray<MindProposal>): RoadmapLayout {
   const grouped = new Map<CategoryId, MindProposal[]>();
@@ -265,46 +276,93 @@ export function layoutRoadmap(proposals: ReadonlyArray<MindProposal>): RoadmapLa
   }
   const categories: PlacedCategory[] = [];
   const nodes: PlacedNode[] = [];
-  let cursorY = 0;
+  let cursorY = 24;
+  let maxX = NODE_X + NODE_W + 48;
+
   for (const category of CATEGORIES) {
     const list = grouped.get(category.id) ?? [];
     if (list.length === 0) {
       continue;
     }
-    const blockHeight = Math.max(CAT_H, list.length * (NODE_H + ROW_GAP) - ROW_GAP);
+    const forward = list.filter((p) => {
+      const s = (p.status ?? "").toLowerCase();
+      return s !== "rejected" && s !== "dismissed" && s !== "warning";
+    });
+    const warnings = list.filter((p) => {
+      const s = (p.status ?? "").toLowerCase();
+      return s === "rejected" || s === "dismissed" || s === "warning";
+    });
+
     const startY = cursorY;
-    list.forEach((proposal, index) => {
+    const hasForward = forward.length > 0;
+    const hasWarnings = warnings.length > 0;
+    const warningY = hasForward ? startY + NODE_H + TRACK_GAP : startY;
+    const blockHeight = hasForward && hasWarnings ? NODE_H * 2 + TRACK_GAP : Math.max(CAT_H, NODE_H);
+
+    forward.forEach((proposal, idx) => {
+      const x = NODE_X + idx * (NODE_W + NODE_COL_GAP);
+      maxX = Math.max(maxX, x + NODE_W + 48);
       nodes.push({
         proposal,
         categoryId: category.id,
-        x: NODE_X,
-        y: startY + index * (NODE_H + ROW_GAP),
+        x,
+        y: startY,
+        track: "forward",
+        prevNodeId: idx > 0 ? forward[idx - 1].id : undefined,
       });
     });
+
+    warnings.forEach((proposal, idx) => {
+      const x = NODE_X + idx * (NODE_W + NODE_COL_GAP);
+      maxX = Math.max(maxX, x + NODE_W + 48);
+      nodes.push({
+        proposal,
+        categoryId: category.id,
+        x,
+        y: warningY,
+        track: "warning",
+        prevNodeId: idx > 0 ? warnings[idx - 1].id : undefined,
+      });
+    });
+
     categories.push({
       id: category.id,
       label: category.label,
-      x: 0,
+      x: CAT_X,
       y: Math.round(startY + blockHeight / 2 - CAT_H / 2),
     });
     cursorY = startY + blockHeight + CAT_GAP;
   }
+
+  const totalHeight = Math.max(cursorY + 20, 260);
+  const coreY =
+    categories.length > 0
+      ? Math.round(
+          (categories[0].y + categories[categories.length - 1].y + CAT_H) / 2 - CORE_H / 2,
+        )
+      : Math.round(totalHeight / 2 - CORE_H / 2);
+
   return {
+    core: { x: CORE_X, y: Math.max(16, coreY), w: CORE_W, h: CORE_H },
     categories,
     nodes,
-    width: NODE_X + NODE_W + 24,
-    height: Math.max(cursorY, 220),
+    width: maxX,
+    height: totalHeight,
   };
 }
 
-/** 连线：从分类节点右缘到建议节点左缘的三次贝塞尔。 */
-function edgePath(from: PlacedCategory, to: PlacedNode): string {
-  const x1 = CAT_W;
-  const y1 = from.y + CAT_H / 2;
-  const x2 = to.x;
-  const y2 = to.y + NODE_H / 2;
-  const bend = Math.max(36, Math.round((x2 - x1) * 0.45));
+/** 贝塞尔连线（通用两点水平曲线）。 */
+function bezierLink(x1: number, y1: number, x2: number, y2: number): string {
+  const bend = Math.max(32, Math.round((x2 - x1) * 0.45));
   return `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
+}
+
+/** 连线：从前置节点或分类主干右缘到当前建议节点左缘。 */
+function edgePath(from: PlacedCategory, to: PlacedNode, prevNode?: PlacedNode): string {
+  if (prevNode) {
+    return bezierLink(prevNode.x + NODE_W, prevNode.y + NODE_H / 2, to.x, to.y + NODE_H / 2);
+  }
+  return bezierLink(from.x + CAT_W, from.y + CAT_H / 2, to.x, to.y + NODE_H / 2);
 }
 
 /** 「自学习行为策略」审计区：状态徽章 + 极简规则 +「从遥测反思」+ 启用 / 回滚。 */
@@ -932,7 +990,37 @@ export function MindGraphPane({
           onPointerCancel={onPointerUp}
         >
           {visible.length === 0 ? (
-            <div className="lunac-settings-empty lunac-roadmap__empty">暂无建议</div>
+            <div className="lunac-settings-empty lunac-roadmap__empty" data-testid="roadmap-empty-guide">
+              <div className="lunac-roadmap__empty-title">暂无演进建议</div>
+              <div className="lunac-roadmap__empty-sub">
+                当前认知节点 {nodes} 个 · 行为策略 {policies.length} 条 · 向量覆盖率 {coverage}%
+                {evolveOn ? "（后台自动演进已开启）" : "（总开关未开启）"}
+              </div>
+              <div className="lunac-roadmap__empty-actions">
+                {!evolveOn ? (
+                  <button
+                    type="button"
+                    className="lunac-settings-button"
+                    onClick={() => {
+                      setEvolveOn(true);
+                      setAutoPopup(true);
+                      onToggleSelfBootstrap?.(true);
+                      onToggleAutoPopup?.(true);
+                    }}
+                  >
+                    开启自动演进
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="lunac-settings-button"
+                  disabled={distilling}
+                  onClick={() => void distill()}
+                >
+                  {distilling ? "提炼中…" : "立即从近期会话提炼"}
+                </button>
+              </div>
+            </div>
           ) : null}
           <div
             className="lunac-roadmap__canvas"
@@ -949,22 +1037,56 @@ export function MindGraphPane({
               height={layout.height}
               aria-hidden="true"
             >
+              {layout.categories.map((category) => (
+                <path
+                  key={`core-${category.id}`}
+                  d={bezierLink(
+                    layout.core.x + layout.core.w,
+                    layout.core.y + layout.core.h / 2,
+                    category.x,
+                    category.y + CAT_H / 2,
+                  )}
+                  data-tone="core"
+                  className="lunac-roadmap__edge"
+                />
+              ))}
               {layout.nodes.map((node) => {
                 const category = layout.categories.find((item) => item.id === node.categoryId);
                 if (!category) {
                   return null;
                 }
+                const prevNode = node.prevNodeId
+                  ? layout.nodes.find((item) => item.proposal.id === node.prevNodeId)
+                  : undefined;
                 const status = statusOf(node.proposal);
                 return (
                   <path
                     key={`edge-${node.proposal.id}`}
-                    d={edgePath(category, node)}
+                    d={edgePath(category, node, prevNode)}
                     data-tone={status}
+                    data-track={node.track}
                     className="lunac-roadmap__edge"
                   />
                 );
               })}
             </svg>
+            {layout.categories.length > 0 ? (
+              <div
+                className="lunac-roadmap__core"
+                data-testid="roadmap-core-hub"
+                style={{
+                  left: layout.core.x,
+                  top: layout.core.y,
+                  width: layout.core.w,
+                  height: layout.core.h,
+                }}
+              >
+                <span className="lunac-roadmap__core-title">演进中枢</span>
+                <span className="lunac-roadmap__core-meta">
+                  生效 {counts.adopted} · 策略 {policies.length}
+                </span>
+              </div>
+            ) : null}
             {layout.categories.map((category) => (
               <div
                 key={category.id}

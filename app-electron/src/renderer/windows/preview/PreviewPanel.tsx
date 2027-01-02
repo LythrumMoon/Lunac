@@ -10,7 +10,7 @@
  * every existing `import … from "./PreviewPanel"` keeps resolving.
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 
 import { UniversalSearch, type UniversalSearchItem } from "../../components/UniversalSearch";
 import { TabBar, tabTitleFromPath } from "./TabBar";
@@ -425,8 +425,13 @@ export function PreviewPanel({
    * `computer-use` focuses 计算机会话, `terminal` opens the terminal drawer and
    * `files` shows the file tree with the file the tool just wrote.
    */
+  const [dragOver, setDragOver] = useState(false);
   const autoOpenRef = useRef(0);
   useEffect(() => {
+    // 折叠态不提前吞掉 nonce，等工作站真正展开后再消费，防止首次自动展开漏打开文件。
+    if (!visible) {
+      return;
+    }
     const nonce = autoOpen?.nonce ?? 0;
     if (!autoOpen || nonce <= autoOpenRef.current) {
       return;
@@ -442,14 +447,53 @@ export function PreviewPanel({
     }
     setSidebarVisible(true);
     if (autoOpen.path) {
-      openFile(autoOpen.path);
+      const raw = autoOpen.path.trim();
+      const base = (workspaceRoot || projectRoot || "").replace(/[\\/]+$/, "");
+      const isAbs = /^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\");
+      const resolved = !isAbs && base ? `${base}/${raw.replace(/^[.\\/]+/, "")}` : raw;
+      openFile(resolved);
+      setTreeReloadToken((token) => token + 1);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoOpen?.nonce]);
+  }, [autoOpen?.nonce, visible]);
 
   if (!visible) {
     return null;
   }
+
+  const handlePanelDragOver = (event: DragEvent<HTMLElement>) => {
+    if (event.dataTransfer?.types?.includes("Files")) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = "copy";
+      if (!dragOver) setDragOver(true);
+    }
+  };
+
+  const handlePanelDragLeave = (event: DragEvent<HTMLElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      return;
+    }
+    setDragOver(false);
+  };
+
+  const handlePanelDrop = (event: DragEvent<HTMLElement>) => {
+    if (!event.dataTransfer?.files || event.dataTransfer.files.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    setDragOver(false);
+    const files = Array.from(event.dataTransfer.files);
+    for (const file of files) {
+      const bridged = (window.lunac as { getPathForFile?: (f: File) => string } | undefined)?.getPathForFile?.(file);
+      const legacy = (file as File & { path?: string }).path;
+      const target = (bridged || legacy || "").trim();
+      if (target) {
+        openFile(target, file.name);
+      }
+    }
+  };
 
   const deletePath = (path: string) => {
     void postDaemon("/api/core/fs/delete", { path, paths: [path] })
@@ -504,7 +548,16 @@ export function PreviewPanel({
     <section
       className={className ? `lunac-preview-panel ${className}` : "lunac-preview-panel"}
       data-sidebar={sidebarVisible ? "true" : "false"}
+      data-drag-over={dragOver ? "true" : "false"}
+      onDragOver={handlePanelDragOver}
+      onDragLeave={handlePanelDragLeave}
+      onDrop={handlePanelDrop}
     >
+      {dragOver ? (
+        <div className="lunac-preview-drop-overlay" data-testid="preview-drop-overlay">
+          <div className="lunac-preview-drop-overlay__card">松手在工作站中打开预览</div>
+        </div>
+      ) : null}
       <header className="lunac-preview-panel__top">
         <div className="lunac-preview-panel__actions" ref={menuGroupRef}>
           {(["files", "panels"] as PreviewMenuGroup[]).map((group) => (

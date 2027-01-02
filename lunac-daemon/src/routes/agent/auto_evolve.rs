@@ -15,7 +15,7 @@ pub(super) fn now_secs_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// `config/ai/ai.json` 的 `chat.selfEvolve` 开关（缺文件 / 缺字段一律 `false`）。
+/// `config/ai/ai.json` 的 `chat.selfEvolve` 开关（默认开启，仅当显式设为 `false` 时关闭）。
 pub(super) fn auto_evolve_enabled(root: &Path) -> bool {
     let path = root.join("config").join("ai").join("ai.json");
     std::fs::read_to_string(path)
@@ -27,7 +27,7 @@ pub(super) fn auto_evolve_enabled(root: &Path) -> bool {
                 .and_then(|chat| chat.get("selfEvolve"))
                 .and_then(Value::as_bool)
         })
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// Slice S1a：普通 AI 会话收尾时的静默自动反思。

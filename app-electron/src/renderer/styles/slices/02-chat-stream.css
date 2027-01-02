@@ -959,3 +959,265 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ── 流内双轨执行板（In-Stream Runboard） ─────────────────────────── */
+.lunac-runboard {
+  margin: 10px 0 12px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface-soft, var(--lunac-surface));
+  overflow: hidden;
+  font-size: 12.5px;
+}
+
+.lunac-runboard__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--lunac-border);
+}
+
+.lunac-runboard[data-collapsed="true"] .lunac-runboard__head {
+  border-bottom: none;
+}
+
+.lunac-runboard__track {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.lunac-runboard__seg {
+  width: 14px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--lunac-border);
+  transition: background 180ms ease;
+}
+
+.lunac-runboard__seg[data-status="completed"] {
+  background: var(--lunac-accent);
+}
+
+.lunac-runboard__seg[data-status="in_progress"] {
+  background: var(--lunac-text);
+  animation: lunac-runboard-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes lunac-runboard-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.lunac-runboard__count {
+  font-variant-numeric: tabular-nums;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.lunac-runboard__headline {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text);
+  font-weight: 500;
+}
+
+.lunac-runboard__toggle {
+  border: none;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.lunac-runboard__toggle:hover {
+  color: var(--lunac-text);
+  background: var(--lunac-hover);
+}
+
+.lunac-runboard__steps {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0;
+}
+
+.lunac-runboard__step {
+  padding: 4px 12px;
+}
+
+.lunac-runboard__step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.lunac-runboard__step-bar {
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.lunac-runboard__step[data-focus="true"] .lunac-runboard__step-bar,
+.lunac-runboard__step[data-status="in_progress"] .lunac-runboard__step-bar {
+  background: var(--lunac-accent);
+}
+
+.lunac-runboard__step-index {
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+  width: 18px;
+  flex-shrink: 0;
+}
+
+.lunac-runboard__step-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--lunac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-runboard__step[data-status="completed"] .lunac-runboard__step-text {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-runboard__step-badge {
+  font-size: 11px;
+  color: var(--lunac-text-dim);
+  flex-shrink: 0;
+}
+
+.lunac-runboard__step[data-status="in_progress"] .lunac-runboard__step-badge {
+  color: var(--lunac-accent);
+}
+
+.lunac-runboard__proc-group {
+  margin: 4px 0 2px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lunac-runboard__proc-group--root {
+  margin: 6px 12px 8px;
+}
+
+.lunac-runboard__proc {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-bg);
+}
+
+.lunac-runboard__proc-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.lunac-runboard__proc-branch {
+  color: var(--lunac-text-dim);
+  font-family: var(--lunac-font-mono, monospace);
+  font-size: 11px;
+}
+
+.lunac-runboard__proc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lunac-accent);
+  animation: lunac-runboard-pulse 1.4s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+.lunac-runboard__proc-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--lunac-font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--lunac-text);
+}
+
+.lunac-runboard__proc-time {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--lunac-text-dim);
+  flex-shrink: 0;
+}
+
+.lunac-runboard__proc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+}
+
+.lunac-runboard__proc-btn:hover {
+  color: var(--lunac-text);
+  background: var(--lunac-hover);
+  border-color: var(--lunac-border);
+}
+
+.lunac-runboard__proc-btn--stop:hover {
+  color: var(--lunac-danger, var(--lunac-text));
+}
+
+.lunac-runboard__proc-tail {
+  margin-top: 3px;
+  padding-left: 22px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--lunac-font-mono, monospace);
+  font-size: 11px;
+  color: var(--lunac-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-preview-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px dashed var(--lunac-accent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--lunac-bg) 82%, transparent);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.lunac-preview-drop-overlay__card {
+  padding: 10px 18px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 500;
+}

@@ -893,7 +893,7 @@ export class ScreenshotOverlayController {
       return null;
     }
     const electron = this.deps.electron ?? electronRuntime();
-    const dir = (saveDir ?? "").trim() || this.deps.defaultDir || "ModuleData/screenshot/";
+    const dir = (saveDir ?? "").trim() || this.deps.defaultDir || "state/apps/screenshot/";
     const result = this.deps.save
       ? this.deps.save(this.deps.root, dataUrl, dir)
       : saveViaStore(this.deps.root, dataUrl, dir);

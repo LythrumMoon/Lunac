@@ -65,15 +65,130 @@ pub struct Report {
 pub fn migrate_once(root: &Path) {
     MIGRATED.get_or_init(|| {
         let report = run(root);
-        if report.already_done {
-            return;
+        if !report.already_done {
+            crate::log::info(format!(
+                "layout v{LAYOUT_VERSION} migration: moved={} conflicts={} skipped={} pruned={}",
+                report.moved, report.conflicts, report.skipped, report.pruned_dirs
+            ));
+            write_marker(root, &report);
         }
-        crate::log::info(format!(
-            "layout v{LAYOUT_VERSION} migration: moved={} conflicts={} skipped={} pruned={}",
-            report.moved, report.conflicts, report.skipped, report.pruned_dirs
-        ));
-        write_marker(root, &report);
+        // Layout v5 增量收口与滚动瘦身：安全迁移遗留 ModuleData/screenshot、cache/checkpoints、
+        // cache/logs，并滚动清理 Lunac.exe.bak / 冗余热切前端 / 过期崩溃转储。
+        let v5 = run_layout_v5_housekeeping(root);
+        if v5.moved > 0 || v5.pruned_dirs > 0 || v5.cleaned_junk > 0 {
+            crate::log::info(format!(
+                "layout v5 housekeeping: moved={} pruned_dirs={} cleaned_junk={}",
+                v5.moved, v5.pruned_dirs, v5.cleaned_junk
+            ));
+        }
     });
+}
+
+#[derive(Debug, Default)]
+pub struct V5HousekeepingReport {
+    pub moved: usize,
+    pub pruned_dirs: usize,
+    pub cleaned_junk: usize,
+}
+
+/// Layout v5 增量收口（幂等、无损、不覆盖既有用户数据）。
+pub fn run_layout_v5_housekeeping(root: &Path) -> V5HousekeepingReport {
+    let mut out = V5HousekeepingReport::default();
+    let mut tmp = Report::default();
+
+    // 1. 截屏旧桶 ModuleData/screenshot -> state/apps/screenshot
+    let old_shot = root.join("ModuleData").join("screenshot");
+    let new_shot = paths::plugin_data_of(root, "screenshot");
+    if old_shot.is_dir() {
+        merge_dir(&old_shot, &new_shot, &mut tmp, "");
+    }
+    // 2. 违规落进 cache/ 的回滚快照与日志 -> state/checkpoints & logs/app
+    let old_cp = paths::cache_dir(root).join("checkpoints");
+    if old_cp.is_dir() {
+        merge_dir(&old_cp, &paths::checkpoints_dir(root), &mut tmp, "");
+    }
+    let old_cache_logs = paths::cache_dir(root).join("logs");
+    if old_cache_logs.is_dir() {
+        merge_dir(&old_cache_logs, &paths::app_logs_dir(root), &mut tmp, "");
+    }
+    out.moved = tmp.moved;
+
+    // 3. 滚动清理：热切前端只保留最近 2 版，崩溃转储只保留最近 10 份，清理滞留 Lunac.exe.bak
+    let hot_root = paths::cache_dir(root).join("hot-renderer");
+    if hot_root.is_dir() {
+        let mut versions: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&hot_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('v'))
+            })
+            .map(|p| {
+                let m = std::fs::metadata(&p)
+                    .and_then(|md| md.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (m, p)
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_ver) in versions.into_iter().skip(2) {
+            if std::fs::remove_dir_all(&old_ver).is_ok() {
+                out.cleaned_junk += 1;
+            }
+        }
+    }
+    let crashes_dir = paths::logs_dir(root).join("crashes");
+    if crashes_dir.is_dir() {
+        let mut dmps: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&crashes_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("dmp"))
+            .map(|p| {
+                let m = std::fs::metadata(&p)
+                    .and_then(|md| md.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (m, p)
+            })
+            .collect();
+        dmps.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_dmp) in dmps.into_iter().skip(10) {
+            if std::fs::remove_file(&old_dmp).is_ok() {
+                out.cleaned_junk += 1;
+            }
+        }
+    }
+    let exe_bak = root.join("Lunac.exe.bak");
+    if exe_bak.is_file() && root.join("Lunac.exe").is_file() {
+        if std::fs::remove_file(&exe_bak).is_ok() {
+            out.cleaned_junk += 1;
+        }
+    }
+
+    // 4. 清理已经迁空的旧版目录
+    for legacy in [
+        root.join("ModuleData"),
+        root.join("Modules"),
+        root.join("plugins"),
+        root.join("plugin-data"),
+        root.join("runtime"),
+        root.join("temp"),
+        root.join("sandbox"),
+        paths::cache_dir(root).join("logs"),
+        paths::cache_dir(root).join("checkpoints"),
+    ] {
+        if legacy.is_dir() {
+            out.pruned_dirs += prune_empty(&legacy);
+        }
+    }
+    out
 }
 
 /// 无守卫的迁移本体（单测直接调它，可重复跑）。

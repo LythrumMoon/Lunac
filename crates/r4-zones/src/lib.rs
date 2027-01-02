@@ -601,6 +601,30 @@ fn path_token(token: &str) -> Option<String> {
     if token.len() < 3 || token.starts_with("http://") || token.starts_with("https://") {
         return None;
     }
+    // Windows CLI switches such as `findstr /c:"..."`, `cmd /c`, `dir /b`, `/s`:
+    // never misclassify single-letter `/x` or `/x:...` switches as filesystem paths.
+    if token.starts_with('/') {
+        let bytes = token.as_bytes();
+        if bytes.len() == 2 && bytes[1].is_ascii_alphabetic() {
+            return None;
+        }
+        if bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+            return None;
+        }
+    }
+    // Git revision-qualified specifiers (`HEAD:src/a.rs`, `HEAD~1:foo`, `origin/main`)
+    // are repository refs, not outside-workspace Windows drive paths.
+    if (token.starts_with("HEAD:") || token.starts_with("HEAD~") || token.starts_with("origin/"))
+        && !token.contains('\\')
+    {
+        return None;
+    }
+    // Pure PowerShell env var references without a path separator (`$env:PATH`, `$env:TEMP`)
+    // should not be expanded as standalone target paths unless joined with `\` or `/`.
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("$env:") && !token.contains('\\') && !token.contains('/') {
+        return None;
+    }
     let candidate = if token.starts_with('-') {
         // PowerShell / cmd flag forms: `-Path:C:\x`, `--output=C:\x`.
         token

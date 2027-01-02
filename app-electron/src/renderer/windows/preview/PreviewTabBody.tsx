@@ -11,6 +11,7 @@ import { ContextTab, type ContextTabData } from "./ContextTab";
 import { ImagePreview } from "./ImagePreview";
 import { KnowledgeTab } from "./KnowledgeTab";
 import { MemoryTab } from "./MemoryTab";
+import { MultimodalFilePreview, detectMultimodalKind } from "./MultimodalFilePreview";
 import { MonacoDiffView } from "./MonacoDiffView";
 import { ReviewTab } from "./ReviewTab";
 import { SideChatDrawer } from "../chat/SideChatDrawer";
@@ -271,6 +272,26 @@ export function PreviewTabBody({
             }}
           />
         ) : activeTab.kind === "file" && activeTab.target ? (
+          detectMultimodalKind(activeTab.target) ? (
+            <MultimodalFilePreview
+              path={activeTab.target}
+              renderCodeView={() => (
+                <TextFilePreview
+                  path={activeTab.target!}
+                  resolvePath={resolveBareFileName}
+                  workspace={workspaceRoot}
+                  workspaceRoot={workspaceRoot}
+                  onOpenPath={(next) => {
+                    const raw = (next ?? "").trim();
+                    if (!raw) return;
+                    const absolute = /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(raw);
+                    openFile(absolute || !workspaceRoot ? raw : `${workspaceRoot}/${raw}`);
+                  }}
+                  onSearchWorkspaceFiles={searchWorkspaceFiles}
+                />
+              )}
+            />
+          ) : (
           <TextFilePreview
             path={activeTab.target}
             resolvePath={resolveBareFileName}
@@ -303,6 +324,7 @@ export function PreviewTabBody({
               setActiveId(previewFileTabId(resolved));
             }}
           />
+          )
         ) : (
           <div className="lunac-preview-panel__file-placeholder">
             {activeTab.target || activeTab.title}

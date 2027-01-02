@@ -25,9 +25,9 @@ export interface ToolApproval {
   details?: ReadonlyArray<{ label: string; value: string }>;
   /** Marked by the agent's own analysis; shown as a warning, never a bypass. */
   dangerous?: boolean;
-  /** R4 AskAlways: even the automatic approval mode must show this card. */
+  /** SecurityGuard AskAlways: even the automatic approval mode must show this card. */
   forceUserConfirmation?: boolean;
-  /** R4 outside-workspace request: show allow-once / session-grant / deny actions. */
+  /** SecurityGuard outside-workspace request: show allow-once / session-grant / deny actions. */
   outsideWorkspace?: boolean;
   /** Slot that produced the request; auto-approval must answer the right slot. */
   slot?: string;

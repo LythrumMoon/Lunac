@@ -23,14 +23,14 @@ const FALLBACK: Record<string, string> = {
   "--lunac-text": "#f2f1ee",
   "--lunac-text-dim": "#c2c3c4",
   "--lunac-text-muted": "#8b8e92",
-  "--lunac-syntax-keyword": "#569cd6",
-  "--lunac-syntax-function": "#dcdcaa",
-  "--lunac-syntax-variable": "#9cdcfe",
-  "--lunac-syntax-type": "#4ec9b0",
-  "--lunac-syntax-string": "#ce9178",
-  "--lunac-syntax-comment": "#6a9955",
-  "--lunac-syntax-number": "#b5cea8",
-  "--lunac-syntax-operator": "#d4d4d4",
+  "--lunac-syntax-keyword": "#95abc2",
+  "--lunac-syntax-function": "#d4cab4",
+  "--lunac-syntax-variable": "#d9dde3",
+  "--lunac-syntax-type": "#99bdb5",
+  "--lunac-syntax-string": "#c8b29b",
+  "--lunac-syntax-comment": "#76807b",
+  "--lunac-syntax-number": "#c4b590",
+  "--lunac-syntax-operator": "#b8bcc2",
 };
 
 interface Rgba {

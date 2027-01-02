@@ -512,6 +512,8 @@ fn dispatch_scoped(
         ("POST", "/api/core/fs/mkdir") => core::fs_mkdir(body),
         ("POST", "/api/core/fs/delete") => core::fs_delete(body),
         ("POST", "/api/core/fs/pick-native") => core::fs_pick_native(body),
+        ("POST", "/api/core/preview/inspect") => preview_inspect_route(body),
+        ("POST", "/api/core/archive/extract") => archive_extract_route(body),
         ("GET", "/api/core/system-catalog") => core::system_catalog(&query),
         ("GET", "/api/core/workspace") => core::workspace(root),
         ("POST", "/api/core/launch") => core::launch(body),
@@ -532,6 +534,10 @@ fn dispatch_scoped(
         // R3：Electron / 宿主未捕获异常也进统一 `logs/crashes/` 账本。
         ("POST", "/api/core/crash/report") => core::crash_report(root, body),
         ("GET", "/api/core/logs/crashes") => core::crash_list(root, target),
+        // 统一路径真相源（6+1 规范目录）与具身轻量世界状态快照。
+        ("GET", "/api/app/paths") => app_paths_snapshot(root),
+        ("GET", "/api/app/world-state") => world_state_get(),
+        ("POST", "/api/app/world-state") => world_state_push(body),
 
         ("GET", "/api/settings") => settings::snapshot(root),
         ("GET", "/api/settings/search-engine") => settings::search_engine_get(),
@@ -606,6 +612,99 @@ fn dispatch_scoped(
         ("POST", "/api/mind/policies/review") => mind::policies_review(root, body),
 
         _ => Response::error("404 Not Found", "not_found"),
+    }
+}
+
+/// 统一路径真相源快照（`GET /api/app/paths`）：前端与错误弹窗统一消费此契约，杜绝手写过时旧路径。
+fn app_paths_snapshot(root: &Path) -> Response {
+    use lunac_core::paths;
+    Response::ok(json!({
+        "ok": true,
+        "root": root.to_string_lossy(),
+        "configDir": paths::config_dir(root).to_string_lossy(),
+        "stateDir": paths::state_dir(root).to_string_lossy(),
+        "extensionsDir": paths::extensions_dir(root).to_string_lossy(),
+        "extensionsMarketDir": paths::extensions_dir(root).join("market").to_string_lossy(),
+        "extensionsLocalDir": paths::extensions_dir(root).join("local").to_string_lossy(),
+        "petEngineDir": paths::plugin_asset(root, "pet", "engine").to_string_lossy(),
+        "petDepsDir": paths::plugin_asset(root, "pet", "deps").to_string_lossy(),
+        "proxyPluginDir": paths::plugin_dir(root, "proxy").to_string_lossy(),
+        "screenshotDir": paths::plugin_data_of(root, "screenshot").to_string_lossy(),
+        "memoryDir": paths::ai_memory_dir(root).to_string_lossy(),
+        "checkpointsDir": paths::checkpoints_dir(root).to_string_lossy(),
+        "cacheDir": paths::cache_dir(root).to_string_lossy(),
+        "logsDir": paths::logs_dir(root).to_string_lossy(),
+    }))
+}
+
+/// 具身轻量世界状态环形缓冲（保留最近 5 条前台/上下文事件，供 System 1 桌宠与 System 2 主助手共享）。
+fn world_state_ring() -> &'static RwLock<Vec<Value>> {
+    static RING: std::sync::OnceLock<RwLock<Vec<Value>>> = std::sync::OnceLock::new();
+    RING.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn world_state_get() -> Response {
+    let items = world_state_ring()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Response::ok(json!({ "ok": true, "items": items }))
+}
+
+fn world_state_push(body: &[u8]) -> Response {
+    let Ok(mut payload) = serde_json::from_slice::<Value>(body) else {
+        return Response::error("400 Bad Request", "invalid_json");
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if !obj.contains_key("ts") {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            obj.insert("ts".to_string(), json!(now));
+        }
+    }
+    if let Ok(mut guard) = world_state_ring().write() {
+        guard.push(payload);
+        if guard.len() > 5 {
+            let excess = guard.len() - 5;
+            guard.drain(0..excess);
+        }
+    }
+    world_state_get()
+}
+
+fn preview_inspect_route(body: &[u8]) -> Response {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return Response::error("400 Bad Request", "invalid_json");
+    };
+    let Some(raw_path) = payload.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Response::error("400 Bad Request", "missing_path");
+    };
+    let entry = payload.get("entry").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let table = payload.get("table").and_then(Value::as_str).filter(|s| !s.is_empty());
+    match lunac_core::preview_inspect::inspect_file(Path::new(raw_path), entry, table) {
+        Ok(value) => Response::ok(value),
+        Err(err) => Response::error("400 Bad Request", err),
+    }
+}
+
+fn archive_extract_route(body: &[u8]) -> Response {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return Response::error("400 Bad Request", "invalid_json");
+    };
+    let Some(raw_path) = payload.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Response::error("400 Bad Request", "missing_path");
+    };
+    let dest = payload
+        .get("destDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    match lunac_core::preview_inspect::extract_zip_safe(Path::new(raw_path), dest.as_deref()) {
+        Ok(value) => Response::ok(value),
+        Err(err) => Response::error("400 Bad Request", err),
     }
 }
 

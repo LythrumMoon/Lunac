@@ -548,10 +548,108 @@ pub fn install_payload(root: &Path, payload: Option<&Path>) -> Result<PayloadRep
             extract_zip(payload, &staging, &mut report)?;
         }
         merge_payload(&staging, &staging, root, &mut report)?;
+        // 覆盖升级时自动无损迁移旧版用户数据并清扫已迁空的旧目录与冗余缓存。
+        let _ = migrate_and_clean_legacy_layout(root);
         Ok(report)
     })();
     let _ = fs::remove_dir_all(&staging);
     result
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyCleanupReport {
+    pub migrated_files: usize,
+    pub pruned_dirs: usize,
+    pub cleaned_files: usize,
+}
+
+fn move_tree_no_overwrite(src: &Path, dst: &Path, report: &mut LegacyCleanupReport) {
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    let _ = fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            move_tree_no_overwrite(&from, &to, report);
+            let _ = fs::remove_dir(&from);
+        } else if !to.exists() {
+            if fs::rename(&from, &to).is_ok()
+                || (fs::copy(&from, &to).is_ok() && fs::remove_file(&from).is_ok())
+            {
+                report.migrated_files += 1;
+            }
+        }
+    }
+}
+
+fn prune_empty_tree(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            removed += prune_empty_tree(&p);
+        }
+    }
+    if fs::read_dir(dir).map(|mut it| it.next().is_none()).unwrap_or(false)
+        && fs::remove_dir(dir).is_ok()
+    {
+        removed += 1;
+    }
+    removed
+}
+
+/// 安装器内置的旧目录无损迁移与历史清理（永不覆盖 config/ai.json / chat.db / mind.db）。
+pub fn migrate_and_clean_legacy_layout(root: &Path) -> LegacyCleanupReport {
+    let mut report = LegacyCleanupReport::default();
+    let pairs = [
+        (root.join("ModuleData").join("screenshot"), root.join("state").join("apps").join("screenshot")),
+        (root.join("cache").join("checkpoints"), root.join("state").join("checkpoints")),
+        (root.join("cache").join("logs"), root.join("logs").join("app")),
+        (root.join("plugins"), root.join("extensions").join("market")),
+        (root.join("Modules"), root.join("extensions").join("market")),
+    ];
+    for (src, dst) in pairs {
+        if src.is_dir() {
+            move_tree_no_overwrite(&src, &dst, &mut report);
+        }
+    }
+    // 清理旧壳备份与冗余历史热切前端目录
+    let bak = root.join("Lunac.exe.bak");
+    if bak.is_file() && root.join("Lunac.exe").is_file() && fs::remove_file(&bak).is_ok() {
+        report.cleaned_files += 1;
+    }
+    let hot_root = root.join("cache").join("hot-renderer");
+    if hot_root.is_dir() {
+        if let Ok(rd) = fs::read_dir(&hot_root) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && fs::remove_dir_all(&p).is_ok() {
+                    report.cleaned_files += 1;
+                }
+            }
+        }
+    }
+    for legacy in [
+        root.join("ModuleData"),
+        root.join("Modules"),
+        root.join("plugins"),
+        root.join("plugin-data"),
+        root.join("runtime"),
+        root.join("temp"),
+        root.join("sandbox"),
+        root.join("cache").join("logs"),
+        root.join("cache").join("checkpoints"),
+    ] {
+        if legacy.is_dir() {
+            report.pruned_dirs += prune_empty_tree(&legacy);
+        }
+    }
+    report
 }
 
 fn copy_tree(from: &Path, to: &Path, report: &mut PayloadReport) -> Result<(), String> {

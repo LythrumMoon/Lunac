@@ -47,7 +47,7 @@ import {
   type TodoItem,
 } from "./ChatStream";
 import { DockedStatusStrip, type DockedStatusStripProps } from "./DockedStatusStrip";
-import { TaskStatusBar, type RunningCommandItem } from "./TaskStatusBar";
+import type { RunningCommandItem } from "./TaskStatusBar";
 import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
 import { FloatingDownloadCenter } from "../../components/FloatingDownloadCenter";
 import { WindowHeader } from "../../components/WindowHeader";
@@ -1176,6 +1176,14 @@ export function ChatWindow({
                   resumingRun={resumingRun}
                   onQuoteSelection={addQuote}
                   onSideChatSelection={onSideChatQuote ? quoteToSideChat : undefined}
+                  runningCommands={
+                    runningCommands && runningCommands.length > 0
+                      ? runningCommands
+                      : runningCommand
+                        ? [{ id: "single", label: runningCommand, startedAt: Date.now(), kind: "command" as const }]
+                        : undefined
+                  }
+                  onStopRunningCommand={onStopRunningCommand}
                 />
                 {arenaOpen ? (
                   <div className="lunac-arena-overlay" data-testid="arena-overlay">
@@ -1291,12 +1299,6 @@ export function ChatWindow({
                 ) : null}
                 {approvals.length > 0 ? null : (
                   <>
-                    <TaskStatusBar
-                      todos={todos}
-                      runningCommand={runningCommand}
-                      runningCommands={runningCommands}
-                      onStopCommand={onStopRunningCommand}
-                    />
                     <QueuedMessagesBar
                       items={queuedMessages}
                       onSendNow={sendQueuedNow}

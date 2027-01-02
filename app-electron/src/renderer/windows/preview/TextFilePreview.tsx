@@ -355,6 +355,7 @@ export function TextFilePreview({
     };
   }, [path, reader, reloadToken, workspace]);
 
+  const [saveFeedback, setSaveFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const reload = useCallback(() => setReloadToken((value) => value + 1), []);
   const ready = state.status === "ready";
   /** The real path once the fallback matched a bare file name. */
@@ -364,29 +365,52 @@ export function TextFilePreview({
     if (!ready || draft === null) {
       return;
     }
-    /**
-     * 截断的预览（> 1 MB）只有开头一段：写回去等于把原文件截断，直接拒绝。
-     */
     if (state.status === "ready" && state.truncated) {
+      setSaveFeedback({ kind: "error", text: "文件超过 1 MB 已截断预览，禁止覆盖保存原文件" });
       return;
     }
     const content = draft;
+    setSaveFeedback(null);
     void (writeFile
       ? writeFile(effectivePath, content)
       : daemonPostJson("/api/core/fs/write", { path: effectivePath, content })
     )
       .then(() => {
-        // 写成功才收草稿：失败时必须把未保存的修改留在编辑器里，不能被吞掉。
         setDraft(null);
         setState((current) =>
           current.status === "ready"
             ? { ...current, text: content, size: content.length }
             : current,
         );
+        setSaveFeedback({ kind: "ok", text: "已保存到磁盘" });
+        window.setTimeout(() => {
+          setSaveFeedback((prev) => (prev?.kind === "ok" ? null : prev));
+        }, 2400);
         setReloadToken((value) => value + 1);
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        const reason = error instanceof Error && error.message ? error.message : "写入失败，请检查文件是否只读或被占用";
+        setSaveFeedback({ kind: "error", text: `保存失败：${reason}` });
+      });
   }, [ready, draft, writeFile, effectivePath, state]);
+
+  useEffect(() => {
+    const onExternalSave = () => save();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        if (draft !== null && ready) {
+          event.preventDefault();
+          save();
+        }
+      }
+    };
+    window.addEventListener("lunac:preview-save-active", onExternalSave);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("lunac:preview-save-active", onExternalSave);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [save, draft, ready]);
 
   /**
    * 切文件 / 重读之后草稿作废：否则上一个文件的改动会显示在新文件标签上。
@@ -441,6 +465,17 @@ export function TextFilePreview({
         onOpenPath={onOpenPath}
         onSearchWorkspaceFiles={onSearchWorkspaceFiles}
       />
+
+      {saveFeedback ? (
+        <div
+          className="lunac-preview-banner"
+          data-testid="text-file-save-feedback"
+          data-kind={saveFeedback.kind}
+          role="status"
+        >
+          {saveFeedback.text}
+        </div>
+      ) : null}
 
       {ready && state.truncated ? (
         <div className="lunac-preview-banner" role="status">

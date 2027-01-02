@@ -16,11 +16,11 @@ pub fn tool_gateway_def() -> Value {
     json!({
         "name": "ToolGateway",
         "description": "Frozen-prefix tool gateway. The top-level tools array never changes \
-            mid-session and holds only the 12 core primitives; every other built-in tool and \
+            mid-session and holds the 14 core primitives; every other built-in tool and \
             every external MCP tool is reached from here. op=\"search\" + query finds deferred \
             tools by keyword (bilingual aliases included) and returns name + one-line \
             description + top-level parameters; op=\"help\" + tool reads a tool's full schema; \
-            op=\"call\" + tool + args runs it through the same R4 policy and OS sandbox kernel as \
+            op=\"call\" + tool + args runs it through the same SecurityGuard policy and OS sandbox kernel as \
             a direct call. External MCP tools live behind the \"mcp:\" namespace: op=\"help\", \
             tool=\"mcp\" lists the compact catalog; op=\"help\", tool=\"mcp:<name>\" returns that \
             tool's full JSON schema. Never call ToolGateway recursively.",

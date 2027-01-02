@@ -553,7 +553,7 @@ export function useChatTurnActions({
         refresh?.();
       };
       client
-        .agentStart(slot)
+        .agentStart(slot, { sessionId: targetSessionId })
         .catch((error: unknown) => noteDisconnect(error))
         .finally(() => {
           client

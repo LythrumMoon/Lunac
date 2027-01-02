@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
+import { ProxyWorldMap } from "./ProxyWorldMap";
 
 export type ProxyMode = "rule" | "global";
 export type RuleMode = "blacklist" | "whitelist";
@@ -825,8 +826,17 @@ export function ProxyWindow({
 
   const exitLatency = activeProbe ? (activeProbe.ok ? `${activeProbe.ms} ms` : "不可用") : "—";
 
+  const activeLinkLabel = links[activeIndex] ? nodeLabel(links[activeIndex], activeIndex) : "";
+
   return (
     <section className="lunac-proxy" aria-label="网络代理">
+      <ProxyWorldMap
+        running={running}
+        exitCountry={status.exitCountry}
+        activeNodeName={activeLinkLabel}
+        latencyLabel={exitLatency}
+        trafficBps={(status.uploadBps ?? 0) + (status.downloadBps ?? 0)}
+      />
       <header className="lunac-proxy__head">
         <div className="lunac-proxy__bar-left">
           <span className="lunac-proxy__title">网络代理</span>

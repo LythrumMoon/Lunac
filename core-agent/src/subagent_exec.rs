@@ -74,6 +74,9 @@ pub(crate) fn run_subagent(
     // 让前端能显示「第 N 步」而不是永远一个「子任务运行中」。
     let mut progress_steps: u64 = 0;
 
+    // 子代理同样启用 EditVerifyGate，防止改完 .rs/.ts/.tsx 未验证就直接交回主代理。
+    let mut sub_verify_gate = edit_verify::EditVerifyGate::new();
+
     for round in 1..=max_rounds {
         if cancelled() {
             log::warn(format!("子代理 {task_id} 被用户终止（第 {round} 轮开始前）"));
@@ -348,6 +351,18 @@ pub(crate) fn run_subagent(
         }
 
         if calls.is_empty() {
+            // 子代理改完 .rs/.ts/.tsx 却尚未运行任何验证命令时，在预算与轮次允许下提醒一次，
+            // 防止未验证的代码直接回交主代理造成返工。
+            if !report_only && round < max_rounds && spent < budget_tokens {
+                if let Some(reminder) = sub_verify_gate.reminder() {
+                    sub_verify_gate.mark_reminded();
+                    history.push(json!({
+                        "role": "user",
+                        "content": [{ "type": "text", "text": reminder }],
+                    }));
+                    continue;
+                }
+            }
             let raw = if last_text.trim().is_empty() {
                 format!("(subagent {task_id} finished without writing a report)")
             } else {
@@ -474,7 +489,7 @@ pub(crate) fn run_subagent(
                                 ApprovalPolicy::UnattendedDeny => Some(unattended_deny_reason(name)),
                                 ApprovalPolicy::UnattendedAllow if force_user_confirmation => {
                                     Some(format!(
-                                        "R4 requires user confirmation for {name}, and this \
+                                        "SecurityGuard requires user confirmation for {name}, and this \
                                          channel has no approval UI. Run it from the desktop app."
                                     ))
                                 }
@@ -550,6 +565,7 @@ pub(crate) fn run_subagent(
                     }
                 }
             };
+            let eff = effective_input.as_ref().unwrap_or(input);
             let (text, is_error) = run_one_tool(
                 tctx,
                 // `Agent` 工具传的是 `None`（子代理不接桥：桥是单线程 stdio 通道，主循环还
@@ -560,9 +576,33 @@ pub(crate) fn run_subagent(
                 id,
                 name,
                 // 审批卡改过的参数优先（见上面 `effective_input` 的注释）。
-                effective_input.as_ref().unwrap_or(input),
+                eff,
                 denied.as_deref(),
             );
+            if !is_error {
+                match name.as_str() {
+                    "Write" | "Edit" => {
+                        if let Some(p) = eff.get("file_path").and_then(Value::as_str) {
+                            sub_verify_gate.note_write(p);
+                        }
+                    }
+                    "ApplyPatch" => {
+                        if let Some(patch_str) = eff.get("patch").and_then(Value::as_str) {
+                            if let Ok(parsed) = apply_patch::parse(patch_str) {
+                                for p in parsed.paths() {
+                                    sub_verify_gate.note_write(&p);
+                                }
+                            }
+                        }
+                    }
+                    "PowerShell" | "Cmd" | "SandboxExec" => {
+                        if let Some(cmd) = eff.get("command").and_then(Value::as_str) {
+                            sub_verify_gate.note_command(cmd, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             results.push(tool_result_block(name, id, text, is_error));
         }
         // 内部过程转发：本轮的工具结果按调用顺序发出（在写回子代理 history **之前**借用，

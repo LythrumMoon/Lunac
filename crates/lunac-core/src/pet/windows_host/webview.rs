@@ -182,7 +182,7 @@ pub(super) fn serve(uri: &str, cfg: &PetConfig) -> (u16, &'static str, Vec<u8>) 
             Err(EngineAssetError::Missing) => {
                 let hint = engine_dir.join(rest).to_string_lossy().to_string();
                 let body = format!(
-                    "engine asset not found: plugins/pet/engine/{rest} (expected at {hint})"
+                    "engine asset not found: extensions/market/pet/engine/{rest} (expected at {hint})"
                 );
                 return (404, "text/plain; charset=utf-8", body.into_bytes());
             }
@@ -190,8 +190,9 @@ pub(super) fn serve(uri: &str, cfg: &PetConfig) -> (u16, &'static str, Vec<u8>) 
         return match std::fs::read(&file) {
             Ok(bytes) => (200, mime_of(&file), bytes),
             Err(_) => {
-                let body =
-                    format!("engine asset not found: plugins/pet/engine/{rest} (read failed)");
+                let body = format!(
+                    "engine asset not found: extensions/market/pet/engine/{rest} (read failed)"
+                );
                 (404, "text/plain; charset=utf-8", body.into_bytes())
             }
         };

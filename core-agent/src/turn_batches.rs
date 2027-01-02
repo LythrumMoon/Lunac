@@ -396,6 +396,20 @@ pub(crate) fn needs_approval_with(name: &str, input: &Value, skills: &[skills::S
     if tools::desktop_ui_read_only_action(name, input) {
         return false;
     }
+    // 纯只读子代理（explore / critic / readonly / review）零磁盘写入副作用，免弹审批卡
+    if name == "Agent" {
+        let kind = input
+            .get("subagent_type")
+            .or_else(|| input.get("type"))
+            .or_else(|| input.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(kind.as_str(), "explore" | "critic" | "readonly" | "read_only" | "review") {
+            return false;
+        }
+    }
     if needs_approval(name) {
         return true;
     }
