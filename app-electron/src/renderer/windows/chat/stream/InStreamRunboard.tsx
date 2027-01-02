@@ -128,10 +128,16 @@ export const InStreamRunboard = memo(function InStreamRunboard({
     for (let i = start; i <= end; i++) visibleIndices.push(i);
   }
 
+  const planSummary = todos.find((t) => t.summary)?.summary;
+  const completedIds = useMemo(
+    () => new Set(todos.filter((t) => t.status === "completed" && t.id).map((t) => t.id!)),
+    [todos],
+  );
   const headerTitle = hasTodos
-    ? activeTodo
-      ? activeTodo.activeForm || activeTodo.content
-      : `${doneCount}/${todos.length} 已完成`
+    ? planSummary ||
+      (activeTodo
+        ? activeTodo.activeForm || activeTodo.content
+        : `${doneCount}/${todos.length} 已完成`)
     : `${runningCommands.length} 个后台命令运行中`;
 
   return (
@@ -192,15 +198,28 @@ export const InStreamRunboard = memo(function InStreamRunboard({
                   <span className="lunac-runboard__step-index">{idx + 1}.</span>
                   <span className="lunac-runboard__step-text">
                     {item.status === "in_progress" && item.activeForm ? item.activeForm : item.content}
+                    {item.priority === "high" && item.status !== "completed" ? (
+                      <span className="lunac-runboard__prio-tag">高优</span>
+                    ) : null}
+                    {item.blockedBy && item.blockedBy.some((dep) => !completedIds.has(dep)) ? (
+                      <span className="lunac-runboard__blocked-tag">
+                        待前置 {item.blockedBy.filter((dep) => !completedIds.has(dep)).join(",")}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="lunac-runboard__step-badge">
                     {item.status === "completed"
                       ? "已完成"
                       : item.status === "in_progress"
                         ? "进行中"
-                        : "待执行"}
+                        : item.blockedBy && item.blockedBy.some((dep) => !completedIds.has(dep))
+                          ? "等待前置"
+                          : "待执行"}
                   </span>
                 </div>
+                {item.note ? (
+                  <div className="lunac-runboard__step-note">{item.note}</div>
+                ) : null}
                 {isFocus && hasProcs ? (
                   <div className="lunac-runboard__proc-group">
                     {runningCommands.map((cmd) => (

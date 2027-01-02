@@ -8,15 +8,25 @@
 
 import { useState } from "react";
 
+export type TodoPriority = "high" | "normal" | "low";
+
 export interface TodoItem {
+  id?: string;
   content: string;
   status: "pending" | "in_progress" | "completed";
   activeForm?: string;
+  priority?: TodoPriority;
+  blockedBy?: string[];
+  note?: string;
+  /** 顶层自然语言阶段总结（挂在首条，向后兼容 chat.db 序列化）。 */
+  summary?: string;
 }
 
-/** Normalize `TodoWrite` input into the compact task bar model. */
+/** Normalize `TodoWrite` input into the compact task bar / Runboard model. */
 export function todosFromToolInput(input: Record<string, unknown>): TodoItem[] {
   const source = Array.isArray(input.todos) ? input.todos : [];
+  const listSummary =
+    typeof input.summary === "string" && input.summary.trim() ? input.summary.trim() : undefined;
   const todos: TodoItem[] = [];
   for (const entry of source) {
     if (!entry || typeof entry !== "object") {
@@ -31,10 +41,28 @@ export function todosFromToolInput(input: Record<string, unknown>): TodoItem[] {
       record.status === "completed" || record.status === "in_progress"
         ? record.status
         : "pending";
+    const rawPriority = typeof record.priority === "string" ? record.priority.trim().toLowerCase() : "";
+    const priority: TodoPriority | undefined =
+      rawPriority === "high" || rawPriority === "normal" || rawPriority === "low"
+        ? rawPriority
+        : undefined;
+    const rawBlocked = Array.isArray(record.blocked_by)
+      ? record.blocked_by
+      : Array.isArray(record.blockedBy)
+        ? record.blockedBy
+        : [];
+    const blockedBy = rawBlocked
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim());
     todos.push({
+      id: typeof record.id === "string" && record.id.trim() ? record.id.trim() : undefined,
       content,
       status,
       activeForm: typeof record.activeForm === "string" ? record.activeForm : undefined,
+      priority,
+      blockedBy: blockedBy.length > 0 ? blockedBy : undefined,
+      note: typeof record.note === "string" && record.note.trim() ? record.note.trim() : undefined,
+      summary: todos.length === 0 ? listSummary : undefined,
     });
   }
   return todos;

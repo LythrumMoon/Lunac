@@ -171,72 +171,90 @@ pub fn serve_ws(mut stream: TcpStream, id: &str, headers: &str, root: &Path) -> 
         return Ok(());
     }
 
-    // 输入帧的读取超时只影响「多久看一次前端按键」；输出由订阅通道推来，
-    // 每次循环先收输入、再收推送，端到端延迟从 50ms 降到 ~10ms。
-    stream.set_read_timeout(Some(Duration::from_millis(10)))?;
-    let mut input_buffer: Vec<u8> = Vec::new();
-    // 这条 WebSocket 断开 ≠ 终端该结束。
-    //
-    // 会话的生命周期归 `/api/terminal/start`（同号替换）与 `/api/terminal/stop`
-    // （关标签）管，这里只负责在 shell 自己死掉时回收那具尸体。
+    // 读写分离全双工：输入读线程纯阻塞等待前端按键（0 次/秒空转、按键 0ms 延迟）；
+    // 输出主循环阻塞在 `subscription.receiver.recv_timeout(500ms)`（空闲唤醒降 50 倍）。
     let mut shell_exited = false;
     let epoch = attach(id);
-
-    loop {
-        if !is_current(id, epoch) {
-            break;
-        }
-        match ws::read_client_frame_buffered(&mut stream, &mut input_buffer) {
-            Ok(Some((0x8, _))) => {
-                stream.write_all(&ws::close_frame()).ok();
-                break;
-            }
-            Ok(Some((0x9, payload))) => {
-                stream.write_all(&ws::pong_frame(&payload))?;
-            }
-            Ok(Some((0x1, payload))) => {
-                if let Ok(text) = String::from_utf8(payload) {
-                    let control = serde_json::from_str::<Value>(&text).ok();
-                    let mut handled = false;
-                    if let Some(value) = control {
-                        match value.get("type").and_then(Value::as_str) {
-                            Some("resize") => {
-                                let _ = terminal::resize_json(&value.to_string());
-                                handled = true;
+    let ws_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_handle = if let Ok(mut read_stream) = stream.try_clone() {
+        let ws_closed_reader = ws_closed.clone();
+        let mut pong_stream = stream.try_clone().ok();
+        let term_id = id.to_string();
+        Some(std::thread::spawn(move || {
+            let _ = read_stream.set_read_timeout(None);
+            let mut input_buffer: Vec<u8> = Vec::new();
+            loop {
+                match ws::read_client_frame_buffered(&mut read_stream, &mut input_buffer) {
+                    Ok(Some((0x8, _))) => {
+                        if let Some(ref mut ps) = pong_stream {
+                            let _ = ps.write_all(&ws::close_frame());
+                        }
+                        break;
+                    }
+                    Ok(Some((0x9, payload))) => {
+                        if let Some(ref mut ps) = pong_stream {
+                            if ps.write_all(&ws::pong_frame(&payload)).is_err() {
+                                break;
                             }
-                            Some("input") => {
-                                if let Some(data) = value.get("data").and_then(Value::as_str) {
-                                    let _ = terminal::write_json(
-                                        &json!({ "id": id, "data": data }).to_string(),
-                                    );
-                                }
-                                handled = true;
-                            }
-                            _ => {}
                         }
                     }
-                    if !handled {
-                        let _ = terminal::write_json(
-                            &json!({ "id": id, "data": text }).to_string(),
-                        );
+                    Ok(Some((0x1, payload))) => {
+                        if let Ok(text) = String::from_utf8(payload) {
+                            let control = serde_json::from_str::<Value>(&text).ok();
+                            let mut handled = false;
+                            if let Some(value) = control {
+                                match value.get("type").and_then(Value::as_str) {
+                                    Some("resize") => {
+                                        let _ = terminal::resize_json(&value.to_string());
+                                        handled = true;
+                                    }
+                                    Some("input") => {
+                                        if let Some(data) = value.get("data").and_then(Value::as_str) {
+                                            let _ = terminal::write_json(
+                                                &json!({ "id": term_id, "data": data }).to_string(),
+                                            );
+                                        }
+                                        handled = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !handled {
+                                let _ = terminal::write_json(
+                                    &json!({ "id": term_id, "data": text }).to_string(),
+                                );
+                            }
+                        }
                     }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
                 }
             }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-            Err(_) => break,
+            ws_closed_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+        }))
+    } else {
+        None
+    };
+
+    loop {
+        if !is_current(id, epoch) || ws_closed.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
         }
 
-        // 低延迟推送：读者线程把解码后的文本塞进通道，这里阻塞到有数据或超时。
-        match subscription.receiver.recv_timeout(Duration::from_millis(10)) {
+        // 低延迟推送：读者线程把解码后的文本塞进通道，这里阻塞到有数据或 500ms 存活检查。
+        match subscription.receiver.recv_timeout(Duration::from_millis(500)) {
             Ok(text) => {
                 if !text.is_empty() {
-                    stream.write_all(&ws::text_frame(&json!({
-                        "type": "output",
-                        "id": id,
-                        "data": text,
-                    }).to_string()))?;
+                    if stream
+                        .write_all(&ws::text_frame(&json!({
+                            "type": "output",
+                            "id": id,
+                            "data": text,
+                        }).to_string()))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -244,17 +262,17 @@ pub fn serve_ws(mut stream: TcpStream, id: &str, headers: &str, root: &Path) -> 
                 if !terminal::session_alive(id) {
                     while let Ok(text) = subscription.receiver.try_recv() {
                         if !text.is_empty() {
-                            stream.write_all(&ws::text_frame(&json!({
+                            let _ = stream.write_all(&ws::text_frame(&json!({
                                 "type": "output",
                                 "id": id,
                                 "data": text,
-                            }).to_string()))?;
+                            }).to_string()));
                         }
                     }
-                    stream.write_all(&ws::text_frame(&json!({
+                    let _ = stream.write_all(&ws::text_frame(&json!({
                         "type": "exit",
                         "id": id,
-                    }).to_string()))?;
+                    }).to_string()));
                     shell_exited = true;
                     break;
                 }
@@ -263,21 +281,25 @@ pub fn serve_ws(mut stream: TcpStream, id: &str, headers: &str, root: &Path) -> 
                 // 读者线程结束（shell 退出 / 被 stop）：排空队列后如实发 exit。
                 while let Ok(text) = subscription.receiver.try_recv() {
                     if !text.is_empty() {
-                        stream.write_all(&ws::text_frame(&json!({
+                        let _ = stream.write_all(&ws::text_frame(&json!({
                             "type": "output",
                             "id": id,
                             "data": text,
-                        }).to_string()))?;
+                        }).to_string()));
                     }
                 }
-                stream.write_all(&ws::text_frame(&json!({
+                let _ = stream.write_all(&ws::text_frame(&json!({
                     "type": "exit",
                     "id": id,
-                }).to_string()))?;
+                }).to_string()));
                 shell_exited = true;
                 break;
             }
         }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    if let Some(handle) = reader_handle {
+        let _ = handle.join();
     }
 
     if shell_exited && !terminal::session_alive(id) {

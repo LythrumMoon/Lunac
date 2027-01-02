@@ -1130,6 +1130,7 @@ export class HotUpdateCoordinator {
   private readonly currentDaemonExe: string;
   private readonly pollIntervalMs: number;
   private readonly idleRetryMs: number;
+  private readonly useNativeWatch: boolean;
   private readonly watchFile: WatchFileImpl;
   private readonly unwatchFile: UnwatchFileImpl;
   private readonly log: (message: string) => void;
@@ -1145,6 +1146,8 @@ export class HotUpdateCoordinator {
   private retryTimer: NodeJS.Timeout | null = null;
   private manifestWatcher: ((curr: unknown, prev: unknown) => void) | null = null;
   private stagingWatcher: ((curr: unknown, prev: unknown) => void) | null = null;
+  private nativeWatchers: fs.FSWatcher[] = [];
+  private nativeDebounceTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly options: HotUpdateCoordinatorOptions) {
     this.root = options.lunacRoot;
@@ -1152,6 +1155,8 @@ export class HotUpdateCoordinator {
     this.currentDaemonExe = options.currentDaemonExe;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.idleRetryMs = options.idleRetryMs ?? 15_000;
+    // 生产默认走内核事件驱动 `fs.watch`（零 stat 轮询）；单测显式注入 `watchFile` 时走注入桩。
+    this.useNativeWatch = !options.watchFile && typeof fs.watch === "function";
     this.watchFile = options.watchFile ?? (fs.watchFile as unknown as WatchFileImpl);
     this.unwatchFile = options.unwatchFile ?? (fs.unwatchFile as unknown as UnwatchFileImpl);
     this.log = options.log ?? (() => undefined);
@@ -1181,6 +1186,47 @@ export class HotUpdateCoordinator {
     };
   }
 
+  private watchTargetPath(
+    targetPath: string,
+    onChange: () => void,
+    fallbackSlot: "manifest" | "staging",
+  ): void {
+    if (this.useNativeWatch) {
+      const dir = path.dirname(targetPath);
+      const base = path.basename(targetPath).toLowerCase();
+      try {
+        if (fs.existsSync(dir)) {
+          const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+            if (filename && String(filename).toLowerCase() !== base) {
+              return;
+            }
+            if (this.nativeDebounceTimer) {
+              clearTimeout(this.nativeDebounceTimer);
+            }
+            this.nativeDebounceTimer = setTimeout(() => {
+              this.nativeDebounceTimer = null;
+              if (this.started) {
+                onChange();
+              }
+            }, 120);
+          });
+          watcher.on("error", () => undefined);
+          this.nativeWatchers.push(watcher);
+          return;
+        }
+      } catch {
+        // 目录不可监听时优雅回退到 watchFile。
+      }
+    }
+    const listener = () => onChange();
+    if (fallbackSlot === "manifest") {
+      this.manifestWatcher = listener;
+    } else {
+      this.stagingWatcher = listener;
+    }
+    this.watchFile(targetPath, { interval: this.pollIntervalMs, persistent: false }, listener);
+  }
+
   start(): void {
     if (this.started) {
       return;
@@ -1189,22 +1235,16 @@ export class HotUpdateCoordinator {
     this.activeRenderer = resolveHotRenderer(this.root, this.bundleEntry);
     this.refreshDaemonState();
 
-    this.manifestWatcher = () => this.refreshRenderer();
-    this.watchFile(
-      hotRendererManifestPath(this.root),
-      { interval: this.pollIntervalMs, persistent: false },
-      this.manifestWatcher,
-    );
-    this.stagingWatcher = () => {
-      this.refreshDaemonState();
-      if (this.daemonPendingApply) {
-        void this.requestDaemonApply();
-      }
-    };
-    this.watchFile(
+    this.watchTargetPath(hotRendererManifestPath(this.root), () => this.refreshRenderer(), "manifest");
+    this.watchTargetPath(
       daemonStagingPath(this.currentDaemonExe),
-      { interval: this.pollIntervalMs, persistent: false },
-      this.stagingWatcher,
+      () => {
+        this.refreshDaemonState();
+        if (this.daemonPendingApply) {
+          void this.requestDaemonApply();
+        }
+      },
+      "staging",
     );
 
     this.refreshRenderer();
@@ -1220,6 +1260,18 @@ export class HotUpdateCoordinator {
       return;
     }
     this.started = false;
+    if (this.nativeDebounceTimer) {
+      clearTimeout(this.nativeDebounceTimer);
+      this.nativeDebounceTimer = null;
+    }
+    for (const watcher of this.nativeWatchers) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.nativeWatchers = [];
     if (this.manifestWatcher) {
       this.unwatchFile(hotRendererManifestPath(this.root), this.manifestWatcher);
       this.manifestWatcher = null;

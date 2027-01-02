@@ -774,6 +774,22 @@ pub fn list_meta_json(root: &Path) -> String {
         .unwrap_or_else(|_| "[]".to_string())
 }
 
+/// 按 id 仅查 `status` 索引列（O(1) 主键查），避免 `/api/agent/slots` 每次全表扫描 100 条会话。
+pub fn session_status_by_id(root: &Path, id: &str) -> Option<String> {
+    if id.trim().is_empty() {
+        return None;
+    }
+    let conn = pooled_connection(root).ok()?;
+    conn.query_row(
+        "SELECT status FROM sessions WHERE id = ?1",
+        params![id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 /// 按 id 取一份完整会话（点开历史行时才读 payload）；不存在 = `null`。
 pub fn session_json(root: &Path, id: &str) -> String {
     let Ok(conn) = pooled_connection(root) else {

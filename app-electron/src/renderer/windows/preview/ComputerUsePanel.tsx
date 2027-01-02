@@ -285,10 +285,26 @@ export function ComputerUsePanel({
     if (!source) {
       return;
     }
+    const onVisible = () => {
+      if (typeof document === "undefined" || !document.hidden) {
+        void refresh();
+      }
+    };
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       void refresh();
     }, refreshMs);
-    return () => window.clearInterval(timer);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    return () => {
+      window.clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisible);
+      }
+    };
   }, [refresh, refreshMs, source]);
 
   useEffect(() => {
@@ -298,15 +314,24 @@ export function ComputerUsePanel({
       return;
     }
     let cancelled = false;
+    let lastFrameSig = "";
     const loadFrame = async () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       try {
         const next = await source.frame?.(selected);
         if (!cancelled && next) {
           setFrame(next);
           if (next.framePath && source.readImage) {
-            const dataUrl = await source.readImage(next.framePath);
-            if (!cancelled) {
-              setImage(dataUrl ?? "");
+            const sig = `${next.framePath}|${next.updatedAtMs ?? ""}|${frameToken}`;
+            // 画面路径与时间戳未变时跳过全量读盘 + Base64 编解码，避免 350ms 空转吃 CPU/内存。
+            if (sig !== lastFrameSig) {
+              lastFrameSig = sig;
+              const dataUrl = await source.readImage(next.framePath);
+              if (!cancelled) {
+                setImage(dataUrl ?? "");
+              }
             }
           }
         }
@@ -314,13 +339,24 @@ export function ComputerUsePanel({
         // The session may close between list and frame polls.
       }
     };
+    const onVisible = () => {
+      if (typeof document === "undefined" || !document.hidden) {
+        void loadFrame();
+      }
+    };
     void loadFrame();
     const timer = window.setInterval(() => {
       void loadFrame();
     }, 350);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisible);
+    }
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisible);
+      }
     };
   }, [selected, source, frameToken]);
 

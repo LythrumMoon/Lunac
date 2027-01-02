@@ -1221,3 +1221,162 @@
   font-size: 13px;
   font-weight: 500;
 }
+
+/* ── 会话栏方案 A：脉搏光轨流（三态严格区分 + 紧凑底栏） ─────────── */
+.lunac-session-rail__filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px 6px;
+}
+
+.lunac-session-rail__filter-pill {
+  flex: 1;
+  border: 1px solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+
+.lunac-session-rail__filter-pill[data-active="true"] {
+  background: var(--lunac-hover);
+  color: var(--lunac-text);
+  border-color: var(--lunac-accent);
+  font-weight: 500;
+}
+
+.lunac-session-rail__row {
+  position: relative;
+}
+
+.lunac-session-rail__row[data-visual-state="running"]::before,
+.lunac-session-rail__row[data-visual-state="waiting"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--lunac-accent);
+  animation: lunac-runboard-pulse 1.5s ease-in-out infinite;
+}
+
+.lunac-session-rail__row[data-visual-state="waiting"]::before {
+  background: var(--lunac-warning, var(--lunac-accent));
+}
+
+.lunac-session-rail__actions--compact {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-session-rail__action--primary {
+  flex: 1;
+  justify-content: center;
+}
+
+.lunac-session-rail__action--icon {
+  width: 34px;
+  min-width: 34px;
+  flex: 0 0 34px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* ── 对话流小输出内联微预览 + 统一导出浮层 ─────────────────────────── */
+.lunac-chat-timeline__micro-preview {
+  margin: 2px 0 4px 18px;
+  padding: 2px 8px;
+  border-left: 2px solid var(--lunac-border);
+  font-family: var(--lunac-font-mono, monospace);
+  font-size: 11px;
+  color: var(--lunac-text-dim);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__micro-preview[data-error="true"] {
+  border-left-color: var(--lunac-danger, var(--lunac-accent));
+  color: var(--lunac-danger, var(--lunac-text));
+}
+
+.lunac-chat-timeline__trailing-notes {
+  padding: 4px 12px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lunac-chat-timeline__trailing-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-export-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.lunac-export-menu__pop {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  min-width: 148px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--lunac-bg) 65%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lunac-export-menu__pop button {
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text);
+  font-size: 12px;
+  text-align: left;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.lunac-export-menu__pop button:hover {
+  background: var(--lunac-hover);
+}
+
+.lunac-runboard__prio-tag,
+.lunac-runboard__blocked-tag {
+  margin-left: 6px;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--lunac-border);
+  color: var(--lunac-accent);
+}
+
+.lunac-runboard__blocked-tag {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-runboard__step-note {
+  margin: 2px 0 2px 26px;
+  font-size: 11px;
+  color: var(--lunac-text-dim);
+}

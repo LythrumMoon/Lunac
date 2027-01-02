@@ -22,9 +22,8 @@ const MESSAGE_MAX_CHARS: usize = 240;
 /// （「测试 · 修复」这类机械前缀）—— 这是侧栏满屏僵硬标题的直接来源。
 const TITLE_SYSTEM_PROMPT: &str = "你是会话标题生成器。读下面这段对话，用一句 6 到 14 字的中文自然短语概括用户在做什么，像人随手起的标题。禁止把「测试」「界面」「修复」「样式」这类关键词用「·」「/」「-」拼在一起，禁止引号、书名号、序号、句末标点，不要解释，不要复述提示词。";
 
-/// 总结请求的 token 上限：`64` 对带推理的模型会被思考过程吃光，返回空文本，
-/// 前端于是静默退回本地规则 —— 这是标题「经常没生效」的主因之一。
-const TITLE_MAX_TOKENS: u32 = 128;
+/// 总结请求的 token 上限：`256` 避免带推理/思考过程的模型把预算吃光返回空文本。
+const TITLE_MAX_TOKENS: u32 = 256;
 
 /// `normalize_title` 认定的「纯意图关键词」段：出现在 `·` 拼接里就整段丢掉。
 const KEYWORD_SEGMENTS: [&str; 12] = [
@@ -37,6 +36,63 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, body: &[u8]) -> Option<Re
         ("POST", "summarize-title") => Some(summarize_title(root, body)),
         _ => None,
     }
+}
+
+/// daemon 侧自动异步总结标题：在会话第 1 轮或第 3 轮 `result` 落盘后触发，
+/// 即使用户切去别的会话，后台也能生成自然中文短标题并落库。
+pub fn maybe_auto_summarize_title(root: &Path, session_id: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() || title_locked(root, sid) {
+        return;
+    }
+    let raw = lunac_core::chat_history::session_json(root, sid);
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let current_title = doc.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    let msgs = doc
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let user_turns: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str).map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let assistant_turns: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str).map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if user_turns.is_empty() {
+        return;
+    }
+    let needs_title = current_title.is_empty()
+        || current_title == "新对话"
+        || current_title == "未命名对话"
+        || current_title.chars().count() > 18
+        || user_turns.len() == 1
+        || user_turns.len() == 3;
+    if !needs_title {
+        return;
+    }
+    let mut turns = Vec::new();
+    for (idx, u) in user_turns.iter().take(4).enumerate() {
+        let a = assistant_turns.get(idx).cloned().unwrap_or_default();
+        turns.push(json!({ "user": u, "answer": a }));
+    }
+    let body = json!({ "sessionId": sid, "turns": turns }).to_string();
+    let root_owned = root.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("lunac-title-summary".to_string())
+        .spawn(move || {
+            let _ = summarize_title(&root_owned, body.as_bytes());
+        });
 }
 
 fn summarize_title(root: &Path, body: &[u8]) -> Response {

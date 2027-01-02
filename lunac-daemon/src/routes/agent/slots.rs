@@ -15,30 +15,7 @@ pub(super) fn record_m8_metric(root: &Path, name: &str, value: u64, increment: b
 
 pub(super) fn slots(root: &Path) -> Response {
     // 会话在 chat.db 里的原始状态（未按前端 liveRunning 折成 completed）：
-    // 用于「重新进入 AI 窗口」时的真实对账 —— daemon 进程常驻不代表回合在跑，
-    // 只有库里还写着 running / waiting_approval 的绑定会话才需要恢复运行态并
-    // 重开事件 socket，把队列里积压的帧（含 result）重新排空。
-    let raw_statuses: std::collections::HashMap<String, String> = {
-        let text = chat_history::list_meta_json(root);
-        serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|value| value.as_array().cloned())
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter_map(|item| {
-                        let id = item.get("id").and_then(Value::as_str)?.to_string();
-                        let status = item
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        Some((id, status))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    // 只按活跃槽位绑定的 `session_id` 做 O(1) 主键点查，不再每次全量反序列化 100 条历史会话。
     let mut names: BTreeSet<String> = [agent::SLOT_MAIN, agent::SLOT_PET, agent::SLOT_SIDE]
         .into_iter()
         .map(str::to_string)
@@ -52,10 +29,11 @@ pub(super) fn slots(root: &Path) -> Response {
             let running = agent::running_slot(&slot);
             // 控制中心靠 `sessionId` 把活跃会话归到桌宠 / AI 助手各自的卡片上。
             let session_id = bound_session_id(&slot).unwrap_or_default();
-            let session_status = raw_statuses
-                .get(&session_id)
-                .cloned()
-                .unwrap_or_default();
+            let session_status = if session_id.is_empty() {
+                String::new()
+            } else {
+                chat_history::session_status_by_id(root, &session_id).unwrap_or_default()
+            };
             json!({
                 "slot": slot,
                 "running": running,

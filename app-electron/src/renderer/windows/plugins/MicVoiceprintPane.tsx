@@ -324,6 +324,8 @@ export function MicVoiceprintPane({
    */
   const patchSeqRef = useRef(0);
   const inFlightPatchesRef = useRef(0);
+  const micActiveRef = useRef(false);
+  micActiveRef.current = Boolean(micStatus.enabled || voiceprint.enrolling);
 
   useEffect(() => {
     if (gameVoiceModeProp) {
@@ -422,22 +424,54 @@ export function MicVoiceprintPane({
       return;
     }
     let active = true;
+    let timerId: number | null = null;
+    let tickCount = 0;
+
+    const scheduleNext = () => {
+      if (!active) {
+        return;
+      }
+      // 麦克风未启用且未在录入声纹时，自动把轮询拉长到 2000ms，大幅降低空闲 HTTP/重绘开销。
+      const delay = micActiveRef.current ? pollIntervalMs : Math.max(pollIntervalMs, 2000);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        tick();
+      }, delay);
+    };
+
     const tick = () => {
+      if (!active) {
+        return;
+      }
+      // 窗口最小化或切到后台时彻底暂停轮询与重绘，切回前台立刻恢复一次。
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       if (inFlightPatchesRef.current > 0) {
+        scheduleNext();
         return;
       }
       const snapshotSeq = patchSeqRef.current;
+      const currentTick = tickCount++;
+      const shouldPollVoiceprint =
+        !voiceprintStatusProp && (currentTick === 0 || micActiveRef.current || currentTick % 3 === 0);
+
       if (!micStatusProp) {
         api.getMicStatus().then(
           (next) => {
             if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
               setMicStatus(next);
+              const rawCandidate = next as unknown as Record<string, unknown>;
+              if ("latencyMs" in rawCandidate || "xruns" in rawCandidate || "gameVoiceMode" in rawCandidate) {
+                setTelemetry(readTelemetry(rawCandidate));
+                syncGameVoiceFromRaw(rawCandidate);
+              }
             }
           },
           () => undefined,
         );
       }
-      if (!voiceprintStatusProp) {
+      if (shouldPollVoiceprint) {
         api.getVoiceprintStatus().then(
           (next) => {
             if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
@@ -447,21 +481,52 @@ export function MicVoiceprintPane({
           () => undefined,
         );
       }
-      daemonGetJson<unknown>("/api/tuning/mic/status").then(
-        (raw) => {
-          if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
-            setTelemetry(readTelemetry(raw));
-            syncGameVoiceFromRaw(raw);
-          }
-        },
-        () => undefined,
-      );
+      // 合并重复请求：仅首次水合、麦克风运行期或父级接管 micStatus 时才补充拉取原始遥测。
+      if (currentTick === 0 || micStatusProp || (micActiveRef.current && currentTick % 2 === 0)) {
+        daemonGetJson<unknown>("/api/tuning/mic/status").then(
+          (raw) => {
+            if (active && inFlightPatchesRef.current === 0 && patchSeqRef.current === snapshotSeq) {
+              setTelemetry(readTelemetry(raw));
+              syncGameVoiceFromRaw(raw);
+            }
+          },
+          () => undefined,
+        );
+      }
+      scheduleNext();
     };
+
+    const onVisibilityChange = () => {
+      if (!active || typeof document === "undefined") {
+        return;
+      }
+      if (document.hidden) {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+      } else {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        tick();
+      }
+    };
+
     tick();
-    const timer = window.setInterval(tick, pollIntervalMs);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [api, micStatusProp, voiceprintStatusProp, pollIntervalMs, syncGameVoiceFromRaw]);
 

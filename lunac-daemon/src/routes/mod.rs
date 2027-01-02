@@ -514,6 +514,7 @@ fn dispatch_scoped(
         ("POST", "/api/core/fs/pick-native") => core::fs_pick_native(body),
         ("POST", "/api/core/preview/inspect") => preview_inspect_route(body),
         ("POST", "/api/core/archive/extract") => archive_extract_route(body),
+        ("POST", "/api/core/diagnostics/export") => diagnostics_export_route(root),
         ("GET", "/api/core/system-catalog") => core::system_catalog(&query),
         ("GET", "/api/core/workspace") => core::workspace(root),
         ("POST", "/api/core/launch") => core::launch(body),
@@ -596,6 +597,15 @@ fn dispatch_scoped(
         ("GET", "/api/mind/graph") => mind::graph(root),
         ("POST", "/api/mind/memory/delete") => mind::memory_delete(root, body),
         ("POST", "/api/mind/memory/add") => mind::memory_add(root, body),
+        ("POST", "/api/mind/memory/evolve") => mind::memory_evolve(root, body),
+        ("POST", "/api/mind/dream") => mind::dream(root),
+        ("POST", "/api/mind/dream/rollback") => mind::dream_rollback(root),
+        ("POST", "/api/mind/semantic/rebuild") => kb_reindex_route(root, body),
+        ("GET", "/api/kb/docs") => kb_list_route(root, target),
+        ("POST", "/api/kb/add") => kb_add_route(root, body),
+        ("POST", "/api/kb/mount") => kb_mount_route(root, body),
+        ("POST", "/api/kb/delete") => kb_delete_route(root, body),
+        ("POST", "/api/kb/reindex") => kb_reindex_route(root, body),
         ("POST", "/api/mind/retrieve") => mind::retrieve(root, body),
         ("GET", "/api/mind/proposals") => mind::proposals(root, target),
         ("POST", "/api/mind/review") => mind::review(root, body),
@@ -705,6 +715,68 @@ fn archive_extract_route(body: &[u8]) -> Response {
     match lunac_core::preview_inspect::extract_zip_safe(Path::new(raw_path), dest.as_deref()) {
         Ok(value) => Response::ok(value),
         Err(err) => Response::error("400 Bad Request", err),
+    }
+}
+
+fn kb_list_route(root: &Path, target: &str) -> Response {
+    let session_id = query_param(target, "sessionId");
+    Response::ok(lunac_core::knowledge_base::list_docs(
+        root,
+        session_id.as_deref(),
+    ))
+}
+
+fn kb_add_route(root: &Path, body: &[u8]) -> Response {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return Response::error("400 Bad Request", "invalid_json");
+    };
+    let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+    let session_id = payload.get("sessionId").and_then(Value::as_str);
+    match lunac_core::knowledge_base::add_doc(root, raw_path, session_id) {
+        Ok(v) => Response::ok(v),
+        Err(err) => Response::error("400 Bad Request", err),
+    }
+}
+
+fn kb_mount_route(root: &Path, body: &[u8]) -> Response {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return Response::error("400 Bad Request", "invalid_json");
+    };
+    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+    let session_id = payload.get("sessionId").and_then(Value::as_str).unwrap_or("default");
+    let mounted = payload.get("mounted").and_then(Value::as_bool).unwrap_or(true);
+    match lunac_core::knowledge_base::set_mount(root, id, session_id, mounted) {
+        Ok(v) => Response::ok(v),
+        Err(err) => Response::error("400 Bad Request", err),
+    }
+}
+
+fn kb_delete_route(root: &Path, body: &[u8]) -> Response {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return Response::error("400 Bad Request", "invalid_json");
+    };
+    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+    let session_id = payload.get("sessionId").and_then(Value::as_str);
+    match lunac_core::knowledge_base::delete_doc(root, id, session_id) {
+        Ok(v) => Response::ok(v),
+        Err(err) => Response::error("400 Bad Request", err),
+    }
+}
+
+fn kb_reindex_route(root: &Path, body: &[u8]) -> Response {
+    let payload = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    let id = payload.get("id").and_then(Value::as_str);
+    let session_id = payload.get("sessionId").and_then(Value::as_str);
+    match lunac_core::knowledge_base::reindex(root, id, session_id) {
+        Ok(v) => Response::ok(v),
+        Err(err) => Response::error("400 Bad Request", err),
+    }
+}
+
+fn diagnostics_export_route(root: &Path) -> Response {
+    match lunac_core::diagnostics::export_sanitized_bundle(root) {
+        Ok(v) => Response::ok(v),
+        Err(err) => Response::error("500 Internal Server Error", err),
     }
 }
 

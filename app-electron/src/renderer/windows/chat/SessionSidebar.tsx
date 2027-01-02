@@ -503,7 +503,50 @@ export function SessionSidebar({
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [railFilter, setRailFilter] = useState<"all" | "running" | "unread">("all");
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => readPinnedSessionIds());
+  const [lastReadMap, setLastReadMap] = useState<Record<string, number>>(() => {
+    try {
+      const raw = window.localStorage.getItem("lunac.session.lastReadAt.v1");
+      if (raw) return JSON.parse(raw) as Record<string, number>;
+    } catch {
+      // ignore
+    }
+    return {};
+  });
+  const markSessionRead = (id: string) => {
+    if (!id) return;
+    const now = Date.now();
+    setLastReadMap((prev) => {
+      if ((prev[id] ?? 0) >= now - 1000) return prev;
+      const next = { ...prev, [id]: now };
+      try {
+        window.localStorage.setItem("lunac.session.lastReadAt.v1", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+  useEffect(() => {
+    if (activeSessionId) {
+      markSessionRead(activeSessionId);
+    }
+  }, [activeSessionId]);
+  const isSessionUnread = (session: ChatSessionMeta, status: SessionStatus, isActive: boolean): boolean => {
+    if (isActive || status === "running" || status === "waiting_approval") return false;
+    if (runningSessionIds.includes(session.id)) return false;
+    if (status !== "completed") return false;
+    const t = (session.title ?? "").trim();
+    if (!t || t === "新对话" || t === "未命名对话") return false;
+    const seenAt = lastReadMap[session.id] ?? 0;
+    // 读过的会话仅在有新完成更新时亮绿点；未读过的新会话仅在最近 10 分钟内刚完成时提示待查，
+    // 避免历史久远会话一次性铺满绿点。
+    if (seenAt > 0) {
+      return session.updatedAt > seenAt;
+    }
+    return Date.now() - session.updatedAt < 10 * 60 * 1000;
+  };
   const togglePinSession = (id: string) => {
     setPinnedIds((prev) => {
       const next = prev.includes(id) ? prev.filter((item) => item !== id) : [id, ...prev];
@@ -623,6 +666,30 @@ export function SessionSidebar({
       </header>
 
       <div className="lunac-session-rail__divider" />
+
+      {sessions.length > 0 ? (
+        <div className="lunac-session-rail__filters" role="tablist" aria-label="会话状态筛选">
+          {(
+            [
+              { id: "all", label: "全部" },
+              { id: "running", label: "进行中" },
+              { id: "unread", label: "待查" },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              role="tab"
+              aria-selected={railFilter === f.id}
+              className="lunac-session-rail__filter-pill"
+              data-active={railFilter === f.id ? "true" : "false"}
+              onClick={() => setRailFilter(f.id)}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {sessions.length > 0 && searchOpen ? (
         <div className="lunac-session-rail__search">
@@ -750,6 +817,25 @@ export function SessionSidebar({
                             : session.status;
                         const activity = activityForSession(session, activities);
                         const active = session.id === activeSessionId;
+                        const unread = isSessionUnread(session, status, active);
+                        if (
+                          railFilter === "running" &&
+                          status !== "running" &&
+                          status !== "waiting_approval"
+                        ) {
+                          return null;
+                        }
+                        if (railFilter === "unread" && !unread) {
+                          return null;
+                        }
+                        const visualState =
+                          status === "waiting_approval"
+                            ? "waiting"
+                            : status === "running"
+                              ? "running"
+                              : unread
+                                ? "unread"
+                                : "read";
                         // Stored meta titles may still be a raw `[附件] ...` block.
                         const displayTitle =
                           clipSessionTitle(
@@ -765,18 +851,31 @@ export function SessionSidebar({
                             className="lunac-session-rail__row"
                             data-session-id={session.id}
                             data-status={status}
+                            data-visual-state={visualState}
                             data-active={active ? "true" : "false"}
                             tabIndex={0}
-                            onClick={() => onSelectSession?.(session.id)}
+                            onClick={() => {
+                              markSessionRead(session.id);
+                              onSelectSession?.(session.id);
+                            }}
                             onKeyDown={(event) => {
                               if (event.key === "Enter" || event.key === " ") {
                                 event.preventDefault();
+                                markSessionRead(session.id);
                                 onSelectSession?.(session.id);
                               }
                             }}
                           >
-                            <div className="lunac-session-rail__row-top">
-                              <SessionStatusDot status={status} activity={activity} />
+                            <div
+                              className="lunac-session-rail__row-top"
+                              data-activity={activity}
+                            >
+                              {visualState === "unread" || visualState === "waiting" ? (
+                                <SessionStatusDot
+                                  status={visualState === "waiting" ? "waiting_approval" : "completed"}
+                                  activity={activity}
+                                />
+                              ) : null}
                               <span className="lunac-session-rail__title" title={displayTitle}>
                                 {displayTitle}
                               </span>
@@ -879,16 +978,16 @@ export function SessionSidebar({
         })()}
       </div>
 
-      <footer className="lunac-session-rail__actions" aria-label="会话操作">
+      <footer className="lunac-session-rail__actions lunac-session-rail__actions--compact" aria-label="会话操作">
         <button
           type="button"
-          className="lunac-session-rail__action"
+          className="lunac-session-rail__action lunac-session-rail__action--primary"
           aria-label="新建对话"
           onClick={onNewSession}
         >
           <svg
-            width="15"
-            height="15"
+            width="14"
+            height="14"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -903,8 +1002,9 @@ export function SessionSidebar({
         </button>
         <button
           type="button"
-          className="lunac-session-rail__action"
+          className="lunac-session-rail__action lunac-session-rail__action--icon"
           aria-label="下载中心"
+          title="下载中心"
           data-testid="session-rail-download-center"
           onClick={() => openDownloadCenterWindow("ai")}
         >
@@ -914,7 +1014,7 @@ export function SessionSidebar({
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            strokeWidth="2"
+            strokeWidth="1.9"
             strokeLinecap="round"
             strokeLinejoin="round"
             aria-hidden="true"
@@ -923,12 +1023,12 @@ export function SessionSidebar({
             <path d="M7 11l5 5 5-5" />
             <path d="M5 20h14" />
           </svg>
-          <span>下载中心</span>
         </button>
         <button
           type="button"
-          className="lunac-session-rail__action"
+          className="lunac-session-rail__action lunac-session-rail__action--icon"
           aria-label="AI 设置"
+          title="AI 设置"
           onClick={onOpenSettings}
         >
           <svg
@@ -937,7 +1037,7 @@ export function SessionSidebar({
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            strokeWidth="2"
+            strokeWidth="1.9"
             strokeLinecap="round"
             aria-hidden="true"
           >
@@ -945,9 +1045,8 @@ export function SessionSidebar({
             <path d="M11 12h9" />
             <path d="M17 9v6" />
           </svg>
-          <span>AI 设置</span>
         </button>
-        </footer>
+      </footer>
       </aside>
       {pendingDelete ? (
         <DeleteSessionConfirm

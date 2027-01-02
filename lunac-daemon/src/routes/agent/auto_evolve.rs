@@ -61,6 +61,10 @@ pub(super) fn maybe_auto_evolve(root: &Path) {
             let existing = sl::load_policies(&root_clone);
             let learned = sl::reflect_from_telemetry(&records, &existing, now_millis());
             let _ = sl::save_policies(&root_clone, &learned);
+            // 若满足 24 小时睡眠冷却，顺手执行一次安全可回滚的「做梦整理」。
+            if lunac_core::mind_dream::dream_due(&root_clone) {
+                let _ = lunac_core::mind_dream::run_dream_cycle(&root_clone);
+            }
         });
     if spawned.is_err() {
         // 线程都没起来：把闸门退回上一次的时间戳，别白白空等 300 秒。

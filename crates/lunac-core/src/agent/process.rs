@@ -389,7 +389,13 @@ pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> R
                 continue;
             }
             let current = match slot.state().lock() {
-                Ok(mut guard) => enqueue_if_current(&mut guard, gen, trimmed),
+                Ok(mut guard) => {
+                    let pushed = enqueue_if_current(&mut guard, gen, trimmed);
+                    if pushed {
+                        slot.event_notify.notify_all();
+                    }
+                    pushed
+                }
                 Err(_) => false,
             };
             if !current {
@@ -463,6 +469,39 @@ pub fn read_slot_events_since(raw_slot: &str, after_seq: u64) -> Vec<(u64, Strin
         .filter(|(seq, _)| *seq > after_seq)
         .cloned()
         .collect()
+}
+
+/// 事件驱动等待某槽位在 `after_seq` 之后的新帧（无新帧时阻塞在 Condvar，直到有帧/被唤醒/超时）。
+pub fn wait_slot_events_since(
+    raw_slot: &str,
+    after_seq: u64,
+    timeout: std::time::Duration,
+) -> Vec<(u64, String)> {
+    let s = slot(raw_slot);
+    let Ok(mut guard) = s.state().lock() else {
+        return Vec::new();
+    };
+    let collect = |g: &AgentState| -> Vec<(u64, String)> {
+        g.event_log
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .cloned()
+            .collect()
+    };
+    let ready = collect(&guard);
+    if !ready.is_empty() || timeout.is_zero() {
+        return ready;
+    }
+    if let Ok((next_guard, _)) = s.event_notify.wait_timeout(guard, timeout) {
+        guard = next_guard;
+        return collect(&guard);
+    }
+    Vec::new()
+}
+
+/// 主动唤醒某槽位上阻塞等待的 WebSocket 推流线程（例如客户端断开连接时）。
+pub fn notify_slot_waiters(raw_slot: &str) {
+    slot(raw_slot).event_notify.notify_all();
 }
 
 /// 槽位当前最新事件序列号（无事件时为 0）。
@@ -638,6 +677,7 @@ pub fn stop_slot(raw_slot: &str) {
         // Drop the kill-on-close job before waiting for the agent. This terminates
         // helpers too and prevents them from keeping the agent's output pipes open.
         let had_scoped_job = guard.job.take().is_some();
+        slot.event_notify.notify_all();
         (guard.child.take(), had_scoped_job)
     };
     // stdin 可能正被 `send` 握着；那把锁会先等这次写结束（最多一次管道写的时长）。

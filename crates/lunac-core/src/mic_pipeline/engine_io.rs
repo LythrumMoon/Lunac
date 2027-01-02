@@ -131,6 +131,37 @@ pub(super) struct SampleRing {
     tail: AtomicUsize,
 }
 
+/// 采集回调 → 处理线程的轻量唤醒信号（替代 1ms 忙等循环）。
+///
+/// 实时音频回调里只用 `try_lock`：拿不到锁就立刻返回（绝不阻塞音频线程），
+/// 而处理线程在 `wait_timeout` 睡眠前会复查队列长度，因此不会漏唤醒。
+pub(super) struct FrameSignal {
+    lock: std::sync::Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl FrameSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            lock: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(super) fn notify_nonblocking(&self) {
+        if let Ok(mut seq) = self.lock.try_lock() {
+            *seq = seq.wrapping_add(1);
+            self.cv.notify_one();
+        }
+    }
+
+    pub(super) fn wait_timeout(&self, timeout: std::time::Duration) {
+        if let Ok(guard) = self.lock.lock() {
+            let _ = self.cv.wait_timeout(guard, timeout);
+        }
+    }
+}
+
 // 安全性：SPSC + Acquire/Release 游标协议保证生产者与消费者不会同时访问同一个 slot。
 unsafe impl Sync for SampleRing {}
 unsafe impl Send for SampleRing {}
@@ -624,7 +655,7 @@ impl CaptureContext {
     }
 
     /// 把一批交错样本折叠成单声道推进无锁环；只在首帧注册 MMCSS，之后零系统调用。
-    fn ingest<T>(&mut self, data: &[T], channels: usize, ring: &SampleRing)
+    fn ingest<T>(&mut self, data: &[T], channels: usize, ring: &SampleRing, signal: &FrameSignal)
     where
         T: SizedSample,
         f32: FromSample<T>,
@@ -644,6 +675,7 @@ impl CaptureContext {
             self.mono.push(sum / frame.len().max(1) as f32);
         }
         ring.push_dropping_oldest(&self.mono);
+        signal.notify_nonblocking();
     }
 }
 
@@ -651,6 +683,7 @@ pub(super) fn mic_input_stream_for<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     ring: Arc<SampleRing>,
+    signal: Arc<FrameSignal>,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + Send + 'static,
@@ -662,10 +695,10 @@ where
     device
         .build_input_stream::<T, _, _>(
             &stream_config,
-            move |data: &[T], _| capture.ingest(data, channels, &ring),
+            move |data: &[T], _| capture.ingest(data, channels, &ring, &signal),
             move |stream_error| {
                 telemetry().xruns.fetch_add(1, Ordering::Relaxed);
-                set_engine_error(Some(format!("麦克风采集流出错：{stream_error}")));
+                set_engine_error(Some(format!("麦克风输出流出错：{stream_error}")));
             },
             None,
         )
@@ -676,16 +709,17 @@ pub(super) fn build_mic_input_stream(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     ring: Arc<SampleRing>,
+    signal: Arc<FrameSignal>,
 ) -> Result<cpal::Stream, String> {
     match config.sample_format() {
-        cpal::SampleFormat::F32 => mic_input_stream_for::<f32>(device, config, ring),
-        cpal::SampleFormat::F64 => mic_input_stream_for::<f64>(device, config, ring),
-        cpal::SampleFormat::I16 => mic_input_stream_for::<i16>(device, config, ring),
-        cpal::SampleFormat::I32 => mic_input_stream_for::<i32>(device, config, ring),
-        cpal::SampleFormat::I8 => mic_input_stream_for::<i8>(device, config, ring),
-        cpal::SampleFormat::U16 => mic_input_stream_for::<u16>(device, config, ring),
-        cpal::SampleFormat::U32 => mic_input_stream_for::<u32>(device, config, ring),
-        cpal::SampleFormat::U8 => mic_input_stream_for::<u8>(device, config, ring),
+        cpal::SampleFormat::F32 => mic_input_stream_for::<f32>(device, config, ring, signal),
+        cpal::SampleFormat::F64 => mic_input_stream_for::<f64>(device, config, ring, signal),
+        cpal::SampleFormat::I16 => mic_input_stream_for::<i16>(device, config, ring, signal),
+        cpal::SampleFormat::I32 => mic_input_stream_for::<i32>(device, config, ring, signal),
+        cpal::SampleFormat::I8 => mic_input_stream_for::<i8>(device, config, ring, signal),
+        cpal::SampleFormat::U16 => mic_input_stream_for::<u16>(device, config, ring, signal),
+        cpal::SampleFormat::U32 => mic_input_stream_for::<u32>(device, config, ring, signal),
+        cpal::SampleFormat::U8 => mic_input_stream_for::<u8>(device, config, ring, signal),
         other => Err(format!("不支持的采集样本格式：{other:?}")),
     }
 }

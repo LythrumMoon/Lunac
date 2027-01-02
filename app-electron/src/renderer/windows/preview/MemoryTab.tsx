@@ -12,7 +12,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { MemoryItem } from "../chat/MemoryBadge";
-import { copyTextToClipboard } from "./previewBridge";
 
 export interface MemoryTabProps {
   /** Prefill the main composer with a correction prompt. */
@@ -199,16 +198,62 @@ export function MemoryTab({ onCorrectMemory }: MemoryTabProps) {
     }
   };
 
-  const correct = (item: MemoryItem) => {
-    const prompt = `请修正这条长期记忆「${item.title}」：`;
-    if (onCorrectMemory) {
-      onCorrectMemory(prompt);
-      setNotice("已把修正提示词填入对话输入框");
-      return;
+  const [editingItem, setEditingItem] = useState<MemoryItem | null>(null);
+  const [evolveAfter, setEvolveAfter] = useState("");
+  const [evolveDirection, setEvolveDirection] = useState("");
+  const [evolveScope, setEvolveScope] = useState<"global" | "workspace">("global");
+  const [savingEvolve, setSavingEvolve] = useState(false);
+
+  const openEvolve = (item: MemoryItem) => {
+    setEditingItem(item);
+    setEvolveAfter(item.content || item.title);
+    setEvolveDirection("");
+    setEvolveScope("global");
+  };
+
+  const submitEvolve = async () => {
+    if (!editingItem || !evolveAfter.trim() || savingEvolve) return;
+    setSavingEvolve(true);
+    try {
+      const handshake = await window.lunac?.getDaemon?.();
+      if (!handshake?.port) {
+        setNotice("守护进程未连接，无法提交演进修正");
+        return;
+      }
+      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/mind/memory/evolve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(handshake.token ? { Authorization: `Bearer ${handshake.token}` } : {}),
+        },
+        body: JSON.stringify({
+          id: editingItem.id,
+          beforeText: editingItem.content || editingItem.title,
+          afterText: evolveAfter.trim(),
+          direction: evolveDirection.trim(),
+          scope: evolveScope,
+        }),
+      });
+      if (!res.ok) {
+        setNotice("演进修正失败");
+        return;
+      }
+      setEditingItem(null);
+      setNotice("已更新长期记忆并同步写入自我演进溯源");
+      await loadMemories();
+    } catch {
+      setNotice("无法连接记忆演进服务");
+    } finally {
+      setSavingEvolve(false);
     }
-    void copyTextToClipboard(prompt)
-      .then(() => setNotice("已复制修正提示词，可粘贴到对话中"))
-      .catch(() => setNotice("无法复制修正提示词"));
+  };
+
+  const correct = (item: MemoryItem) => {
+    openEvolve(item);
+    if (onCorrectMemory) {
+      // 保留旧快捷填充兼容，但主交互改为就地演进修正卡片
+      void onCorrectMemory;
+    }
   };
 
   const filtered = useMemo(() => {
@@ -424,8 +469,64 @@ export function MemoryTab({ onCorrectMemory }: MemoryTabProps) {
                         ) : null}
                         {item.title}
                       </span>
-                      {item.content && item.content !== item.title ? (
+                      {item.content && item.content !== item.title && !item.content.startsWith(item.title.replace(/…$/, "")) ? (
                         <span className="lunac-mem-popover__desc">{item.content}</span>
+                      ) : item.content && item.content.length > item.title.length + 4 ? (
+                        <span className="lunac-mem-popover__desc">{item.content}</span>
+                      ) : null}
+                      {editingItem?.id === item.id ? (
+                        <div className="lunac-mem-evolve-box">
+                          <div className="lunac-mem-evolve-box__before">
+                            原内容：{item.content || item.title}
+                          </div>
+                          <input
+                            type="text"
+                            className="lunac-kb-drawer__input"
+                            placeholder="改为新的记忆内容…"
+                            value={evolveAfter}
+                            onChange={(e) => setEvolveAfter(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            className="lunac-kb-drawer__input"
+                            placeholder="给模型的具体改动方向（可选，如：优先调内置工具而非拼 PowerShell）…"
+                            value={evolveDirection}
+                            onChange={(e) => setEvolveDirection(e.target.value)}
+                          />
+                          <div className="lunac-mem-evolve-box__foot">
+                            <button
+                              type="button"
+                              className="lunac-mem-popover__btn"
+                              data-active={evolveScope === "global" ? "true" : "false"}
+                              onClick={() => setEvolveScope("global")}
+                            >
+                              全局
+                            </button>
+                            <button
+                              type="button"
+                              className="lunac-mem-popover__btn"
+                              data-active={evolveScope === "workspace" ? "true" : "false"}
+                              onClick={() => setEvolveScope("workspace")}
+                            >
+                              当前工作区
+                            </button>
+                            <button
+                              type="button"
+                              className="lunac-mem-popover__btn"
+                              onClick={() => setEditingItem(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="lunac-mem-popover__btn"
+                              disabled={savingEvolve || !evolveAfter.trim()}
+                              onClick={() => void submitEvolve()}
+                            >
+                              {savingEvolve ? "保存中…" : "确认演进"}
+                            </button>
+                          </div>
+                        </div>
                       ) : null}
                     </div>
                     <div className="lunac-mem-popover__actions">

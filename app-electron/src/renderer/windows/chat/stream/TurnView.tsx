@@ -122,6 +122,8 @@ function TurnView({
   const bubbleText = restoreInlineReferences(cleaned.text);
   const attachments = mergeTurnAttachments(turn.attachments, cleaned.attachments);
   const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   // Answer-toolbar stats: numbers + unit only, empty pills are omitted.
   const tokenText = formatTokenCount(turn.totalTokens ?? turn.tokens);
   const speedText =
@@ -251,25 +253,26 @@ function TurnView({
         <footer className="lunac-chat-turn__toolbar" data-testid="turn-toolbar" role="toolbar" aria-label="回答操作">
           <button
             type="button"
-            className="lunac-chat-turn__tool"
+            className="lunac-chat-turn__tool lunac-chat-turn__tool--labeled"
             aria-label="复制"
             title="复制"
-            onClick={() => onCopy?.(turn)}
+            onClick={() => {
+              onCopy?.(turn);
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1500);
+            }}
           >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="9" y="9" width="11" height="11" rx="2" />
-              <path d="M5 15V5a2 2 0 0 1 2-2h8" />
-            </svg>
+            {copied ? (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+            ) : (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2" />
+                <path d="M5 15V5a2 2 0 0 1 2-2h8" />
+              </svg>
+            )}
+            <span>{copied ? "已复制" : "复制"}</span>
           </button>
           {onForkTurn ? null : (
             <button
@@ -354,36 +357,57 @@ function TurnView({
             </button>
           ) : null}
           {turn.answer.trim() ? (
-            <>
+            <div className="lunac-export-menu">
               <button
                 type="button"
-                className="lunac-export-btn"
-                title="导出为 Markdown (.md)"
-                onClick={() =>
-                  exportAnswerMarkdown(
-                    (turn.user ?? "").slice(0, 32),
-                    turn.user ?? "",
-                    turn.answer,
-                  )
-                }
+                className="lunac-chat-turn__tool lunac-chat-turn__tool--labeled"
+                aria-expanded={exportOpen}
+                aria-label="导出回答"
+                title="导出回答"
+                onClick={() => setExportOpen((v) => !v)}
               >
-                <span>.md</span>
-              </button>
-              <button
-                type="button"
-                className="lunac-export-btn"
-                title="导出为排版文档 (.html / 可打印 PDF)"
-                onClick={() =>
-                  exportAnswerHtml(
-                    (turn.user ?? "").slice(0, 32),
-                    turn.user ?? "",
-                    turn.answer,
-                  )
-                }
-              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
                 <span>导出</span>
               </button>
-            </>
+              {exportOpen ? (
+                <div className="lunac-export-menu__pop" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      exportAnswerMarkdown((turn.user ?? "").slice(0, 32), turn.user ?? "", turn.answer);
+                    }}
+                  >
+                    Markdown (.md)
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      exportAnswerHtml((turn.user ?? "").slice(0, 32), turn.user ?? "", turn.answer);
+                    }}
+                  >
+                    排版文档 (.html)
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      void navigator.clipboard?.writeText?.(turn.answer).catch(() => {});
+                    }}
+                  >
+                    复制纯文本
+                  </button>
+                </div>
+              ) : null}
+            </div>
           ) : null}
           {tokenText ? (
             <span className="lunac-chat-turn__stat" data-testid="turn-stat-tokens">

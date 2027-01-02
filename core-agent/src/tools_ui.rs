@@ -235,6 +235,28 @@ pub(crate) fn todo_write(input: &Value) -> Result<String, String> {
         "Todos have been modified successfully. Keep the list up to date — at most one entry \
          in_progress, and flip an entry to completed as soon as it is done.",
     );
+    if let Some(summary) = input
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("\nSummary: {summary}"));
+    }
+    let mut any_priority = false;
+    let priority_rank = |todo: &Value| -> (u8, &'static str) {
+        match todo
+            .get("priority")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("high") => (0, "high"),
+            Some("low") => (2, "low"),
+            Some("normal") => (1, "normal"),
+            _ => (1, ""),
+        }
+    };
     for (i, todo) in list.iter().enumerate() {
         let content = todo.get("content").and_then(Value::as_str).unwrap_or("");
         // 状态回显成规范名（模型可能给别的词，别把它原样带回去造成漂移）
@@ -249,40 +271,63 @@ pub(crate) fn todo_write(input: &Value) -> Result<String, String> {
         if let Some(id) = id {
             notes.push(format!("id: {id}"));
         }
+        let (_, prio_label) = priority_rank(todo);
+        if !prio_label.is_empty() {
+            any_priority = true;
+            notes.push(format!("priority: {prio_label}"));
+        }
         if !edges[i].is_empty() {
             let names: Vec<String> = edges[i].iter().map(|j| label_of(&ids, *j)).collect();
             notes.push(format!("blocked by {}", names.join(", ")));
+        }
+        if let Some(note) = todo
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            notes.push(format!("note: {note}"));
         }
         if !notes.is_empty() {
             out.push_str(&format!(" ({})", notes.join("; ")));
         }
     }
 
-    // 只有真用了依赖才追加就绪态 —— 老用法（不带 id / blocked_by）回执逐字节不变。
-    if any_edge {
-        let mut ready: Vec<String> = Vec::new();
+    // 只有真用了依赖或优先级才追加调度建议 —— 老用法回执逐字节不变。
+    if any_edge || any_priority {
+        let mut ready: Vec<(u8, usize, String)> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
         for i in 0..list.len() {
-            // 只报「还没开工」的：已 in_progress 的已经在做、已完成的不必再提，
-            // 把它们混进 Ready 会让「接下来该做哪条」读不出来。
-            if completed[i] || edges[i].is_empty() {
+            if completed[i] {
                 continue;
             }
             if list[i].get("status").and_then(Value::as_str) == Some("in_progress") {
                 continue;
             }
-            if edges[i].iter().all(|j| completed[*j]) {
-                ready.push(label_of(&ids, i));
+            let all_deps_done = edges[i].iter().all(|j| completed[*j]);
+            if all_deps_done {
+                if any_priority || !edges[i].is_empty() {
+                    let (rank, prio_label) = priority_rank(&list[i]);
+                    let lbl = label_of(&ids, i);
+                    let formatted = if prio_label.is_empty() {
+                        lbl
+                    } else {
+                        format!("{lbl}({prio_label})")
+                    };
+                    ready.push((rank, i, formatted));
+                }
             } else {
                 blocked.push(label_of(&ids, i));
             }
         }
+        ready.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        let ready_labels: Vec<String> = ready.into_iter().map(|(_, _, s)| s).collect();
         out.push_str(&format!(
             "\nReady: {} · Blocked: {}",
-            if ready.is_empty() {
+            if ready_labels.is_empty() {
                 "none".to_string()
             } else {
-                ready.join(", ")
+                ready_labels.join(", ")
             },
             if blocked.is_empty() {
                 "none".to_string()

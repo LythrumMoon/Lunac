@@ -506,9 +506,14 @@ export function useChatTurnActions({
         bindSessionSlot(targetSessionId, slot);
         boundAnyRef.current = true;
       }
-      // The sidebar must show this session while the user is still on it.
+      // 仅当会话标题仍为空或默认占位时写入临时首句标题，绝不覆盖已总结或用户重命名的标题。
+      const existingTitle = (
+        sessions.find((item) => item.id === targetSessionId)?.title ?? ""
+      ).trim();
+      const shouldSeedTitle =
+        !existingTitle || existingTitle === "新对话" || existingTitle === "未命名对话";
       touchSession(targetSessionId, {
-        title: prompt.replace(/\s+/g, " ").slice(0, 48),
+        ...(shouldSeedTitle ? { title: prompt.replace(/\s+/g, " ").slice(0, 48) } : {}),
         status: "running",
         workspace: workspacePath ?? undefined,
         modifiedFiles: activeModifiedFiles,

@@ -92,6 +92,7 @@ use serde_json::{json, Value};
 #[macro_use]
 mod log;
 mod bash_safety;
+mod secret_guard;
 // Plan A·P2（2026-12-13）：审批登记表 / `can_use_tool` 往返搬到 `approval.rs`（纯机械搬运，
 // 零逻辑改动）。下面那句 `use approval::*;` 让本文件与其它子模块的调用点保持零改动。
 mod approval;

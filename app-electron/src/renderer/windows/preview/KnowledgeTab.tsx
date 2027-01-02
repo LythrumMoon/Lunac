@@ -1,196 +1,324 @@
 /**
- * Wave 2 Track 2B: 知识空间 as a special preview-workspace tab.
- *
- * Shares the `lunac.knowledgeSpace.v1` store with `KnowledgeSpaceDrawer`, so a
- * file added in the chat drawer shows up here and vice versa. Layout: compact
- * drop zone + manual path row + rebuild button on top, document cards in the
- * middle, mounted summary and apply bar at the bottom. All colors read the
- * existing `--lunac-*` tokens; zero emoji, zero hard-coded hex.
+ * 知识空间工作站标签页（Wave 4.3 真后端 + 内容可感知资料卡）：
+ * - 对接后端 `/api/kb/{docs,add,mount,delete,reindex}`，支持 `.docx`/`.pptx`/`.xlsx`/`.md`/代码与目录解析；
+ * - 虚线拖放区可点击弹系统文件选择器；拖拽使用 Electron 32+ `webUtils.getPathForFile` 拿完整路径；
+ * - 右侧按钮不再锁死：空输入时为「选择文件」，填路径后自动切为「添加路径」；
+ * - 顶部显示挂载总览带，每张卡片展示单文档状态、明确报错原因与前 2 行初步内容预览（excerpt）。
  */
 
-import { useEffect, useRef, useState, type DragEvent } from "react";
-
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
 import { loadKnowledgeDocs, type KnowledgeDoc } from "../chat/KnowledgeSpaceDrawer";
 
 export interface KnowledgeTabProps {
-  /** Open a knowledge file in a normal preview file tab. */
+  sessionId?: string;
   onOpenFile?: (path: string) => void;
-  /** Hand the mounted docs to the current conversation. */
   onInjectDocs?: (docs: readonly KnowledgeDoc[]) => void;
+}
+
+interface RichKbDoc extends KnowledgeDoc {
+  ext?: string;
+  sizeBytes?: number;
+  status?: "ready" | "error" | "idle";
+  error?: string;
+  excerpt?: string;
+  charCount?: number;
+  chunkCount?: number;
+}
+
+interface KbCatalogPayload {
+  ok?: boolean;
+  docs?: Array<{
+    id: string;
+    path: string;
+    name: string;
+    ext?: string;
+    sizeBytes?: number;
+    status?: "ready" | "error";
+    error?: string;
+    excerpt?: string;
+    charCount?: number;
+    chunkCount?: number;
+    mounted?: boolean;
+    updatedAt?: number;
+  }>;
+  summary?: {
+    total: number;
+    mountedCount: number;
+    mountedChars: number;
+    mountedChunks: number;
+  };
 }
 
 const STORAGE_KEY = "lunac.knowledgeSpace.v1";
 
-function saveKnowledgeDocs(docs: KnowledgeDoc[]): void {
+function saveFallback(docs: RichKbDoc[]): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(docs));
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(
+        docs.map((d) => ({
+          id: d.id,
+          name: d.name,
+          path: d.path,
+          mounted: d.mounted,
+          addedAt: d.addedAt,
+        })),
+      ),
+    );
   } catch {
-    // Ignore storage quota errors.
+    // ignore
   }
 }
 
-type IndexState = "idle" | "rebuilding" | "ready" | "error";
+function mapServerDocs(payload: KbCatalogPayload | null): RichKbDoc[] {
+  if (!payload?.docs || !Array.isArray(payload.docs)) return [];
+  return payload.docs.map((d) => ({
+    id: d.id,
+    path: d.path,
+    name: d.name,
+    ext: d.ext || d.name.split(".").pop()?.toUpperCase() || "FILE",
+    sizeBytes: d.sizeBytes ?? 0,
+    status: d.status ?? "ready",
+    error: d.error ?? "",
+    excerpt: d.excerpt ?? "",
+    charCount: d.charCount ?? 0,
+    chunkCount: d.chunkCount ?? 0,
+    mounted: Boolean(d.mounted),
+    addedAt: d.updatedAt ?? Date.now(),
+  }));
+}
 
-const indexBadgeText: Record<IndexState, string> = {
-  idle: "待索引",
-  rebuilding: "索引中",
-  ready: "已索引",
-  error: "索引失败",
-};
-
-export function KnowledgeTab({ onOpenFile, onInjectDocs }: KnowledgeTabProps) {
-  const [docs, setDocs] = useState<KnowledgeDoc[]>(() => loadKnowledgeDocs());
+export function KnowledgeTab({ sessionId = "default", onOpenFile, onInjectDocs }: KnowledgeTabProps) {
+  const [docs, setDocs] = useState<RichKbDoc[]>(() =>
+    loadKnowledgeDocs().map((d) => ({ ...d, status: "idle" })),
+  );
   const [dragOver, setDragOver] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [notice, setNotice] = useState("");
-  const [indexState, setIndexState] = useState<IndexState>("idle");
+  const [busy, setBusy] = useState(false);
   const noticeTimer = useRef<number | null>(null);
 
-  useEffect(
-    () => () => {
-      if (noticeTimer.current !== null) {
-        window.clearTimeout(noticeTimer.current);
-      }
-    },
-    [],
-  );
-
-  const flashNotice = (text: string) => {
+  const flashNotice = useCallback((text: string) => {
     setNotice(text);
     if (noticeTimer.current !== null) {
       window.clearTimeout(noticeTimer.current);
     }
-    noticeTimer.current = window.setTimeout(() => setNotice(""), 2600);
-  };
+    noticeTimer.current = window.setTimeout(() => setNotice(""), 3200);
+  }, []);
 
-  const updateDocs = (next: KnowledgeDoc[]) => {
-    setDocs(next);
-    saveKnowledgeDocs(next);
-  };
+  useEffect(
+    () => () => {
+      if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+    },
+    [],
+  );
 
-  const addPaths = (paths: string[]) => {
-    const clean = paths.map((p) => p.trim()).filter(Boolean);
-    if (clean.length === 0) return;
-    const seen = new Set(docs.map((d) => d.path));
-    const added: KnowledgeDoc[] = [];
-    for (const p of clean) {
-      if (seen.has(p)) continue;
-      seen.add(p);
-      const parts = p.split(/[\\/]/).filter(Boolean);
-      added.push({
-        id: `kb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name: parts[parts.length - 1] || p,
-        path: p,
-        mounted: true,
-        addedAt: Date.now(),
-      });
+  const syncFromDaemon = useCallback(async () => {
+    try {
+      const res = await daemonGetJson<KbCatalogPayload>(
+        `/api/kb/docs?sessionId=${encodeURIComponent(sessionId)}`,
+      );
+      if (res?.ok && Array.isArray(res.docs)) {
+        const mapped = mapServerDocs(res);
+        setDocs(mapped);
+        saveFallback(mapped);
+      }
+    } catch {
+      // 无 daemon 时保持本地回退列表
     }
-    if (added.length > 0) {
-      updateDocs([...added, ...docs]);
-      flashNotice(`已加入 ${added.length} 份本地资料`);
+  }, [sessionId]);
+
+  useEffect(() => {
+    void syncFromDaemon();
+  }, [syncFromDaemon]);
+
+  const addPaths = useCallback(
+    async (paths: string[]) => {
+      const clean = paths.map((p) => p.trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      setBusy(true);
+      let okAdded = 0;
+      let errMsg = "";
+      try {
+        for (const p of clean) {
+          try {
+            const res = await daemonPostJson<{
+              ok?: boolean;
+              doc?: { status?: string; error?: string };
+              catalog?: KbCatalogPayload;
+            }>("/api/kb/add", { path: p, sessionId });
+            if (res?.catalog?.ok) {
+              const mapped = mapServerDocs(res.catalog);
+              setDocs(mapped);
+              saveFallback(mapped);
+            }
+            if (res?.doc?.status === "error" && res.doc.error) {
+              errMsg = res.doc.error;
+            } else {
+              okAdded += 1;
+            }
+          } catch (err) {
+            errMsg = err instanceof Error ? err.message : "添加失败";
+          }
+        }
+        if (okAdded > 0 && !errMsg) {
+          flashNotice(`已索引并挂载 ${okAdded} 份本地资料`);
+        } else if (errMsg) {
+          flashNotice(`部分资料需注意：${errMsg}`);
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [sessionId, flashNotice],
+  );
+
+  const pickNativeFiles = useCallback(async () => {
+    try {
+      const picked = await daemonPostJson<{
+        ok?: boolean;
+        path?: string;
+        paths?: string[];
+      }>("/api/core/fs/pick-native", { mode: "file", multiple: true });
+      const list = Array.isArray(picked?.paths)
+        ? picked.paths
+        : picked?.path
+          ? [picked.path]
+          : [];
+      if (list.length > 0) {
+        await addPaths(list);
+      }
+    } catch {
+      flashNotice("无法唤起系统文件选择器，可直接拖入文件或粘贴路径");
     }
-  };
+  }, [addPaths, flashNotice]);
 
   const handleDrop = (ev: DragEvent<HTMLDivElement>) => {
     ev.preventDefault();
+    ev.stopPropagation();
     setDragOver(false);
     const files = Array.from(ev.dataTransfer?.files ?? []);
     const paths = files
-      .map((f) => (f as File & { path?: string }).path || f.name)
+      .map((f) => {
+        const bridged = (window.lunac as { getPathForFile?: (file: File) => string } | undefined)?.getPathForFile?.(f);
+        const legacy = (f as File & { path?: string }).path;
+        return (bridged || legacy || "").trim();
+      })
       .filter(Boolean);
-    addPaths(paths);
+    if (paths.length === 0) {
+      flashNotice("未能读取拖入文件的完整路径，请点击虚线区选择文件");
+      return;
+    }
+    void addPaths(paths);
+  };
+
+  const toggleMount = async (doc: RichKbDoc) => {
+    const nextMounted = !doc.mounted;
+    try {
+      const res = await daemonPostJson<KbCatalogPayload>("/api/kb/mount", {
+        id: doc.id,
+        sessionId,
+        mounted: nextMounted,
+      });
+      if (res?.ok) {
+        const mapped = mapServerDocs(res);
+        setDocs(mapped);
+        saveFallback(mapped);
+        onInjectDocs?.(mapped.filter((d) => d.mounted && d.status !== "error"));
+        return;
+      }
+    } catch {
+      // fallback local toggle
+    }
+    const localNext = docs.map((d) => (d.id === doc.id ? { ...d, mounted: nextMounted } : d));
+    setDocs(localNext);
+    saveFallback(localNext);
+  };
+
+  const removeDoc = async (doc: RichKbDoc) => {
+    try {
+      const res = await daemonPostJson<KbCatalogPayload>("/api/kb/delete", {
+        id: doc.id,
+        sessionId,
+      });
+      if (res?.ok) {
+        const mapped = mapServerDocs(res);
+        setDocs(mapped);
+        saveFallback(mapped);
+        flashNotice(`已移除 ${doc.name}`);
+        return;
+      }
+    } catch {
+      // fallback local
+    }
+    const localNext = docs.filter((d) => d.id !== doc.id);
+    setDocs(localNext);
+    saveFallback(localNext);
   };
 
   const triggerReindex = async () => {
-    setIndexState("rebuilding");
+    setBusy(true);
     try {
-      const handshake = await window.lunac?.getDaemon?.();
-      if (!handshake?.port) {
-        setIndexState("error");
-        flashNotice("守护进程未连接");
-        return;
-      }
-      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/mind/semantic/rebuild`, {
-        method: "POST",
-        headers: handshake.token ? { Authorization: `Bearer ${handshake.token}` } : undefined,
-      });
-      if (res.ok) {
-        setIndexState("ready");
-        flashNotice("已触发本地向量索引重建");
+      const res = await daemonPostJson<KbCatalogPayload & { reindexed?: number; failed?: number }>(
+        "/api/kb/reindex",
+        { sessionId },
+      );
+      if (res?.ok) {
+        const mapped = mapServerDocs(res);
+        setDocs(mapped);
+        saveFallback(mapped);
+        flashNotice(
+          `重建完成：成功 ${res.reindexed ?? mapped.length} 份${
+            res.failed ? `，异常 ${res.failed} 份` : ""
+          }`,
+        );
       } else {
-        setIndexState("error");
-        flashNotice("索引重建请求未就绪");
+        flashNotice("重建索引失败");
       }
-    } catch {
-      setIndexState("error");
-      flashNotice("无法连接索引服务");
+    } catch (err) {
+      flashNotice(`无法连接知识库索引服务：${err instanceof Error ? err.message : ""}`);
+    } finally {
+      setBusy(false);
     }
   };
 
-  const mountedDocs = docs.filter((d) => d.mounted);
-
-  const applyMounted = () => {
-    onInjectDocs?.(mountedDocs);
-    flashNotice(`已应用 ${mountedDocs.length} 份资料挂载到当前对话`);
-  };
-
-  const rootStyle = {
-    display: "flex",
-    flexDirection: "column" as const,
-    flex: "1 1 auto",
-    minHeight: 0,
-    overflowY: "auto" as const,
-    gap: 12,
-    padding: "14px 16px",
-    fontFamily: "var(--lunac-font-ui)",
-    color: "var(--lunac-text)",
-  };
-
-  const badgeStyle = (doc: KnowledgeDoc) => ({
-    display: "inline-flex",
-    alignItems: "center",
-    height: 18,
-    padding: "0 7px",
-    borderRadius: 9,
-    border: "1px solid var(--lunac-border)",
-    background:
-      indexState === "ready" || (indexState === "idle" && doc.mounted)
-        ? "color-mix(in srgb, var(--lunac-accent) 16%, transparent)"
-        : "color-mix(in srgb, var(--lunac-surface-raised) 72%, transparent)",
-    color:
-      indexState === "error"
-        ? "var(--lunac-danger)"
-        : indexState === "ready" || (indexState === "idle" && doc.mounted)
-          ? "var(--lunac-accent)"
-          : "var(--lunac-text-muted)",
-    fontSize: 10.5,
-    lineHeight: 1,
-    whiteSpace: "nowrap" as const,
-  });
+  const mountedReady = docs.filter((d) => d.mounted && d.status !== "error");
+  const totalChars = mountedReady.reduce((sum, d) => sum + (d.charCount ?? 0), 0);
+  const totalChunks = mountedReady.reduce((sum, d) => sum + (d.chunkCount ?? 0), 0);
 
   return (
-    <div className="lunac-knowledge-tab" style={rootStyle} aria-label="知识空间">
-      <div className="lunac-kb-drawer__head">
-        <div className="lunac-kb-drawer__heading">
-          <span className="lunac-kb-drawer__title">知识空间</span>
-          <span className="lunac-kb-drawer__subtitle">离线挂载资料，仅本机检索</span>
+    <div className="lunac-knowledge-tab lunac-kb-v2" aria-label="知识空间">
+      <header className="lunac-kb-v2__head">
+        <div>
+          <div className="lunac-kb-v2__title">知识空间</div>
+          <div className="lunac-kb-v2__summary">
+            当前对话已挂载 {mountedReady.length} 份 · 共 {(totalChars / 1000).toFixed(1)} 千字 ·{" "}
+            {totalChunks} 检索片段
+          </div>
         </div>
-        <div className="lunac-kb-drawer__head-actions">
-          <button
-            type="button"
-            className="lunac-mem-popover__btn"
-            disabled={indexState === "rebuilding"}
-            onClick={() => void triggerReindex()}
-          >
-            重建索引
-          </button>
-        </div>
-      </div>
+        <button
+          type="button"
+          className="lunac-mem-popover__btn"
+          disabled={busy}
+          onClick={() => void triggerReindex()}
+        >
+          {busy ? "处理中…" : "重建索引"}
+        </button>
+      </header>
 
       <div
-        className="lunac-kb-drawer__dropzone"
+        role="button"
+        tabIndex={0}
+        className="lunac-kb-drawer__dropzone lunac-kb-v2__dropzone"
         data-drag-over={dragOver ? "true" : "false"}
-        style={{ padding: "10px 12px", gap: 2 }}
+        onClick={() => void pickNativeFiles()}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            void pickNativeFiles();
+          }
+        }}
         onDragOver={(ev) => {
           ev.preventDefault();
           setDragOver(true);
@@ -198,9 +326,11 @@ export function KnowledgeTab({ onOpenFile, onInjectDocs }: KnowledgeTabProps) {
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}
       >
-        <span className="lunac-kb-drawer__dropzone-title">将资料拖入此处建立本地资料库</span>
+        <span className="lunac-kb-drawer__dropzone-title">
+          点击选择文件，或将资料拖入此处建立本地知识库
+        </span>
         <span className="lunac-kb-drawer__dropzone-hint">
-          支持 PDF / Markdown / 文本与代码文件，索引只落在本机
+          原生支持 DOCX / PPTX / XLSX / Markdown / 代码与目录，索引与预览全部离线驻留本机
         </span>
       </div>
 
@@ -208,12 +338,12 @@ export function KnowledgeTab({ onOpenFile, onInjectDocs }: KnowledgeTabProps) {
         <input
           type="text"
           className="lunac-kb-drawer__input"
-          placeholder="粘贴本地文件或目录路径后回车…"
+          placeholder="粘贴本地文件或目录绝对路径后回车，或直接点右侧选择文件…"
           value={manualPath}
           onChange={(ev) => setManualPath(ev.target.value)}
           onKeyDown={(ev) => {
             if (ev.key === "Enter" && manualPath.trim()) {
-              addPaths([manualPath]);
+              void addPaths([manualPath]);
               setManualPath("");
             }
           }}
@@ -221,162 +351,111 @@ export function KnowledgeTab({ onOpenFile, onInjectDocs }: KnowledgeTabProps) {
         <button
           type="button"
           className="lunac-mem-popover__btn"
-          disabled={!manualPath.trim()}
+          disabled={busy}
           onClick={() => {
             if (manualPath.trim()) {
-              addPaths([manualPath]);
+              void addPaths([manualPath]);
               setManualPath("");
+            } else {
+              void pickNativeFiles();
             }
           }}
         >
-          添加
+          {manualPath.trim() ? "添加路径" : "选择文件"}
         </button>
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {notice ? (
+        <div className="lunac-kb-v2__notice" role="status">
+          {notice}
+        </div>
+      ) : null}
+
+      <div className="lunac-kb-v2__list">
         {docs.length === 0 ? (
           <div className="lunac-kb-drawer__empty">
             <span className="lunac-kb-drawer__empty-title">还没有加入本地资料</span>
             <span className="lunac-kb-drawer__empty-hint">
-              拖入文件或粘贴路径后回车，添加完成后即可一键挂载到当前对话。
+              点击上方虚线区或直接拖入文档，即可查看初步内容预览并挂载到当前对话。
             </span>
           </div>
         ) : (
           docs.map((doc) => {
-            const badgeLabel =
-              indexState === "idle" && !doc.mounted
-                ? indexBadgeText.idle
-                : indexState === "rebuilding"
-                  ? indexBadgeText.rebuilding
-                  : indexState === "ready"
-                    ? indexBadgeText.ready
-                    : indexState === "error"
-                      ? indexBadgeText.error
-                      : "已挂载";
+            const isError = doc.status === "error";
+            const statusText = isError
+              ? `异常：${doc.error || "无法读取"}`
+              : doc.mounted
+                ? `已挂载 · ${doc.chunkCount ?? 0} 片段`
+                : `已就绪 · ${doc.chunkCount ?? 0} 片段`;
             return (
-              <div
+              <article
                 key={doc.id}
-                className="lunac-kb-drawer__row"
+                className="lunac-kb-v2__card"
                 data-mounted={doc.mounted ? "true" : "false"}
-                style={{
-                  flexDirection: "column",
-                  alignItems: "stretch",
-                  gap: 8,
-                  padding: "9px 11px",
-                  borderColor: doc.mounted
-                    ? "color-mix(in srgb, var(--lunac-accent) 34%, var(--lunac-border))"
-                    : undefined,
-                }}
+                data-error={isError ? "true" : "false"}
               >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    justifyContent: "space-between",
-                    gap: 10,
-                  }}
-                >
-                  <button
-                    type="button"
-                    title={doc.path}
-                    onClick={() => onOpenFile?.(doc.path)}
-                    style={{
-                      flex: "1 1 auto",
-                      minWidth: 0,
-                      padding: 0,
-                      border: "none",
-                      background: "transparent",
-                      color: "inherit",
-                      fontFamily: "inherit",
-                      textAlign: "left",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <span
-                      className="lunac-kb-drawer__name"
-                      style={{ display: "block", fontWeight: 500 }}
-                    >
-                      {doc.name}
-                    </span>
-                    <span
-                      style={{
-                        display: "block",
-                        marginTop: 2,
-                        fontSize: 11,
-                        color: "var(--lunac-text-muted)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {doc.path}
-                    </span>
-                  </button>
-
-                  <div
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                      flexShrink: 0,
-                    }}
-                  >
-                    <span data-index-status={indexState} style={badgeStyle(doc)}>
-                      {badgeLabel}
-                    </span>
+                <div className="lunac-kb-v2__card-top">
+                  <span className="lunac-kb-v2__ext">{doc.ext || "FILE"}</span>
+                  <span className="lunac-kb-v2__name" title={doc.path}>
+                    {doc.name}
+                  </span>
+                  <span className="lunac-kb-v2__status" data-error={isError ? "true" : "false"}>
+                    {statusText}
+                  </span>
+                </div>
+                {doc.excerpt ? (
+                  <p className="lunac-kb-v2__excerpt">{doc.excerpt}</p>
+                ) : isError ? (
+                  <p className="lunac-kb-v2__excerpt lunac-kb-v2__excerpt--err">{doc.error}</p>
+                ) : null}
+                <div className="lunac-kb-v2__card-foot">
+                  <span className="lunac-kb-v2__path" title={doc.path}>
+                    {doc.path}
+                  </span>
+                  <div className="lunac-kb-v2__card-actions">
                     <button
                       type="button"
-                      className="lunac-mem-popover__btn"
-                      data-active={doc.mounted ? "true" : "false"}
-                      aria-pressed={doc.mounted}
-                      style={
-                        doc.mounted
-                          ? {
-                              borderColor: "var(--lunac-accent)",
-                              background:
-                                "color-mix(in srgb, var(--lunac-accent) 16%, transparent)",
-                              color: "var(--lunac-accent)",
-                            }
-                          : undefined
-                      }
-                      onClick={() =>
-                        updateDocs(
-                          docs.map((d) =>
-                            d.id === doc.id ? { ...d, mounted: !d.mounted } : d,
-                          ),
-                        )
-                      }
+                      className="lunac-kb-v2__link"
+                      onClick={() => onOpenFile?.(doc.path)}
                     >
-                      {doc.mounted ? "已挂载到当前对话" : "挂载到当前对话"}
+                      预览全文
                     </button>
                     <button
                       type="button"
-                      className="lunac-mem-popover__btn lunac-mem-popover__btn--danger"
-                      onClick={() => updateDocs(docs.filter((d) => d.id !== doc.id))}
+                      className="lunac-kb-v2__link"
+                      onClick={() => void toggleMount(doc)}
+                    >
+                      {doc.mounted ? "取消挂载" : "挂载"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lunac-kb-v2__link lunac-kb-v2__link--danger"
+                      onClick={() => void removeDoc(doc)}
                     >
                       移除
                     </button>
                   </div>
                 </div>
-              </div>
+              </article>
             );
           })
         )}
       </div>
 
-      <div className="lunac-kb-drawer__foot" style={{ marginTop: "auto" }}>
-        <span className="lunac-kb-drawer__hint" data-notice={notice ? "true" : "false"}>
-          {notice || `已挂载 ${mountedDocs.length} / ${docs.length} 份资料`}
-        </span>
-        <button
-          type="button"
-          className="lunac-kb-drawer__apply"
-          disabled={mountedDocs.length === 0}
-          onClick={applyMounted}
-        >
-          应用挂载到当前对话
-        </button>
-      </div>
+      {mountedReady.length > 0 && onInjectDocs ? (
+        <footer className="lunac-kb-v2__foot">
+          <button
+            type="button"
+            className="lunac-mem-popover__btn"
+            onClick={() => {
+              onInjectDocs(mountedReady);
+              flashNotice(`已应用 ${mountedReady.length} 份资料挂载到当前对话`);
+            }}
+          >
+            应用挂载到当前对话（{mountedReady.length}）
+          </button>
+        </footer>
+      ) : null}
     </div>
   );
 }

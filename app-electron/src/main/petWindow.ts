@@ -428,8 +428,10 @@ export class PetWindowController {
   private radialOpen = false;
   /** Click-through bypass while Alt is held (Alt + right click opens the menu). */
   private altBypass = false;
-  /** 切片 2：穿透态 Alt+右键 钩子的轮询定时器（仅钩子开启期间存在）。 */
-  private mouseHookPollTimer: ReturnType<typeof setInterval> | null = null;
+  /** 切片 2：穿透态 Alt+右键 钩子的长轮询调度定时器（错误退避 / 即时回包节流用）。 */
+  private mouseHookPollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 切片 2：在飞长轮询请求的取消控制器（卸载钩子 / 退出时立即中断）。 */
+  private mouseHookAbort: AbortController | null = null;
   /** 切片 2：桌宠边界节流同步定时器（move / resize 合并成一次 POST）。 */
   private mouseHookBoundsTimer: ReturnType<typeof setTimeout> | null = null;
   /** 切片 2：钩子当前是否已开启（避免重复 POST / 重复卸载）。 */
@@ -1903,12 +1905,23 @@ export class PetWindowController {
   }
 
   private startMouseHookPoll(): void {
-    if (this.mouseHookPollTimer !== null) {
+    if (this.mouseHookPolling || this.mouseHookPollTimer !== null) {
       return;
     }
-    this.mouseHookPollTimer = setInterval(() => {
-      void this.pollMouseHook();
-    }, MOUSE_HOOK_POLL_MS);
+    // 长轮询主循环：daemon 侧按 Condvar 挂起最多 25s（空闲零请求，命中 <1ms 返回）。
+    void this.pollMouseHook();
+  }
+
+  private scheduleMouseHookNext(delayMs: number): void {
+    if (!this.mouseHookOn || this.mouseHookPollTimer !== null) {
+      return;
+    }
+    this.mouseHookPollTimer = setTimeout(() => {
+      this.mouseHookPollTimer = null;
+      if (this.mouseHookOn) {
+        void this.pollMouseHook();
+      }
+    }, delayMs);
   }
 
   /** 卸载钩子 + 停轮询（仅在真的开过时才发 `{ enabled: false }`，平时零请求）。 */
@@ -1916,8 +1929,16 @@ export class PetWindowController {
     const wasOn = this.mouseHookOn;
     this.mouseHookOn = false;
     this.mouseHookPolling = false;
+    if (this.mouseHookAbort) {
+      try {
+        this.mouseHookAbort.abort();
+      } catch {
+        // ignore
+      }
+      this.mouseHookAbort = null;
+    }
     if (this.mouseHookPollTimer !== null) {
-      clearInterval(this.mouseHookPollTimer);
+      clearTimeout(this.mouseHookPollTimer);
       this.mouseHookPollTimer = null;
     }
     this.clearMouseHookBoundsTimer();
@@ -1970,7 +1991,7 @@ export class PetWindowController {
     this.syncMouseHookBounds(window, false);
   }
 
-  /** `GET /api/pet/mouse-hook/poll`（120ms）：拿到命中坐标就打开环形菜单。 */
+  /** `GET /api/pet/mouse-hook/poll?wait=25000`：长轮询等待命中坐标，拿到后立即打开环形菜单。 */
   private async pollMouseHook(): Promise<void> {
     if (this.mouseHookPolling) {
       return;
@@ -1981,16 +2002,23 @@ export class PetWindowController {
     }
     const target = this.petDaemonTarget();
     if (!target || typeof fetch !== "function") {
+      this.scheduleMouseHookNext(500);
       return;
     }
     this.mouseHookPolling = true;
+    const startedAt = Date.now();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    this.mouseHookAbort = controller;
+    let failed = false;
     try {
-      const response = await fetch(`${target.base}/api/pet/mouse-hook/poll`, {
+      const response = await fetch(`${target.base}/api/pet/mouse-hook/poll?wait=25000`, {
         method: "GET",
         headers: this.petRouteHeaders(target.token),
         cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {}),
       });
       if (!response || !response.ok) {
+        failed = true;
         return;
       }
       const payload = (await response.json()) as {
@@ -2013,9 +2041,19 @@ export class PetWindowController {
       }
       this.openRadialAt(window, px, py);
     } catch {
-      // daemon 重启中 / 网络抖动：下一轮再试。
+      failed = true;
+      // daemon 重启中 / 网络抖动 / 主动 abort：退出或退避重试。
     } finally {
+      if (this.mouseHookAbort === controller) {
+        this.mouseHookAbort = null;
+      }
       this.mouseHookPolling = false;
+      if (this.mouseHookOn && this.window === window && !window.isDestroyed()) {
+        const elapsed = Date.now() - startedAt;
+        // 真实长轮询耗时数秒后可直接续接；若服务端/单测桩即时返回或出错，留出退避防紧循环。
+        const nextDelay = failed ? 500 : elapsed < 50 ? MOUSE_HOOK_POLL_MS : 16;
+        this.scheduleMouseHookNext(nextDelay);
+      }
     }
   }
 

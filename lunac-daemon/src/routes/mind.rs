@@ -7,6 +7,45 @@ use serde_json::{json, Value};
 use super::{body_json, query_param, Response};
 use lunac_core::mind_graph;
 
+/// 解析 `- [2026-12-13 · global] 正文` 为独立元数据与干净短标题，杜绝腰斩截断与复读。
+fn parse_memory_entry_parts(raw_body: &str, fallback_scope: &str) -> (String, String, String, String) {
+    let mut date = String::new();
+    let mut scope = fallback_scope.to_string();
+    let mut clean = raw_body.trim();
+    if let Some(rest) = clean.strip_prefix('[') {
+        if let Some(end_bracket) = rest.find(']') {
+            let meta = rest[..end_bracket].trim();
+            let after = rest[end_bracket + 1..].trim();
+            if !after.is_empty() {
+                for part in meta.split(['·', '|', ',']) {
+                    let p = part.trim();
+                    if p.len() >= 8 && p.chars().take(4).all(|c| c.is_ascii_digit()) {
+                        date = p.to_string();
+                    } else if !p.is_empty() {
+                        scope = p.to_string();
+                    }
+                }
+                clean = after;
+            }
+        }
+    }
+    // 语义短标题：优先取中文/英文冒号前短语，否则按语义句读截断 <= 20 字
+    let title = if let Some((head, _)) = clean.split_once('：').or_else(|| clean.split_once(": ")) {
+        let h = head.trim();
+        if h.chars().count() >= 2 && h.chars().count() <= 24 {
+            h.to_string()
+        } else {
+            clean.chars().take(20).collect::<String>()
+        }
+    } else if clean.chars().count() <= 24 {
+        clean.to_string()
+    } else {
+        let cut: String = clean.chars().take(20).collect();
+        format!("{cut}…")
+    };
+    (date, scope, title, clean.to_string())
+}
+
 /// `GET /api/mind/graph`：聚合长期记忆（`state/memory/MEMORY.md` + `pages/*.md`）与
 /// `mind.db` 记忆节点，供前端 `MemoryTab` 与记忆管理面板实时展示，不再 404。
 pub fn graph(root: &Path) -> Response {
@@ -39,7 +78,7 @@ pub fn graph(root: &Path) -> Response {
                 continue;
             }
             let kind = infer_memory_kind(&current_heading, body, default_kind);
-            let title: String = body.chars().take(48).collect();
+            let (date, scope, title, clean_body) = parse_memory_entry_parts(body, page_label);
             let id = format!(
                 "mem:{}:{}:{}",
                 page_label,
@@ -49,8 +88,10 @@ pub fn graph(root: &Path) -> Response {
             nodes.push(json!({
                 "id": id,
                 "title": title,
-                "summary": body,
-                "content": body,
+                "summary": clean_body,
+                "content": clean_body,
+                "date": date,
+                "scope": scope,
                 "kind": kind,
                 "source": page_label,
                 "file": path.file_name().and_then(|s| s.to_str()).unwrap_or("MEMORY.md"),
@@ -283,6 +324,123 @@ pub fn memory_add(root: &Path, body: &[u8]) -> Response {
         "ok": true,
         "saved": bullet,
     }))
+}
+
+/// `POST /api/mind/memory/evolve`：长期记忆 ↔ 自我演进双向通道。
+/// 原子更新记忆正文（原内容 → 新内容 + 给模型的具体方向）并追加演进溯源日志。
+pub fn memory_evolve(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(v) => v,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let id = value.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let before = value.get("beforeText").and_then(Value::as_str).unwrap_or("").trim();
+    let after = value.get("afterText").and_then(Value::as_str).unwrap_or("").trim();
+    let direction = value.get("direction").and_then(Value::as_str).unwrap_or("").trim();
+    let scope = value.get("scope").and_then(Value::as_str).unwrap_or("global").trim();
+    if after.is_empty() {
+        return Response::error("400 Bad Request", "afterText is required");
+    }
+    let mem_dir = lunac_core::paths::ai_memory_dir(root);
+    let _ = std::fs::create_dir_all(&mem_dir);
+    let formatted_line = if direction.is_empty() {
+        format!("- [{scope}] {after}")
+    } else {
+        format!("- [{scope}] {after}（模型方向：{direction}）")
+    };
+
+    let wanted_hash = id.rsplit(':').next().unwrap_or("");
+    let mut updated = false;
+    let mut candidates = vec![mem_dir.join("MEMORY.md")];
+    if let Ok(entries) = std::fs::read_dir(mem_dir.join("pages")) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                candidates.push(p);
+            }
+        }
+    }
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut changed = false;
+        let mut out_lines: Vec<String> = Vec::new();
+        for raw_line in text.trim_start_matches('\u{feff}').lines() {
+            let body_line = raw_line
+                .trim()
+                .strip_prefix("- ")
+                .or_else(|| raw_line.trim().strip_prefix("* "))
+                .unwrap_or(raw_line.trim());
+            let hit_hash = !wanted_hash.is_empty()
+                && id.starts_with("mem:")
+                && simple_hash(body_line) == wanted_hash;
+            let hit_before = !before.is_empty() && body_line.contains(before);
+            if !changed && (hit_hash || hit_before) {
+                changed = true;
+                updated = true;
+                out_lines.push(formatted_line.clone());
+            } else {
+                out_lines.push(raw_line.to_string());
+            }
+        }
+        if changed {
+            let next = format!("{}\n", out_lines.join("\n"));
+            if let Err(err) = std::fs::write(&path, next) {
+                return Response::error("500 Internal Server Error", format!("更新记忆文件失败：{err}"));
+            }
+            break;
+        }
+    }
+    if !updated {
+        let target = mem_dir.join("MEMORY.md");
+        let mut existing = std::fs::read_to_string(&target).unwrap_or_default();
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(&formatted_line);
+        existing.push('\n');
+        let _ = std::fs::write(&target, existing);
+    }
+    // 写入演进溯源日志，供自我演进面板展示「原内容 → 新内容 + 模型方向」
+    let log_path = mem_dir.join("evolution-log.jsonl");
+    let record = json!({
+        "ts": now_ms_epoch(),
+        "id": id,
+        "scope": scope,
+        "beforeText": before,
+        "afterText": after,
+        "direction": direction,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", record);
+    }
+    Response::ok(json!({
+        "ok": true,
+        "updated": updated,
+        "saved": formatted_line,
+    }))
+}
+
+/// `POST /api/mind/dream`：手动触发一次可回滚的「做梦整理」。
+pub fn dream(root: &Path) -> Response {
+    match lunac_core::mind_dream::run_dream_cycle(root) {
+        Ok(report) => Response::ok(report),
+        Err(err) => Response::error("500 Internal Server Error", err),
+    }
+}
+
+/// `POST /api/mind/dream/rollback`：一键回滚最近一次做梦整理快照。
+pub fn dream_rollback(root: &Path) -> Response {
+    match lunac_core::mind_dream::rollback_last_dream(root) {
+        Ok(report) => Response::ok(report),
+        Err(err) => Response::error("400 Bad Request", err),
+    }
 }
 
 pub fn retrieve(root: &Path, body: &[u8]) -> Response {

@@ -1068,6 +1068,12 @@ pub(crate) fn run_query(
                 "system": system_value(system_prompt, cache_markers),
                 "messages": request_messages,
             });
+            if let Some(arr) = body.get_mut("messages").and_then(Value::as_array_mut) {
+                let redacted = secret_guard::sanitize_outbound_messages(&turn_cfg.endpoint, arr);
+                if redacted > 0 {
+                    log::warn(format!("secret_guard: 出站请求已自动脱敏 {redacted} 处疑似凭据"));
+                }
+            }
             if !tool_defs.is_empty() {
                 body["tools"] = tools_value(tool_defs, cache_markers);
             }

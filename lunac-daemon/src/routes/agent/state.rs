@@ -413,6 +413,9 @@ pub(super) fn observe_agent_event(root: &Path, slot: &str, line: &str) {
         // `chat.selfEvolve`，节流跑一次后台静默反思（0 Token、绝不阻塞）。
         if persists_history(slot) {
             maybe_auto_evolve(root);
+            if let Some(sid) = bound_session_id(slot) {
+                crate::routes::chat::maybe_auto_summarize_title(root, &sid);
+            }
         }
     }
     update_session_status(root, slot, status);

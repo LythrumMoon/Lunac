@@ -439,7 +439,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         ("POST", "scan-folder") => scan_folder(body),
         // 切片 2：桌宠穿透态 Alt+右键 全局鼠标钩子（启停 / 边界同步 / 命中轮询）。
         ("POST", "mouse-hook") => mouse_hook_post(body),
-        ("GET", "mouse-hook/poll") | ("POST", "mouse-hook/poll") => mouse_hook_poll(),
+        ("GET", "mouse-hook/poll") | ("POST", "mouse-hook/poll") => mouse_hook_poll(target),
 
         ("GET", "params") => params_get(root),
         ("POST", "params") => params_post(root, body),

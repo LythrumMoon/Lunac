@@ -46,7 +46,13 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
     };
     let in_rate = input_config.sample_rate().max(8_000);
     let in_queue = Arc::new(SampleRing::with_capacity(ring_capacity(in_rate)));
-    let input_stream = match build_mic_input_stream(&input_device, &input_config, in_queue.clone()) {
+    let frame_signal = Arc::new(FrameSignal::new());
+    let input_stream = match build_mic_input_stream(
+        &input_device,
+        &input_config,
+        in_queue.clone(),
+        frame_signal.clone(),
+    ) {
         Ok(stream) => stream,
         Err(error) => {
             set_engine_error(Some(error));
@@ -180,7 +186,10 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
                 out_level,
                 estimate_latency_ms(&in_queue, &targets, in_rate),
             );
-            std::thread::sleep(Duration::from_millis(MIC_ENGINE_POLL_MS));
+            // Condvar 事件唤醒：有新采集帧立刻醒（<0.1ms），静音时 20ms 上限回落电平并检查 stop。
+            if in_queue.len() == 0 && !stop.load(Ordering::Relaxed) {
+                frame_signal.wait_timeout(Duration::from_millis(20));
+            }
             continue;
         }
 
@@ -245,8 +254,9 @@ fn run_mic_engine(root: &Path, stop: &Arc<AtomicBool>) {
         for target in targets.iter_mut() {
             target.ring.push_dropping_oldest(&chunk);
         }
-        if drained < 128 {
-            std::thread::sleep(Duration::from_millis(1));
+        // 不再 1ms 忙等：仅在输入环已排空时挂到 Condvar，由下一次采集回调直接唤醒。
+        if drained < 128 && in_queue.len() == 0 && !stop.load(Ordering::Relaxed) {
+            frame_signal.wait_timeout(Duration::from_millis(12));
         }
     }
     drop(input_stream);

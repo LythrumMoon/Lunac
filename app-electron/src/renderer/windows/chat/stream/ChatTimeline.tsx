@@ -307,8 +307,27 @@ export const TimelineActionRow = memo(function TimelineActionRow({
   onOpenCard?: (target: CardTarget) => void;
 }) {
   const [open, setOpen] = useState(false);
+function microOutputPreview(output: string | undefined, isError?: boolean): string {
+  if (!output) return "";
+  const lines = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return "";
+  // 报错直接展示首行；短输出（<= 2 行且总长 <= 140 字）或单行关键回执内联微预览。
+  if (isError) {
+    return lines[0].slice(0, 120);
+  }
+  const joined = lines.slice(0, 2).join(" · ");
+  if (lines.length <= 2 && joined.length <= 140) {
+    return joined;
+  }
+  return lines[lines.length - 1].slice(0, 110);
+}
+
   const action = step.action;
   const title = timelineActionTitle(action);
+  const microPreview = !open ? microOutputPreview(action.output, action.isError) : "";
   return (
     <div
       className="lunac-chat-timeline__action"
@@ -352,6 +371,17 @@ export const TimelineActionRow = memo(function TimelineActionRow({
             <path d="M9 6l6 6l-6 6" />
           </svg>
         </button>
+        {microPreview ? (
+          <div
+            className="lunac-chat-timeline__micro-preview"
+            data-error={action.isError ? "true" : "false"}
+            title={microPreview}
+            onClick={() => setOpen(true)}
+          >
+            <span aria-hidden="true">›</span>
+            <span>{microPreview}</span>
+          </div>
+        ) : null}
         {open ? (
           <div className="lunac-chat-timeline__line-body">
             <span
@@ -590,7 +620,37 @@ export function ChatTimeline({
   const showDuration =
     Boolean(elapsed) && (running || (terminalReason ?? "completed") !== "completed");
   const fileCount = ordered.filter((step) => step.kind === "file_change").length;
-  const meta = `${ordered.length} 步${fileCount > 0 ? ` · ${fileCount} 文件` : ""}`;
+  let readCount = 0;
+  let searchCount = 0;
+  let editCount = 0;
+  let runCount = 0;
+  for (const step of ordered) {
+    if (step.kind === "action") {
+      if (step.action.kind === "analyze") {
+        const toolName = (step.action.tool ?? "").toLowerCase();
+        if (toolName.includes("grep") || toolName.includes("glob") || toolName.includes("search")) {
+          searchCount++;
+        } else {
+          readCount++;
+        }
+      } else if (step.action.kind === "edit") {
+        editCount++;
+      } else if (step.action.kind === "run") {
+        runCount++;
+      }
+    }
+  }
+  const statParts: string[] = [];
+  if (readCount > 0) statParts.push(`读 ${readCount}`);
+  if (searchCount > 0) statParts.push(`查 ${searchCount}`);
+  if (editCount > 0 || fileCount > 0) statParts.push(`改 ${Math.max(editCount, fileCount)}`);
+  if (runCount > 0) statParts.push(`跑 ${runCount}`);
+  const meta = statParts.length > 0 ? statParts.join(" · ") : `${ordered.length} 步`;
+  const trailingNotes = !showBody
+    ? ordered
+        .filter((s): s is Extract<TimelineStep, { kind: "step_note" }> => s.kind === "step_note" && s.text.trim().length > 0)
+        .slice(-2)
+    : [];
   const toggleExpanded = () => {
     setUserToggled(true);
     setExpanded((value) => !value);
@@ -646,6 +706,15 @@ export function ChatTimeline({
           </svg>
           <span className="lunac-chat-timeline__summary-meta">{meta}</span>
         </button>
+        {!showBody && trailingNotes.length > 0 ? (
+          <div className="lunac-chat-timeline__trailing-notes" data-testid="timeline-trailing-notes">
+            {trailingNotes.map((note) => (
+              <p key={note.seq} className="lunac-chat-timeline__trailing-note">
+                {note.text}
+              </p>
+            ))}
+          </div>
+        ) : null}
         {showBody ? (
           <div className="lunac-chat-timeline__body">
             {groups

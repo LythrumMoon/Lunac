@@ -816,6 +816,111 @@ export function MindGraphPane({
     setCanvasHeight(null);
   };
 
+  const [viewMode, setViewMode] = useState<"graph" | "list">("graph");
+  const [dreaming, setDreaming] = useState(false);
+  const [dreamReport, setDreamReport] = useState<{
+    text: string;
+    canRollback: boolean;
+  } | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagExportPath, setDiagExportPath] = useState("");
+
+  const exportDiagnostics = async () => {
+    if (exportingDiag) return;
+    setExportingDiag(true);
+    setStatusNote("");
+    try {
+      const handshake = await window.lunac?.getDaemon?.();
+      if (!handshake?.port) {
+        setStatusNote("守护进程未连接，无法导出诊断包");
+        return;
+      }
+      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/core/diagnostics/export`, {
+        method: "POST",
+        headers: handshake.token ? { Authorization: `Bearer ${handshake.token}` } : undefined,
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        path?: string;
+        fileCount?: number;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.ok || !json.path) {
+        setStatusNote(`导出失败：${json?.error || res.status}`);
+        return;
+      }
+      setDiagExportPath(json.path);
+      setStatusNote(`已导出脱敏诊断包（${json.fileCount ?? 0} 个文件）`);
+      // 顺手在资源管理器高亮导出包
+      void fetch(`http://127.0.0.1:${handshake.port}/api/core/fs/reveal`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(handshake.token ? { Authorization: `Bearer ${handshake.token}` } : {}),
+        },
+        body: JSON.stringify({ path: json.path }),
+      }).catch(() => {});
+    } catch {
+      setStatusNote("无法连接诊断包导出服务");
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
+  const runDream = async () => {
+    if (dreaming) return;
+    setDreaming(true);
+    try {
+      const handshake = await window.lunac?.getDaemon?.();
+      if (!handshake?.port) {
+        setDreamReport({ text: "守护进程未连接，无法执行做梦整理", canRollback: false });
+        return;
+      }
+      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/mind/dream`, {
+        method: "POST",
+        headers: handshake.token ? { Authorization: `Bearer ${handshake.token}` } : undefined,
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        scannedEntries?: number;
+        prunedCount?: number;
+        dedupedCount?: number;
+        conflictCount?: number;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setDreamReport({ text: `做梦整理失败：${json?.error || res.status}`, canRollback: false });
+        return;
+      }
+      setDreamReport({
+        text: `做梦整理完成：扫描 ${json.scannedEntries ?? 0} 条 · 清理探针 ${json.prunedCount ?? 0} 条 · 去重 ${json.dedupedCount ?? 0} 条 · 发现新旧冲突 ${json.conflictCount ?? 0} 处`,
+        canRollback: true,
+      });
+      onRefresh?.();
+    } catch {
+      setDreamReport({ text: "无法连接做梦整理服务", canRollback: false });
+    } finally {
+      setDreaming(false);
+    }
+  };
+
+  const rollbackDream = async () => {
+    try {
+      const handshake = await window.lunac?.getDaemon?.();
+      if (!handshake?.port) return;
+      const res = await fetch(`http://127.0.0.1:${handshake.port}/api/mind/dream/rollback`, {
+        method: "POST",
+        headers: handshake.token ? { Authorization: `Bearer ${handshake.token}` } : undefined,
+      });
+      if (res.ok) {
+        setDreamReport({ text: "已一键回滚至上次做梦前的记忆快照", canRollback: false });
+        onRefresh?.();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const selectedStatus = selected ? statusOf(selected) : "pending";
 
   return (
@@ -857,6 +962,23 @@ export function MindGraphPane({
           <button
             type="button"
             className="lunac-settings-button"
+            data-active={viewMode === "graph" ? "true" : "false"}
+            onClick={() => setViewMode((m) => (m === "graph" ? "list" : "graph"))}
+          >
+            {viewMode === "graph" ? "切清单" : "切图谱"}
+          </button>
+          <button
+            type="button"
+            className="lunac-settings-button"
+            data-testid="mind-dream-btn"
+            disabled={dreaming}
+            onClick={() => void runDream()}
+          >
+            {dreaming ? "整理中…" : "做梦整理"}
+          </button>
+          <button
+            type="button"
+            className="lunac-settings-button"
             data-testid="roadmap-center-btn"
             onClick={center}
           >
@@ -887,6 +1009,21 @@ export function MindGraphPane({
       {distillNote ? (
         <div className="lunac-roadmap__note" role="status">
           {distillNote}
+        </div>
+      ) : null}
+
+      {dreamReport ? (
+        <div className="lunac-roadmap__note" role="status" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <span>{dreamReport.text}</span>
+          {dreamReport.canRollback ? (
+            <button
+              type="button"
+              className="lunac-settings-button"
+              onClick={() => void rollbackDream()}
+            >
+              回滚快照
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -945,8 +1082,17 @@ export function MindGraphPane({
             <button type="button" className="lunac-settings-button" onClick={onRefresh}>
               刷新
             </button>
+            <button
+              type="button"
+              className="lunac-settings-button"
+              data-testid="roadmap-export-diag"
+              disabled={exportingDiag}
+              onClick={() => void exportDiagnostics()}
+            >
+              {exportingDiag ? "打包中…" : "导出脱敏诊断包"}
+            </button>
             {statusNote ? (
-              <span className="lunac-mind-status" role="status">
+              <span className="lunac-mind-status" role="status" title={diagExportPath || undefined}>
                 {statusNote}
               </span>
             ) : null}
@@ -975,6 +1121,68 @@ export function MindGraphPane({
             : { flex: "0 0 auto", height: `${canvasHeight}px`, minHeight: 0 }
         }
       >
+        {viewMode === "list" ? (
+          <div className="lunac-roadmap__list-view" data-testid="roadmap-list-view">
+            {visible.length === 0 ? (
+              <div className="lunac-settings-empty lunac-roadmap__empty">
+                <div className="lunac-roadmap__empty-title">暂无演进建议</div>
+                <div className="lunac-roadmap__empty-sub">
+                  当前筛选下无提案，可切换筛选或点击右上角「立即提炼 / 做梦整理」。
+                </div>
+              </div>
+            ) : (
+              visible.map((proposal) => {
+                const status = statusOf(proposal);
+                const statusLabel =
+                  status === "adopted" ? "已采纳" : status === "warning" ? "警示" : "待审";
+                return (
+                  <div
+                    key={proposal.id}
+                    className="lunac-roadmap__list-row"
+                    data-active={selectedId === proposal.id ? "true" : "false"}
+                    data-tone={status}
+                    onClick={() => setSelectedId(proposal.id)}
+                  >
+                    <div className="lunac-roadmap__list-main">
+                      <span className="lunac-roadmap__list-title">
+                        {proposal.title || "未命名建议"}
+                      </span>
+                      <span className="lunac-roadmap__list-sub">
+                        {compactProposalSentence(proposal.afterText || proposal.summary || proposal.rationale) || "—"}
+                      </span>
+                    </div>
+                    <span className="lunac-roadmap__list-status" data-tone={status}>
+                      {statusLabel}
+                    </span>
+                    <div
+                      className="lunac-roadmap__list-actions"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {status !== "adopted" ? (
+                        <button
+                          type="button"
+                          className="lunac-settings-button"
+                          onClick={() => decide(proposal, true)}
+                        >
+                          采纳
+                        </button>
+                      ) : null}
+                      {status !== "warning" ? (
+                        <button
+                          type="button"
+                          className="lunac-settings-button"
+                          onClick={() => decide(proposal, false)}
+                        >
+                          警示
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : (
         <div
           className="lunac-roadmap__viewport"
           data-testid="roadmap-viewport"
@@ -1151,6 +1359,7 @@ export function MindGraphPane({
             </button>
           </div>
         </div>
+        )}
 
         {selected ? (
           <aside

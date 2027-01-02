@@ -37,7 +37,8 @@
 //! join 等钩子线程真正退出后才返回）。
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // ── Windows 常量 ─────────────────────────────────────────────────
 /// `WH_MOUSE_LL`（全局低级鼠标钩子）。
@@ -62,8 +63,15 @@ static PET_H: AtomicI32 = AtomicI32::new(0);
 /// 上一次 `Alt + 右键` 按下是否已被本钩子吞掉（决定抬起要不要成对吞）。
 static SWALLOWED_RBTN: AtomicBool = AtomicBool::new(false);
 
-/// 待消费的 `Alt + 右键` 命中（物理坐标）。由消息泵写入、daemon 轮询取走。
+/// 待消费的 `Alt + 右键` 命中（物理坐标）。由消息泵写入、daemon 长轮询/轮询取走。
 static PENDING_ALT_RCLICK: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static PENDING_ALT_RCLICK_CV: OnceLock<Condvar> = OnceLock::new();
+/// 钩子是否处于激活态（卸载时置 false 并唤醒所有长轮询等待者，避免退出/关穿透后悬挂）。
+static WATCHING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn alt_rclick_cv() -> &'static Condvar {
+    PENDING_ALT_RCLICK_CV.get_or_init(Condvar::new)
+}
 
 /// 同步桌宠窗的物理像素边界（Electron 主进程按需推送；`dipToScreenRect` 换算）。
 ///
@@ -99,6 +107,45 @@ pub fn take_pending_alt_rclick() -> Option<(i32, i32)> {
     match PENDING_ALT_RCLICK.lock() {
         Ok(mut slot) => slot.take(),
         Err(_) => None,
+    }
+}
+
+/// 长轮询等待一次 `Alt + 右键` 命中（最多等待 `timeout`）。
+///
+/// 命中瞬间立即唤醒返回 `Some((x, y))`；超时或钩子关闭返回 `None`。
+/// 将穿透态空闲时的本地 HTTP 轮询从 8.3 req/s 降至 ~0.04 req/s。
+pub fn wait_pending_alt_rclick(timeout: Duration) -> Option<(i32, i32)> {
+    if timeout.is_zero() {
+        return take_pending_alt_rclick();
+    }
+    let deadline = Instant::now() + timeout;
+    let Ok(mut guard) = PENDING_ALT_RCLICK.lock() else {
+        return None;
+    };
+    loop {
+        if let Some(pt) = guard.take() {
+            return Some(pt);
+        }
+        if !WATCHING_ACTIVE.load(Ordering::SeqCst) {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let remain = deadline.saturating_duration_since(now);
+        match alt_rclick_cv().wait_timeout(guard, remain) {
+            Ok((next_guard, res)) => {
+                guard = next_guard;
+                if let Some(pt) = guard.take() {
+                    return Some(pt);
+                }
+                if res.timed_out() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -337,6 +384,7 @@ mod imp {
                     // 切片 2：写入待消费槽位，daemon 的 `/api/pet/mouse-hook/poll` 取走。
                     if let Ok(mut slot) = PENDING_ALT_RCLICK.lock() {
                         *slot = Some((x, y));
+                        alt_rclick_cv().notify_all();
                     }
                     // 高危坑加固：打断 Windows 对「单按 Alt」的判定，松开 Alt 不激活底层菜单栏。
                     inject_alt_guard_key();
@@ -374,6 +422,7 @@ mod imp {
         match rx.recv() {
             Ok(Ok(tid)) => {
                 *guard = Some(WatchThread { tid, handle });
+                WATCHING_ACTIVE.store(true, Ordering::SeqCst);
                 crate::log::info("mouse_hook: WH_MOUSE_LL 已安装（桌宠 Alt+右键 监听开）");
             }
             Ok(Err(e)) => {
@@ -391,6 +440,8 @@ mod imp {
     /// 停止监听（没在监听则空操作）。幂等；**join 等钩子线程真正退出后才返回**，
     /// 确保销毁窗口 / 退出进程时不会留下悬挂钩子。
     pub(super) fn stop() {
+        WATCHING_ACTIVE.store(false, Ordering::SeqCst);
+        alt_rclick_cv().notify_all();
         let taken = match WATCH.lock() {
             Ok(mut g) => g.take(),
             Err(_) => return,

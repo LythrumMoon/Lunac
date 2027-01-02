@@ -57,8 +57,8 @@ export function InStreamThinking({
   const [open, setOpen] = useState(false);
   const [tickMs, setTickMs] = useState(0);
   /**
-   * 修复 2.2-B：只在 `!completed` 且拿到开始时刻时挂 100ms 轻量计时器。完成后
-   * 立刻停表，显示值改由 `elapsedMs` 定格，所以既不会归零也不会继续涨。
+   * 性能优化：思考计时器降至 250ms（展示精度 0.1s，视觉顺滑同时减少 60% 重绘），
+   * 窗口隐藏时暂停更新，完成后立刻停表由 `elapsedMs` 定格。
    */
   useEffect(() => {
     if (completed || startedAt === undefined) {
@@ -66,8 +66,11 @@ export function InStreamThinking({
     }
     setTickMs(Math.max(0, Date.now() - startedAt));
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       setTickMs(Math.max(0, Date.now() - startedAt));
-    }, 100);
+    }, 250);
     return () => window.clearInterval(timer);
   }, [completed, startedAt]);
 

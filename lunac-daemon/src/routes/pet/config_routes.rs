@@ -702,9 +702,31 @@ pub(super) fn mouse_hook_post(body: &[u8]) -> Response {
     Response::ok(json!({ "ok": true }))
 }
 
-/// `GET|POST /api/pet/mouse-hook/poll`：取走一次待消费的 `Alt + 右键` 命中（物理坐标）。
-pub(super) fn mouse_hook_poll() -> Response {
-    let event = match lunac_core::mouse_hook::take_pending_alt_rclick() {
+/// `GET|POST /api/pet/mouse-hook/poll[?wait=25000]`：取走一次待消费的 `Alt + 右键` 命中（物理坐标）。
+///
+/// 传 `wait=<ms>`（上限 25000ms）时走 Condvar 长轮询：无事件零 CPU 休眠，命中瞬间立刻返回；
+/// 不传或 `wait=0` 时保持原有即时非阻塞轮询语义（兼容既有调用方与单测）。
+pub(super) fn mouse_hook_poll(target: &str) -> Response {
+    let wait_ms: u64 = target
+        .split_once('?')
+        .and_then(|(_, q)| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k == "wait" {
+                    v.parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(0)
+        .min(25_000);
+    let event = if wait_ms > 0 {
+        lunac_core::mouse_hook::wait_pending_alt_rclick(std::time::Duration::from_millis(wait_ms))
+    } else {
+        lunac_core::mouse_hook::take_pending_alt_rclick()
+    };
+    let event = match event {
         Some((x, y)) => json!({ "x": x, "y": y }),
         None => Value::Null,
     };

@@ -151,12 +151,11 @@ describe("SessionSidebar session rows", () => {
     expect(row?.getAttribute("data-active")).toBe("true");
     expect(row?.getAttribute("data-status")).toBe("running");
     expect(row?.querySelector('[data-activity="editing"]')).not.toBeNull();
-    // Row text is just the title; the status lives on a dot and its tooltip.
+    // Plan A（脉冲轨道）：运行中会话改用左侧 2.5px 脉冲竖条（`data-visual-state="running"`），
+    // 不再放圆点；等待审批（amber）与未读完成（emerald）保留圆点语义。
     expect(row?.querySelector(".lunac-session-rail__title")?.textContent).toBe("正在改样式");
-    expect(row?.querySelector(".lunac-session-rail__dot")?.getAttribute("data-tone")).toBe(
-      "accent",
-    );
-    expect(row?.querySelector(".lunac-session-rail__dot")?.getAttribute("title")).toBe("正在编辑");
+    expect(row?.getAttribute("data-visual-state")).toBe("running");
+    expect(row?.querySelector(".lunac-session-rail__dot")).toBeNull();
     expect(row?.textContent).toContain("2 文件");
     expect(row?.textContent).toContain("lunac");
     expect(document.querySelector('[data-session-id="wait"]')?.getAttribute("data-status")).toBe(

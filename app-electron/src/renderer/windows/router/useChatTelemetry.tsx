@@ -273,7 +273,6 @@ export function useChatTelemetry({
       return;
     }
     const sessionId = activeSessionId;
-    titleSummarizedTurns.current[sessionId] = turnCount;
     const payload = {
       sessionId,
       turns: turns.slice(-6).map((turn) => ({
@@ -281,10 +280,16 @@ export function useChatTelemetry({
         answer: turn.answer ?? "",
       })),
     };
+    let cancelled = false;
     client
       .postJson("/api/chat/summarize-title", payload)
       .then((result: unknown) => {
-        const record = result as { ok?: boolean; title?: string } | null;
+        if (cancelled) return;
+        const record = result as { ok?: boolean; title?: string; skipped?: string } | null;
+        if (record?.skipped === "locked") {
+          titleSummarizedTurns.current[sessionId] = turnCount;
+          return;
+        }
         if (!record?.ok || !record.title) {
           return;
         }
@@ -292,11 +297,16 @@ export function useChatTelemetry({
         if (!title) {
           return;
         }
+        // 仅在真正拿到有效标题后才标记完成，避免瞬时网络抖动导致永不重试。
+        titleSummarizedTurns.current[sessionId] = turnCount;
         setModelTitles((current) => ({ ...current, [sessionId]: { title, turn: turnCount } }));
       })
       .catch(() => {
-        // 离线 / 模型不可用：不打扰用户，本地规则标题继续顶着。
+        // 离线 / 模型不可用：保持未总结态，下次回合可继续补齐。
       });
+    return () => {
+      cancelled = true;
+    };
   }, [activeSessionId, client, running, sessions, turns]);
   const sessionProjects = useMemo<WorkspaceProject[]>(() => {
     const mappedSessions = sessions.map((session) => {

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::process::{Child, ChildStdin};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::*;
 
@@ -67,6 +67,8 @@ pub struct AgentSlot {
     /// stdin 的独占所有权。
     pub(crate) input: Mutex<Option<ChildStdin>>,
     pub(crate) state: Mutex<AgentState>,
+    /// 有新事件入队或槽位停止/关闭时唤醒所有 WebSocket 推流连接（消除 50ms 轮询）。
+    pub(crate) event_notify: Condvar,
 }
 
 impl AgentSlot {
@@ -76,6 +78,7 @@ impl AgentSlot {
             start_lock: Mutex::new(()),
             input: Mutex::new(None),
             state: Mutex::new(AgentState::new()),
+            event_notify: Condvar::new(),
         }
     }
 

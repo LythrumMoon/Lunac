@@ -28,6 +28,9 @@ pub mod clipboard;
 pub mod clipboard_history;
 mod clipboard_payload;
 pub mod convert;
+pub mod diagnostics;
+pub mod knowledge_base;
+pub mod mind_dream;
 pub mod preview_inspect;
 // Batch 3：全局统一下载中心（后端多线程高速下载 + 市场 / 外部任务聚合）。
 pub mod download_hub;

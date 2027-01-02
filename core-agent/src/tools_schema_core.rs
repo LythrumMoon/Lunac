@@ -295,16 +295,18 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
             "name": "TodoWrite",
             "description": "Create or update the task list shown to the user. Send the COMPLETE \
                 list every time — it replaces the previous one. Keep at most one entry \
-                in_progress, and flip an entry to completed the moment it is done. Use it for \
-                multi-step work so the user can follow along; skip it for a single trivial step. \
-                For work with real ordering, give entries an `id` and list prerequisites in \
-                `blocked_by`: the result then reports which entries are Ready vs Blocked, so you \
-                never start a step whose prerequisite is still pending (unknown ids, duplicates \
-                and dependency cycles are rejected, and an entry with an unfinished prerequisite \
-                cannot be marked in_progress).",
+                in_progress, and flip an entry to completed the moment it is done. Actively \
+                reorder entries, update `priority` (high/normal/low), and refresh top-level \
+                `summary` whenever user requirements shift or a blocker appears. For ordered \
+                work, give entries an `id` and prerequisites in `blocked_by`: the result reports \
+                Ready vs Blocked entries sorted by priority.",
             "input_schema": {
                 "type": "object",
                 "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Optional one-sentence natural-language summary of current progress or why the plan order/priority changed"
+                    },
                     "todos": {
                         "type": "array",
                         "items": {
@@ -314,7 +316,9 @@ pub(crate) fn core_builtin_defs() -> Vec<Value> {
                                 "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
                                 "activeForm": { "type": "string", "description": "Present continuous form, e.g. \"Running the tests\"" },
                                 "id": { "type": "string", "description": "Stable short id, unique within this list (e.g. \"build\", \"test\"). Required if another entry references it." },
-                                "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of entries that must be completed before this one can start" }
+                                "priority": { "type": "string", "enum": ["high", "normal", "low"], "description": "Execution priority; ready high-priority items are recommended first" },
+                                "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of entries that must be completed before this one can start" },
+                                "note": { "type": "string", "description": "Optional short note on progress, outcome, or blocker" }
                             },
                             "required": ["content", "status", "activeForm"]
                         }

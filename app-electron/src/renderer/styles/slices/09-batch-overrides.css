@@ -2978,10 +2978,8 @@
   padding: 28px 30px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius-md);
-  background: rgba(var(--lunac-tuning-ink-rgb), 0.84);
+  background: rgba(var(--lunac-tuning-ink-rgb), 0.92);
   box-shadow: 0 24px 60px rgba(var(--lunac-tuning-shadow-rgb), 0.55);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
   -webkit-app-region: no-drag;
 }
 

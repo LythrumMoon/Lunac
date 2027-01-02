@@ -43,9 +43,50 @@ pub fn serve_ws_from(
         })
         .to_string(),
     ))?;
-    stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+    // 读写分离全双工：读线程阻塞等客户端 Close/Ping/断开（零 50ms 轮询）；
+    // 主写循环阻塞在槽位 Condvar 上（有帧 <0.1ms 瞬推，空闲时 0 次/秒无效唤醒）。
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_handle = if let Ok(mut read_stream) = stream.try_clone() {
+        let closed_reader = closed.clone();
+        let slot_reader = slot.clone();
+        let mut pong_stream = stream.try_clone().ok();
+        Some(std::thread::spawn(move || {
+            let _ = read_stream.set_read_timeout(None);
+            loop {
+                match crate::ws::read_client_frame(&mut read_stream) {
+                    Ok(Some((0x8, _))) => {
+                        if let Some(ref mut ps) = pong_stream {
+                            let _ = ps.write_all(&crate::ws::close_frame());
+                        }
+                        break;
+                    }
+                    Ok(Some((0x9, payload))) => {
+                        if let Some(ref mut ps) = pong_stream {
+                            if ps.write_all(&crate::ws::pong_frame(&payload)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            closed_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+            agent::notify_slot_waiters(&slot_reader);
+        }))
+    } else {
+        None
+    };
+
     loop {
-        let batch = agent::read_slot_events_since(&slot, cursor_seq);
+        if closed.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let batch = agent::wait_slot_events_since(&slot, cursor_seq, Duration::from_secs(5));
+        if closed.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         for (seq, line) in batch {
             cursor_seq = seq;
             if agent::claim_slot_observed(&slot, seq) {
@@ -58,27 +99,16 @@ pub fn serve_ws_from(
                 Ok(event_val) => json!({ "seq": seq, "event": event_val }).to_string(),
                 Err(_) => line,
             };
-            stream.write_all(&crate::ws::text_frame(&envelope))?;
-        }
-        match crate::ws::read_client_frame(&mut stream) {
-            Ok(Some((0x8, _))) => {
-                stream.write_all(&crate::ws::close_frame()).ok();
+            if stream.write_all(&crate::ws::text_frame(&envelope)).is_err() {
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
-            Ok(Some((0x9, payload))) => {
-                stream.write_all(&crate::ws::pong_frame(&payload))?;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => break,
         }
     }
     stream.shutdown(std::net::Shutdown::Both).ok();
+    if let Some(handle) = reader_handle {
+        let _ = handle.join();
+    }
     Ok(())
 }
 

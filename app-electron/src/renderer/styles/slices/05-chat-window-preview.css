@@ -2903,3 +2903,218 @@
   align-items: center;
   gap: 8px;
 }
+
+/* ── 知识空间 v2 卡片与长期记忆演进修正面板 ─────────────────────────── */
+.lunac-kb-v2 {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  gap: 10px;
+  padding: 14px 16px;
+  color: var(--lunac-text);
+}
+
+.lunac-kb-v2__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lunac-kb-v2__title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.lunac-kb-v2__summary {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-kb-v2__dropzone {
+  cursor: pointer;
+  padding: 12px 14px;
+}
+
+.lunac-kb-v2__notice {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface);
+  font-size: 12px;
+  color: var(--lunac-accent);
+}
+
+.lunac-kb-v2__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-kb-v2__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface);
+}
+
+.lunac-kb-v2__card[data-mounted="true"] {
+  border-color: color-mix(in srgb, var(--lunac-accent) 42%, var(--lunac-border));
+}
+
+.lunac-kb-v2__card[data-error="true"] {
+  border-color: color-mix(in srgb, var(--lunac-danger) 45%, var(--lunac-border));
+}
+
+.lunac-kb-v2__card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.lunac-kb-v2__ext {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--lunac-border);
+  color: var(--lunac-text-dim);
+  flex-shrink: 0;
+}
+
+.lunac-kb-v2__name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-kb-v2__status {
+  font-size: 11px;
+  color: var(--lunac-accent);
+  flex-shrink: 0;
+}
+
+.lunac-kb-v2__status[data-error="true"] {
+  color: var(--lunac-danger);
+}
+
+.lunac-kb-v2__excerpt {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--lunac-text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lunac-kb-v2__excerpt--err {
+  color: var(--lunac-danger);
+}
+
+.lunac-kb-v2__card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lunac-kb-v2__path {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--lunac-text-muted, var(--lunac-text-dim));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-kb-v2__card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.lunac-kb-v2__link {
+  border: none;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.lunac-kb-v2__link:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-kb-v2__link--danger:hover {
+  color: var(--lunac-danger);
+}
+
+.lunac-kb-v2__foot {
+  padding-top: 6px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.lunac-mem-evolve-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lunac-mem-evolve-box__before {
+  font-size: 11px;
+  color: var(--lunac-text-dim);
+  text-decoration: line-through;
+}
+
+.lunac-mem-evolve-box__foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.lunac-roadmap__list-view {
+  flex: 1;
+  overflow: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-roadmap__list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--lunac-border);
+  background: var(--lunac-surface);
+  cursor: pointer;
+}
+
+.lunac-roadmap__list-row[data-active="true"] {
+  border-color: var(--lunac-accent);
+}
