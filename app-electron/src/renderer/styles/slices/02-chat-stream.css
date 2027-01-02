@@ -1165,8 +1165,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
+  padding: 0;
+  line-height: 1;
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
@@ -1232,12 +1235,18 @@
 
 .lunac-session-rail__filter-pill {
   flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
   border: 1px solid var(--lunac-border);
   border-radius: 6px;
   background: transparent;
   color: var(--lunac-text-dim);
   font-size: 11px;
-  padding: 3px 6px;
+  line-height: 1;
+  white-space: nowrap;
+  padding: 0 6px;
   cursor: pointer;
 }
 
@@ -1278,15 +1287,22 @@
 
 .lunac-session-rail__action--primary {
   flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
   justify-content: center;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .lunac-session-rail__action--icon {
-  width: 34px;
-  min-width: 34px;
-  flex: 0 0 34px;
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
   padding: 0;
   justify-content: center;
+  line-height: 1;
 }
 
 /* ── 对话流小输出内联微预览 + 统一导出浮层 ─────────────────────────── */

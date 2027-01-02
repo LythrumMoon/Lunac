@@ -12,7 +12,7 @@
  * 零 Emoji、零硬编码色值（全部走 `--lunac-*` 变量）、零原生控件。
  */
 
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 
 /** 磁吸栏上的四个入口，与工作站里的特别标签页一一对应。 */
 export type WorkstationRailTab = "files" | "context" | "knowledge" | "memory";
@@ -128,41 +128,45 @@ export function WorkstationRail({
       {RAIL_ITEMS.map((item, idx) => {
         const active = open && activeTab === item.tab;
         return (
-          <div key={item.tab} className="lunac-workstation-rail__slot">
-            <button
-              type="button"
-              className="lunac-workstation-rail__button"
-              data-testid={`workstation-rail-${item.tab}`}
-              data-tab={item.tab}
-              data-active={active ? "true" : "false"}
-              aria-label={item.label}
-              aria-pressed={active}
-              aria-controls="lunac-chat-preview"
-              title={item.hint}
-              onClick={() => onSelectTab(item.tab)}
-            >
-              {item.icon}
-              {item.tab === "knowledge" && knowledgeCount > 0 ? (
-                <span className="lunac-workstation-rail__dot" aria-hidden="true" />
-              ) : null}
-            </button>
-            {idx === 0 && onOpenSearch ? (
+          <Fragment key={item.tab}>
+            <div className="lunac-workstation-rail__slot">
               <button
                 type="button"
                 className="lunac-workstation-rail__button"
-                data-testid="workstation-rail-search"
-                data-active="false"
-                aria-label="搜索"
-                title="搜索会话、文件与命令"
-                onClick={onOpenSearch}
+                data-testid={`workstation-rail-${item.tab}`}
+                data-tab={item.tab}
+                data-active={active ? "true" : "false"}
+                aria-label={item.label}
+                aria-pressed={active}
+                aria-controls="lunac-chat-preview"
+                title={item.hint}
+                onClick={() => onSelectTab(item.tab)}
               >
-                <RailIcon>
-                  <circle cx="11" cy="11" r="6.5" />
-                  <path d="m16 16 4.5 4.5" />
-                </RailIcon>
+                {item.icon}
+                {item.tab === "knowledge" && knowledgeCount > 0 ? (
+                  <span className="lunac-workstation-rail__dot" aria-hidden="true" />
+                ) : null}
               </button>
+            </div>
+            {idx === 0 && onOpenSearch ? (
+              <div className="lunac-workstation-rail__slot">
+                <button
+                  type="button"
+                  className="lunac-workstation-rail__button"
+                  data-testid="workstation-rail-search"
+                  data-active="false"
+                  aria-label="搜索"
+                  title="搜索会话、文件与命令"
+                  onClick={onOpenSearch}
+                >
+                  <RailIcon>
+                    <circle cx="11" cy="11" r="6.5" />
+                    <path d="m16 16 4.5 4.5" />
+                  </RailIcon>
+                </button>
+              </div>
             ) : null}
-          </div>
+          </Fragment>
         );
       })}
     </div>

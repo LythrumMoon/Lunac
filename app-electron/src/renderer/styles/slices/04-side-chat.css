@@ -114,6 +114,10 @@
 
 /* 轻量 `×` 关闭：只在外部传入 `onClose` 时出现。 */
 .lunac-side-chat__tool--close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 20px;
   height: 20px;
   padding: 0;

@@ -90,6 +90,11 @@
 
 .lunac-mem-popover__close,
 .lunac-mem-popover__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
   height: 22px;
   padding: 0 9px;
   border-radius: var(--lunac-radius-sm, 6px);
@@ -99,6 +104,7 @@
   font-family: inherit;
   font-size: 11px;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     color var(--lunac-motion-fast) var(--lunac-ease-out),

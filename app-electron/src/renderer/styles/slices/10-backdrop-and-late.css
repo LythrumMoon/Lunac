@@ -1761,11 +1761,13 @@
 }
 
 .lunac-chat-lightbox__close {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
+  padding: 0;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius);
   background: transparent;
@@ -1814,15 +1816,18 @@
 }
 
 .lunac-approval-dock__pager-button {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 20px;
   height: 20px;
+  padding: 0;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius);
   background: transparent;
   color: var(--lunac-text-muted);
+  line-height: 1;
   cursor: pointer;
 }
 
@@ -2413,6 +2418,10 @@
 }
 
 .lunac-roadmap__zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 20px;
   height: 20px;
   padding: 0;

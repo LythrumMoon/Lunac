@@ -138,6 +138,7 @@
 
 .lunac-pet-field--grow {
   flex: 1 1 180px;
+  min-width: 0;
 }
 
 .lunac-pet-slider-line {

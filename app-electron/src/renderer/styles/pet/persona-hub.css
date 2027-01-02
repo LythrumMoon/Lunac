@@ -243,6 +243,7 @@
 
 .lunac-pet-history__search {
   flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   max-width: none;
   height: 26px;
@@ -677,8 +678,13 @@
 }
 
 .lunac-pet-tree__zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
+  padding: 0;
   border: none;
   border-radius: 999px;
   background: transparent;
@@ -686,6 +692,7 @@
   font-family: inherit;
   font-size: 13px;
   line-height: 1;
+  cursor: pointer;
 }
 
 .lunac-pet-tree__zoom-btn:hover {

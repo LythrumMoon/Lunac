@@ -204,6 +204,10 @@
 
 .lunac-paste-drawer__clear,
 .lunac-paste-drawer__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 18px;
   height: 18px;
   padding: 0;
@@ -305,6 +309,10 @@
 }
 
 .lunac-settings-window__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
   padding: 0;
@@ -313,6 +321,7 @@
   background: transparent;
   color: var(--lunac-text-muted);
   font-size: 15px;
+  line-height: 1;
   cursor: pointer;
   -webkit-app-region: no-drag;
 }
@@ -426,12 +435,20 @@
 }
 
 .lunac-settings-button {
-  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  min-height: 26px;
+  padding: 4px 10px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 5px;
   background: rgba(42, 45, 49, 0.5);
   color: var(--lunac-text-dim);
   font-size: 11.5px;
+  line-height: 1.2;
+  white-space: nowrap;
   cursor: pointer;
 }
 

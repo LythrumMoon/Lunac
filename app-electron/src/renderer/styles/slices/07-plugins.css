@@ -2214,12 +2214,14 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-settings-input {
   width: 130px;
-  padding: 5px 8px;
+  min-height: 26px;
+  padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid var(--lunac-border);
   background: var(--lunac-surface-nav);
   color: var(--lunac-text);
   font-size: 12px;
+  line-height: 1.2;
 }
 
 .lunac-settings-chips {

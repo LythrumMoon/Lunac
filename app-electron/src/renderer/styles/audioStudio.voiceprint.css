@@ -16,3 +16,18 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+
+.lunac-audio-studio__modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lunac-audio-studio__modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}

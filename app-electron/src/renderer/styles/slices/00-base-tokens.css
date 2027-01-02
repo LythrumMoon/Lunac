@@ -195,7 +195,9 @@
   --lunac-music-panel-10-rgb: 24, 30, 40;
 }
 
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
@@ -214,7 +216,10 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-button {
+button,
+input,
+textarea,
+select {
   font: inherit;
   color: inherit;
 }

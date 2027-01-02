@@ -614,6 +614,10 @@
 }
 
 .lunac-chat-window__preview-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
   padding: 0;
@@ -622,6 +626,7 @@
   background: transparent;
   color: var(--lunac-text-muted);
   font-size: 14px;
+  line-height: 1;
   cursor: pointer;
 }
 
@@ -672,6 +677,16 @@
   background: var(--lunac-audio-glass-deep);
   backdrop-filter: blur(14px);
   -webkit-app-region: no-drag;
+}
+
+.lunac-workstation-rail__slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  flex: none;
 }
 
 .lunac-workstation-rail__button {
@@ -2643,6 +2658,7 @@
 
 .lunac-multimodal__search {
   flex: 1;
+  min-width: 0;
   max-width: 240px;
   border: 1px solid var(--lunac-border);
   border-radius: 6px;
@@ -3094,6 +3110,11 @@
   justify-content: flex-end;
 }
 
+.lunac-mem-evolve-box .lunac-settings-input {
+  width: 100%;
+  min-width: 0;
+}
+
 .lunac-roadmap__list-view {
   flex: 1;
   overflow: auto;
@@ -3117,4 +3138,57 @@
 
 .lunac-roadmap__list-row[data-active="true"] {
   border-color: var(--lunac-accent);
+}
+
+.lunac-roadmap__list-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lunac-roadmap__list-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--lunac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-roadmap__list-sub {
+  font-size: 11.5px;
+  color: var(--lunac-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-roadmap__list-status {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--lunac-border);
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--lunac-text-dim);
+  white-space: nowrap;
+}
+
+.lunac-roadmap__list-status[data-tone="adopted"] {
+  border-color: color-mix(in srgb, var(--lunac-success) 45%, var(--lunac-border));
+  color: var(--lunac-success);
+}
+
+.lunac-roadmap__list-status[data-tone="warning"] {
+  border-color: color-mix(in srgb, var(--lunac-danger) 45%, var(--lunac-border));
+  color: var(--lunac-danger);
+}
+
+.lunac-roadmap__list-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
